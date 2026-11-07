@@ -73,7 +73,7 @@ try {
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
     isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
-    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
   const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
     toolsComplete: true, compactionsComplete: true, historyComplete: complete })
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,

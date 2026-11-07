@@ -22,7 +22,7 @@ const provider = { id: ids.provider, name: 'Fixture provider', type: 'fixture', 
   requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {},
   isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
   isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-  isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+  isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
 const providerPlugin = { type: 'fixture', displayName: 'Fixture', capabilities: 0, capabilityNames: ['chat'],
   supportedPurposes: ['chat'], configurationFields: [] }
 const catalog = { providerId: ids.provider, providerType: 'fixture', availability: 'available', error: null,

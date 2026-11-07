@@ -1,4 +1,8 @@
 import type { FileDiff, FileDiffLine } from './fileToolDiff.ts'
+import {
+  credentialHeaderMap, credentialHeadersError, emptyCredentialHeaders, HEADER_NAME_PATTERN, MAX_CREDENTIAL_HEADER_NAME, MAX_CREDENTIAL_TOKEN,
+  TRANSPORT_HEADERS, VISIBLE_ASCII, type CredentialAction, type CredentialHeaderDraft,
+} from './httpCredential.ts'
 import { isOneOf } from './jsonValues.ts'
 import {
   badRequestField, browserUrl, capabilities, count, fail, flag, HARNESS_NAME_PATTERN, MAX_MESSAGE, MAX_PROMPT_NAME, MAX_TITLE, MAX_TOOL_NAME, MAX_URL,
@@ -20,8 +24,6 @@ const optionalRecord = (value: unknown, path: string): Record<string, unknown> |
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i
 const PROTOCOL_ERA_PATTERN = /^[A-Za-z0-9._-]{1,32}$/
-/** RFC 9110 field-name token. */
-const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 /** A command name (server CommandNames). */
 const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
@@ -29,7 +31,6 @@ export const mcpTransports = ['auto', 'streamable_http', 'sse'] as const
 export type McpTransport = typeof mcpTransports[number]
 const mcpAuthKinds = ['none', 'headers', 'bearer', 'oauth'] as const
 export type McpAuthKind = typeof mcpAuthKinds[number]
-export type McpCredentialAction = 'keep' | 'replace' | 'remove'
 
 // Contract bounds (MCP-DESIGN.md Storage).
 const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
@@ -47,15 +48,10 @@ const MAX_INFO = 256
 const MAX_PROMPT_TITLE = 200
 const MAX_PROMPT_DESCRIPTION = 2_000
 const MAX_COMMAND_ERROR = 1_000
-// Static credential bounds (server McpStaticCredential).
-export const MCP_MAX_HEADER_NAME = 128
-export const MCP_MAX_HEADER_VALUE = 8_192
-const MCP_MAX_HEADERS = 32
-export const MCP_MAX_SECRET = 16_384
+// Static credential bounds (server McpStaticCredential) are httpCredential.ts's.
 /** Headers the MCP transport sets itself; a credential cannot configure them (with any `mcp-param-` name). */
-const MCP_RESERVED_HEADERS = new Set(['host', 'content-length', 'content-type', 'content-encoding', 'accept', 'accept-encoding',
-  'connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'keep-alive', 'proxy-authorization', 'proxy-connection',
-  'expect', 'mcp-session-id', 'mcp-protocol-version', 'mcp-method', 'mcp-name', 'last-event-id'])
+const MCP_RESERVED_HEADERS = new Set([...TRANSPORT_HEADERS, 'mcp-session-id', 'mcp-protocol-version', 'mcp-method', 'mcp-name', 'last-event-id'])
+const mcpReservedHeader = (name: string) => MCP_RESERVED_HEADERS.has(name) || name.startsWith('mcp-param-')
 /** UI refresh cadence while the registry reports a connection attempt or a sign-in in progress. */
 export const MCP_STATUS_POLL_MILLISECONDS = 2_000
 // OAuth bounds (M2 wire contract §1-2).
@@ -215,7 +211,7 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
   const authKind = isOneOf(mcpAuthKinds, s.authKind) ? s.authKind : fail(`${path}.authKind`)
   const configured = flag(credential.configured, `${path}.credential.configured`)
   if (!Array.isArray(credential.headerNames)) fail(`${path}.credential.headerNames`)
-  const headerNames = credential.headerNames.map((name, index) => typeof name === 'string' && name.length <= MCP_MAX_HEADER_NAME
+  const headerNames = credential.headerNames.map((name, index) => typeof name === 'string' && name.length <= MAX_CREDENTIAL_HEADER_NAME
     && HEADER_NAME_PATTERN.test(name) ? name : fail(`${path}.credential.headerNames[${index}]`))
   // Header names exist only for a stored static-header credential.
   if (headerNames.length > 0 && !(configured && authKind === 'headers')) fail(`${path}.credential.headerNames`)
@@ -382,7 +378,6 @@ export function readMcpPromptList(value: unknown): McpPrompt[] {
 
 // ---- Settings: the server form ----
 
-export type McpHeaderDraft = { name: string; value: string }
 export type McpServerDraft = {
   name: string
   url: string
@@ -398,8 +393,8 @@ export type McpServerDraft = {
   resultModelBytes: string
   /** Only meaningful for a saved server whose stored credential belongs to `authKind`. For oauth, `remove`
    * deletes the stored pre-registered client; typing a client replaces it. */
-  credentialAction: McpCredentialAction
-  headers: McpHeaderDraft[]
+  credentialAction: CredentialAction
+  headers: CredentialHeaderDraft[]
   token: string
   /** oauth: an optional pre-registered client. Write-only like every credential; empty means none typed. */
   clientId: string
@@ -412,7 +407,7 @@ export type McpServerDraftErrors = Partial<Record<McpServerField, string>>
 export const emptyMcpServerDraft = (): McpServerDraft => ({
   name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
   offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
-  resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: [{ name: '', value: '' }], token: '',
+  resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: emptyCredentialHeaders(), token: '',
   clientId: '', clientSecret: '',
 })
 
@@ -423,14 +418,14 @@ export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   offerPrompts: server.offerPrompts, connectTimeoutSeconds: String(server.connectTimeoutSeconds), callTimeoutSeconds: String(server.callTimeoutSeconds),
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
-  headers: server.credential.headerNames.length > 0 ? server.credential.headerNames.map(name => ({ name, value: '' })) : [{ name: '', value: '' }],
+  headers: server.credential.headerNames.length > 0 ? server.credential.headerNames.map(name => ({ name, value: '' })) : emptyCredentialHeaders(),
   token: '', clientId: '', clientSecret: '',
 })
 
 export const mcpAuthNeedsSecret = (kind: McpAuthKind) => kind === 'headers' || kind === 'bearer'
 
 /** The credential action this draft submits: a stored credential of another kind cannot be kept. */
-export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpServer | null): McpCredentialAction {
+export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpServer | null): CredentialAction {
   const stored = saved !== null && saved.credential.configured
   if (draft.authKind === 'oauth') {
     // The pre-registered client is optional: a typed client replaces any stored credential; otherwise a stored
@@ -445,10 +440,6 @@ export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpSe
 }
 
 const integerText = /^\d{1,9}$/
-/** Tokens, client IDs and client secrets: visible ASCII without spaces (server McpText.IsVisibleAscii). */
-const visibleAscii = /^[\x21-\x7e]+$/
-/** Header values: printable ASCII; the server also refuses surrounding spaces. */
-const printableAscii = /^[\x20-\x7e]+$/
 
 export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer | null): McpServerDraftErrors {
   const errors: McpServerDraftErrors = {}
@@ -479,34 +470,17 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
   if (mcpEffectiveCredentialAction(draft, saved) === 'replace') {
     if (draft.authKind === 'oauth') {
       if (draft.clientId.length === 0) errors.credential = 'Enter the client ID that goes with this client secret.'
-      else if (draft.clientId.length > MCP_MAX_CLIENT_ID || !visibleAscii.test(draft.clientId))
+      else if (draft.clientId.length > MCP_MAX_CLIENT_ID || !VISIBLE_ASCII.test(draft.clientId))
         errors.credential = `The client ID is 1–${MCP_MAX_CLIENT_ID} ASCII characters without spaces.`
-      else if (draft.clientSecret.length > MCP_MAX_CLIENT_SECRET || (draft.clientSecret.length > 0 && !visibleAscii.test(draft.clientSecret)))
+      else if (draft.clientSecret.length > MCP_MAX_CLIENT_SECRET || (draft.clientSecret.length > 0 && !VISIBLE_ASCII.test(draft.clientSecret)))
         errors.credential = `The client secret is up to ${MCP_MAX_CLIENT_SECRET} ASCII characters without spaces.`
     } else if (draft.authKind === 'bearer') {
       if (draft.token.length === 0) errors.credential = 'Enter the bearer token.'
-      else if (draft.token.length > MCP_MAX_SECRET || !visibleAscii.test(draft.token))
-        errors.credential = `The token is 1–${MCP_MAX_SECRET.toLocaleString('en-US')} ASCII characters without spaces or line breaks.`
+      else if (draft.token.length > MAX_CREDENTIAL_TOKEN || !VISIBLE_ASCII.test(draft.token))
+        errors.credential = `The token is 1–${MAX_CREDENTIAL_TOKEN.toLocaleString('en-US')} ASCII characters without spaces or line breaks.`
     } else if (draft.authKind === 'headers') {
-      const names = new Set<string>()
-      if (draft.headers.length === 0) errors.credential = 'Add at least one header.'
-      else if (draft.headers.length > MCP_MAX_HEADERS) errors.credential = `At most ${MCP_MAX_HEADERS} headers can be sent.`
-      else for (const header of draft.headers) {
-        const name = header.name.trim()
-        const key = name.toLowerCase()
-        if (!HEADER_NAME_PATTERN.test(name) || name.length > MCP_MAX_HEADER_NAME) {
-          errors.credential = `Header names use letters, digits and - (for example X-Api-Key), up to ${MCP_MAX_HEADER_NAME} characters.`; break
-        }
-        if (MCP_RESERVED_HEADERS.has(key) || key.startsWith('mcp-param-')) {
-          errors.credential = `The MCP transport sets the ${name} header itself; it cannot be configured.`; break
-        }
-        if (names.has(key)) { errors.credential = `The header ${name} is listed twice.`; break }
-        names.add(key)
-        if (header.value.length === 0 || header.value.length > MCP_MAX_HEADER_VALUE || !printableAscii.test(header.value)
-            || header.value !== header.value.trim()) {
-          errors.credential = `Enter a value for ${name} of 1–${MCP_MAX_HEADER_VALUE.toLocaleString('en-US')} ASCII characters, without line breaks or surrounding spaces.`; break
-        }
-      }
+      const headers = credentialHeadersError(draft.headers, mcpReservedHeader, 'The MCP transport')
+      if (headers) errors.credential = headers
     }
   }
   return errors
@@ -518,7 +492,7 @@ export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | n
   const credential = action !== 'replace' ? { action }
     : draft.authKind === 'oauth' ? { action, clientId: draft.clientId, ...(draft.clientSecret.length > 0 ? { clientSecret: draft.clientSecret } : {}) }
       : draft.authKind === 'bearer' ? { action, token: draft.token }
-        : { action, headers: Object.fromEntries(draft.headers.map(header => [header.name.trim(), header.value])) }
+        : { action, headers: credentialHeaderMap(draft.headers) }
   const body: Record<string, unknown> = {
     ...(saved === null ? { name: draft.name } : { expectedRevision: saved.revision }),
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,

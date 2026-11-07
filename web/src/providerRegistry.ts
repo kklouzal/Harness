@@ -1,5 +1,9 @@
 import type { ProviderRuntime, ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
-import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
+import {
+  credentialHeaderMap, credentialHeadersError, emptyCredentialHeaders, MAX_CREDENTIAL_TOKEN, TRANSPORT_HEADERS, VISIBLE_ASCII,
+  type CredentialAction, type CredentialHeaderDraft,
+} from './httpCredential.ts'
+import { hasServerText, isOneOf, isRecord, isServerTrimmed } from './jsonValues.ts'
 // Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
 export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 900
 export type ProviderRecord = {
@@ -24,6 +28,26 @@ export type ProviderRecord = {
   isDefaultImageGeneration: boolean
   isDefaultGoalLedger: boolean
   isDefaultSkillLearning: boolean
+  /** The shared catalog's credential view; null in the consumer view (GET /api/providers), which does not report it. */
+  credential: ProviderCredential | null
+}
+
+const providerCredentialKinds = ['none', 'basic', 'bearer', 'headers'] as const
+export type ProviderCredentialKind = typeof providerCredentialKinds[number]
+/** A shared HTTP provider's write-only credential: whether one is stored, its kind and, for basic, the username.
+ * Passwords, tokens and header names or values are never returned. */
+export type ProviderCredential = { configured: boolean; kind: ProviderCredentialKind; username: string | null }
+
+/** The Authentication section of the form. Secrets are write-only: the draft never holds a saved value. */
+export type ProviderCredentialDraft = {
+  /** The selected method; `none` with a stored credential removes it. */
+  kind: ProviderCredentialKind
+  /** Only meaningful while a credential of `kind` is stored. */
+  action: CredentialAction
+  username: string
+  password: string
+  token: string
+  headers: CredentialHeaderDraft[]
 }
 
 export type ProviderDraft = {
@@ -33,11 +57,21 @@ export type ProviderDraft = {
   requestTimeoutSeconds: string
   configuration: Record<string, string | boolean>
   enabled: boolean
+  credential: ProviderCredentialDraft
 }
 
-export type ProviderDraftErrors = Partial<Record<'name' | 'type' | 'model' | 'requestTimeoutSeconds', string>> & {
+export type ProviderDraftErrors = Partial<Record<'name' | 'type' | 'model' | 'requestTimeoutSeconds' | 'credential', string>> & {
   configuration?: Record<string, string>
 }
+
+// Provider credential bounds (the server's provider credential validation).
+export const MAX_PROVIDER_USERNAME = 256
+export const MAX_PROVIDER_PASSWORD = 4_096
+/** C0 and C1 control characters. */
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/
+const validUsername = (value: string) => value.length >= 1 && value.length <= MAX_PROVIDER_USERNAME
+  && !CONTROL_CHARACTER.test(value) && !value.includes(':')
+const transportHeaders = new Set(TRANSPORT_HEADERS)
 
 type ProviderConfigurationValue = string | number | boolean
 
@@ -262,6 +296,22 @@ function decodeProviderConfiguration(
 
 export const isNativeProviderKind = (type: string): boolean => type === 'codex' || type === 'claude-code'
 
+const baseUrlField = (plugin: ProviderPluginDescriptor | undefined) =>
+  plugin?.configurationFields.find((field) => field.projectionName === 'baseUrl')
+
+/** HTTP provider kinds (those with a base URL) take a credential; native kinds never do. */
+export const providerTakesCredential = (plugin: ProviderPluginDescriptor | undefined): boolean => baseUrlField(plugin) !== undefined
+
+function decodeProviderCredential(value: unknown, plugin: ProviderPluginDescriptor): ProviderCredential {
+  if (!isRecord(value) || typeof value.configured !== 'boolean' || !isOneOf(providerCredentialKinds, value.kind)
+      || value.configured !== (value.kind !== 'none') || (value.configured && !providerTakesCredential(plugin)))
+    throw new Error('Provider credential is invalid.')
+  const username = value.username ?? null
+  if (value.kind === 'basic' ? typeof username !== 'string' || !validUsername(username) : username !== null)
+    throw new Error('Provider credential username is invalid.')
+  return { configured: value.configured, kind: value.kind, username: username as string | null }
+}
+
 /**
  * GET /api/providers: what this account may consume. A shared service comes without endpoint or configuration, so the
  * record carries empty ones; only the caller's own native rows have configuration, limited to their plugin's fields.
@@ -302,6 +352,7 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       isDefaultImageGeneration: record.isDefaultImageGeneration as boolean,
       isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
       isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
+      credential: null,
     }
   })
   if (new Set(providers.map((provider) => provider.id)).size !== providers.length) throw new Error('Provider registry returned duplicate IDs.')
@@ -355,11 +406,11 @@ export function decodeProviders(
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
-    const baseUrlField = plugin.configurationFields.find((field) => field.projectionName === 'baseUrl')
+    const urlField = baseUrlField(plugin)
     const dimensionsField = plugin.configurationFields.find(
       (field) => field.projectionName === 'embeddingDimensions',
     )
-    const configuredBaseUrl = baseUrlField ? configuration[baseUrlField.key] ?? null : null
+    const configuredBaseUrl = urlField ? configuration[urlField.key] ?? null : null
     const configuredDimensions = dimensionsField ? configuration[dimensionsField.key] ?? null : null
     if ((configuredBaseUrl ?? null) !== (record.baseUrl ?? null)) {
       throw new Error('Provider base URL is invalid.')
@@ -398,6 +449,7 @@ export function decodeProviders(
       isDefaultImageGeneration,
       isDefaultGoalLedger,
       isDefaultSkillLearning,
+      credential: decodeProviderCredential(record.credential, plugin),
     }
   })
   if (new Set(providers.map((provider) => provider.id)).size !== providers.length) {
@@ -406,10 +458,15 @@ export function decodeProviders(
   return providers.sort((left, right) => left.displayOrder - right.displayOrder || left.id.localeCompare(right.id))
 }
 
+const emptyProviderCredentialDraft = (): ProviderCredentialDraft => ({
+  kind: 'none', action: 'replace', username: '', password: '', token: '', headers: emptyCredentialHeaders(),
+})
+
 export function providerDraft(
   provider: ProviderRecord | undefined,
   plugins: ProviderPluginDescriptor[],
 ): ProviderDraft {
+  const stored = provider?.credential?.configured ? provider.credential : null
   return provider ? {
     name: provider.name,
     type: provider.type,
@@ -418,6 +475,9 @@ export function providerDraft(
     configuration: Object.fromEntries(Object.entries(provider.configuration)
       .map(([key, value]) => [key, typeof value === 'boolean' ? value : String(value)])),
     enabled: provider.enabled,
+    // The basic username is shown (it is returned so the Administrator recognises it); a replacement starts from it.
+    credential: stored ? { ...emptyProviderCredentialDraft(), kind: stored.kind, action: 'keep', username: stored.username ?? '' }
+      : emptyProviderCredentialDraft(),
   } : {
     name: '',
     type: plugins[0]?.type ?? '',
@@ -427,16 +487,80 @@ export function providerDraft(
       .filter((field) => field.kind === 'boolean')
       .map((field) => [field.key, false])),
     enabled: true,
+    credential: emptyProviderCredentialDraft(),
   }
 }
+
+/** The draft without any typed secret (the username is not one); unchanged when nothing was typed. */
+export function withoutProviderCredentialSecrets(draft: ProviderDraft): ProviderDraft {
+  const credential = draft.credential
+  if (!credential.password && !credential.token && credential.headers.every((header) => !header.value)) return draft
+  return { ...draft, credential: { ...credential, password: '', token: '',
+    headers: credential.headers.map((header) => ({ ...header, value: '' })) } }
+}
+
+const urlOrigin = (text: string) => {
+  try { return new URL(text.trim()).origin } catch { return null }
+}
+
+/** The draft's base URL names another origin (scheme, host or port) than the saved one. A stored credential is never
+ * sent to a new origin: it must then be replaced or removed. */
+export function providerCredentialOriginChanged(
+  draft: ProviderDraft,
+  saved: ProviderRecord | undefined,
+  plugins: ProviderPluginDescriptor[],
+): boolean {
+  const field = baseUrlField(plugins.find((item) => item.type === draft.type))
+  if (!field || !saved?.baseUrl) return false
+  const value = draft.configuration[field.key]
+  return urlOrigin(typeof value === 'string' ? value : '') !== urlOrigin(saved.baseUrl)
+}
+
+/** The credential action this draft submits (`saved` is the provider being edited): a stored credential of another
+ * kind, or one whose base URL origin changed, cannot be kept. Native kinds take none, so always keep. */
+export function providerCredentialAction(
+  draft: ProviderDraft,
+  saved: ProviderRecord | undefined,
+  plugins: ProviderPluginDescriptor[],
+): CredentialAction {
+  if (!providerTakesCredential(plugins.find((item) => item.type === draft.type))) return 'keep'
+  const stored = saved?.credential?.configured === true ? saved.credential : null
+  if (draft.credential.kind === 'none') return stored ? 'remove' : 'keep'
+  if (!stored || stored.kind !== draft.credential.kind) return 'replace'
+  if (draft.credential.action === 'keep' && providerCredentialOriginChanged(draft, saved, plugins)) return 'replace'
+  return draft.credential.action
+}
+
+function providerCredentialError(draft: ProviderCredentialDraft): string | undefined {
+  if (draft.kind === 'basic') {
+    if (draft.username.length === 0) return 'Enter the username.'
+    if (!validUsername(draft.username))
+      return `The username is 1–${MAX_PROVIDER_USERNAME} characters, without control characters or a colon (:).`
+    if (draft.password.length === 0) return 'Enter the password.'
+    if (draft.password.length > MAX_PROVIDER_PASSWORD || CONTROL_CHARACTER.test(draft.password))
+      return `The password is 1–${MAX_PROVIDER_PASSWORD.toLocaleString('en-US')} characters, without line breaks or other control characters.`
+  } else if (draft.kind === 'bearer') {
+    if (draft.token.length === 0) return 'Enter the bearer token.'
+    if (draft.token.length > MAX_CREDENTIAL_TOKEN || !VISIBLE_ASCII.test(draft.token))
+      return `The token is 1–${MAX_CREDENTIAL_TOKEN.toLocaleString('en-US')} ASCII characters without spaces or line breaks.`
+  } else if (draft.kind === 'headers') {
+    return credentialHeadersError(draft.headers, (name) => transportHeaders.has(name), 'Harness')
+  }
+  return undefined
+}
+
+/** Harness appends /v1 to these base URLs itself; TensorFold splits its routes at /v1, so it keeps accepting it. */
+const baseUrlEndsInVersion = (type: string, url: URL) => type !== 'tensorfold' && /\/v1\/?$/.test(url.pathname)
 
 export function providerModelValue(type: string, model: string): string {
   return type === 'automatic1111' ? 'last-generation' : model.trim()
 }
 
+/** `saved` is the provider being edited (undefined while adding one). */
 export function validateProviderDraft(
   draft: ProviderDraft,
   plugins: ProviderPluginDescriptor[],
+  saved?: ProviderRecord,
 ): ProviderDraftErrors {
   const errors: ProviderDraftErrors = {}
   const name = draft.name.trim()
@@ -480,6 +604,9 @@ export function validateProviderDraft(
           if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password
               || url.search || url.hash
               || url.href.length > (field.maximumLength ?? 2000)) throw new Error()
+          if (field.projectionName === 'baseUrl' && baseUrlEndsInVersion(draft.type, url)) {
+            configurationErrors[field.key] = 'Enter the server address without /v1; Harness adds it.'
+          }
         } catch {
           configurationErrors[field.key] = 'Enter an absolute HTTP(S) URL without credentials, query, or fragment.'
         }
@@ -488,14 +615,36 @@ export function validateProviderDraft(
       }
     }
     if (Object.keys(configurationErrors).length > 0) errors.configuration = configurationErrors
+    if (providerCredentialAction(draft, saved, plugins) === 'replace') {
+      const credential = providerCredentialError(draft.credential)
+      if (credential) errors.credential = credential
+    }
   }
   return errors
 }
 
+/** The request's `credential`: keep and remove carry nothing else, replace carries exactly its kind's fields. A new
+ * provider sends one only to store it; native kinds never send one. */
+function providerCredentialRequest(
+  draft: ProviderDraft,
+  saved: ProviderRecord | undefined,
+  plugins: ProviderPluginDescriptor[],
+): Record<string, unknown> | null {
+  if (!providerTakesCredential(plugins.find((item) => item.type === draft.type))) return null
+  const action = providerCredentialAction(draft, saved, plugins)
+  if (action !== 'replace') return saved ? { action } : null
+  const { kind, username, password, token, headers } = draft.credential
+  return kind === 'basic' ? { action, kind, username, password }
+    : kind === 'bearer' ? { action, kind, token }
+      : { action, kind, headers: credentialHeaderMap(headers) }
+}
+
+/** POST /api/providers, PUT /api/providers/{id} (`saved` is that provider) and the model-catalog probe. */
 export function providerRequest(
   draft: ProviderDraft,
   displayOrder: number,
   plugins: ProviderPluginDescriptor[],
+  saved?: ProviderRecord,
 ) {
   const plugin = plugins.find((item) => item.type === draft.type)
   const request: Record<string, unknown> = {
@@ -518,6 +667,8 @@ export function providerRequest(
     configuration[field.key] = field.kind === 'integer' ? Number(text) : text
   }
   request.configuration = configuration
+  const credential = providerCredentialRequest(draft, saved, plugins)
+  if (credential) request.credential = credential
   return request
 }
 

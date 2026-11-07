@@ -3,6 +3,8 @@ import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { ConfirmButton, SegmentedControl, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { CredentialHeaderRows, StoredCredentialActions } from './CredentialFields.tsx'
+import { MAX_CREDENTIAL_TOKEN } from './httpCredential.ts'
 import { Icon } from './icons.tsx'
 import { approximateTokens, mcpPaths, toolCount } from './mcp.ts'
 import {
@@ -27,9 +29,6 @@ import {
   MCP_MAX_CALL_TIMEOUT_SECONDS,
   MCP_MAX_CLIENT_ID,
   MCP_MAX_CLIENT_SECRET,
-  MCP_MAX_HEADER_NAME,
-  MCP_MAX_HEADER_VALUE,
-  MCP_MAX_SECRET,
   MCP_STATUS_POLL_MILLISECONDS,
   readMcpConnectionResult,
   readMcpPromptList,
@@ -40,7 +39,6 @@ import {
   readMcpToolList,
   validateMcpServerDraft,
   type McpAuthKind,
-  type McpCredentialAction,
   type McpPrompt,
   type McpServer,
   type McpServerDraft,
@@ -773,37 +771,23 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
             {!storedForKind && base?.credential.configured ? ' Saving removes the stored credential of the previous method.' : ''}</small>
         </fieldset>}
         {mcpAuthNeedsSecret(draft.authKind) && <>
-          {storedForKind && <div className="mcp-credential-actions" role="radiogroup" aria-labelledby={`${id}-stored`}>
-            <p className="muted" id={`${id}-stored`}>{draft.authKind === 'bearer' ? 'A bearer token is stored.' : `Stored headers: ${base!.credential.headerNames.join(', ')}.`}
-              {' '}Values are write-only and never shown.</p>
-            {(['keep', 'replace', 'remove'] as const).map((value: McpCredentialAction) => <label className="checkbox-label" key={value}>
-              <input checked={draft.credentialAction === value} name={`${id}-credential`} type="radio" onChange={() => set({ credentialAction: value })} />
-              <span>{value === 'keep' ? 'Keep it' : value === 'replace' ? 'Replace it' : 'Remove it'}</span></label>)}
+          {storedForKind && <StoredCredentialActions id={id} value={draft.credentialAction} onChange={credentialAction => set({ credentialAction })}
+            summary={<>{draft.authKind === 'bearer' ? 'A bearer token is stored.' : `Stored headers: ${base!.credential.headerNames.join(', ')}.`}
+              {' '}Values are write-only and never shown.</>}>
             {draft.credentialAction === 'remove' && <small>The server is then contacted without a credential.</small>}
-          </div>}
+          </StoredCredentialActions>}
           {!storedForKind && base?.credential.configured && <small>The stored credential belongs to the previous method and is replaced.</small>}
           {action === 'replace' && draft.authKind === 'bearer' && <Field error={errors.credential} id={field('credential')}
             label={storedForKind ? 'New bearer token' : 'Bearer token'}
             help={<>Sent as <code>Authorization: Bearer …</code>. Stored encrypted; never shown again, logged or given to the model.</>}>
-            {props => <input {...props} autoCapitalize="none" autoComplete="new-password" maxLength={MCP_MAX_SECRET} spellCheck={false} type="password"
+            {props => <input {...props} autoCapitalize="none" autoComplete="new-password" maxLength={MAX_CREDENTIAL_TOKEN} spellCheck={false} type="password"
               value={draft.token} onChange={event => set({ token: event.target.value })} />}
           </Field>}
           {action === 'replace' && draft.authKind === 'headers' && <fieldset aria-describedby={[errors.credential ? `${field('credential')}-error` : null, `${id}-headers-help`].filter(Boolean).join(' ')}
             className="mcp-headers">
             <legend>{storedForKind ? 'New headers (replace all stored headers)' : 'Headers'}</legend>
-            {draft.headers.map((header, index) => <div className="mcp-header-row" key={index}>
-              <div className="mcp-field"><label htmlFor={index === 0 ? field('credential') : `${id}-header-${index}-name`}>Name</label>
-                <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="off" id={index === 0 ? field('credential') : `${id}-header-${index}-name`}
-                  maxLength={MCP_MAX_HEADER_NAME} placeholder="X-Api-Key" spellCheck={false} value={header.name}
-                  onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, name: event.target.value } : item) })} /></div>
-              <div className="mcp-field"><label htmlFor={`${id}-header-${index}-value`}>Value</label>
-                <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="new-password" id={`${id}-header-${index}-value`}
-                  maxLength={MCP_MAX_HEADER_VALUE} spellCheck={false} type="password" value={header.value}
-                  onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, value: event.target.value } : item) })} /></div>
-              <button aria-label={`Remove header ${index + 1}`} className="secondary-button" disabled={draft.headers.length === 1} type="button"
-                onClick={() => set({ headers: draft.headers.filter((_, position) => position !== index) })}>Remove</button>
-            </div>)}
-            <button className="secondary-button" type="button" onClick={() => set({ headers: [...draft.headers, { name: '', value: '' }] })}>Add header</button>
+            <CredentialHeaderRows firstNameId={field('credential')} headers={draft.headers} id={id} invalid={Boolean(errors.credential)}
+              onChange={headers => set({ headers })} />
             {errors.credential && <span className="field-error" id={`${field('credential')}-error`}>{errors.credential}</span>}
             <small id={`${id}-headers-help`}>Sent with every request. Values are stored encrypted and never shown again, logged or given to the model.</small>
           </fieldset>}

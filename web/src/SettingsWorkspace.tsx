@@ -16,6 +16,7 @@ import {
   providerStatusRequestIsCurrent,
   providerSupports,
   validateProviderDraft,
+  withoutProviderCredentialSecrets,
   type ProviderDraft,
   type ProviderDraftErrors,
   type ProviderRecord,
@@ -243,8 +244,10 @@ function useSettingsController({
   )
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
   const selectedProviderFormModel = providerModelCatalog?.models.find((model) => model.id === providerForm.model) ?? null
+  /** The saved provider the form edits; undefined while adding one. */
+  const editingProvider = providerFormMode === 'edit' ? providers.find((provider) => provider.id === editingProviderId) : undefined
   const visibleProviderFormErrors = Object.keys(providerFormErrors).length > 0
-    ? validateProviderDraft(providerForm, providerPlugins)
+    ? validateProviderDraft(providerForm, providerPlugins, editingProvider)
     : providerFormErrors
   const settingsTokenError = validateReservedCompletionTokens(
     Number(settingsTokens), providerStatus?.contextMaximum ?? null)
@@ -569,6 +572,7 @@ function useSettingsController({
     setRegistryStatusLoading(false)
     setProviderFormMode('closed')
     setEditingProviderId(null)
+    setProviderForm(withoutProviderCredentialSecrets)
     setProviderFormErrors({})
     setProviderError(null)
     setProviderNotice(null)
@@ -604,6 +608,7 @@ function useSettingsController({
     goalLedgerDeploymentError,
     disableHttps,
     discoverProviderModels,
+    editingProvider,
     goalLedgerDeployment,
     httpsAutomation,
     httpsCompanionHostname,

@@ -11,6 +11,7 @@ import {
   providerRequest,
   reorderedProviderIds,
   validateProviderDraft,
+  withoutProviderCredentialSecrets,
   type ProviderDraft,
   type ProviderDraftErrors,
   type ProviderPluginDescriptor,
@@ -190,6 +191,8 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderRemovalReview(null)
     setProviderFormMode('closed')
     setEditingProviderId(null)
+    // Typed secrets do not outlive the form (a successful save closes it too).
+    setProviderForm(withoutProviderCredentialSecrets)
     setProviderFormErrors({})
     setProviderModelCatalog(null)
     setProviderModelCatalogLoading(false)
@@ -204,7 +207,8 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   async function saveProvider(event: FormEvent) {
     event.preventDefault()
     if (providerMutation !== null || providerMutationPendingRef.current || providerFormMode === 'closed') return
-    const validation = validateProviderDraft(providerForm, providerPlugins)
+    const editing = providers.find((provider) => provider.id === editingProviderId)
+    const validation = validateProviderDraft(providerForm, providerPlugins, editing)
     setProviderFormErrors(validation)
     if (Object.keys(validation).length > 0) {
       const configurationKey = Object.keys(validation.configuration ?? {})[0]
@@ -212,17 +216,18 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
         ? 'provider-name'
         : configurationKey
           ? `provider-configuration-${configurationKey}`
-          : validation.model
-            ? 'provider-model'
-            : validation.requestTimeoutSeconds
-              ? 'provider-timeout'
-              : null
+          : validation.credential
+            ? 'provider-credential'
+            : validation.model
+              ? 'provider-model'
+              : validation.requestTimeoutSeconds
+                ? 'provider-timeout'
+                : null
       window.requestAnimationFrame(() => {
         if (targetId) document.getElementById(targetId)?.focus()
       })
       return
     }
-    const editing = providers.find((provider) => provider.id === editingProviderId)
     if (editingProviderId !== null && !editing) {
       setProviderError('The provider being edited is no longer in the current registry. Refresh the list before saving; no new provider was created.')
       return
@@ -240,7 +245,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       try {
         if (editing) {
           await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
-            providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
+            providerRequest(providerForm, editing.displayOrder, providerPlugins, editing), 'PUT',
           ))
         } else {
           await api<unknown>('/api/providers', jsonRequest(
@@ -275,7 +280,9 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   function discoverProviderModels() {
     if (providerMutation !== null || providerModelCatalogLoading || providerForm.type === 'automatic1111') return
     const draft = { ...providerForm, model: 'model-discovery' }
-    const validation = validateProviderDraft(draft, providerPlugins)
+    // Editing: the server may use the stored credential, but only for an unchanged base URL origin.
+    const editing = editingProviderId === null ? undefined : providers.find((provider) => provider.id === editingProviderId)
+    const validation = validateProviderDraft(draft, providerPlugins, editing)
     delete validation.model
     setProviderFormErrors(validation)
     if (Object.keys(validation).length > 0) return
@@ -289,7 +296,8 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderModelCatalogLoading(true)
     setProviderDiscoveryConnectionStatus(null)
     setProviderError(null)
-    void api<unknown>('/api/providers/model-catalog', { ...jsonRequest(providerRequest(draft, 0, providerPlugins)), signal: controller.signal })
+    const body = { ...providerRequest(draft, 0, providerPlugins, editing), ...(editing ? { providerId: editing.id } : {}) }
+    void api<unknown>('/api/providers/model-catalog', { ...jsonRequest(body), signal: controller.signal })
       .then((value) => {
         if (!isCurrent()) return
         const catalog = decodeProviderModelCatalog(value)

@@ -96,11 +96,16 @@ try {
   ] }
   const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
     enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' }, isDefaultChat: true, isDefaultCompaction: false,
-    isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+    isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false,
+    credential: { configured: true, kind: 'basic', username: 'fixture-admin' } }
   const codexPlugin = { type: 'codex', displayName: 'Codex', configurationFields: [], supportedPurposes: ['chat'],
     capabilities: [0, 1, 2, 4, 5, 9, 10, 11, 13, 14, 15, 18].reduce((mask, bit) => mask | 1 << bit, 0),
     capabilityNames: ['chat', 'streaming', 'tools', 'reasoningEffortSelection', 'nativeContinuation', 'modelCatalog', 'health', 'authentication', 'inlineToolExecution', 'interactiveAuthentication', 'promptCaching', 'runSteering'] }
-  const codexProvider = { ...provider, id: codexProviderId, name: 'Fixture Codex', type: 'codex', baseUrl: null, configuration: {}, displayOrder: 1, isDefaultChat: false }
+  const codexProvider = { ...provider, id: codexProviderId, name: 'Fixture Codex', type: 'codex', baseUrl: null, configuration: {}, displayOrder: 1, isDefaultChat: false,
+    credential: { configured: false, kind: 'none', username: null } }
+  // Write-only provider credentials: what discovery and saves sent, and every request URL (secrets belong only in bodies).
+  const catalogBodies = [], providerWrites = [], requestUrls = []
+  page.on('request', request => requestUrls.push(request.url()))
   const modelCatalog = (model, id = providerId, type = 'tensorfold') => ({ providerId: id, providerType: type, availability: 'available', error: null, connectionStatus: 'reachable', models: [
     { id: model, name: null, displayName: null, description: null, contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true },
   ] })
@@ -164,10 +169,16 @@ try {
     if (pathname === '/api/runs/run-b/steer') { assert.ok(codexPlugin.capabilityNames.includes('runSteering')); steering.push(request.postDataJSON()); return route.fulfill({ json: { disposition: 'unknown' } }) }
     if (pathname === `/api/conversations/${conversationId}/turns`) { turnCount++; return route.fulfill({ status: 409, json: { error: 'Unexpected automatic replay', code: 'run_active' } }) }
     if (pathname === '/api/providers/model-catalog') {
+      catalogBodies.push(request.postDataJSON())
       if (holdCatalog) { holdCatalog = false; heldCatalog = route; return }
       return route.fulfill({ json: modelCatalog('new-catalog-model') })
     }
     if (pathname === `/api/providers/${providerId}/models`) return route.fulfill({ json: modelCatalog('fixture-model') })
+    if (pathname === `/api/providers/${providerId}/status`) return route.fulfill({ json: { providerId, status: 'reachable', metadata: null } })
+    if (pathname === `/api/providers/${providerId}` && request.method() === 'PUT') {
+      providerWrites.push(request.postDataJSON())
+      return route.fulfill({ status: 204 })
+    }
     if (pathname === `/api/providers/${codexProviderId}/models`) return route.fulfill({ json: modelCatalog('fixture-model', codexProviderId, 'codex') })
     if (pathname === '/api/provider-plugins/codex/authentication') return route.fulfill({ json: { authenticated: false, accountType: null, displayIdentifier: null, planType: null } })
     if (pathname === '/api/providers') return route.fulfill({ json: [{ ...provider, scope: 'instance' }, { ...codexProvider, scope: 'personal' }] })
@@ -341,6 +352,79 @@ try {
   assert.equal(await page.getByRole('button', { name: 'Discover models', exact: true }).isEnabled(), true)
   checks.push('Same-type changed endpoint and newer discovery fence stale catalog/model/loading completion')
   await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+
+  // Authentication: a stored credential is shown as configured (basic: with its username), never with a value.
+  const SECRET = 'synthetic-provider-secret'
+  const providerForm = page.locator('form[aria-labelledby="provider-form-title"]')
+  const auth = providerForm.getByRole('group', { name: 'Authentication' })
+  const radio = name => auth.getByRole('radio', { name, exact: true })
+  await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
+  await auth.waitFor()
+  assert.equal(await auth.locator('#provider-credential-kind').inputValue(), 'basic')
+  await auth.getByText('Configured: basic credentials for the username “fixture-admin”. Values are write-only and never shown.', { exact: true }).waitFor()
+  assert.equal(await radio('Keep it').isChecked(), true)
+  assert.equal(await radio('Replace it').count() + await radio('Remove it').count(), 2)
+  assert.equal(await auth.locator('input[type="password"]').count(), 0, 'a kept credential offers no value field')
+  // Another origin cannot keep it: only Replace or Remove, with the reason.
+  await providerForm.locator('#provider-configuration-baseUrl').fill('http://moved-fixture/v1')
+  assert.equal(await radio('Keep it').count(), 0)
+  assert.equal(await radio('Replace it').isChecked(), true)
+  await auth.getByText('The base URL now points to another server, so the stored credential is not sent there: replace or remove it.', { exact: true }).waitFor()
+  assert.equal(await auth.locator('#provider-credential-password').getAttribute('autocomplete'), 'new-password')
+  await providerForm.locator('#provider-configuration-baseUrl').fill('http://fixture/v1')
+  assert.equal(await radio('Keep it').isChecked(), true)
+  // Discovery names the edited provider and sends the credential draft.
+  await providerForm.getByRole('button', { name: 'Discover models', exact: true }).click()
+  await assertEventually(() => catalogBodies.at(-1)?.providerId === providerId)
+  assert.deepEqual(catalogBodies.at(-1).credential, { action: 'keep' })
+  await radio('Replace it').check()
+  assert.equal(await auth.locator('#provider-credential').inputValue(), 'fixture-admin')
+  await auth.locator('#provider-credential-password').fill(SECRET)
+  const discovered = catalogBodies.length
+  await providerForm.getByRole('button', { name: 'Discover models', exact: true }).click()
+  await assertEventually(() => catalogBodies.length > discovered)
+  assert.deepEqual(catalogBodies.at(-1).credential, { action: 'replace', kind: 'basic', username: 'fixture-admin', password: SECRET })
+  assert.equal(await auth.locator('#provider-credential-password').inputValue(), SECRET, 'discovery keeps the typed value for saving')
+  await providerForm.getByRole('button', { name: 'Save provider', exact: true }).click()
+  await assertEventually(() => providerWrites.length === 1)
+  assert.deepEqual(providerWrites[0].credential, { action: 'replace', kind: 'basic', username: 'fixture-admin', password: SECRET })
+  await page.getByText('Provider saved.', { exact: true }).waitFor()
+  // Reopened, the form holds no saved or typed secret.
+  await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
+  assert.equal(await radio('Keep it').isChecked(), true)
+  await radio('Replace it').check()
+  assert.equal(await auth.locator('#provider-credential-password').inputValue(), '')
+  await radio('Remove it').check()
+  await auth.getByText('Requests then carry no credential.', { exact: true }).waitFor()
+  await providerForm.getByRole('button', { name: 'Save provider', exact: true }).click()
+  await assertEventually(() => providerWrites.length === 2)
+  assert.deepEqual(providerWrites[1].credential, { action: 'remove' })
+  // Another method replaces the stored one; None removes it.
+  await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
+  await auth.locator('#provider-credential-kind').selectOption('bearer')
+  assert.equal(await radio('Keep it').count(), 0)
+  assert.equal(await auth.locator('#provider-credential').getAttribute('type'), 'password')
+  await auth.getByText('The stored credential of the previous method is replaced.', { exact: false }).waitFor()
+  await auth.locator('#provider-credential-kind').selectOption('none')
+  await auth.getByText('Requests carry no credential. Saving removes the stored credential.', { exact: true }).waitFor()
+  await auth.locator('#provider-credential-kind').selectOption('headers')
+  await auth.locator('#provider-credential').fill('Host')
+  await auth.locator('#provider-auth-header-0-value').fill('x')
+  await providerForm.getByRole('button', { name: 'Save provider', exact: true }).click()
+  await auth.locator('#provider-credential-error').filter({ hasText: 'Harness sets the Host header itself; it cannot be configured.' }).waitFor()
+  assert.equal(providerWrites.length, 2)
+  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  // A new HTTP provider starts without a credential; Basic asks for both values. Its /v1 rule is TensorFold's.
+  await page.getByRole('button', { name: /Add provider/ }).click()
+  assert.equal(await auth.locator('#provider-credential-kind').inputValue(), 'none')
+  await auth.locator('#provider-credential-kind').selectOption('basic')
+  assert.equal(await auth.locator('#provider-credential').getAttribute('autocomplete'), 'off')
+  assert.equal(await auth.locator('#provider-credential-password').getAttribute('type'), 'password')
+  await auth.locator('#provider-credential-password').fill(SECRET)
+  assert.doesNotMatch(await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })), new RegExp(SECRET))
+  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  assert.equal(requestUrls.filter(url => url.includes(SECRET)).length, 0)
+  checks.push('Provider Authentication shows a stored credential as configured without values, forces Replace or Remove for another origin, sends providerId and the credential draft with discovery, saves keep/replace/remove exactly, clears typed secrets and never puts them in URLs or browser storage')
   await page.getByRole('button', { name: /^Connections/ }).click()
   const https = page.locator('.https-settings')
   await https.locator('#settings-https-hostname').fill('new.example')
