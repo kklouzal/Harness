@@ -484,6 +484,82 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(source));
     }
 
+    private static async Task<(DatabaseApplicationFactory Factory, Func<string, Task<string>> Attach, string Workspace)> AttachRigAsync(
+        Fixture fixture, MediaMemoryGate gate)
+    {
+        var factory = new DatabaseApplicationFactory(fixture.ConnectionString,
+            new(fixture.Identity.OwnerUserId, "Managed assistant fixture"), fixture.Workspace, services =>
+            {
+                services.RemoveAll<MediaMemoryGate>();
+                services.AddSingleton(gate);
+            });
+        factory.CreateClient().Dispose(); // Initialize actual dependency registration, no hosted workers.
+        var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
+            .EnsureAgentWorkspace(fixture.Identity.OwnerUserId, fixture.Identity.AgentId);
+        await using (var connection = await fixture.OpenAsync())
+        await using (var running = new NpgsqlCommand("""
+            UPDATE tool_executions SET status='running',completed_at=NULL,exit_code=NULL,
+                provider_result_content=NULL WHERE id=@id;
+            """, connection))
+        {
+            running.Parameters.AddWithValue("id", fixture.Identity.ToolExecutionId!.Value);
+            Assert.Equal(1, await running.ExecuteNonQueryAsync());
+        }
+        var claim = new RunWorker.RunClaim(fixture.Identity.RunId!.Value, fixture.Identity.OwnerUserId,
+            fixture.Identity.ConversationId, Guid.NewGuid(), "Unused offline provider", "fixture", null,
+            "fixture-model", null, TimeSpan.FromSeconds(30), AgentId: fixture.Identity.AgentId);
+        return (factory, path => factory.Services.GetRequiredService<AssistantAttachmentService>().AttachFileAsync(
+            claim, fixture.Identity.AgentId, fixture.Identity.ToolExecutionId!.Value, workspace,
+            new(path, null), CancellationToken.None), workspace);
+    }
+
+    [PostgreSqlFact]
+    public async Task AttachFileHoldsTheFileUnderTheMediaMemoryBudget()
+    {
+        // review/whole-audit-20261106 C-AT-2: attach_file held files of up to 256 MiB in memory outside the budget
+        // that bounds uploads and views together.
+        await using var fixture = await Fixture.CreateAsync("tool");
+        var gate = new MediaMemoryGate(budgetBytes: 1024 * 1024, maximumWaiters: 0);
+        var (factory, attach, workspace) = await AttachRigAsync(fixture, gate);
+        await using var disposeFactory = factory;
+        await File.WriteAllBytesAsync(System.IO.Path.Combine(workspace, "held.txt"), Fixture.Bytes);
+        using (var held = await gate.AcquireAsync(1024 * 1024, TimeSpan.Zero, CancellationToken.None))
+        {
+            Assert.NotNull(held);
+            var refusal = await Assert.ThrowsAsync<MediaRefusalException>(() => attach("held.txt"));
+            Assert.Equal(NodeErrors.MediaBusy, refusal.Code);
+            Assert.Contains("\"retryable\":true", refusal.ToolResult(), StringComparison.Ordinal);
+            Assert.Equal(0L, await fixture.ConversationAttachmentCountAsync());
+        }
+        Assert.Equal(0L, gate.HeldBytes);
+        using var receipt = JsonDocument.Parse(await attach("held.txt"));
+        Assert.Equal("attached", receipt.RootElement.GetProperty("status").GetString());
+        Assert.Equal(1L, await fixture.ConversationAttachmentCountAsync());
+        Assert.Equal(0L, gate.HeldBytes);
+    }
+
+    [PostgreSqlFact]
+    public async Task AttachFileRefusesALargeNonMediaFileBeforeReadingIt()
+    {
+        // review/whole-audit-20261106 C-AT-2: a file over 25 MiB whose head is not media was read whole (up to
+        // 256 MiB) before the content-decided limit refused it; the upload endpoint checks the head first.
+        await using var fixture = await Fixture.CreateAsync("tool");
+        var gate = new MediaMemoryGate();
+        var (factory, attach, workspace) = await AttachRigAsync(fixture, gate);
+        await using var disposeFactory = factory;
+        const long size = 40L * 1024 * 1024;
+        await using (var file = File.Create(System.IO.Path.Combine(workspace, "large.bin"))) file.SetLength(size);
+        // Everything up to the first incomplete wait runs on this thread; the old path sized its buffer there.
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var attempt = attach("large.bin");
+        var allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        var refusal = await Assert.ThrowsAsync<IOException>(() => attempt);
+        Assert.Contains("25 MiB for any other file", refusal.Message, StringComparison.Ordinal);
+        Assert.True(allocated < 1024 * 1024, $"Refusing the file allocated {allocated} bytes.");
+        Assert.Equal(0L, gate.HeldBytes);
+        Assert.Equal(0L, await fixture.ConversationAttachmentCountAsync());
+    }
+
     [PostgreSqlTheory]
     [InlineData("upload")]
     [InlineData("tool")]

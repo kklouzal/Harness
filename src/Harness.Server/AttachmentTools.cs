@@ -124,11 +124,13 @@ internal static class TextToSpeechTool
 internal sealed class AssistantAttachmentService(
     IConfiguration configuration,
     ProviderSpeechService speech,
-    ProviderImageGenerationService? images = null)
+    ProviderImageGenerationService? images = null,
+    MediaMemoryGate? memory = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly MediaMemoryGate _memory = memory ?? new();
 
     internal async Task<string> AttachFileAsync(
         RunWorker.RunClaim claim,
@@ -141,14 +143,44 @@ internal sealed class AssistantAttachmentService(
         var path = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
         if (Path.IsPathFullyQualified(path))
             throw new IOException(WorkspacePathNormalization.OutsideWorkspaceMessage(workspace));
-        var bytes = await ReadWorkspaceFileAsync(
-            workspace, path, cancellationToken);
-        var fileName = Path.GetFileName(path);
-        if (!AttachmentEndpoints.TryFileName(fileName, out fileName))
-            throw new IOException("The workspace file name is invalid for an attachment.");
-        return await PersistAsync(
-            claim, agentId, toolExecutionId, workspace, AttachFileTool.Name,
-            fileName, arguments.MediaType, bytes, cancellationToken, note: pathNote);
+        byte[] bytes;
+        MediaMemoryGate.Lease lease;
+        await using (var input = WorkspaceFileSystem.OpenFileForRead(path, workspace))
+        {
+            if (!input.CanSeek)
+                throw new IOException("A regular workspace file is required.");
+            // Decided by content before any of the file is held, as an upload is: only media may exceed the 25 MiB
+            // limit, so a larger file whose head is not media is refused unread. The file is then held in memory
+            // until it is stored, under the server's media budget like an upload or a view.
+            var length = input.Length;
+            var head = new byte[12];
+            var headLength = await input.ReadAtLeastAsync(head, head.Length, throwOnEndOfStream: false, cancellationToken);
+            var media = MediaViewTool.TryDetectMediaType(head.AsSpan(0, headLength)) is not null;
+            if (length > (media ? AttachmentLimits.MediaCeilingBytes : AttachmentLimits.MaxFileBytes))
+                throw new IOException(AttachmentLimits.FileLimitMessage);
+            input.Position = 0;
+            lease = await _memory.AcquireAsync(length, MediaMemoryGate.ToolWait, cancellationToken)
+                ?? throw new MediaRefusalException(NodeErrors.MediaBusy, _memory.BusyMessage(length), path, retryable: true);
+            try
+            {
+                bytes = await ReadFileBytesAsync(input, cancellationToken,
+                    media ? AttachmentLimits.MediaCeilingBytes : AttachmentLimits.MaxFileBytes);
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
+        }
+        using (lease)
+        {
+            var fileName = Path.GetFileName(path);
+            if (!AttachmentEndpoints.TryFileName(fileName, out fileName))
+                throw new IOException("The workspace file name is invalid for an attachment.");
+            return await PersistAsync(
+                claim, agentId, toolExecutionId, workspace, AttachFileTool.Name,
+                fileName, arguments.MediaType, bytes, cancellationToken, note: pathNote);
+        }
     }
 
     internal async Task<string> SynthesizeAsync(
@@ -225,7 +257,7 @@ internal sealed class AssistantAttachmentService(
         string? note = null)
     {
         if (!AttachmentLimits.FitsFileLimit(bytes))
-            throw new IOException($"Attachments may not exceed {MediaLimits.Describe(AttachmentLimits.MediaCeilingBytes)} for an image, video or WAV file, or {MediaLimits.Describe(AttachmentLimits.MaxFileBytes)} for any other file.");
+            throw new IOException(AttachmentLimits.FileLimitMessage);
         var attachmentId = Guid.NewGuid();
         var relativePath = Path.Combine(
                 ExecutionRootLayout.ManagedAreaDirectory(workspace, "outbox"), attachmentId.ToString("D"), fileName)
@@ -355,8 +387,7 @@ internal sealed class AssistantAttachmentService(
     }
 
     internal static async Task<byte[]> ReadWorkspaceFileAsync(
-        string workspace, string relativePath, CancellationToken cancellationToken,
-        long maximumBytes = AttachmentLimits.MediaCeilingBytes)
+        string workspace, string relativePath, CancellationToken cancellationToken, long maximumBytes)
     {
         await using var input = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
         return await ReadFileBytesAsync(input, cancellationToken, maximumBytes);
