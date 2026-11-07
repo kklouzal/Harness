@@ -338,6 +338,8 @@ pub fn install_helper(paths: &MachinePaths, helper: &[u8]) -> Result<(), String>
     // First, in its administrator-only directory: a schedule an earlier setup registered then runs this
     // helper, which refuses a ledger it cannot trust, even when the checks below refuse this install.
     crate::write_atomic(&paths.helper, helper, 0o755).map_err(|e| format!("{}: {e}", paths.helper.display()))?;
+    #[cfg(windows)]
+    remove_retired_images(&paths.helper);
     if let Some(dir) = paths.ledger.parent() {
         ensure_machine_directory(dir)?;
         platform::secure_data_directory(dir)?;
@@ -350,19 +352,41 @@ pub fn install_helper(paths: &MachinePaths, helper: &[u8]) -> Result<(), String>
 /// (renaming a running image is allowed), and that name queued for deletion at the next boot. The fixed path is free at
 /// once, so a reinstall before that boot keeps its new helper; queueing the fixed path itself deleted the reinstalled
 /// helper at boot, which left its schedule failing and its roots without a helper to remove them. `tag` keeps two
-/// uninstalls before a boot apart.
+/// uninstalls before a boot apart. When the deletion cannot be queued, the image is put back: the step fails with the
+/// helper where it was, so the removal can run again, instead of leaving a renamed image nothing deletes.
 #[cfg(any(windows, test))]
 fn retire_running_image(
     helper: &std::path::Path,
     tag: &str,
-    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    rename: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
     delete_at_boot: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     let mut name = helper.file_name().ok_or("helper path has no file name")?.to_os_string();
     name.push(format!(".retired-{tag}"));
     let retired = helper.with_file_name(name);
     rename(helper, &retired).map_err(|e| format!("{}: {e}", helper.display()))?;
-    delete_at_boot(&retired).map_err(|e| format!("{}: {e}", retired.display()))
+    delete_at_boot(&retired).map_err(|queue| {
+        let failure = format!("{}: {queue}", retired.display());
+        match rename(&retired, helper) {
+            Ok(()) => failure,
+            Err(back) => format!("{failure}; it stays under that name ({back}) until the next install removes it"),
+        }
+    })
+}
+
+/// Retired images (`retire_running_image`) that no longer run: one a crash left between its rename and the queued
+/// deletion, or whose queued deletion was lost, would otherwise stay for good. Best effort by design: an image that is
+/// still running cannot be deleted, and its deletion at boot is still queued.
+#[cfg(any(windows, test))]
+fn remove_retired_images(helper: &std::path::Path) {
+    let (Some(folder), Some(name)) = (helper.parent(), helper.file_name()) else { return };
+    let prefix = format!("{}.retired-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) && entry.file_type().is_ok_and(|kind| kind.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Removes the schedule and the helper binary. The spool stays empty-or-user-owned: nothing with
@@ -1011,6 +1035,7 @@ mod platform {
     }
 
     pub fn remove_helper_binary(helper: &Path) -> Result<(), String> {
+        super::remove_retired_images(helper);
         // The running helper cannot delete its own image; remove it at the next boot.
         match std::fs::remove_file(helper) {
             Ok(()) => Ok(()),
@@ -1369,8 +1394,39 @@ mod retire_tests {
         let error = retire_running_image(helper, "1", |_, _| Err(std::io::Error::other("denied")), |_| panic!("queued after a failed rename"))
             .unwrap_err();
         assert!(error.contains("denied"), "{error}");
-        let queued = retire_running_image(helper, "2", |_, _| Ok(()), |_| Err(std::io::Error::other("no queue"))).unwrap_err();
+        // A deletion that cannot be queued puts the image back, so the removal can run again; before, the renamed image
+        // stayed with nothing to delete it and the helper was gone from its path.
+        let renames = RefCell::new(Vec::<(PathBuf, PathBuf)>::new());
+        let rename = |from: &Path, to: &Path| {
+            renames.borrow_mut().push((from.to_path_buf(), to.to_path_buf()));
+            Ok(())
+        };
+        let queued = retire_running_image(helper, "2", rename, |_| Err(std::io::Error::other("no queue"))).unwrap_err();
         assert!(queued.contains("trust-helper.retired-2") && queued.contains("no queue"), "{queued}");
+        let retired = PathBuf::from("/opt/harness/trust-helper.retired-2");
+        assert_eq!(renames.into_inner(), [(helper.to_path_buf(), retired.clone()), (retired, helper.to_path_buf())]);
+        let stuck = retire_running_image(helper, "3", |from, _| if from == helper { Ok(()) } else { Err(std::io::Error::other("held")) }, |_| {
+            Err(std::io::Error::other("no queue"))
+        })
+        .unwrap_err();
+        assert!(stuck.contains("no queue") && stuck.contains("held"), "{stuck}");
+    }
+
+    /// Retired images a crash or a lost boot deletion left are removed by the next install or removal; nothing else is.
+    #[test]
+    fn leftover_retired_images_are_removed() {
+        let folder = std::env::temp_dir().join(format!("harness-retired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(folder.join("trust-helper.exe.retired-folder")).unwrap();
+        let helper = folder.join("trust-helper.exe");
+        for name in ["trust-helper.exe", "trust-helper.exe.retired-7-1", "trust-helper.exe.retired-8-2", "trust-helper.task.xml", "other.exe.retired-1"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        super::remove_retired_images(&helper);
+        let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["other.exe.retired-1", "trust-helper.exe", "trust-helper.exe.retired-folder", "trust-helper.task.xml"]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
 

@@ -695,6 +695,10 @@ internal sealed partial class DeviceShellAnalysis
         var windows = Model.IsWindows;
         // Cmdlet and alias names are case-insensitive; a module-qualified name runs the cmdlet.
         var name = NativeName(written, windows: true);
+        // An item of the Alias: drive is an alias: New-Item alias:x -Value Remove-Item is Set-Alias x Remove-Item, read as one.
+        if (name is "new-item" or "ni" or "set-item" or "si"
+            && tokens.Any(token => token.Text?.StartsWith("alias:", StringComparison.OrdinalIgnoreCase) == true))
+            name = "set-alias";
         switch (name)
         {
             case "remove-item" or "ri" or "del" or "erase" or "rd":
