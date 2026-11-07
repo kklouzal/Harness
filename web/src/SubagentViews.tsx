@@ -426,7 +426,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       toolExecutions: current.toolExecutions.filter(keep.ofRun),
     }))
   }
-  const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, hasOlderHistory, async (signal) => {
+  const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, hasOlderHistory, async (signal) => {
     if (!olderHistoryRef.current) throw new Error('Older history is no longer available.')
     await olderHistoryRef.current(signal)
     return true
@@ -462,10 +462,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     <McpLiveContext.Provider value={mcpLive}><div
       aria-label="Subagent transcript"
       className="messages subagent-messages"
-      onScroll={history.onScroll}
-      onTouchMove={history.onTouchMove}
-      onWheel={history.onWheel}
-      ref={history.messagesRef}
+      ref={history.scrollerRef}
       role="region"
       tabIndex={-1}
     >

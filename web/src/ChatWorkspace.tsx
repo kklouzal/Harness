@@ -851,7 +851,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolExecutions((current) => current.filter(keep.ofRun))
   }
   const chatHistory = useChatHistory(
-    transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`, active && shownSubagent === null,
+    transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`,
     hasEarlierCompactions || hasOlderHistory,
     async (signal) => {
       const paging = compactionPagingRef.current
@@ -3388,10 +3388,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} showInjections={showInjections} />
         : <McpLiveContext.Provider value={mcpLive}><div
           className="messages"
-          onScroll={chatHistory.onScroll}
-          onWheel={chatHistory.onWheel}
-          onTouchMove={chatHistory.onTouchMove}
-          ref={chatHistory.messagesRef}
+          ref={chatHistory.scrollerRef}
         >
           <div ref={chatHistory.contentRef}>
             {selectedConversation && chatHistory.hasOlder && (

@@ -2105,6 +2105,98 @@ try {
     await check('subagents (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
+  // The bottom lock in Coding mode and in a subagent's transcript (test-scroll-lock.mjs covers Chat mode): each opens at its
+  // bottom, follows growth there, and switching conversations or modes, or coming Back to Main, keeps it.
+  {
+    const paragraph = 'The step records what changed, why, and the checks that verified it before the next one started.'
+    const filler = (conversationId, title, base) => Array.from({ length: 36 }, (_, i) => ({ id: uuid(base + i), conversationId, runId: null,
+      runSequence: null, role: i % 2 ? 'assistant' : 'user', content: `${title} ${i + 1}. ${paragraph}`,
+      createdAt: new Date(Date.UTC(2026, 9, 26, 9, 0, i)).toISOString() }))
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: (value) => {
+      addSubagents(value, c1, agentA)
+      value.transcripts[c1].messages.unshift(...filler(c1, 'Coding step', 7000))
+      value.transcripts[c2] = { messages: filler(c2, 'Parser note', 7100), runs: [], toolExecutions: [] }
+      value.transcripts[childConversations.running].messages.unshift(...filler(childConversations.running, 'Child step', 7200))
+    } })
+    // Something lays the page out after each commit and before the next frame, as the reader's pointer hit tests do.
+    await page.evaluate(() => new MutationObserver(() => document.body.getBoundingClientRect())
+      .observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true }))
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const title = page.locator('#messages-title')
+    const transcript = page.locator('.messages')
+    const gap = () => transcript.evaluate(element => element.scrollHeight - element.clientHeight - element.scrollTop)
+    const settle = async () => {
+      await page.getByText('Loading conversation contexts…').waitFor({ state: 'detached' })
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+      await page.waitForTimeout(150)
+    }
+    const atBottom = async (label) => { const value = await gap(); assert.ok(Math.abs(value) <= 1, `${label}: ${value} px from the bottom`) }
+    // One more message in a conversation, delivered by its stream.
+    const grow = async (conversationId, agentId, text) => {
+      state.transcripts[conversationId].messages.push({ id: uuid(7300 + state.transcripts[conversationId].messages.length), conversationId,
+        runId: null, runSequence: null, role: 'assistant', content: `${text}. ${paragraph} ${paragraph}`, createdAt: stamp(40) })
+      await emitState(conversationId, agentId)
+      await transcript.getByText(text).waitFor()
+      await settle()
+    }
+    const row = async (name) => {
+      const harness = rail.locator('.project-group', { hasText: 'Harness web' })
+      if (await harness.locator('.coding-row').count() === 0) await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await harness.locator('.coding-row', { hasText: name }).click()
+    }
+    await title.filter({ hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await transcript.getByText('Coding step 36.').waitFor()
+    await settle()
+    await check('scroll lock (coding): a coding conversation opens at its bottom and follows growth', async () => {
+      await atBottom('opened')
+      await grow(c1, agentA, 'Coding reply 1')
+      await atBottom('grew')
+    })
+    await check('scroll lock (coding): switching to another coding conversation opens it at its bottom and follows growth', async () => {
+      await row('Explore the parser')
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await emitState(c2, agentB)
+      await transcript.getByText('Parser note 36.').waitFor()
+      await settle()
+      await atBottom('switched')
+      await grow(c2, agentB, 'Parser reply 1')
+      await atBottom('grew after the switch')
+    })
+    await check('scroll lock (coding): switching back, and to Chat mode and back, opens at the bottom', async () => {
+      await row('Add the coding UI')
+      await title.filter({ hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await transcript.getByText('Coding reply 1').waitFor()
+      await settle()
+      await atBottom('switched back')
+      await rail.getByRole('button', { name: 'Chat', exact: true }).click()
+      await title.filter({ hasNotText: 'Add the coding UI' }).waitFor()
+      await rail.getByRole('button', { name: 'Coding', exact: true }).click()
+      await title.filter({ hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await transcript.getByText('Coding reply 1').waitFor()
+      await settle()
+      await atBottom('back in Coding mode')
+    })
+    await check('scroll lock (coding): a subagent transcript opens at its bottom and follows growth; Back to Main returns to the bottom', async () => {
+      await entry(page, 'Parser audit').click()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await transcript.getByText('Inspect the parser and report evidence.').waitFor()
+      await settle()
+      await atBottom('subagent opened')
+      await grow(childConversations.running, agentA, 'Child reply 1')
+      await atBottom('subagent grew')
+      await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+      await transcript.getByText('Coding reply 1').waitFor()
+      await settle()
+      await atBottom('back to Main')
+    })
+    await check('scroll lock (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
   {
     const { context, page, state, emitState } = await open({ search: `?agent=${agentA}&conversation=${childConversations.running}`,
       setup: s => addSubagents(s, plain, agentA) })
