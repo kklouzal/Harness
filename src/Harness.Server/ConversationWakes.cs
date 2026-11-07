@@ -381,6 +381,29 @@ internal sealed class ConversationWakeStore(
             throw new InvalidOperationException("Subagent completion has no valid parent wake target.");
     }
 
+    // The wake lock order: delivery order (wake_at, created_at, id), which never changes for a row. A statement that may
+    // wait on several wakes locks them in it before changing any: turn admission and boundary delivery take their batch
+    // in it, route settlement (ChannelRouteLifecycle.RetireWakesSql) and subagent status observation lock theirs in it,
+    // and a deletion locks the wakes it cascades to here. A run is locked before its wakes.
+    private const string LockConversationWakesSql = """
+        SELECT 1 FROM conversation_wakes
+        WHERE owner_user_id=@owner AND (conversation_id=ANY(@conversations) OR conversation_id IN (
+            SELECT child_conversation_id FROM subagent_tasks
+            WHERE owner_user_id=@owner AND parent_conversation_id=ANY(@conversations)))
+        ORDER BY wake_at, created_at, id FOR UPDATE;
+        """;
+
+    /// <summary>Before deleting <paramref name="conversations"/> in this transaction: locks every wake the deletion
+    /// cascades to (its subagents' conversations' too), in the wake lock order.</summary>
+    internal static async Task LockConversationWakesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid[] conversations, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(LockConversationWakesSql, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversations", conversations);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     internal async Task<ConversationWakeCandidate?> PeekDueAsync(
         Guid ownerUserId,
         DateTime utcNow,

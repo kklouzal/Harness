@@ -442,6 +442,12 @@ internal sealed class ChannelRouteLifecycle(
                     cancelled.Add(mutation);
                     settled++;
                 }
+            await using (var wakes = new NpgsqlCommand(RetireWakesSql, ownerDb.Connection, ownerDb.Transaction))
+            {
+                wakes.Parameters.AddWithValue("owner", owner);
+                wakes.Parameters.AddWithValue("batch", BatchSize);
+                settled += await wakes.ExecuteNonQueryAsync(cancellationToken);
+            }
             await ownerDb.CommitAsync(cancellationToken);
         }
         foreach (var mutation in cancelled)
@@ -454,9 +460,8 @@ internal sealed class ChannelRouteLifecycle(
 
     // Delivery of a fenced lineage: never sent. One past its send lease is uncertain, whatever the fence; one
     // still inside its lease belongs to its sender, which records the outcome itself. A voice reply with no first
-    // audio was never heard. Wakes of a fenced run would only start fenced work, so they retire with it.
-    // The outbox rows both text updates change are locked first, in id order, and so are the rows both voice updates change
-    // (the outbox lock order, ChannelOutboxStore.ExpireSql).
+    // audio was never heard. The outbox rows both text updates change are locked first, in id order, and so are the
+    // rows both voice updates change (the outbox lock order, ChannelOutboxStore.ExpireSql).
     internal const string SettleDeliverySql = """
         WITH locked AS MATERIALIZED (
             SELECT id FROM channel_outbox
@@ -516,18 +521,25 @@ internal sealed class ChannelRouteLifecycle(
                 updated_at=clock_timestamp()
             WHERE id=ANY(ARRAY(SELECT id FROM voice_locked)) AND status='playing' AND lease_until < clock_timestamp()
             RETURNING 1
-        ), retired_wakes AS (
-            -- Removed, not marked delivered: a delivery names the run that received it, and none did.
-            DELETE FROM conversation_wakes wake
-            WHERE wake.id IN (SELECT pending.id FROM conversation_wakes pending
-                JOIN channel_inbound_events e ON e.id=pending.channel_origin_event_id AND e.owner_user_id=pending.owner_user_id
-                WHERE pending.owner_user_id=@owner AND pending.delivered_at IS NULL
-                  AND NOT harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
-                ORDER BY pending.wake_at, pending.id LIMIT @batch)
-            RETURNING 1
         )
         SELECT (SELECT count(*) FROM uncertain) + (SELECT count(*) FROM fenced_text) + (SELECT count(*) FROM fenced_voice)
-             + (SELECT count(*) FROM lost_voice) + (SELECT count(*) FROM retired_wakes);
+             + (SELECT count(*) FROM lost_voice);
+        """;
+
+    // Wakes of a fenced lineage would only start fenced work, so they retire with it: removed, not marked delivered (a
+    // delivery names the run that received it, and none did). After the batch's runs are cancelled, because boundary
+    // delivery, steering and status observation lock a run before its wakes; the wakes are locked in the wake lock order
+    // (ConversationWakeStore.LockConversationWakesAsync) before any is removed.
+    internal const string RetireWakesSql = """
+        WITH locked AS MATERIALIZED (
+            SELECT wake.id FROM conversation_wakes wake
+            JOIN channel_inbound_events e ON e.id=wake.channel_origin_event_id AND e.owner_user_id=wake.owner_user_id
+            WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL
+              AND NOT harness_channel_lineage_current(e.binding_id, e.route_generation, e.connection_generation)
+            ORDER BY wake.wake_at, wake.created_at, wake.id LIMIT @batch
+            FOR UPDATE OF wake
+        )
+        DELETE FROM conversation_wakes WHERE id=ANY(ARRAY(SELECT id FROM locked));
         """;
 
     /// <summary>

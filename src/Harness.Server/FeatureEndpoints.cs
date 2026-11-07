@@ -1349,6 +1349,7 @@ internal static class FeatureEndpoints
             return null;
         }
         await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [.. conversations], cancellationToken);
+        await ConversationWakeStore.LockConversationWakesAsync(connection, transaction, currentIdentity.User.Id, [.. conversations], cancellationToken);
         await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -2326,6 +2327,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "A terminal was opened in this conversation during deletion. Close it and delete again." });
         }
         await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
+        await ConversationWakeStore.LockConversationWakesAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);

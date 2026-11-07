@@ -46,7 +46,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                             clock_timestamp() - @age + make_interval(secs => @order), clock_timestamp() - @age + make_interval(secs => @order));
                     """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
                     ("generation", connectionGeneration), ("id", ids[index]), ("age", age), ("order", (double)(ids.Length - index)));
-            await AssertWaitsInIdOrderAsync(cs, "channel_outbox", ids, "failed", async () =>
+            await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, "failed", async () =>
             {
                 await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
                 await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
@@ -76,9 +76,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await using var factory = new DatabaseApplicationFactory(cs, user);
             using var client = factory.CreateClient();
 
-            var (agent, conversation) = await InsertDeletableConversationAsync();
+            var (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
             await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/conversations/{conversation}");
-            (agent, conversation) = await InsertDeletableConversationAsync();
+            (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
             await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/agents/{agent}");
 
             async Task AssertDeletionLockedInIdOrderAsync(Guid conversation, string path)
@@ -95,7 +95,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                                 'failed', 'Not sent.');
                         """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
                         ("generation", 0L), ("run", Guid.NewGuid()), ("conversation", conversation), ("id", ids[index]));
-                await AssertWaitsInIdOrderAsync(cs, "channel_outbox", ids, settled: null, async () =>
+                await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, settled: null, async () =>
                 {
                     using var response = await client.DeleteAsync(path, token);
                     Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
@@ -105,16 +105,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(cs, owner);
-        }
-
-        async Task<(Guid Agent, Guid Conversation)> InsertDeletableConversationAsync()
-        {
-            Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid();
-            await LockOrderExecuteAsync(cs, """
-                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Deleted', '');
-                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Deleted');
-                """, ("agent", agent), ("owner", owner), ("conversation", conversation));
-            return (agent, conversation);
         }
     }
 
@@ -168,7 +158,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                             clock_timestamp() - interval '2 hours' + make_interval(secs => @order));
                     """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
                     ("generation", connectionGeneration), ("id", ids[index]), ("status", status), ("order", (double)(ids.Length - index)));
-            await AssertWaitsInIdOrderAsync(cs, "channel_voice_outbox", ids, "skipped", statement);
+            await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_voice_outbox", ids, "skipped", statement);
         }
     }
 
@@ -195,51 +185,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
             """, ("agent", Guid.NewGuid()), ("owner", owner), ("conversation", Guid.NewGuid()), ("account", account),
             ("binding", binding));
 
-    // Rows ids[0] < ids[1] < ids[2] of the table. With the middle one held elsewhere, the statement must wait on it holding
-    // the first only (the last, after it in id order, is still free), and once it is released settle all three (null: deleted).
-    private static async Task AssertWaitsInIdOrderAsync(string cs, string table, Guid[] ids, string? settled, Func<Task> run)
+    // An agent with one conversation, not bound to a channel, that deletion admits.
+    private static async Task<(Guid Agent, Guid Conversation)> InsertDeletableConversationAsync(string cs, Guid owner)
     {
-        var token = TestContext.Current.CancellationToken;
-        var (a, b, c) = (ids[0], ids[1], ids[2]);
-        await using var blocker = new NpgsqlConnection(cs);
-        await blocker.OpenAsync(token);
-        await using var hold = await blocker.BeginTransactionAsync(token);
-        await LockOrderScalarAsync(blocker, $"SELECT id FROM {table} WHERE id = '{b}' FOR UPDATE");
-        var blockerPid = blocker.ProcessID;
-
-        var statement = Task.Run(run, token);
-        await using (var observer = new NpgsqlConnection(cs))
-        {
-            await observer.OpenAsync(token);
-            var deadline = DateTime.UtcNow.AddSeconds(30);
-            while ((long)(await LockOrderScalarAsync(observer,
-                $"SELECT count(*) FROM pg_stat_activity WHERE {blockerPid} = ANY(pg_blocking_pids(pid))"))! == 0)
-            {
-                Assert.False(statement.IsCompleted, "The statement finished without waiting for the held row.");
-                Assert.True(DateTime.UtcNow < deadline, "The statement never waited for the held row.");
-                await Task.Delay(20, token);
-            }
-        }
-
-        await using (var probe = new NpgsqlConnection(cs))
-        {
-            await probe.OpenAsync(token);
-            await using (var tryLater = await probe.BeginTransactionAsync(token))
-            {
-                // Not locked yet: the waiting statement holds no row after the one it waits for.
-                Assert.Equal(c, await LockOrderScalarAsync(probe, $"SELECT id FROM {table} WHERE id = '{c}' FOR UPDATE NOWAIT"));
-                await tryLater.RollbackAsync(token);
-            }
-            await using var tryEarlier = await probe.BeginTransactionAsync(token);
-            var earlier = await Assert.ThrowsAsync<PostgresException>(() =>
-                LockOrderScalarAsync(probe, $"SELECT id FROM {table} WHERE id = '{a}' FOR UPDATE NOWAIT"));
-            Assert.Equal(PostgresErrorCodes.LockNotAvailable, earlier.SqlState);
-        }
-
-        await hold.RollbackAsync(token);
-        await statement.WaitAsync(TimeSpan.FromSeconds(30), token);
-        foreach (var id in ids)
-            Assert.Equal(settled, await LockOrderScalarAsync(blocker, $"SELECT status FROM {table} WHERE id = '{id}'"));
+        Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid();
+        await LockOrderExecuteAsync(cs, """
+            INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Deleted', '');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Deleted');
+            """, ("agent", agent), ("owner", owner), ("conversation", conversation));
+        return (agent, conversation);
     }
 
     private static async Task LockOrderExecuteAsync(string cs, string sql, params (string Name, object Value)[] parameters)
@@ -249,11 +203,5 @@ public sealed partial class ChannelTransportPostgreSqlTests
         await using var command = new NpgsqlCommand(sql, connection);
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
-    }
-
-    private static async Task<object?> LockOrderScalarAsync(NpgsqlConnection connection, string sql)
-    {
-        await using var command = new NpgsqlCommand(sql, connection);
-        return await command.ExecuteScalarAsync(TestContext.Current.CancellationToken);
     }
 }
