@@ -74,16 +74,143 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     {
         await using var fixture = await Fixture.CreateAsync("upload", project: Guid.NewGuid());
         await fixture.RetireAsync();
-        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        WorkspaceFileSystem.RenameForTesting.Value = WorkspaceFileSystem.RefuseRenameFlags;
         try
         {
             Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
                 explicitReconciliation: false, CancellationToken.None));
         }
-        finally { WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false; }
+        finally { WorkspaceFileSystem.RenameForTesting.Value = null; }
         Assert.False(File.Exists(fixture.SourcePath));
         Assert.False(File.Exists(fixture.QuarantinePath));
         Assert.True(await fixture.ScalarAsync<bool>("SELECT captured_at IS NOT NULL AND completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
+    // A capture rename the kernel or the share's server refused (EIO, ESTALE), with or without rename flags (an NFS share
+    // takes the plain rename after RENAME_NOREPLACE's EINVAL), leaves the original where it was. Its intent is released, so
+    // the next automatic attempt captures and finishes instead of blocking the copy as capture_unconfirmed for good.
+    [PostgreSqlTheory]
+    [InlineData(5, false)]
+    [InlineData(116, false)]
+    [InlineData(5, true)]
+    [InlineData(116, true)]
+    public async Task ADefinitelyRefusedCaptureReleasesItsIntentSoALaterAttemptFinishes(int errno, bool withoutRenameFlags)
+    {
+        await using var fixture = await Fixture.CreateAsync(project: withoutRenameFlags ? Guid.NewGuid() : null);
+        await fixture.RetireAsync();
+        var renames = 0;
+        WorkspaceFileSystem.RenameForTesting.Value = (flags, _) =>
+        {
+            renames++;
+            return withoutRenameFlags && flags != 0 ? 22 : errno;
+        };
+        try
+        {
+            var failed = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+                fixture.ConnectionString, fixture.Roots, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+            Assert.Equal("cleanup_unavailable", failed.ErrorCode);
+        }
+        finally { WorkspaceFileSystem.RenameForTesting.Value = null; }
+        Assert.Equal(withoutRenameFlags ? 2 : 1, renames);
+        Assert.True(await fixture.ScalarAsync<bool>("""
+            SELECT capture_attempt_id IS NULL AND capture_started_at IS NULL AND captured_at IS NULL
+                AND last_error_code='cleanup_unavailable' AND automatic_attempts=1
+            FROM managed_attachment_retirements WHERE attachment_id=@id
+            """));
+        Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
+        Assert.False(File.Exists(fixture.QuarantinePath));
+
+        await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET available_at=clock_timestamp()-interval '1 second' WHERE attachment_id=@id");
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+            explicitReconciliation: false, CancellationToken.None));
+        Assert.False(File.Exists(fixture.SourcePath));
+        Assert.False(File.Exists(fixture.QuarantinePath));
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL AND automatic_attempts=2 FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
+    // A failed capture whose move may have happened keeps its intent: a transport that gave up waiting (the server may still
+    // perform it), a server that performed it and reported an error, or an original name that no longer holds the unchanged
+    // entry it held just before (replaced by a file with the same bytes, or written). Only an existing private copy can then
+    // prove the capture; otherwise the copy is blocked as capture_unconfirmed and whatever the name holds stays.
+    [PostgreSqlTheory]
+    [InlineData("timed_out")]
+    [InlineData("performed")]
+    [InlineData("replaced")]
+    [InlineData("written")]
+    public async Task ACaptureFailureThatMayHaveMovedTheOriginalKeepsItsIntent(string failure)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RetireAsync();
+        var replacement = fixture.SourcePath + ".replacement";
+        WorkspaceFileSystem.RenameForTesting.Value = (_, rename) =>
+        {
+            switch (failure)
+            {
+                case "timed_out": return 110;
+                case "performed": Assert.Equal(0, rename()); return 5;
+                case "replaced":
+                    // Another inode with the same bytes, created before the original's name is reused.
+                    File.WriteAllBytes(replacement, Fixture.Bytes);
+                    File.Move(replacement, fixture.SourcePath, overwrite: true);
+                    return 5;
+                default: File.AppendAllText(fixture.SourcePath, "!"); return 5;
+            }
+        };
+        try
+        {
+            var failed = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+                fixture.ConnectionString, fixture.Roots, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+            Assert.Equal("cleanup_unavailable", failed.ErrorCode);
+        }
+        finally { WorkspaceFileSystem.RenameForTesting.Value = null; }
+        var nonce = await fixture.ScalarAsync<Guid>("SELECT COALESCE(capture_attempt_id,'00000000-0000-0000-0000-000000000000') FROM managed_attachment_retirements WHERE attachment_id=@id");
+        Assert.NotEqual(Guid.Empty, nonce);
+
+        await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET available_at=clock_timestamp()-interval '1 second' WHERE attachment_id=@id");
+        if (failure == "performed")
+        {
+            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+                explicitReconciliation: false, CancellationToken.None));
+            Assert.False(File.Exists(fixture.SourcePath));
+            Assert.False(File.Exists(fixture.QuarantinePath));
+        }
+        else
+        {
+            var blocked = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+                fixture.ConnectionString, fixture.Roots, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+            Assert.Equal("capture_unconfirmed", blocked.ErrorCode);
+            Assert.Equal(failure == "written" ? Fixture.Bytes.Concat("!"u8.ToArray()).ToArray() : Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
+            Assert.False(File.Exists(fixture.QuarantinePath));
+        }
+        Assert.Equal(nonce, await fixture.ScalarAsync<Guid>("SELECT capture_attempt_id FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
+    // The identity trigger admits the release of an uncaptured intent and nothing else: an intent never becomes another or
+    // restarts, and a captured one is never released.
+    [PostgreSqlFact]
+    public async Task TheIdentityTriggerAdmitsOnlyTheReleaseOfAnUncapturedIntent()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RetireAsync();
+        const string intent = "UPDATE managed_attachment_retirements SET capture_attempt_id=gen_random_uuid(),capture_started_at=clock_timestamp() WHERE attachment_id=@id";
+        const string release = "UPDATE managed_attachment_retirements SET capture_attempt_id=NULL,capture_started_at=NULL WHERE attachment_id=@id";
+        await fixture.ExecuteAsync(intent);
+        foreach (var change in new[] { intent, "UPDATE managed_attachment_retirements SET capture_started_at=clock_timestamp() WHERE attachment_id=@id" })
+        {
+            var refused = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync(change));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, refused.SqlState);
+            Assert.Contains("immutable", refused.MessageText, StringComparison.Ordinal);
+        }
+        await fixture.ExecuteAsync(release);
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT capture_attempt_id IS NULL AND capture_started_at IS NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+
+        await fixture.ExecuteAsync(intent);
+        await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET captured_at=clock_timestamp() WHERE attachment_id=@id");
+        var captured = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync(
+            "UPDATE managed_attachment_retirements SET capture_attempt_id=NULL,capture_started_at=NULL,captured_at=NULL WHERE attachment_id=@id"));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, captured.SqlState);
+        Assert.Contains("immutable", captured.MessageText, StringComparison.Ordinal);
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT capture_attempt_id IS NOT NULL AND captured_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
     }
 
     // An offline remote project share is an unavailable root: the failure is the typed cleanup

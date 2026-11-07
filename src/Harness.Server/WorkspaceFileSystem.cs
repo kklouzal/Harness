@@ -17,6 +17,7 @@ internal static class WorkspaceFileSystem
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;
     private const int AtSymlinkNoFollow = 0x100;
+    private const int AtStatxForceSync = 0x2000;
     private const uint StatxType = 0x0001;
     private const uint StatxSize = 0x0200;
     private const uint StatxBlocks = 0x0400;
@@ -27,17 +28,29 @@ internal static class WorkspaceFileSystem
     private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
     private const uint StatxModificationTime = 0x0040;
+    private const uint StatxChangeTime = 0x0080;
+    private const uint StatxInode = 0x0100;
     private const uint StatxMountId = 0x1000;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
     private const int ErrorNotPermitted = 1;
     private const int ErrorNotFound = 2;
-    private const int ErrorInvalidArgument = 22;
-    private const int ErrorNotDirectory = 20;
-    private const int ErrorCrossDevice = 18;
+    private const int ErrorIO = 5;
+    private const int ErrorPermissionDenied = 13;
+    private const int ErrorBusy = 16;
     private const int ErrorAlreadyExists = 17;
+    private const int ErrorCrossDevice = 18;
+    private const int ErrorNotDirectory = 20;
+    private const int ErrorIsDirectory = 21;
+    private const int ErrorInvalidArgument = 22;
+    private const int ErrorNoSpace = 28;
+    private const int ErrorReadOnlyFileSystem = 30;
+    private const int ErrorTooManyLinks = 31;
+    private const int ErrorNameTooLong = 36;
     private const int ErrorDirectoryNotEmpty = 39;
     private const int ErrorSymlinkLoop = 40;
+    private const int ErrorStaleHandle = 116;
+    private const int ErrorQuotaExceeded = 122;
     private const ulong ResolveNoCrossDevice = 0x01;
     private const ulong ResolveNoMagicLinks = 0x02;
     private const ulong ResolveNoSymbolicLinks = 0x04;
@@ -249,6 +262,51 @@ internal static class WorkspaceFileSystem
     // A symlink final or intermediate component refused by RESOLVE_NO_SYMLINKS.
     internal static bool IsSymbolicLinkRefusal(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorSymlinkLoop };
+
+    // A refused rename whose errno means the kernel or the server did not perform it (or, for EINVAL and the lookup
+    // before TryMoveTo's fallback, that no rename was issued). The errnos of a transport that gave up waiting
+    // (ETIMEDOUT, EINTR, EAGAIN, ENOTCONN and the like) are not here: the server may still have performed the request.
+    // EIO is, because a hard NFS mount never times a request out into EIO; a soft mount (SMB's default) can, which is
+    // why a caller also has to observe the entry unmoved before it acts on this (ManagedAttachmentRetirements).
+    internal static bool IsDefiniteRenameFailure(IOException exception) =>
+        exception is WorkspaceIOException
+        {
+            NativeErrorCode: ErrorNotPermitted or ErrorIO or ErrorPermissionDenied or ErrorBusy or ErrorCrossDevice
+                or ErrorNotDirectory or ErrorIsDirectory or ErrorInvalidArgument or ErrorNoSpace or ErrorReadOnlyFileSystem
+                or ErrorTooManyLinks or ErrorNameTooLong or ErrorDirectoryNotEmpty or ErrorSymlinkLoop or ErrorStaleHandle
+                or ErrorQuotaExceeded
+        };
+
+    /// <summary>
+    /// What a file's identity is for detecting that it was replaced, moved or written: its device and inode, type, size,
+    /// and modification and change times. Every write changes the size or the modification time, and every rename, link,
+    /// chmod or write the change time (with fine-grained timestamps once a time has been read, Linux 6.13 and later on
+    /// local filesystems; an NFS server's own filesystem decides there).
+    /// </summary>
+    internal readonly record struct EntryIdentity(uint DeviceMajor, uint DeviceMinor, ulong Inode, ushort Type, ulong Size,
+        long ModificationSeconds, uint ModificationNanoseconds, long ChangeSeconds, uint ChangeNanoseconds);
+
+    /// <summary>The identity of an open file, as its server has it now (<see cref="EntryIdentity"/>).</summary>
+    internal static EntryIdentity Identity(FileStream stream) =>
+        ReadIdentity(stream.SafeFileHandle, "", AtEmptyPath) ?? throw new IOException("An open file reported no identity.");
+
+    // statx with AT_STATX_FORCE_SYNC: a network filesystem asks its server instead of answering from its attribute cache.
+    // Null when the name is absent; an identity the kernel did not fully report proves nothing and fails.
+    private static EntryIdentity? ReadIdentity(SafeFileHandle handle, string name, int flags)
+    {
+        const uint requested = StatxType | StatxSize | StatxModificationTime | StatxChangeTime | StatxInode;
+        if (Statx(handle, name, flags | AtStatxForceSync, requested, out var metadata) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (name.Length > 0 && error is ErrorNotFound or ErrorNotDirectory) return null;
+            throw NativeIOException("Could not inspect the identity of a workspace entry", error);
+        }
+        if ((metadata.Mask & requested) != requested)
+            throw new IOException("The filesystem did not report the identity of a workspace entry.");
+        return new(metadata.DeviceMajor, metadata.DeviceMinor, metadata.Inode, (ushort)(metadata.Mode & FileTypeMask),
+            metadata.Size, metadata.ModificationSeconds, metadata.ModificationNanoseconds, metadata.ChangeSeconds,
+            metadata.ChangeNanoseconds);
+    }
 
     internal static DirectoryHandle? OpenParentIfExists(string workspace, string relativePath)
     {
@@ -536,6 +594,17 @@ internal static class WorkspaceFileSystem
         // worktrees/ itself. No link is followed and no mount crossed below this directory.
         internal DirectoryHandle OpenShareRetirementDestination(Guid attachmentId, string fileName) =>
             OpenRetirementDirectory(_handle, attachmentId, fileName, privateMode: false);
+
+        /// <summary>The identity of this handle's entry (<see cref="FileName"/>, not followed), or null when absent.</summary>
+        internal EntryIdentity? Identity() => ReadIdentity(_handle, FileName, AtSymlinkNoFollow);
+
+        // Asks a network filesystem's server for this directory's attributes. When its entries changed there, the client
+        // notices (NFS: a new change attribute) and looks its names up again rather than trusting cached ones.
+        internal void Revalidate()
+        {
+            if (Statx(_handle, "", AtEmptyPath | AtStatxForceSync, StatxType, out _) != 0)
+                throw NativeIOException("Could not revalidate a workspace directory");
+        }
 
         // The mount this directory is on. renameat2 never moves an entry between mounts (EXDEV), even of one
         // filesystem, so equal mount IDs are what a rename between two directories needs.
@@ -873,7 +942,8 @@ internal static class WorkspaceFileSystem
         // the rename: no sandbox policy grants a quarantine directory (the managed root's is service-private, a
         // share's is a sibling of the worktrees, like the publication staging), and its entry is created only by this
         // move, which only the owner of the copy's capture intent makes, once, under the journal row lock
-        // (ManagedAttachmentRetirements.CleanupCoreAsync). A hard link would not do: the original may be any entry,
+        // (ManagedAttachmentRetirements.CleanupCoreAsync; an intent is released for another attempt only when its move
+        // provably did not happen, ManagedAttachmentRetirements.Capture). A hard link would not do: the original may be any entry,
         // a directory included, and unlinking its agent-writable name after a link could remove a replacement.
         internal bool TryMoveTo(DirectoryHandle destination)
         {
@@ -1049,16 +1119,23 @@ internal static class WorkspaceFileSystem
                 "Workspace file access requires Linux openat2 path confinement.");
     }
 
-    // Tests stand in for a filesystem without rename flags on any local one: within this async flow a renameat2
-    // with flags fails with EINVAL, as it does on a Linux NFS client (nfs_rename accepts no flags). Unlike the
-    // kernel, it fails before looking up either name.
-    internal static readonly AsyncLocal<bool> RenameFlagsUnsupportedForTesting = new();
+    /// <summary>A test's stand-in for renameat2: given its flags and the real call, the errno to report (0 for success).</summary>
+    internal delegate int RenameInterceptor(uint flags, Func<int> rename);
+
+    // Tests stand in for another filesystem on a local one: within this async flow every renameat2 goes through the
+    // interceptor, which may make the real call, not make it, or do something else first. No setter outside tests.
+    internal static readonly AsyncLocal<RenameInterceptor?> RenameForTesting = new();
+
+    // A filesystem without rename flags: a renameat2 with flags fails with EINVAL, as it does on a Linux NFS client
+    // (nfs_rename accepts no flags). Unlike the kernel, it fails before looking up either name.
+    internal static readonly RenameInterceptor RefuseRenameFlags = (flags, rename) => flags != 0 ? ErrorInvalidArgument : rename();
 
     // renameat2; 0 or the errno.
     private static int Rename(SafeFileHandle fromDirectory, string fromName, SafeFileHandle toDirectory,
         string toName, uint flags)
     {
-        if (flags != 0 && RenameFlagsUnsupportedForTesting.Value) return ErrorInvalidArgument;
+        if (RenameForTesting.Value is { } intercept)
+            return intercept(flags, () => RenameAt2(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : Marshal.GetLastPInvokeError());
         return RenameAt2(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : Marshal.GetLastPInvokeError();
     }
 
@@ -1112,9 +1189,15 @@ internal static class WorkspaceFileSystem
         [FieldOffset(16)] internal uint Nlink;
         [FieldOffset(20)] internal uint Uid;
         [FieldOffset(28)] internal ushort Mode;
+        [FieldOffset(32)] internal ulong Inode;
         [FieldOffset(40)] internal ulong Size;
         [FieldOffset(48)] internal ulong Blocks;
+        [FieldOffset(96)] internal long ChangeSeconds; // stx_ctime.tv_sec
+        [FieldOffset(104)] internal uint ChangeNanoseconds;
         [FieldOffset(112)] internal long ModificationSeconds; // stx_mtime.tv_sec
+        [FieldOffset(120)] internal uint ModificationNanoseconds;
+        [FieldOffset(136)] internal uint DeviceMajor; // stx_dev_major (always reported)
+        [FieldOffset(140)] internal uint DeviceMinor;
         [FieldOffset(144)] internal ulong MountId; // stx_mnt_id (STATX_MNT_ID, Linux 5.8)
     }
 

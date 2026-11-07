@@ -98,6 +98,13 @@ internal sealed class RetirementQuarantines : IDisposable
         return target;
     }
 
+    /// <summary>Asks a share's server for both quarantine directories, so a later <see cref="Holding"/> sees its current entries.</summary>
+    internal void Revalidate()
+    {
+        _local.Revalidate();
+        _share?.Revalidate();
+    }
+
     /// <summary>Removes the private copy and its empty directory from every quarantine; false when one could not be.</summary>
     internal bool TryRemove() =>
         WorkspaceFileSystem.TryDeleteFileAndEmptyParent(_copy.QuarantinePath, _workspaces.ManagedRootPath)
@@ -306,8 +313,11 @@ internal static class ManagedAttachmentRetirements
                 IS DISTINCT FROM ROW(OLD.attachment_id,OLD.owner_user_id,OLD.agent_id,OLD.conversation_id,OLD.workspace_relative_path,
                 OLD.original_file_name,OLD.managed_area,OLD.byte_length,OLD.sha256,OLD.source_tool_execution_id,
                 OLD.source_channel_event_id,OLD.native_source_attachment_id,OLD.channel_source_mutation_revision,OLD.reason,OLD.created_at)
+                -- An intent never changes to another; its owner only releases one whose move provably never
+                -- happened, before any capture (ManagedAttachmentRetirements.Capture).
                 OR (OLD.capture_attempt_id IS NOT NULL AND ROW(NEW.capture_attempt_id,NEW.capture_started_at)
-                    IS DISTINCT FROM ROW(OLD.capture_attempt_id,OLD.capture_started_at))
+                    IS DISTINCT FROM ROW(OLD.capture_attempt_id,OLD.capture_started_at)
+                    AND NOT (NEW.capture_attempt_id IS NULL AND NEW.capture_started_at IS NULL AND OLD.captured_at IS NULL))
                 OR (OLD.captured_at IS NOT NULL AND NEW.captured_at IS DISTINCT FROM OLD.captured_at)
                 OR (OLD.completed_at IS NOT NULL AND NEW.completed_at IS DISTINCT FROM OLD.completed_at) THEN
                 RAISE EXCEPTION 'attachment retirement identity/lifecycle receipt is immutable' USING ERRCODE='23514';
@@ -571,11 +581,12 @@ internal static class ManagedAttachmentRetirements
             if (root.Path is null && !captured) error = "workspace_unavailable";
         }
         string? quarantinePath = null;
+        var releaseCapture = false;
         if (error is null && captureAttempt is null)
         {
             // Likewise open the original's directory and a quarantine on its mount before
-            // the intent: an intent is never released, so a definite failure here (no
-            // quarantine, another mount) must leave none behind for a later attempt.
+            // the intent, so a definite failure here (no quarantine, another mount) leaves
+            // none behind for a later attempt.
             try
             {
                 using var quarantines = RetirementQuarantines.Open(workspaces, copy, root.Project);
@@ -636,15 +647,14 @@ internal static class ManagedAttachmentRetirements
                     {
                         error = "capture_unconfirmed";
                     }
-                    else
+                    else if (Capture(quarantines, root.Path!, copy.WorkspacePath) is { } unmoved)
                     {
-                        // Native ENOENT alone proves absence. Permission, links,
-                        // directories or arbitrary IO failures are never absence.
-                        using var source = WorkspaceFileSystem.OpenParentIfExists(root.Path!, copy.WorkspacePath);
-                        if (source is not null) _ = source.TryMoveTo(quarantines.CaptureTarget(source));
-                        needsCaptureProof = true; // Includes the one owned absence observation.
+                        // The original provably never moved: release this intent, so a later attempt can capture.
+                        releaseCapture = true;
+                        error = unmoved;
                     }
-                    held = quarantines.Holding();
+                    else needsCaptureProof = true; // Includes the one owned absence observation.
+                    held = releaseCapture ? null : quarantines.Holding();
                 }
                 if (held is { } destination)
                 {
@@ -702,8 +712,65 @@ internal static class ManagedAttachmentRetirements
             failed.Parameters.AddWithValue("error", error);
             await failed.ExecuteNonQueryAsync(bounded);
         }
+        if (releaseCapture)
+        {
+            // Still under the row lock that made this pass the intent's owner; the identity trigger admits exactly
+            // this release of an uncaptured intent. A lost COMMIT keeps the intent: capture_unconfirmed, as before.
+            await using var release = new NpgsqlCommand(
+                "UPDATE managed_attachment_retirements SET capture_attempt_id=NULL,capture_started_at=NULL WHERE attachment_id=@id AND capture_attempt_id=@nonce AND captured_at IS NULL",
+                connection, transaction);
+            release.Parameters.AddWithValue("id", copy.Id);
+            release.Parameters.AddWithValue("nonce", captureOwner!.Value);
+            if (await release.ExecuteNonQueryAsync(bounded) != 1)
+                throw new InvalidOperationException("Attachment retirement capture intent changed under its row lock.");
+        }
         await transaction.CommitAsync(bounded);
         throw new AttachmentRetirementCleanupException(copy, error, quarantinePath: quarantinePath);
+    }
+
+    // The capture intent owner's one action on the original name: its move into the quarantine, or the observation that it
+    // is absent (native ENOENT alone proves absence; permission, links, directories or arbitrary IO failures never do). Null
+    // then, and the capture proof is recorded next. An error code instead when the original provably never moved, so the
+    // intent may be released for a later attempt: no rename was issued, or the rename failed definitely
+    // (WorkspaceFileSystem.IsDefiniteRenameFailure) and, asking a share's server rather than its caches, the quarantine holds
+    // nothing and the original's path still names the entry it named just before, unchanged (EntryIdentity: a rename changes
+    // the change time of what it moves, and an agent's replacement is another inode). Anything else throws and the intent
+    // stays: capture_unconfirmed until an operator reconciles, because the move may have happened.
+    private static string? Capture(RetirementQuarantines quarantines, string root, string relativePath)
+    {
+        WorkspaceFileSystem.DirectoryHandle? source;
+        WorkspaceFileSystem.DirectoryHandle target;
+        WorkspaceFileSystem.EntryIdentity? before;
+        try
+        {
+            source = WorkspaceFileSystem.OpenParentIfExists(root, relativePath);
+            if (source is null) return null;
+        }
+        catch (UnauthorizedAccessException) { return "workspace_unavailable"; }
+        catch (IOException) { return "cleanup_unavailable"; }
+        using (source)
+        {
+            try
+            {
+                target = quarantines.CaptureTarget(source);
+                before = source.Identity();
+            }
+            catch (UnauthorizedAccessException) { return "workspace_unavailable"; }
+            catch (IOException) { return "cleanup_unavailable"; }
+            try
+            {
+                _ = source.TryMoveTo(target);
+                return null;
+            }
+            catch (IOException failure) when (before is not null && WorkspaceFileSystem.IsDefiniteRenameFailure(failure))
+            {
+                quarantines.Revalidate();
+                using var current = WorkspaceFileSystem.OpenParentIfExists(root, relativePath);
+                current?.Revalidate();
+                if (quarantines.Holding() is null && current?.Identity() == before) return "cleanup_unavailable";
+                throw;
+            }
+        }
     }
 
     // Caller retains/disposes the stream. Observe at most expected bytes plus

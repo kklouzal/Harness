@@ -151,7 +151,7 @@ public sealed class FileTemporaryCleanupTests
     {
         var (parent, workspace, stagingPath) = NewFixture("harness-file-noflags");
         var target = Path.Combine(workspace, "nested", "new.txt");
-        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        WorkspaceFileSystem.RenameForTesting.Value = WorkspaceFileSystem.RefuseRenameFlags;
         try
         {
             using (var created = await WorkspaceFileSystem.CreateNewFileAsync("nested/new.txt", workspace, "first"u8.ToArray(),
@@ -193,7 +193,7 @@ public sealed class FileTemporaryCleanupTests
         }
         finally
         {
-            WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false;
+            WorkspaceFileSystem.RenameForTesting.Value = null;
             Directory.Delete(parent, recursive: true);
         }
     }
