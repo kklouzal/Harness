@@ -455,14 +455,24 @@ internal sealed class ChannelRouteLifecycle(
     // Delivery of a fenced lineage: never sent. One past its send lease is uncertain, whatever the fence; one
     // still inside its lease belongs to its sender, which records the outcome itself. A voice reply with no first
     // audio was never heard. Wakes of a fenced run would only start fenced work, so they retire with it.
-    private const string SettleDeliverySql = """
-        WITH uncertain AS (
+    // The outbox rows both updates change are locked first, in id order (the outbox lock order, ChannelOutboxStore.ExpireSql).
+    internal const string SettleDeliverySql = """
+        WITH locked AS MATERIALIZED (
+            SELECT id FROM channel_outbox
+            WHERE id IN ((SELECT id FROM channel_outbox WHERE owner_user_id=@owner AND status='sending'
+                    AND lease_until < clock_timestamp() ORDER BY lease_until, id LIMIT @batch)
+                UNION ALL
+                (SELECT id FROM channel_outbox WHERE owner_user_id=@owner AND status='queued'
+                    AND NOT harness_channel_lineage_current(binding_id, route_generation, connection_generation)
+                    ORDER BY created_at, id LIMIT @batch))
+            ORDER BY id
+            FOR UPDATE
+        ), uncertain AS (
             UPDATE channel_outbox
             SET status='indeterminate', lease_until=NULL, dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
                 last_error='Harness lost this channel send when its route was fenced; delivery is unknown.',
                 updated_at=clock_timestamp()
-            WHERE id IN (SELECT id FROM channel_outbox WHERE owner_user_id=@owner AND status='sending'
-                AND lease_until < clock_timestamp() ORDER BY lease_until, id LIMIT @batch)
+            WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='sending' AND lease_until < clock_timestamp()
             RETURNING id, attempt_count
         ), uncertain_attempts AS (
             UPDATE channel_delivery_attempts attempt
@@ -475,9 +485,8 @@ internal sealed class ChannelRouteLifecycle(
             SET status='failed', presentation_pending=FALSE, lease_until=NULL,
                 last_error='The channel route closed before this reply was sent; it was not sent.',
                 updated_at=clock_timestamp()
-            WHERE id IN (SELECT id FROM channel_outbox WHERE owner_user_id=@owner AND status='queued'
+            WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='queued'
                 AND NOT harness_channel_lineage_current(binding_id, route_generation, connection_generation)
-                ORDER BY created_at, id LIMIT @batch)
             RETURNING 1
         ), fenced_voice AS (
             UPDATE channel_voice_outbox
