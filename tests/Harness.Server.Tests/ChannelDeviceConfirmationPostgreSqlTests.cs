@@ -67,7 +67,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await ExecuteAsync(cs, "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", run, owner.Id);
             var findings = DeviceActionPolicy.Classify(new(ExecTool.Name, "linux", "bash", DeviceDelete, "/home/me", [], "/home/me", [])).Findings;
             Task<DeviceConfirmationService.Outcome> Ask() => Task.Run(() => service.RequestAsync(new(owner.Id, conversation.Id, run, Guid.NewGuid(), device,
-                "dev-01", ExecTool.Name), DeviceDelete, findings, false, calls.Token), token);
+                "dev-01", ExecTool.Name), DeviceDelete, new(findings), calls.Token), token);
             async Task<Guid> PendingAsync(bool presented = true)
             {
                 Guid? found = null;

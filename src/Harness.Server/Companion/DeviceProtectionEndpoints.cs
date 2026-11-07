@@ -31,7 +31,7 @@ internal static class DeviceProtectionEndpoints
             })));
     }
 
-    private static object View(DeviceApprovedFolders.DeviceFolders folders) => new
+    internal static object View(DeviceApprovedFolders.DeviceFolders folders) => new
     {
         deviceId = folders.DeviceId,
         os = folders.Os,

@@ -24,17 +24,36 @@ internal sealed record DeviceConfirmationFinding(string Kind, string Reason, IRe
     /// <summary>
     /// What a card stores and shows, bounded: at most eight findings, four targets each (shortened for display) and eight
     /// folder choices. A choice is a path the owner may add, so one too long to store is left out rather than shortened.
+    /// A decision with more findings keeps the first seven and ends with one that says how many more there are, of the
+    /// most serious kind among them, with no target or folder: so the card never offers a scope that would cover them.
     /// </summary>
-    internal static IReadOnlyList<DeviceConfirmationFinding> From(IEnumerable<DeviceActionFinding> findings) =>
-    [
-        .. findings.Take(MaxFindings).Select(finding => new DeviceConfirmationFinding(KindName(finding.Kind),
-            TextBounds.Ellipsize(TextBounds.Repair(finding.Reason), MaxReasonLength),
-            [.. finding.Targets.Take(MaxTargets).Select(target => TextBounds.Ellipsize(TextBounds.Repair(target), MaxTargetLength))],
-            finding.Kind == DeviceActionKind.DeleteOutsideFolders
-                ? [.. finding.FolderChoices.Where(choice => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice))
-                    .Take(MaxChoices)]
-                : []))
-    ];
+    internal static IReadOnlyList<DeviceConfirmationFinding> From(DeviceActionDecision decision)
+    {
+        if (decision.Count <= MaxFindings) return [.. decision.Findings.Select(Stored)];
+        var listed = decision.Findings.Take(MaxFindings - 1).Select(Stored).ToList();
+        var more = decision.Count - listed.Count;
+        var kind = decision.Findings.Skip(listed.Count).Select(finding => finding.Kind).OrderBy(Severity).First();
+        listed.Add(new(KindName(kind),
+            $"And {more} more {(more == 1 ? "action" : "actions")} that need approval, not listed here; read the whole command before approving it.",
+            [], []));
+        return listed;
+    }
+
+    private static DeviceConfirmationFinding Stored(DeviceActionFinding finding) => new(KindName(finding.Kind),
+        TextBounds.Ellipsize(TextBounds.Repair(finding.Reason), MaxReasonLength),
+        [.. finding.Targets.Take(MaxTargets).Select(target => TextBounds.Ellipsize(TextBounds.Repair(target), MaxTargetLength))],
+        finding.Kind == DeviceActionKind.DeleteOutsideFolders
+            ? [.. finding.FolderChoices.Where(choice => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice))
+                .Take(MaxChoices)]
+            : []);
+
+    // The card's headline order: catastrophic, then protected path, then delete outside the folders.
+    private static int Severity(DeviceActionKind kind) => kind switch
+    {
+        DeviceActionKind.Catastrophic => 0,
+        DeviceActionKind.ProtectedPath => 1,
+        _ => 2
+    };
 
     /// <summary>
     /// The scopes a card offers: once and decline always; this conversation when every finding can be granted a folder
@@ -435,10 +454,10 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
     /// Asks the owner and waits for the answer. Cancelling <paramref name="token"/> (the run ended) closes the confirmation as
     /// cancelled and throws.
     /// </summary>
-    internal async Task<Outcome> RequestAsync(CallContext context, string summary, IReadOnlyList<DeviceActionFinding> decision, bool onceOnly,
-        CancellationToken token)
+    internal async Task<Outcome> RequestAsync(CallContext context, string summary, DeviceActionDecision decision, CancellationToken token)
     {
         var findings = DeviceConfirmationFinding.From(decision);
+        var onceOnly = decision.OnceOnly;
         var text = TextBounds.Ellipsize(TextBounds.Repair(summary.Trim() is { Length: > 0 } trimmed ? trimmed : context.ToolName), MaxSummaryLength);
         var id = Guid.NewGuid();
         // The connection is held only to record the confirmation, not while it waits for the owner.

@@ -196,6 +196,59 @@ public sealed class DeviceActionPolicyTests
     [InlineData("cd /nonexistent; rm -rf *.log", "delete+catastrophic")]
     public void LinuxBashMixedOutcomes(string command, string expected) => Expect(expected, Exec("linux", "bash", command), command);
 
+    // The standard temp variables name the OS temp folder (the defaults' temp folders). A POSIX one may also be unset,
+    // and each value is checked; one the command may change, or a terminal line's (no working directory), is unknown.
+    [Theory]
+    [InlineData("linux", "bash", "rm -rf \"${TMPDIR:-/tmp}/build\"", "")]
+    [InlineData("linux", "bash", "rm -rf ${TMP:-/tmp}/x ${TEMP:-/var/tmp}/y", "")]
+    [InlineData("linux", "bash", "rm -rf \"$TMPDIR\"", "")]
+    [InlineData("linux", "sh", "cd \"${TMPDIR:-/tmp}\" && rm -rf build", "")]
+    [InlineData("linux", "bash", "rm -rf \"${TMPDIR:-/tmp}\"/*", "")]
+    [InlineData("macos", "zsh", "rm -rf \"${TMPDIR:-/tmp}/build\"", "")]
+    [InlineData("windows", "pwsh", "Remove-Item $env:TEMP\\x -Recurse", "")]
+    [InlineData("windows", "pwsh", "Remove-Item \"$env:TMP\\build\" -Recurse -Force", "")]
+    [InlineData("windows", "pwsh", "rm ${env:temp}/x", "")]
+    [InlineData("windows", "powershell", "Remove-Item -Path $env:TEMP\\x\\* -Recurse", "")]
+    [InlineData("windows", "cmd", "rd /s /q \"%TMP%\\build\"", "")]
+    [InlineData("windows", "cmd", "del %temp%\\x & powershell -Command \"Remove-Item $env:TEMP\\y -Recurse\"", "")]
+    // Unset, a POSIX temp variable leaves the rest of the path at the root.
+    [InlineData("linux", "bash", "rm -rf \"$TMPDIR/build\"", "delete")]
+    [InlineData("linux", "bash", "rm -rf $TEMP/x", "delete")]
+    [InlineData("macos", "zsh", "rm -rf \"$TMPDIR/build\"", "delete")]
+    [InlineData("linux", "bash", "rm -rf \"$TMPDIR\"/*", "catastrophic")]
+    [InlineData("linux", "bash", "cd \"$TMPDIR\" && rm -rf build", "delete")]
+    // A .. that leaves the temp folder asks.
+    [InlineData("linux", "bash", "rm -rf \"${TMPDIR:-/tmp}/../home/ann/x\"", "delete")]
+    [InlineData("linux", "bash", "rm -rf \"${TMPDIR:-/tmp}/../etc\"", "catastrophic")]
+    [InlineData("macos", "zsh", "rm -rf \"${TMPDIR:-/tmp}/../x\"", "delete")]
+    [InlineData("windows", "pwsh", "Remove-Item $env:TEMP\\..\\x -Recurse", "delete")]
+    [InlineData("windows", "pwsh", "Remove-Item $env:TEMP\\..\\..\\..\\* -Recurse", "catastrophic")]
+    [InlineData("windows", "cmd", "rd /s /q %TEMP%\\..\\..\\Roaming", "delete")]
+    [InlineData("windows", "pwsh", "echo x > $env:TEMP\\..\\..\\..\\.gitconfig", "protected")]
+    [InlineData("linux", "bash", "echo x > \"${TMPDIR:-/tmp}/../etc/profile\"", "protected")]
+    // A command that may set them first.
+    [InlineData("windows", "pwsh", "$env:TEMP = 'C:\\data'; Remove-Item $env:TEMP\\x -Recurse", "delete")]
+    [InlineData("windows", "pwsh", "Set-Item Env:TEMP C:\\data; Remove-Item $env:TEMP\\x", "delete")]
+    [InlineData("windows", "cmd", "set TEMP=C:\\data& del %TEMP%\\x", "delete")]
+    [InlineData("linux", "bash", "export TMPDIR=/home/ann; rm -rf \"${TMPDIR:-/tmp}/x\"", "delete")]
+    [InlineData("linux", "bash", "rm -rf \"${TMPDIR:=/home/ann}/x\"", "delete")]
+    [InlineData("linux", "bash", "read TMP; rm -rf \"${TMP:-/tmp}/x\"", "delete")]
+    // Not a temp variable where the shell runs: Git Bash names its own, and pwsh on Linux has no TEMP.
+    [InlineData("windows", "bash", "rm -rf \"$TEMP/x\"", "delete")]
+    [InlineData("linux", "pwsh", "Remove-Item $env:TEMP/x", "delete")]
+    [InlineData("linux", "bash", "rm -rf \"$TMPDIRX/x\"", "delete")]
+    public void TempVariablesNameTheTempFolder(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
+
+    [Fact]
+    public void ATerminalLineDoesNotTrustTempVariables()
+    {
+        // An earlier line may have changed them, as it may have changed the directory.
+        Expect("delete", Exec("windows", "pwsh", "Remove-Item $env:TEMP\\x", cwd: null), "pwsh line");
+        Expect("delete", Exec("linux", "bash", "rm -rf \"${TMPDIR:-/tmp}/x\"", cwd: null), "bash line");
+        Expect("", Exec("linux", "bash", "rm -rf /tmp/x", cwd: null), "literal");
+    }
+
     [Theory]
     [InlineData("sh")]
     [InlineData("dash")]
@@ -327,6 +380,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("Remove-Item -LiteralPath 'C:\\Users\\ann\\Harness\\a[1].txt'")]
     [InlineData("Remove-Item C:/Users/ann/Harness/x")]
     [InlineData("REMOVE-ITEM c:\\users\\ANN\\harness\\x")]
+    [InlineData("Remove-Item $env:TEMP\\x")]
     [InlineData("cd C:\\Users\\ann\\Harness\\p && Remove-Item -Recurse bin")]
     [InlineData("Set-Location ~\\Harness\\p && Remove-Item bin -Recurse")]
     [InlineData("Remove-Item Env:\\FOO")]
@@ -366,7 +420,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("Remove-Item `\n  C:\\data\\x")]
     [InlineData("Remove-Item $target")]
     [InlineData("Remove-Item \"$dir\\x\"")]
-    [InlineData("Remove-Item $env:TEMP\\x")]
+    [InlineData("Remove-Item $env:TEMP\\..\\x")]
     [InlineData("Remove-Item @params")]
     [InlineData("Remove-Item (Get-Item C:\\Users\\ann\\Harness\\x)")]
     [InlineData("Get-ChildItem C:\\data | Remove-Item")]
@@ -535,6 +589,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("del /q C:\\Users\\ann\\Harness\\x.txt")]
     [InlineData("rd /s /q %USERPROFILE%\\Harness\\build")]
     [InlineData("rd /s /q %userprofile%\\AppData\\Local\\Temp\\x")]
+    [InlineData("del %TEMP%\\x")]
     [InlineData("cd /d C:\\Users\\ann\\Harness\\p && rd /s /q bin")]
     [InlineData("cd Harness\\p && del /q *.obj")]
     [InlineData("echo hi > C:\\Users\\ann\\Harness\\x.txt")]
@@ -555,7 +610,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("del \"C:\\data\\my file.txt\"")]
     [InlineData("del C:\\da^ta\\x")]
     [InlineData("@del C:\\data\\x")]
-    [InlineData("del %TEMP%\\x")]
+    [InlineData("del %TEMP%\\..\\x")]
     [InlineData("del !target!")]
     [InlineData("for %f in (*.log) do del %f")]
     [InlineData("for /f %a in ('dir /b') do del %a")]
@@ -746,13 +801,16 @@ public sealed class DeviceActionPolicyTests
     }
 
     [Fact]
-    public void ManyFindingsAreBoundedWithAOnceOnlySummary()
+    public void ManyFindingsAreBoundedAndTheRestCountedAndOnceOnly()
     {
         var command = "rm " + string.Join(' ', Enumerable.Range(0, 60).Select(index => $"~/f{index}"));
         var decision = Exec("linux", "bash", command);
-        Assert.Equal(DeviceActionPolicy.MaxFindings, decision.Findings.Count);
+        Assert.Equal((DeviceActionPolicy.MaxFindings, 60 - DeviceActionPolicy.MaxFindings, 60), (decision.Findings.Count, decision.Unlisted, decision.Count));
+        Assert.All(decision.Findings, finding => Assert.Equal(DeviceActionKind.DeleteOutsideFolders, finding.Kind));
         Assert.True(decision.OnceOnly);
-        Assert.Contains("29 more actions", decision.Findings[^1].Reason, StringComparison.Ordinal);
+        Assert.False(Exec("linux", "bash", "rm ~/f1 ~/f2").OnceOnly);
+        var combined = DeviceActionDecision.Combine([decision, Exec("linux", "bash", "rm ~/g")]);
+        Assert.Equal((DeviceActionPolicy.MaxFindings + 1, 60 - DeviceActionPolicy.MaxFindings, true), (combined.Findings.Count, combined.Unlisted, combined.OnceOnly));
     }
 
     [Fact]
