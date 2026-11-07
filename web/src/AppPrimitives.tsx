@@ -25,6 +25,7 @@ import { isSubagentTool } from './subagents.ts'
 import { mcpProgressText, type McpToolProgress } from './mcp.ts'
 import { useMcpToolProgress } from './mcpLiveActivity.ts'
 import { McpToolElicitations } from './McpElicitations.tsx'
+import { DeviceToolConfirmations } from './DeviceConfirmations.tsx'
 
 const noSubscription = () => () => {}
 
@@ -951,8 +952,9 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           </div>}
         </article>
       )}
-      {/* MCP requests for input sit right after the tool call that asked, outside its collapsible group. */}
+      {/* MCP requests for input and device approvals sit right after the tool call that asked, outside its collapsible group. */}
       {tools.map(tool => <McpToolElicitations key={tool.id} toolExecutionId={tool.id} />)}
+      {tools.map(tool => <DeviceToolConfirmations key={tool.id} toolExecutionId={tool.id} />)}
       {questions.map((tool) => (
         <UserQuestionCard
           interaction={tool.id === activeQuestionId

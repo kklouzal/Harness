@@ -18,6 +18,7 @@ import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isCodingSnapshot } from './codingApi.ts'
 import { isSubagentList } from './subagents.ts'
+import { isDeviceConfirmationList } from './deviceProtections.ts'
 import { isMcpElicitationList } from './mcp.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
@@ -717,7 +718,8 @@ export function isConversationState(
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
       ('coding' in value && !isCodingSnapshot(value.coding)) ||
       ('subagents' in value && !isSubagentList(value.subagents, conversationId)) ||
-      ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations))) return false
+      ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations)) ||
+      ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

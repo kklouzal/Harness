@@ -133,6 +133,7 @@ import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { isMcpToolProgress, mcpPaths, readMcpAttachResult, type McpConversationSelection, type McpElicitation } from './mcp.ts'
+import type { DeviceConfirmation } from './deviceProtections.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import type {
   Agent,
@@ -202,7 +203,7 @@ const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const EMPTY_SUBAGENTS: Subagent[] = []
-const EMPTY_MCP_ELICITATIONS: McpElicitation[] = []
+const EMPTY_PENDING_CARDS = { elicitations: [] as McpElicitation[], deviceConfirmations: [] as DeviceConfirmation[] }
 const ChatRuntimeInspector = memo(RuntimeInspector)
 // Coding mode's views are one lazily loaded chunk (CodingViews.tsx).
 const codingViews = () => import('./CodingViews.tsx')
@@ -384,9 +385,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
-  // MCP tool progress (events) and pending elicitations (snapshots) of the shown conversation; rows read them per tool.
+  // MCP tool progress (events), pending elicitations and device confirmations (snapshots) of the shown conversation; rows read them per tool.
   const [mcpLive] = useState(createMcpLiveStore)
-  const [mcpElicitations, setMcpElicitations] = useState<{ conversationId: string; value: McpElicitation[] } | null>(null)
+  const [pendingCards, setPendingCards] = useState<{ conversationId: string; elicitations: McpElicitation[]; deviceConfirmations: DeviceConfirmation[] } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
@@ -883,13 +884,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     retainedQuestionRowKey,
     releaseOlderHistory,
   )
-  const shownMcpElicitations = mcpElicitations !== null && mcpElicitations.conversationId === selectedConversationId && shownSubagent === null
-    ? mcpElicitations.value : EMPTY_MCP_ELICITATIONS
+  const shownPendingCards = pendingCards !== null && pendingCards.conversationId === selectedConversationId && shownSubagent === null
+    ? pendingCards : EMPTY_PENDING_CARDS
   const mcpHostedTools = useMemo(() => hostedToolExecutionIds(chatHistory.rows), [chatHistory.rows])
-  // One commit places each request beside its tool call or at the end of the live tail.
+  // One commit places each card beside its tool call or at the end of the live tail.
   useLayoutEffect(() => {
-    mcpLive.setElicitations(selectedConversationId, shownMcpElicitations, mcpHostedTools)
-  }, [mcpHostedTools, mcpLive, selectedConversationId, shownMcpElicitations])
+    mcpLive.setElicitations(selectedConversationId, shownPendingCards.elicitations, mcpHostedTools)
+    mcpLive.setDeviceConfirmations(selectedConversationId, shownPendingCards.deviceConfirmations, mcpHostedTools)
+  }, [mcpHostedTools, mcpLive, selectedConversationId, shownPendingCards])
   const forceMessagesScrollToBottom = chatHistory.forceBottom
 
   const tryAcquireConversationMutation = (conversationId: string) => {
@@ -1026,7 +1028,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolCallStarts([])
     setProviderProgress(null)
     mcpLive.clearProgress()
-    setMcpElicitations(null)
+    setPendingCards(null)
     setExecJobs([])
     setInteractiveSessions([])
     setExecJobsConversationId(null)
@@ -1147,7 +1149,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setExecJobsConversationId(conversationId)
       setCodingSnapshot(snapshot.coding ? { conversationId, value: decodeCodingSnapshot(snapshot.coding) } : null)
       setSubagentSnapshot(snapshot.subagents ? { conversationId, value: snapshot.subagents } : null)
-      setMcpElicitations(snapshot.mcpElicitations ? { conversationId, value: snapshot.mcpElicitations } : null)
+      setPendingCards(snapshot.mcpElicitations || snapshot.deviceConfirmations
+        ? { conversationId, elicitations: snapshot.mcpElicitations ?? [], deviceConfirmations: snapshot.deviceConfirmations ?? [] } : null)
       mcpLive.retainProgress(snapshot.toolExecutions, snapshot.runs)
       setSettledConversationId(conversationId)
       if (membershipNeedsRead) requestHistoryReconciliation()
@@ -1879,7 +1882,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
-        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setMcpElicitations(null)
+        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setPendingCards(null)
       }
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
@@ -2950,7 +2953,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setToolCallStarts([])
     setProviderProgress(null)
     mcpLive.clearProgress()
-    setMcpElicitations(null)
+    setPendingCards(null)
     setExecJobs([])
     setInteractiveSessions([])
     setExecJobsConversationId(null)

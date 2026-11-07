@@ -1,4 +1,5 @@
 import { useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { remainingText, useNow } from './answerDeadline.ts'
 import { ApiError, failureText, jsonRequest } from './appApi.ts'
 import {
   mcpPaths,
@@ -15,7 +16,6 @@ import {
   mcpElicitationErrorField,
   mcpFieldLabel,
   mcpFieldLooksSecret,
-  mcpRemainingText,
   mcpUrlPresentation,
   readMcpElicitationAnswer,
   validateMcpElicitation,
@@ -27,16 +27,6 @@ import { McpLiveContext } from './mcpLiveActivity.ts'
 /** Radio buttons up to this many options; a select beyond. */
 const MAX_RADIO_OPTIONS = 6
 const answeredLabels: Record<McpElicitationStatus, string> = { accepted: 'Answer sent', declined: 'Declined', cancelled: 'Cancelled' }
-
-/** Seconds-resolution clock for the expiry countdown, ticking only while a card is shown. */
-function useNow(): number {
-  const [now, setNow] = useState(() => Date.now())
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1_000)
-    return () => window.clearInterval(timer)
-  }, [])
-  return now
-}
 
 type Phase = 'edit' | 'review'
 
@@ -65,7 +55,7 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
     return () => controller.abort()
   }, [])
   const now = useNow()
-  const remaining = mcpRemainingText(elicitation.expiresAt, now)
+  const remaining = remainingText(elicitation.expiresAt, now)
   const expired = remaining === 'Expired'
   const disabled = sending !== null || settled !== null || expired || store === null
   const titleId = `${id}-title`
