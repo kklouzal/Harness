@@ -279,9 +279,10 @@ internal static class WorkspaceFileSystem
 
     /// <summary>
     /// What a file's identity is for detecting that it was replaced, moved or written: its device and inode, type, size,
-    /// and modification and change times. Every write changes the size or the modification time, and every rename, link,
-    /// chmod or write the change time (with fine-grained timestamps once a time has been read, Linux 6.13 and later on
-    /// local filesystems; an NFS server's own filesystem decides there).
+    /// and modification and change times. A replacement is another inode; a write updates the modification time and a
+    /// rename, link, chmod or write the change time. Whether an update in the same clock tick as the last one reads as a
+    /// change depends on timestamp granularity: Linux 6.13 and later give local filesystems fine-grained times once a time
+    /// has been read, as this identity does; for a share the server's filesystem decides.
     /// </summary>
     internal readonly record struct EntryIdentity(uint DeviceMajor, uint DeviceMinor, ulong Inode, ushort Type, ulong Size,
         long ModificationSeconds, uint ModificationNanoseconds, long ChangeSeconds, uint ChangeNanoseconds);
