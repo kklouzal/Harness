@@ -102,6 +102,8 @@ impl Connection {
 struct Status {
     connection: Connection,
     last_error: Option<Failure>,
+    /// How many errors were ever recorded: a success clears only what was recorded before it began.
+    errors_recorded: u64,
     session_id: Option<String>,
     server_cert: Option<PresentedCert>,
     url_error: Option<String>,
@@ -223,7 +225,7 @@ impl App {
             journal,
             activity,
             link,
-            status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, session_id: None, server_cert: None, url_error: None, address_move: None, session_leaf_not_after: 0, session_serial: String::new() }),
+            status: Mutex::new(Status { connection: Connection::Unconfigured, last_error: None, errors_recorded: 0, session_id: None, server_cert: None, url_error: None, address_move: None, session_leaf_not_after: 0, session_serial: String::new() }),
             wake: Notify::new(),
             shutdown: Arc::new(Notify::new()),
             planned_reconnect: Arc::new(Notify::new()),
@@ -266,12 +268,26 @@ impl App {
     }
 
     fn record_error(&self, operation: &'static str, failure: &Failure) {
-        self.status.lock().expect("status lock").last_error = Some(failure.clone());
+        {
+            let mut status = self.status.lock().expect("status lock");
+            status.last_error = Some(failure.clone());
+            status.errors_recorded += 1;
+        }
         self.diag(operation, format!("{}: {}", failure.code, failure.message));
     }
 
-    fn clear_error(&self) {
-        self.status.lock().expect("status lock").last_error = None;
+    /// Where an operation begins, for `clear_error`.
+    fn error_mark(&self) -> u64 {
+        self.status.lock().expect("status lock").errors_recorded
+    }
+
+    /// An operation that began at `mark` succeeded. An error recorded since then came from another operation
+    /// (a Stop whose save failed while this one ran), so it is still the latest and stays.
+    fn clear_error(&self, mark: u64) {
+        let mut status = self.status.lock().expect("status lock");
+        if status.errors_recorded == mark {
+            status.last_error = None;
+        }
     }
 
     fn diag(&self, operation: &'static str, detail: String) {
@@ -393,11 +409,12 @@ impl App {
     }
 
     async fn step_enrollment(&self) -> Result<(), Failure> {
+        let mark = self.error_mark();
         self.set_connection(Connection::EnrollmentPending);
         self.require_trust()?;
         credentials::run_enrollment(&self.http(), &self.config, self.options.keys.as_ref(), &self.device_facts(), now()).await?;
         self.diag("enrollment", "completed".into());
-        self.clear_error();
+        self.clear_error(mark);
         Ok(())
     }
 
@@ -426,10 +443,11 @@ impl App {
         let forced = config.renew_for_device_ca.is_some();
         if forced || credentials::renewal_due(config.credential.as_ref(), now()) {
             self.set_connection(Connection::RenewalPending);
+            let mark = self.error_mark();
             match credentials::run_renewal(&self.http(), &self.config, &key, now()).await {
                 Ok(()) => {
                     self.diag("renewal", "completed".into());
-                    self.clear_error();
+                    self.clear_error(mark);
                 }
                 Err(failure) => {
                     // A still-valid credential keeps working; the retry comes with maintenance.
@@ -447,13 +465,15 @@ impl App {
             return Err(Failure::retryable(codes::CERTIFICATE_EXPIRED, "The device certificate has expired and could not be renewed yet."));
         }
 
-        // Step 6: connect and exchange capabilities.
-        {
+        // Step 6: connect and exchange capabilities. Earlier errors, this pass's renewal among them, end with the
+        // session; one another operation records during the handshake does not.
+        let mark = {
             let mut status = self.status.lock().expect("status lock");
             if status.connection != Connection::Reconnecting {
                 status.connection = Connection::Connecting;
             }
-        }
+            status.errors_recorded
+        };
         let identity = credentials::identity_of(&credential, key.clone())?;
         let (socket, server_cert) = session::connect_socket(&config.control_url, &self.options.trust, &identity).await?;
         let hello = self.build_hello(&credential.serial, server_cert.as_ref());
@@ -471,7 +491,9 @@ impl App {
             status.server_cert = server_cert;
             status.session_leaf_not_after = credential.not_after;
             status.session_serial = credential.serial.clone();
-            status.last_error = None;
+            if status.errors_recorded == mark {
+                status.last_error = None;
+            }
         }
         self.gate.draining.store(false, Ordering::SeqCst);
         self.diag("session", format!("connected {} protocol {}", welcome.session_id, welcome.protocol));

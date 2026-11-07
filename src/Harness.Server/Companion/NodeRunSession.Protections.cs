@@ -15,7 +15,7 @@ internal sealed partial class NodeRunSession
     /// <paramref name="Request"/> carry the directory, shell and destination that were classified, for dispatch to use.
     /// </summary>
     private sealed record ProtectedAction(IReadOnlyList<DeviceActionRequest> Requests, string Summary, Action? Commit = null,
-        NodeRoute? Route = null, NodeToolRequest? Request = null, int Unreadable = 0);
+        NodeRoute? Route = null, NodeToolRequest? Request = null, IReadOnlyList<DeviceActionDecision>? Unreadable = null);
 
     /// <summary>
     /// Whether the call may be dispatched, and with what: <c>Held</c> is the refusal it ends with, otherwise the route and
@@ -30,12 +30,12 @@ internal sealed partial class NodeRunSession
             return (NodeToolOutcome.Failed(NodeReceipts.Offline(target.Label, book.Find(device)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book))),
                 route, request);
         if (await ProtectedActionAsync(target, route, request, presence, cancellationToken) is not { } action) return (null, route, request);
-        if (action.Requests.Count > 0 || action.Unreadable > 0)
+        if (action.Requests.Count > 0 || action.Unreadable is { Count: > 0 })
         {
             var folders = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
             var decision = DeviceActionDecision.Combine([
                 .. action.Requests.Select(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders })),
-                .. Enumerable.Repeat(DeviceActionPolicy.TooLongTerminalLine, action.Unreadable)]);
+                .. action.Unreadable ?? []]);
             if (decision.RequiresConfirmation)
             {
                 var outcome = Service.Confirmations is { } confirmations
@@ -85,11 +85,11 @@ internal sealed partial class NodeRunSession
                     var submitted = SubmitTerminalInput(open.Pending, Encoding.UTF8.GetString(input));
                     var shells = open.Shells;
                     var requests = new List<DeviceActionRequest>();
-                    var unreadable = 0;
+                    var unreadable = new List<DeviceActionDecision>();
                     foreach (var line in submitted.Lines)
                     {
-                        if (line.Overflow) unreadable++;
-                        else requests.AddRange(shells.Select(shell => Request(shell, line.Text, null, [])));
+                        if (!line.Overflow) requests.AddRange(shells.Select(shell => Request(shell, line.Text, null, [])));
+                        if (UnreadableTerminalLine(shells, line) is { } decision) unreadable.Add(decision);
                         // A line that starts another shell (pwsh in a cmd terminal) makes later lines that shell's too.
                         shells = TerminalShells(shells, line.Text);
                     }
@@ -171,6 +171,15 @@ internal sealed partial class NodeRunSession
         }
         return new(lines, new(line.ToString(), overflow));
     }
+
+    /// <summary>
+    /// Why a submitted line cannot be read before it runs, or null: it outgrew the bound, or a Bash or zsh reading it would
+    /// replace it with text from the shell's history (<c>!!</c>, <c>!rm</c>, <c>^a^b</c>).
+    /// </summary>
+    internal static DeviceActionDecision? UnreadableTerminalLine(IReadOnlyList<string> shells, TerminalLine line) =>
+        line.Overflow ? DeviceActionPolicy.TooLongTerminalLine
+        : shells.Any(shell => DeviceShellAnalysis.Family(shell).Name is "bash" or "zsh" or "sh") && DeviceShellAnalysis.UsesHistoryExpansion(line.Text)
+            ? DeviceActionPolicy.HistoryTerminalLine : null;
 
     /// <summary>
     /// The shells a terminal's lines are read with after <paramref name="text"/> ran in it: the current ones, and the shell

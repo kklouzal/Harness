@@ -98,6 +98,8 @@ pub struct Script {
     pub refuse_upgrade: Vec<(u16, serde_json::Value)>,
     /// `welcome.companion_url` override.
     pub announce_url: Option<String>,
+    /// Hold the next connection's welcome, after its hello, until this is notified.
+    pub hold_welcome: Option<Arc<tokio::sync::Notify>>,
     /// Published update manifest and payload.
     pub manifest: Option<serde_json::Value>,
     pub payload: Vec<u8>,
@@ -260,8 +262,13 @@ impl FakeHarness {
     }
 
     pub async fn next_session(&self) -> Session {
+        self.session_within(Duration::from_secs(30)).await.expect("a session within 30 seconds")
+    }
+
+    /// The next session, or None after `within`, for a test that then reports what the device was doing.
+    pub async fn session_within(&self, within: Duration) -> Option<Session> {
         let mut sessions = self.sessions.lock().await;
-        tokio::time::timeout(Duration::from_secs(30), sessions.recv()).await.expect("a session within 30 seconds").expect("sessions channel open")
+        tokio::time::timeout(within, sessions.recv()).await.ok().map(|session| session.expect("sessions channel open"))
     }
 
     /// Issues a leaf for a CSR outside the normal routes, for arranging an already-enrolled device.
@@ -580,6 +587,10 @@ where
     if let Some(refused) = refusal {
         let _ = sink.send(Message::text(serde_json::to_string(&Frame::Refused(refused)).unwrap())).await;
         return;
+    }
+    let held = shared.script.lock().unwrap().hold_welcome.take();
+    if let Some(gate) = held {
+        gate.notified().await;
     }
     let session_id = uuid::Uuid::new_v4().to_string();
     let url = shared.script.lock().unwrap().announce_url.clone().unwrap_or_else(|| hello.companion_url.clone());

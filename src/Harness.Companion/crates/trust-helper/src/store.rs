@@ -278,12 +278,21 @@ mod windows {
             Ok(StoreHandle(handle))
         }
 
-        /// The store's copy of exactly this certificate.
+        /// The store's copy of exactly this certificate. Only `CRYPT_E_NOT_FOUND` means absent: any other
+        /// failure is an error, so a failed lookup never lets `remove` drop a ledger entry whose root is
+        /// still installed, `adopt` skip a root, or `contains` report one missing.
         fn find(&self, store: &StoreHandle, der: &[u8]) -> Result<Option<Context>, String> {
             let wanted = Context::create(der)?;
             // SAFETY: the store and the context are valid; CERT_FIND_EXISTING compares exact certificates.
             let found = unsafe { CertFindCertificateInStore(store.0, ENCODING, 0, CERT_FIND_EXISTING, wanted.0.cast(), std::ptr::null()) };
-            Ok((!found.is_null()).then_some(Context(found)))
+            if !found.is_null() {
+                return Ok(Some(Context(found)));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(code) if code == CRYPT_E_NOT_FOUND => Ok(None),
+                _ => Err(format!("find in machine root store: {error}")),
+            }
         }
     }
 

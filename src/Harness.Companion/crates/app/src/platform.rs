@@ -246,6 +246,14 @@ pub fn startup_for(paths: &crate::paths::Paths) -> Box<dyn Startup + Send + Sync
 #[cfg(windows)]
 pub use self::windows::*;
 
+/// The RunOnce value and command that delete `path` at the next sign-in. One value per file: a second uninstall before
+/// that sign-in adds its own value instead of replacing the first one's, which would leave that copy behind.
+#[cfg(any(windows, test))]
+fn signin_cleanup(path: &Path) -> (String, String) {
+    let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    (format!("Harness Companion Cleanup {file}"), format!("cmd.exe /c del /q \"{}\"", path.display()))
+}
+
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -555,7 +563,8 @@ mod windows {
     /// Deletes a file at the next sign-in, for what a running executable cannot delete now.
     pub fn delete_at_next_signin(path: &Path) {
         if let Ok(key) = create_key(r"Software\Microsoft\Windows\CurrentVersion\RunOnce") {
-            let _ = set_string(key, "Harness Companion Cleanup", &format!("cmd.exe /c del /q \"{}\"", path.display()));
+            let (value, command) = signin_cleanup(path);
+            let _ = set_string(key, &value, &command);
             // SAFETY: the key came from RegCreateKeyExW and is closed once.
             unsafe { RegCloseKey(key) };
         }
@@ -586,6 +595,18 @@ mod tests {
         assert_eq!(exec_argument(r"/h/\x"), r#""/h/\\\\x""#);
         assert_eq!(exec_argument("/h/a%fb"), r#""/h/a%%fb""#, "not a field code");
         assert_eq!(exec_argument("/h/a\nb"), r#""/h/a\nb""#);
+    }
+
+    /// Two uninstalls before the next sign-in each queue their own copy's deletion (the first was overwritten before).
+    #[test]
+    fn each_temporary_copy_has_its_own_signin_cleanup() {
+        let temp = std::path::Path::new("tmp");
+        let (first, first_command) = super::signin_cleanup(&temp.join("harness-companion-uninstall-41.exe"));
+        let (second, second_command) = super::signin_cleanup(&temp.join("harness-companion-uninstall-42.exe"));
+        assert_ne!(first, second);
+        assert!(first.starts_with("Harness Companion Cleanup "), "{first}");
+        assert_eq!(first_command, format!("cmd.exe /c del /q \"{}\"", temp.join("harness-companion-uninstall-41.exe").display()));
+        assert!(second_command.contains("harness-companion-uninstall-42.exe"), "{second_command}");
     }
 
     #[test]

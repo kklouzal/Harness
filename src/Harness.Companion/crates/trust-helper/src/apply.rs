@@ -346,6 +346,25 @@ pub fn install_helper(paths: &MachinePaths, helper: &[u8]) -> Result<(), String>
     platform::register_schedule(paths)
 }
 
+/// A running helper's image, which Windows cannot delete while it runs: renamed to a name of its own in the same folder
+/// (renaming a running image is allowed), and that name queued for deletion at the next boot. The fixed path is free at
+/// once, so a reinstall before that boot keeps its new helper; queueing the fixed path itself deleted the reinstalled
+/// helper at boot, which left its schedule failing and its roots without a helper to remove them. `tag` keeps two
+/// uninstalls before a boot apart.
+#[cfg(any(windows, test))]
+fn retire_running_image(
+    helper: &std::path::Path,
+    tag: &str,
+    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    delete_at_boot: impl FnOnce(&std::path::Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut name = helper.file_name().ok_or("helper path has no file name")?.to_os_string();
+    name.push(format!(".retired-{tag}"));
+    let retired = helper.with_file_name(name);
+    rename(helper, &retired).map_err(|e| format!("{}: {e}", helper.display()))?;
+    delete_at_boot(&retired).map_err(|e| format!("{}: {e}", retired.display()))
+}
+
 /// Removes the schedule and the helper binary. The spool stays empty-or-user-owned: nothing with
 /// machine rights deletes files in it.
 pub fn uninstall_helper(paths: &MachinePaths) -> Result<(), String> {
@@ -997,12 +1016,15 @@ mod platform {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(_) => {
-                let path = wide(helper.as_os_str());
-                // SAFETY: `path` is NUL-terminated; a null destination requests deletion.
-                if unsafe { MoveFileExW(path.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
-                    return Err(format!("{}: {}", helper.display(), std::io::Error::last_os_error()));
-                }
-                Ok(())
+                let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+                super::retire_running_image(helper, &tag, |from, to| std::fs::rename(from, to), |retired| {
+                    let path = wide(retired.as_os_str());
+                    // SAFETY: `path` is NUL-terminated; a null destination requests deletion.
+                    if unsafe { MoveFileExW(path.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) } == 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })
             }
         }
     }
@@ -1314,6 +1336,41 @@ mod windows_tests {
         Ledger::empty().save(&ledger).unwrap();
         assert!(Ledger::load(&ledger).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use super::retire_running_image;
+    use std::cell::RefCell;
+    use std::path::{Path, PathBuf};
+
+    /// Uninstall, reinstall, reboot: the queued deletion names the renamed image, never the fixed path a reinstall writes.
+    #[test]
+    fn a_running_helper_is_renamed_before_its_deletion_is_queued() {
+        let helper = Path::new(r"C:\Program Files\Harness Companion\trust-helper.exe");
+        let steps = RefCell::new(Vec::<(&str, PathBuf)>::new());
+        retire_running_image(helper, "7-1", |from, to| {
+            steps.borrow_mut().push(("rename", from.to_path_buf()));
+            steps.borrow_mut().push(("to", to.to_path_buf()));
+            Ok(())
+        }, |retired| {
+            steps.borrow_mut().push(("queue", retired.to_path_buf()));
+            Ok(())
+        })
+        .unwrap();
+        let retired = PathBuf::from(format!("{}.retired-7-1", helper.display()));
+        assert_eq!(steps.into_inner(), [("rename", helper.to_path_buf()), ("to", retired.clone()), ("queue", retired)]);
+    }
+
+    #[test]
+    fn a_failed_rename_queues_nothing() {
+        let helper = Path::new("/opt/harness/trust-helper");
+        let error = retire_running_image(helper, "1", |_, _| Err(std::io::Error::other("denied")), |_| panic!("queued after a failed rename"))
+            .unwrap_err();
+        assert!(error.contains("denied"), "{error}");
+        let queued = retire_running_image(helper, "2", |_, _| Ok(()), |_| Err(std::io::Error::other("no queue"))).unwrap_err();
+        assert!(queued.contains("trust-helper.retired-2") && queued.contains("no queue"), "{queued}");
     }
 }
 

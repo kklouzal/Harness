@@ -1005,13 +1005,49 @@ public sealed class DeviceActionPolicyTests
 
     [Theory]
     // The Windows app-data variables follow the temp variables' rule: not trusted in a command that may set them or with no
-    // known working directory (a terminal's later lines), so a delete with them asks and a write with them is not placed.
+    // known working directory (a terminal's later lines), so a delete with them asks. A write with them is also read with
+    // their usual values, which they may still hold, and asks when that is a protected file
+    // (review/whole-audit-20261106/residual.md; before, such a write was not placed and ran freely).
     [InlineData("pwsh", @"$env:LOCALAPPDATA = 'D:\x'; Remove-Item $env:LOCALAPPDATA\Temp\y", "", "delete")]
     [InlineData("cmd", @"set LOCALAPPDATA=D:\x&& del %LOCALAPPDATA%\Temp\y", "", "delete")]
     [InlineData("pwsh", @"Remove-Item $env:LOCALAPPDATA\Temp\y", null, "delete")]
-    [InlineData("pwsh", @"$env:APPDATA = 'D:\x'; Set-Content ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\a.bat"" x", "", "")]
+    [InlineData("pwsh", @"$env:APPDATA = 'D:\x'; Set-Content ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\a.bat"" x", "", "protected")]
+    [InlineData("pwsh", @"Set-Content ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\a.bat"" x", null, "protected")]
+    [InlineData("cmd", @"echo x > ""%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\a.bat""", null, "protected")]
+    [InlineData("pwsh", @"Set-Content ""$env:TEMP\a.txt"" x", null, "")]
+    [InlineData("pwsh", @"Set-Content ""$env:APPDATA\Code\settings.json"" x", null, "")]
     public void AppDataVariablesAreNotTrustedWhenTheyMayHaveChanged(string shell, string command, string? cwd, string expected) =>
         Expect(expected, Exec("windows", shell, command, cwd), command);
+
+    [Theory]
+    // The home variables the same way: a command that may change HOME still asks to write the usual home's protected files.
+    [InlineData("export HOME=$HOME; echo x >> ~/.bashrc", "", "protected")]
+    [InlineData("HOME=/tmp/h; echo x >> $HOME/.profile", "", "protected")]
+    [InlineData("export HOME=/tmp/h; echo x >> ~/notes.txt", "", "")]
+    [InlineData("echo x >> ~/.bashrc", null, "protected")]
+    [InlineData("echo x >> \"$TMPDIR/a\"", null, "")]
+    public void WritesThroughUntrustedVariablesAskForTheirUsualProtectedFiles(string command, string? cwd, string expected) =>
+        Expect(expected, Exec("linux", "bash", command, cwd), command);
+
+    [Theory]
+    // An alias runs its text wherever its name is used later, where it is not seen: it is read where it is defined
+    // (review/whole-audit-20261106/residual.md). Its text is analysed, and any text that mentions a recognised command asks,
+    // since a later use's words could complete it (alias x=rm).
+    [InlineData("linux", "bash", "alias x='rm -rf ~'", "delete+catastrophic")]
+    [InlineData("linux", "bash", "alias x=rm", "delete")]
+    [InlineData("linux", "zsh", "alias -g X='rm -rf ~/Documents'", "delete")]
+    [InlineData("linux", "bash", "alias off='systemctl poweroff'", "catastrophic")]
+    [InlineData("linux", "bash", "alias ll='ls -la' gs='git status'", "")]
+    [InlineData("linux", "bash", "alias proj=\"cd $HOME/proj\"", "")]
+    [InlineData("linux", "bash", "alias -p", "")]
+    [InlineData("windows", "pwsh", "Set-Alias x Remove-Item", "delete")]
+    [InlineData("windows", "pwsh", "New-Alias -Name x -Value Stop-Computer -Scope Global", "catastrophic")]
+    [InlineData("windows", "pwsh", "Set-Alias x $command", "catastrophic")]
+    [InlineData("windows", "pwsh", "Set-Alias x Get-ChildItem", "")]
+    [InlineData("windows", "cmd", @"doskey x=rmdir /s /q C:\Users\ann\Documents", "delete")]
+    [InlineData("windows", "cmd", "doskey ls=dir $*", "")]
+    public void AliasesAreReadWhereTheyAreDefined(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
 
     [Fact]
     public void AppDataVariablesNameTheirFolders()

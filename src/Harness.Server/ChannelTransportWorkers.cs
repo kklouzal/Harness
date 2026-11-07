@@ -2212,6 +2212,34 @@ internal sealed class ChannelOutboxStore(
           AND d.outcome='sending';
         """;
 
+    // Deleting conversations deletes their runs' text and voice outbox rows (source_run_id ON DELETE CASCADE; a row's
+    // source message is one of its run's) in the cascade's own order, run by run. A deletion locks those rows first, in id
+    // order and text before voice as route settlement does, so it keeps the outbox lock order (ExpireSql) and cannot hold
+    // one row while it waits for another that the expiry or settlement holds (review/whole-audit-20261106/residual.md).
+    // The cascade then deletes rows it already holds. Account purge needs none of this: no claim runs for an account that
+    // is not active, and settlement serializes with it on the account row.
+    private const string LockConversationDeliverySql = """
+        SELECT 1 FROM channel_outbox
+        WHERE owner_user_id=@owner AND source_run_id IN (
+            SELECT id FROM runs WHERE owner_user_id=@owner AND conversation_id=ANY(@conversations))
+        ORDER BY id FOR UPDATE;
+        SELECT 1 FROM channel_voice_outbox
+        WHERE owner_user_id=@owner AND source_run_id IN (
+            SELECT id FROM runs WHERE owner_user_id=@owner AND conversation_id=ANY(@conversations))
+        ORDER BY id FOR UPDATE;
+        """;
+
+    /// <summary>Before deleting <paramref name="conversations"/> in this transaction: locks the outbox rows the deletion
+    /// cascades to, in the outbox lock order.</summary>
+    internal static async Task LockConversationDeliveryAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid[] conversations, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(LockConversationDeliverySql, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversations", conversations);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private async Task<ChannelOutboxItem?> ClaimAsync(Guid owner, CancellationToken cancellationToken)
     {
         const string sql = """

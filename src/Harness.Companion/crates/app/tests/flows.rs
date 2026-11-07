@@ -843,6 +843,35 @@ async fn a77_a_stop_the_disk_refused_is_said_plainly_and_saved_when_it_can_be() 
     app.begin_exit();
 }
 
+/// A connection clears the errors that came before it, but not one another operation records while it is being made:
+/// that one is still the latest (D13-sweep residual 3).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a77_a_stop_the_disk_refused_during_a_handshake_stays_the_last_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, session) = connected(&harness).await;
+    let gate = std::sync::Arc::new(tokio::sync::Notify::new());
+    harness.script(|s| s.hold_welcome = Some(gate.clone()));
+    let hellos = harness.observed(|o| o.seen_serials.len());
+    drop(session);
+    wait_for("the next hello", || harness.observed(|o| o.seen_serials.len()) > hellos).await;
+    assert_ne!(app.connection(), Connection::Connected);
+
+    let directory = bed.paths.data.clone();
+    let writable = std::fs::metadata(&directory).unwrap().permissions();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500)).unwrap();
+    app.stop_agent();
+    let refused = app.last_error().expect("the refused save is the last error");
+    std::fs::set_permissions(&directory, writable).unwrap();
+
+    gate.notify_one();
+    let _session = harness.next_session().await;
+    wait_for("Connected", || app.connection() == Connection::Connected).await;
+    assert_eq!(app.last_error(), Some(refused), "the connection cleared an error recorded while it was being made");
+    app.begin_exit();
+}
+
 /// A run's end sends a release under a short deadline, and a cancel can overtake it on the device. Seen for real on Wayland: the
 /// release came back cancelled, and the next conversation found the desktop held until the lease ran out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1195,7 +1224,10 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert!(refused.retryable, "the model can wait this out");
 
     app.config.update(|c| c.companion_url_moved_at -= 2 * 3600).unwrap();
-    let mut through_new = harness.next_session().await;
+    // Seen once under load and not explained (review/whole-audit-20261106/D13-sweep.md residual 1): say what the device was doing.
+    let Some(mut through_new) = harness.session_within(Duration::from_secs(30)).await else {
+        panic!("no session through the moved address within 30 seconds; the device's diagnostics:\n{}", app.diagnostics_text());
+    };
     passes.abort();
     assert_eq!(through_new.hello.companion_url, moved);
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;

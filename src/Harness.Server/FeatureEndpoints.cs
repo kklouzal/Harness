@@ -1317,11 +1317,13 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
         }
+        var conversations = new List<Guid>();
         await using (var command = new NpgsqlCommand(lockConversationsSql, connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) conversations.Add(reader.GetGuid(0));
         }
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
@@ -1346,6 +1348,7 @@ internal static class FeatureEndpoints
             await transaction.CommitAsync(cancellationToken);
             return null;
         }
+        await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [.. conversations], cancellationToken);
         await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -2322,6 +2325,7 @@ internal static class FeatureEndpoints
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
                 return Results.Conflict(new { error = "A terminal was opened in this conversation during deletion. Close it and delete again." });
         }
+        await ChannelOutboxStore.LockConversationDeliveryAsync(connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken);
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
