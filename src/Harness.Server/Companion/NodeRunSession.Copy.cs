@@ -95,7 +95,8 @@ internal sealed partial class NodeRunSession
     // hashed: its identity (device, inode, size, modification and change times) is read before the hash
     // and again just before the rename, so a command that replaced or wrote it meanwhile gets a conflict
     // instead of losing its write. That re-check costs one statx where a second hash would read up to the
-    // whole copy limit again; the window left is the rename's own microseconds. The bytes are prepared in
+    // whole copy limit again; the window left is the rename's own microseconds, and on a share a write its server does
+    // not report yet (docs/execution.md). The bytes are prepared in
     // the workspace's publication staging (WorkspaceFileSystem.OpenPublicationStaging), which no workspace
     // writer can reach, so the published file is exactly the copy the receipt reports. beforePublish is a
     // test seam.

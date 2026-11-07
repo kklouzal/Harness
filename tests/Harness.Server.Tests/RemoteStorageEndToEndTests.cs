@@ -92,6 +92,7 @@ public sealed class RemoteStorageEndToEndTests
             Assert.Matches("^[0-9a-f]{40}$", tree.TreeSha);
             await RetiresAManagedCopyOnTheShareAsync(TestWorkspaces.Create(workspaces!), owner, agent, project, conversation, serverWorktree, token);
             await PublishesNewFilesOnTheShareAsync(serverWorktree, token);
+            if (kind == "nfs") await SeesAnotherMountsChangesFromTheServerAsync(storage, owner, workspaces!, project, remote, serverWorktree, token);
             var filemode = await engine.RunAsync(root, ["config", "--get", "core.filemode"], token: token);
             Assert.Equal(report.GitConfig["core.filemode"], System.Text.Encoding.UTF8.GetString(filemode.Stdout).Trim());
             Assert.Equal("succeeded", (await engine.RunAsync(root, ["fsck", "--no-progress"], token: token)).Status);
@@ -171,6 +172,36 @@ public sealed class RemoteStorageEndToEndTests
             Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).Order());
         Assert.Empty(Directory.EnumerateFileSystemEntries(
             Path.Combine(Path.GetDirectoryName(serverWorktree)!, WorkspaceFileSystem.PublicationStagingDirectoryName)));
+    }
+
+    // What releasing a capture intent and node_copy's identity re-check rely on (ManagedAttachmentRetirements.Capture): a
+    // revalidated directory shows an entry, and an identity shows a write, that another mount of the share made. The observer
+    // is an NFSv3 mount of the same directory (the fixture's NFSv4 root is its /export), with its own caches; the project's
+    // NFSv4.2 mount makes the changes.
+    private static async Task SeesAnotherMountsChangesFromTheServerAsync(ProjectStorage storage, Guid owner, string workspaces,
+        Guid project, RemoteStorageSettings remote, string serverWorktree, CancellationToken token)
+    {
+        var observer = Guid.NewGuid();
+        var projects = Path.Combine(workspaces, WorkspaceSettings.UsersDirectory, owner.ToString("D"), ExecutionRootLayout.ProjectsDirectory);
+        var observed = Path.Combine(projects, observer.ToString("D"), Path.GetRelativePath(Path.Combine(projects, project.ToString("D")), serverWorktree));
+        Directory.CreateDirectory(Path.Combine(serverWorktree, "observed"));
+        await File.WriteAllTextAsync(Path.Combine(serverWorktree, "observed", "written.txt"), "before", token);
+        try
+        {
+            Assert.True((await storage.EnsureMountedAsync(owner, observer, remote with { Export = "/export", Options = ["vers=3"] }, token)).IsOnline);
+            using var created = WorkspaceFileSystem.OpenParent(observed, "observed/created.txt", createParents: false);
+            Assert.False(created.EntryExists());
+            await File.WriteAllTextAsync(Path.Combine(serverWorktree, "observed", "created.txt"), "made by the other mount", token);
+            created.Revalidate();
+            Assert.True(created.EntryExists());
+
+            using var written = WorkspaceFileSystem.OpenParent(observed, "observed/written.txt", createParents: false);
+            var before = written.Identity();
+            await using (var writer = new FileStream(Path.Combine(serverWorktree, "observed", "written.txt"), FileMode.Open, FileAccess.Write))
+                await writer.WriteAsync("after!"u8.ToArray(), token);
+            Assert.NotEqual(before, written.Identity());
+        }
+        finally { await storage.UnmountAsync(owner, observer, removeMountPoint: true, CancellationToken.None); }
     }
 
     // The helper and shares are the subject here; approval is covered by ProjectStorageTests and RemoteRootPostgreSqlTests.

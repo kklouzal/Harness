@@ -266,8 +266,10 @@ internal static class WorkspaceFileSystem
     // A refused rename whose errno means the kernel or the server did not perform it (or, for EINVAL and the lookup
     // before TryMoveTo's fallback, that no rename was issued). The errnos of a transport that gave up waiting
     // (ETIMEDOUT, EINTR, EAGAIN, ENOTCONN and the like) are not here: the server may still have performed the request.
-    // EIO is, because a hard NFS mount never times a request out into EIO; a soft mount (SMB's default) can, which is
-    // why a caller also has to observe the entry unmoved before it acts on this (ManagedAttachmentRetirements).
+    // EIO is, although it can follow a request the server performed: a soft mount (SMB's default) reports it for a
+    // request that timed out, and a hard NFS mount for one it had sent when the network became unreachable
+    // (fatal_neterrors, the Linux client's default). That is why a caller also has to observe the entry unmoved before it
+    // acts on this (ManagedAttachmentRetirements.Capture).
     internal static bool IsDefiniteRenameFailure(IOException exception) =>
         exception is WorkspaceIOException
         {
@@ -600,10 +602,12 @@ internal static class WorkspaceFileSystem
         internal EntryIdentity? Identity() => ReadIdentity(_handle, FileName, AtSymlinkNoFollow);
 
         // Asks a network filesystem's server for this directory's attributes. When its entries changed there, the client
-        // notices (NFS: a new change attribute) and looks its names up again rather than trusting cached ones.
+        // notices (NFS: a new change attribute) and looks its names up again rather than trusting cached ones. The times
+        // are requested because the Linux NFS client asks its server only for attributes that can change: with the type
+        // alone, statx answers from the client's cache whatever the sync flag says.
         internal void Revalidate()
         {
-            if (Statx(_handle, "", AtEmptyPath | AtStatxForceSync, StatxType, out _) != 0)
+            if (Statx(_handle, "", AtEmptyPath | AtStatxForceSync, StatxType | StatxModificationTime | StatxChangeTime, out _) != 0)
                 throw NativeIOException("Could not revalidate a workspace directory");
         }
 
