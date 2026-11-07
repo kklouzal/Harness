@@ -27,7 +27,7 @@ pub trait MachineStore {
     /// Whether roots an earlier release installed may still lack the mark: on Windows, while no
     /// certificate in the store carries one; never on Linux.
     fn predates_marking(&self) -> Result<bool, String>;
-    /// Marks `der`, when it is in the store unmarked, as a root an earlier release installed.
+    /// Marks `der`, when it is in the store with no mark, as a root an earlier release installed.
     fn adopt(&mut self, der: &[u8]) -> Result<(), String>;
     /// Makes queued changes effective and sets machine-wide browser policy to exactly `roots`.
     /// Returns (policy files owned, foreign files that also set the policy).
@@ -401,7 +401,8 @@ mod windows {
         fn adopt(&mut self, der: &[u8]) -> Result<(), String> {
             let store = self.open(false)?;
             match self.find(&store, der)? {
-                Some(context) if !context.is_marked() => context.set_mark(MARK_ADOPTED),
+                // Never over another program's value under the same property.
+                Some(context) if context.mark().is_none() => context.set_mark(MARK_ADOPTED),
                 _ => Ok(()),
             }
         }
