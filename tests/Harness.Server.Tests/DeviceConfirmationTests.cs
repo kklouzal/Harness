@@ -130,6 +130,37 @@ public sealed class DeviceConfirmationTests
         Assert.True(DeviceActionPolicy.TooLongTerminalLine is { RequiresConfirmation: true, OnceOnly: true });
     }
 
+    // A Bash or zsh line that history expansion replaces with text from the shell's history cannot be read before it runs
+    // (review/whole-audit-20261106/residual.md); text Bash leaves alone runs as the policy reads it.
+    [Theory]
+    [InlineData("!!", true)]
+    [InlineData("sudo !!", true)]
+    [InlineData("!rm", true)]
+    [InlineData("!-2", true)]
+    [InlineData("!?Documents?", true)]
+    [InlineData("echo !$", true)]
+    [InlineData("echo \"!!\"", true)]
+    [InlineData("^Harness^Documents", true)]
+    [InlineData("echo hi!", false)]
+    [InlineData("[ ! -f x ] && touch x", false)]
+    [InlineData("test \"$a\" != b", false)]
+    [InlineData("kill $!", false)]
+    [InlineData("echo ${!prefix*}", false)]
+    [InlineData("ls [!a]*", false)]
+    [InlineData("echo 'hi!!'", false)]
+    [InlineData(@"echo \!\!", false)]
+    [InlineData("git commit -m \"fix!\"", false)]
+    public void HistoryExpansionMakesABashTerminalLineUnreadable(string text, bool history)
+    {
+        var line = new NodeRunSession.TerminalLine(text, false);
+        Assert.Equal(history, NodeRunSession.UnreadableTerminalLine(["bash"], line) == DeviceActionPolicy.HistoryTerminalLine);
+        Assert.Equal(history, NodeRunSession.UnreadableTerminalLine(["cmd", "zsh"], line) == DeviceActionPolicy.HistoryTerminalLine);
+        // PowerShell and cmd expand no history.
+        Assert.Null(NodeRunSession.UnreadableTerminalLine(["pwsh", "cmd"], line));
+        Assert.True(DeviceActionPolicy.HistoryTerminalLine is { RequiresConfirmation: true, OnceOnly: true });
+        Assert.Same(DeviceActionPolicy.TooLongTerminalLine, NodeRunSession.UnreadableTerminalLine(["bash"], line with { Overflow = true }));
+    }
+
     [Fact]
     public void ALineThatStartsAnotherShellMakesLaterLinesThatShells()
     {

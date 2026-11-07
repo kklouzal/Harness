@@ -88,6 +88,17 @@ internal static class DeviceActionPolicy
             foreach (var delete in analysis.Deletes) rules.Delete(delete, findings);
             foreach (var write in analysis.Writes)
                 foreach (var path in write.Paths) rules.Write(path, "Writes", findings);
+            // A write through a folder variable this command does not trust (a terminal's later line, or a command that may
+            // change it) is not placed above. With the variable's usual value it may be a protected file, and the variable may
+            // well still hold that value, so it asks too (fail closed). Only writes are read this way: a delete through such a
+            // variable already asks as a path that can't be known.
+            if (!rules.Paths.TrustsVariables && DeviceShellAnalysis.MentionsFolderVariable(command))
+            {
+                var usual = new DeviceShellAnalysis(rules.Paths.WithUsualVariables(), parser);
+                usual.Analyze(request.Shell, command);
+                foreach (var write in usual.Writes)
+                    foreach (var path in write.Paths) rules.Write(path, "Writes", findings);
+            }
         }
         foreach (var written in request.WritePaths)
         {
@@ -149,6 +160,11 @@ internal static class DeviceActionPolicy
     internal static readonly DeviceActionDecision TooLongTerminalLine = new([new(DeviceActionKind.Catastrophic,
         "Submits a terminal line too long to check before it runs.", [], [])]);
 
+    /// <summary>A terminal line that history expansion (<c>!!</c>, <c>!rm</c>, <c>^a^b</c>) replaces with text from the
+    /// shell's history, which cannot be read before it runs (fail closed).</summary>
+    internal static readonly DeviceActionDecision HistoryTerminalLine = new([new(DeviceActionKind.Catastrophic,
+        "Submits a terminal line that runs a command from the shell's history (!), which can't be checked before it runs.", [], [])]);
+
     internal static string Display(string text) => TextBounds.BoundDiagnostic(text.ReplaceLineEndings(" ").Trim(), MaxDisplay);
 
     private static DeviceActionDecision Bound(List<DeviceActionFinding> findings)
@@ -179,6 +195,12 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
     bool homeVariables = true, bool appDataVariables = false)
 {
     internal DevicePathModel Model { get; } = model;
+
+    /// <summary>Whether every folder variable names its usual folder here.</summary>
+    internal bool TrustsVariables => tempVariables && homeVariables && appDataVariables;
+
+    /// <summary>This context with every folder variable taken at its usual value, whatever this command may do to it.</summary>
+    internal DevicePathContext WithUsualVariables() => new(Model, home, WorkingDirectory, tempVariables: true, homeVariables: true, appDataVariables: true);
 
     /// <summary>The home that <c>~</c> and the home variables expand to; null when unknown or not trusted, so such a target asks.</summary>
     internal string? Home { get; } = homeVariables ? home : null;

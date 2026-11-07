@@ -469,6 +469,57 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     internal static bool MayChangeHomeVariables(string command, bool windows) =>
         MayChange(command, windows ? WindowsHomeName() : PosixHomeName());
 
+    // Any folder variable's name, or ~: whether a command may write through one (DeviceActionPolicy.Classify). Any case: it
+    // only decides whether to look again.
+    [GeneratedRegex(@"~|(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT|PROGRAMFILES|PROGRAMW6432)",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex FolderVariableName();
+
+    internal static bool MentionsFolderVariable(string command) => FolderVariableName().IsMatch(command);
+
+    /// <summary>
+    /// Whether an interactive Bash or zsh line uses history expansion, which runs text from the shell's history in its place:
+    /// <c>!!</c>, <c>!-2</c>, <c>!rm</c>, <c>!?x</c>, <c>!#</c>, or <c>^old^new</c> at the start. As Bash reads it: a <c>!</c>
+    /// outside single quotes and not after a backslash, unless a blank, <c>=</c>, <c>(</c> or <c>"</c> or the line's end follows
+    /// it, or it is part of <c>$!</c>, <c>${!name}</c> or <c>[!…]</c>. Reading too much only asks.
+    /// </summary>
+    internal static bool UsesHistoryExpansion(string line)
+    {
+        if (line.StartsWith('^')) return true;
+        var (single, quoted) = (false, false);
+        for (var index = 0; index < line.Length; index++)
+        {
+            var character = line[index];
+            if (single)
+            {
+                single = character != '\'';
+                continue;
+            }
+            switch (character)
+            {
+                case '\\':
+                    index++;
+                    break;
+                case '\'' when !quoted:
+                    single = true;
+                    break;
+                case '"':
+                    quoted = !quoted;
+                    break;
+                case '!':
+                    {
+                        var next = index + 1 < line.Length ? line[index + 1] : ' ';
+                        if (next is ' ' or '\t' or '=' or '(' or '"') break;
+                        var before = index > 0 ? line[index - 1] : ' ';
+                        if (before == '$' || before == '[' && line.IndexOf(']', index) > index
+                            || before == '{' && index > 1 && line[index - 2] == '$' && line.IndexOf('}', index) > index) break;
+                        return true;
+                    }
+            }
+        }
+        return false;
+    }
+
     /// <summary>Whether a command may set an app-data or system-folder variable: the same test as <see cref="MayChangeTempVariables"/>.</summary>
     internal static bool MayChangeAppDataVariables(string command) => MayChange(command, WindowsAppDataName());
 
@@ -793,6 +844,30 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                     }
                     break;
                 }
+            case "alias" when family == DeviceShellFamily.Bash:
+                // An alias runs its text, followed by the words of each later use, wherever its name is used later, where the
+                // text is not seen: it is read where it is defined. A literal text is analysed as code, and any text asks when
+                // it mentions a recognised command, which a later use's words could complete (alias x=rm).
+                foreach (var argument in arguments)
+                {
+                    var definition = argument.Text ?? argument.Source;
+                    if (definition.StartsWith('-') || definition.IndexOf('=') is not (> 0 and var equals)) continue;
+                    var text = definition[(equals + 1)..];
+                    if (argument.Text is not null) Nested(DeviceShellFamily.Bash, "bash", text, cwd.Current, depth, display);
+                    Mention(text, "bash alias");
+                }
+                break;
+            case "set-alias" or "sal" or "new-alias" or "nal" when family is DeviceShellFamily.PowerShell or DeviceShellFamily.WindowsPowerShell:
+                // The same for a PowerShell alias, which names one command: later uses of the alias are that command.
+                if (arguments.Where(argument => argument.Text is null).Select(argument => argument.Source).FirstOrDefault() is { } computed)
+                    Catastrophe($"Defines an alias of a command that is only known when it runs ({computed}), so its later uses can't be checked before they run.", display);
+                Mention(string.Join(' ', arguments.Select(argument => argument.Text ?? "")), "PowerShell alias");
+                break;
+            case "doskey" when windows:
+                // A console macro (doskey NAME=TEXT) runs its text wherever its name starts a later line.
+                if (string.Join(' ', arguments.Select(argument => argument.Text ?? argument.Source)) is var macro && macro.IndexOf('=') is > 0 and var start)
+                    Mention(macro[(start + 1)..], "doskey macro");
+                break;
             case "fish":
                 for (var index = 0; index + 1 < arguments.Count; index++)
                     if (arguments[index].Text is "-c" or "--command")
