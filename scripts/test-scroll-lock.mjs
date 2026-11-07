@@ -91,6 +91,7 @@ window.harness = {
   older(count) { props = { ...props, rows: [...rowsOf(-count, 0), ...props.rows], hasEarlier: false }; pending.resolve(true)
     flushSync(() => root.render(h(View, props))) },
   follows: () => follows,
+  loading: () => api.loadingOlder,
 }
 window.ready = true
 </script></body></html>`
@@ -202,7 +203,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   // With scrollbars shown, so that one can be dragged.
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined,
-    ignoreDefaultArgs: ['--hide-scrollbars'] })
+    ignoreDefaultArgs: ['--hide-scrollbars'], args: ['--js-flags=--expose-gc'] })
 
   // Part 1, at 100 % and at a fractional device scale.
   for (const scale of [1, 1.5]) {
@@ -381,6 +382,43 @@ try {
       assert.deepEqual(await harness('anchor'), reading, 'and through growth below')
       await wheel(20_000)
       await followsGrowth('back at the bottom after loading older history')
+    })
+    await check(label('the layout clamping the view to the bottom during Load older history neither locks it nor cancels the load'), async () => {
+      await mount()
+      await set({ hasEarlier: true })
+      await harness('load'); await harness('frames')
+      // The live tail shrinks while the older rows load: the browser clamps the position up to the new bottom.
+      await set({ partial: 40 })
+      assert.equal(await harness('loading'), true, 'the load is still running')
+      const reading = await harness('anchor')
+      await page.evaluate(() => window.harness.older(20)); await harness('frames'); await harness('frames')
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed through the prepend')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'and through growth below')
+    })
+    await check(label('a touch whose row goes before the finger lifts lets the lock follow again'), async () => {
+      await mount()
+      await set({ toolStart: true })
+      const cdp = await context.newCDPSession(page)
+      const box = await page.locator('.tool-call-started').boundingBox()
+      const x = Math.round(box.x + 50), y = Math.round(box.y + 20)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      // The tool call returns under the finger: the touched node leaves the document, and the touch's end goes to it.
+      await set({ toolStart: false })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await cdp.detach()
+      await page.waitForTimeout(400); await harness('frames')
+      for (let i = 0; i < 3; i++) await followsGrowth(`growth ${i} after the touch`)
+    })
+    await check(label('an unmounted transcript\'s nodes are not held'), async () => {
+      await mount()
+      await wheel(-300)
+      await page.evaluate(() => { const b = document.querySelector('.messages'); window.unmounted = [new WeakRef(b), new WeakRef(b.querySelector('[data-transcript-key]'))] })
+      await set({ active: false })
+      for (let i = 0; i < 3; i++) { await page.evaluate(() => gc()); await page.waitForTimeout(50) }
+      const held = await page.evaluate(() => window.unmounted.map((ref) => ref.deref() !== undefined))
+      await set({ active: true })
+      assert.deepEqual(held, [false, false], '[scroller, reading row] still reachable')
     })
     await check(label('switching conversations opens the next one at its bottom'), async () => {
       await mount()
