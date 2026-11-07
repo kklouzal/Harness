@@ -16,7 +16,10 @@ import type { ConversationCompaction, ConversationState, MaintenanceFailure, Mes
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
-import { historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
+import {
+  historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
+  type HistoryFloor, type HistoryList,
+} from './historyWindow.ts'
 import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
@@ -403,11 +406,31 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const successfulCompactions = useMemo(() => compactions.filter(row => row.status === 'succeeded'), [compactions])
   const rows = useMemo(() => prepareTranscript(messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic),
     successfulCompactions), [messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
+  // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
+  // one window however long the child runs. Checked once per change of the held rows or window.
+  const releaseCheckedRef = useRef<{ held: ChildState; floor: HistoryFloor | undefined } | null>(null)
+  const releaseOlderHistory = () => {
+    const held = childRef.current
+    if (releaseCheckedRef.current?.held === held && releaseCheckedRef.current.floor === floorRef.current) return
+    releaseCheckedRef.current = { held, floor: floorRef.current }
+    const floor = releasedHistoryFloor(floorRef.current, held)
+    if (!floor) return
+    const keep = historyRelease(floor, held.runs)
+    floorRef.current = floor
+    setHasOlderHistory(true)
+    setChild(current => ({
+      ...current,
+      messages: current.messages.filter(keep.message),
+      reasoningMessages: current.reasoningMessages.filter(keep.ofRun),
+      runs: current.runs.filter(keep.run),
+      toolExecutions: current.toolExecutions.filter(keep.ofRun),
+    }))
+  }
   const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, hasOlderHistory, async (signal) => {
     if (!olderHistoryRef.current) throw new Error('Older history is no longer available.')
     await olderHistoryRef.current(signal)
     return true
-  })
+  }, null, releaseOlderHistory)
   const mcpHostedTools = useMemo(() => hostedToolExecutionIds(history.rows), [history.rows])
   useLayoutEffect(() => { mcpLive.setElicitations(conversationId, mcpElicitations, mcpHostedTools) },
     [conversationId, mcpElicitations, mcpHostedTools, mcpLive])

@@ -379,6 +379,101 @@ try {
     assert.deepEqual(view.state.errors, [])
     await view.page.close()
   })
+  // A view that follows the newest rows lets go of older windows once it holds more than two (400 items), so a repair
+  // reads about one window however long the conversation grows; the released rows load again as older windows.
+  const RELEASE_ITEMS = 2 * ITEMS
+  const loadOlderIn = (scope) => scope.getByRole('button', { name: 'Load older history', exact: true })
+  await check('a subagent following its growing transcript releases older windows: a repair reads the newest one, and older ones load again', async () => {
+    const view = await child('fffffff', 25, completeWindow)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Reply 1').waitFor()
+    await view.idle()
+    // 100 runs of 5 items: more than two windows. The repair reads the whole held history once, then the view
+    // holds only the newest window: runs 61 to 100 (200 items).
+    grow(view.childData, 'fffffff', 100)
+    assert.ok(view.childData.messages.length + view.childData.tools.length > RELEASE_ITEMS)
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Reply 100').waitFor()
+    await shownIn('Reply 60').waitFor({ state: 'detached' })
+    await view.idle()
+    assert.equal(await shownIn('Reply 61').count(), 1)
+    const floorRun = view.childData.runs[60].id
+    grow(view.childData, 'fffffff', 105)
+    const start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Reply 105').waitFor()
+    await view.idle()
+    const reads = historyReads(view.state, view.childId, start)
+    assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort(), 'one read of each list, no window start')
+    assert.ok(reads.every((read) => read.from === floorRun && read.before === null), 'the repair reads from the released window\'s first run')
+    assert.equal(await shownIn('Reply 61').count(), 1, 'a row of the held window stays')
+    // Every released row is still there, one older window at a time.
+    await loadOlderIn(view.region).click()
+    await shownIn('Reply 21').waitFor()
+    await loadOlderIn(view.region).click()
+    await shownIn('Reply 1').waitFor()
+    await view.idle()
+    for (const n of [1, 30, 60]) assert.equal(await shownIn(`Reply ${n}`).count(), 1, `Reply ${n}`)
+    assert.equal(await loadOlderIn(view.region).count(), 0)
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
+  await check('a subagent view scrolled away from the newest rows keeps every row, and releases them on return to the bottom', async () => {
+    const view = await child('ggggggg', 25, completeWindow)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Reply 1').waitFor()
+    await view.idle()
+    const scroller = view.region
+    await scroller.evaluate((element) => { element.scrollTop = 0 })
+    await view.idle()
+    grow(view.childData, 'ggggggg', 100)
+    const start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Reply 100').waitFor({ state: 'attached' })
+    await view.idle()
+    assert.equal(await shownIn('Reply 1').count(), 1, 'a reader looking at older rows keeps them')
+    assert.ok(historyReads(view.state, view.childId, start).every((read) => read.from === null))
+    await scroller.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await shownIn('Reply 60').waitFor({ state: 'detached' })
+    await view.idle()
+    assert.equal(await shownIn('Reply 61').count(), 1)
+    assert.equal(await loadOlderIn(view.region).count(), 1)
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
+  await check('the App following a growing conversation releases older windows: a repair reads the newest one', async () => {
+    const growing = history('44444444-4444-4444-8444-444444444444', 'hhhhhhh', 60)
+    const view = await openApp(growing, 'Growing conversation')
+    const shownHere = (text) => view.page.locator('.messages').getByText(text, { exact: true })
+    await view.page.goto(view.origin)
+    await shownHere('Reply 60').waitFor()
+    await view.idle()
+    // The newest window starts at run 21; at 120 runs the held runs 21 to 120 are 500 items.
+    grow(growing, 'hhhhhhh', 120)
+    await view.emit('conversation-state', liveWindow(growing))
+    await view.emit('conversation-history-invalidated', { conversationId: growing.conversationId })
+    await shownHere('Reply 120').waitFor()
+    await shownHere('Reply 80').waitFor({ state: 'detached' })
+    await view.idle()
+    const floorRun = growing.runs[80].id
+    grow(growing, 'hhhhhhh', 125)
+    const start = view.state.reads.length
+    await view.emit('conversation-state', liveWindow(growing))
+    await view.emit('conversation-history-invalidated', { conversationId: growing.conversationId })
+    await shownHere('Reply 125').waitFor()
+    await view.idle()
+    const reads = historyReads(view.state, growing.conversationId, start)
+    assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort())
+    assert.ok(reads.every((read) => read.from === floorRun && read.before === null), 'the repair reads from the released window\'s first run')
+    assert.equal(await shownHere('Reply 81').count(), 1)
+    assert.equal(await loadOlderIn(view.page).count(), 1)
+    await loadOlderIn(view.page).click()
+    await shownHere('Reply 41').waitFor()
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
   console.log(JSON.stringify({ checks, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {
   const cleanup = await Promise.allSettled([browser?.close(), server ? new Promise((resolve, reject) => server.httpServer.close((error) => error ? reject(error) : resolve())) : undefined,

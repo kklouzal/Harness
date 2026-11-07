@@ -4,7 +4,9 @@ import { compareText, compareTimestamps } from './timestampOrder.ts'
 
 // History windows (docs/api.md): a conversation's messages, reasoning, runs and tool rows are read for the runs from the
 // window's first run onwards, and an older window is read when the reader scrolls past the top. Every read of the held
-// history covers exactly that window, so it is still the complete membership the reconciliation needs.
+// history covers exactly that window, so it is still the complete membership the reconciliation needs. A view that
+// follows the newest history lets go of older windows again once it holds two windows' worth, so that the window it
+// reconciles stays bounded while the conversation grows.
 
 /** Messages and tool rows in one window: the newest on open, then one more per scroll past the top. */
 export const HISTORY_WINDOW_ITEMS = 200
@@ -81,6 +83,53 @@ export function historyFloorOfSnapshot(snapshot: SnapshotWindow): HistoryFloor |
   let floor: RunKey | undefined
   for (const start of starts) if (start !== undefined && (floor === undefined || compareRunOrder(start, floor) > 0)) floor = start
   return floor === undefined ? undefined : { runId: floor.id, createdAt: floor.createdAt }
+}
+
+/** Messages and tool rows a view following the newest history holds before it releases all but the newest window. */
+export const HISTORY_RELEASE_ITEMS = 2 * HISTORY_WINDOW_ITEMS
+
+type HeldRows = { messages: readonly { runId: string | null }[]; toolExecutions: readonly { runId: string }[]; runs: readonly RunKey[] }
+
+/** The floor a view that follows the newest history moves to once it holds more than HISTORY_RELEASE_ITEMS messages and
+ * tool rows, so that each repair keeps reading about one window instead of everything that arrived while it was open:
+ * where the newest window of HISTORY_WINDOW_ITEMS starts among the held runs (whole runs, at least one, counted as
+ * `history-window` counts), and never after a run in `keep`. Undefined when nothing would be released. The rows before
+ * it are released (historyRelease) and read again as the next older window, so the server keeps every one of them. */
+export function releasedHistoryFloor(floor: HistoryFloor | undefined, rows: HeldRows,
+  keep: ReadonlySet<string> = new Set()): HistoryFloor | undefined {
+  if (floor === undefined || rows.messages.length + rows.toolExecutions.length <= HISTORY_RELEASE_ITEMS) return undefined
+  const items = new Map<string, number>()
+  const count = (runId: string | null) => { if (runId !== null) items.set(runId, (items.get(runId) ?? 0) + 1) }
+  for (const row of rows.messages) count(row.runId)
+  for (const row of rows.toolExecutions) count(row.runId)
+  const start = floor === null ? null : { id: floor.runId, createdAt: floor.createdAt }
+  // An older queued or running run is held but outside the window (withinHistoryWindow).
+  const held = rows.runs.filter((run) => start === null || compareRunOrder(run, start) >= 0).sort(compareRunOrder)
+  let first = held.length
+  let total = 0
+  for (let index = held.length - 1; index >= 0; index -= 1) {
+    total += items.get(held[index]!.id) ?? 0
+    if (first < held.length && total > HISTORY_WINDOW_ITEMS) break
+    first = index
+  }
+  const kept = held.findIndex((run) => keep.has(run.id))
+  if (kept >= 0 && kept < first) first = kept
+  if (first <= 0) return undefined
+  return { runId: held[first]!.id, createdAt: held[first]!.createdAt }
+}
+
+/** What a view keeps when it releases the rows before `floor` (releasedHistoryFloor): what a read of the window from
+ * `floor` returns, as withinHistoryWindow. `heldRuns` are the runs it held; a row of any other run arrived since and
+ * is kept, as is a queued or running run, which the window's runs read lists however old. */
+export function historyRelease(floor: { runId: string; createdAt: string }, heldRuns: readonly RunKey[]) {
+  const start = { id: floor.runId, createdAt: floor.createdAt }
+  const released = new Set(heldRuns.filter((run) => compareRunOrder(run, start) < 0).map((run) => run.id))
+  return {
+    message: (row: { runId: string | null; createdAt: string }) => row.runId === null
+      ? compareTimestamps(row.createdAt, floor.createdAt) >= 0 : !released.has(row.runId),
+    ofRun: (row: { runId: string }) => !released.has(row.runId),
+    run: (run: { id: string; status: string }) => !released.has(run.id) || run.status === 'queued' || run.status === 'running',
+  }
 }
 
 type WindowRows<M, R, U, T> = { messages: M[]; reasoningMessages: R[]; runs: U[]; toolExecutions: T[] }

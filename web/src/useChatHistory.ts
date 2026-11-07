@@ -27,11 +27,13 @@ function captureAnchor(element: HTMLElement): Anchor | null {
 }
 
 /** `loadEarlier` reads what precedes the loaded rows: an older summary boundary, or (resolving true) an older window of
- * history rows, which is then shown at once instead of reading on to the next boundary. */
+ * history rows, which is then shown at once instead of reading on to the next boundary. `onFollow` is called after a
+ * commit, a resize or a scroll that leaves the view following the newest rows (at the bottom, no older section opened,
+ * nothing loading): the owner may then let go of older history (historyWindow.ts releasedHistoryFloor). */
 export function useChatHistory<T extends Row>(
   rows: T[], conversationKey: string, active: boolean,
   hasEarlier: boolean, loadEarlier: (signal: AbortSignal) => Promise<boolean | void>,
-  retainedKey: string | null = null,
+  retainedKey: string | null = null, onFollow: (() => void) | null = null,
 ) {
   const messagesRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
@@ -49,8 +51,11 @@ export function useChatHistory<T extends Row>(
   const loadingOlder = request?.key === conversationKey && request.loading
   const olderError = request?.key === conversationKey ? request.error : null
   const hasOlder = window.hasOlder || hasEarlier
-  const latest = useRef({ conversationKey, window, hasEarlier, loadEarlier })
-  useLayoutEffect(() => { latest.current = { conversationKey, window, hasEarlier, loadEarlier } })
+  const latest = useRef({ conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined })
+  useLayoutEffect(() => { latest.current = { conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined } })
+  const follow = () => {
+    if (scroll.current.bottomLocked && !revealing.current && !latest.current.pinned) latest.current.onFollow?.()
+  }
 
   const sync = () => {
     const element = messagesRef.current
@@ -92,6 +97,7 @@ export function useChatHistory<T extends Row>(
       scroll.current, key, element, userScrollPending.current,
     ), element)
     userScrollPending.current = false
+    follow()
   }
   // Synchronous layout work only when the mounted history or its identity changes
   // (anchor restoration must precede paint). Every other size change - streamed partials,
@@ -165,6 +171,8 @@ export function useChatHistory<T extends Row>(
       forceChatScrollToBottom(scroll.current, conversationKey, element), element,
     )
     else scroll.current = { ...scroll.current, bottomLocked: true }
+    // Following again; the cleared selection need not change the mounted rows, so no commit may report it.
+    latest.current.onFollow?.()
   }
 
   const onScroll = (event: UIEvent<HTMLDivElement>) => {
@@ -179,6 +187,7 @@ export function useChatHistory<T extends Row>(
     scroll.current = updateChatScrollFromUser(scroll.current, element)
     if (scroll.current.bottomLocked) {
       if (selection?.key === conversationKey) forceBottom()
+      else follow()
     } else {
       anchor.current = captureAnchor(element)
       if (selectedStart === undefined) setSelection({ key: conversationKey, start: window.startKey })
