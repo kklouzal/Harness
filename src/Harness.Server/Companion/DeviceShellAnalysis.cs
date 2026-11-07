@@ -115,7 +115,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     internal List<DeviceCatastrophe> Catastrophes { get; } = [];
     /// <summary>Targets of recursive chmod, chown, icacls /t and takeown /r.</summary>
     internal List<DeviceTarget> PermissionChanges { get; } = [];
-    /// <summary>Shell write targets: redirections, tee, Set-Content, Add-Content and Out-File.</summary>
+    /// <summary>Shell write targets: redirections, tee, Set-Content, Add-Content, Clear-Content, Out-File and Tee-Object.</summary>
     internal List<DeviceTarget> Writes { get; } = [];
 
     private DevicePathModel Model => paths.Model;
