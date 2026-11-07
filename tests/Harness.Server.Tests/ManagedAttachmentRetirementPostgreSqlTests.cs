@@ -838,8 +838,8 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.Equal(0L, (await fixture.Store.GetStatusAsync(fixture.Copy.OwnerUserId)).PendingManagedCopyRetirements);
     }
 
-    // A capture intent is never released, so a definite failure before the original is touched (here an unusable private
-    // directory; for a remote project's copy it was a quarantine on another mount) must leave none behind: once corrected, the next
+    // A definite failure before the original is touched (here an unusable private directory; for a remote project's copy it
+    // was a quarantine on another mount) leaves no capture intent behind, without needing a release: once corrected, the next
     // automatic attempt captures and finishes instead of blocking the copy as capture_unconfirmed for good.
     [PostgreSqlFact]
     public async Task AFailureBeforeTheCaptureIntentLeavesNoneSoALaterAttemptFinishes()

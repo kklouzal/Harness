@@ -265,7 +265,11 @@ cross-process lock. `node_copy` replacing a Harness file against its `expected_s
 reads the destination's identity (device, inode, size, modification and change times)
 before hashing it and again just before its rename, so a command that replaced, wrote or
 removed the file during the copy gets `file_changed` and keeps its version; only the
-rename's own instant remains uncovered.
+rename's own instant remains uncovered. On a share the check sees what the server
+reports, so a same-length write it does not report yet goes unseen: one still cached by
+a writer on another node that has not closed or flushed the file (NFS), or one made
+through the same SMB mount in about the last two seconds (measured against Samba). A
+size change, replacement or removal is seen.
 
 The prepared content is written in a service-only staging directory beside the root
 (`users/<owner>/.harness-staging` under `Workspaces:RootPath` for an agent workspace,

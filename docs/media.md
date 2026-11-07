@@ -58,11 +58,15 @@ an unresolved intent without a private copy is blocked as `capture_unconfirmed`,
 not permission to act on a potentially replaced original name. The one exception
 is an intent whose move provably never happened, which its owner releases under
 the journal's row lock so a later automatic attempt can capture again: no rename
-was issued, or the rename failed with an errno that means the kernel or the
-share's server refused it (EIO or ESTALE, for example, but never a transport
-timeout) and, asking the server rather than its caches, the quarantine holds
-nothing and the original's path still names the entry it named just before,
-with the same device, inode, size and modification and change times. Capture ownership
+was issued, or the rename failed with an errno that normally means the kernel
+or the share's server refused it (EIO or ESTALE, for example, but never a
+transport timeout; EIO can still follow a performed request, so the observations
+decide) and, after asking the share's server for fresh attributes, the quarantine
+holds nothing and the original's path still names the entry it named just before,
+with the same device, inode, size and modification and change times. Both
+observations are required because neither alone sees a move on every share: an
+NFSv4.2 client may answer the quarantine lookup from its own cache, and Samba
+leaves the reported change time alone on a rename. Capture ownership
 is durably recorded before any private unlink.
 
 A DELETE returning503 with `stagedRetired:true` and `cleanupPending:true` has
