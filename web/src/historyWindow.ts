@@ -2,17 +2,22 @@ import { api } from './appApi.ts'
 import { isRecord } from './jsonValues.ts'
 import { compareText, compareTimestamps } from './timestampOrder.ts'
 
-// History windows (docs/api.md): a conversation's messages, reasoning, runs and tool rows are read for the runs from the
-// window's first run onwards, and an older window is read when the reader scrolls past the top. Every read of the held
-// history covers exactly that window, so it is still the complete membership the reconciliation needs. A view that
-// follows the newest history lets go of older windows again once it holds two windows' worth, so that the window it
-// reconciles stays bounded while the conversation grows.
+// History windows (docs/api.md): a conversation's messages, reasoning, runs and tool rows are read from the window's first
+// position onwards, and an older window is read when the reader scrolls past the top. A position is a run and a run
+// sequence inside it, so a window may start inside a long run, at a provider turn. Every read of the held history covers
+// exactly that window, so it is still the complete membership the reconciliation needs; each row's flags (rewound, its
+// attachments) come with it, so a change made by an older row (a rewind earlier in the run) is seen by the read. A view
+// that follows the newest history lets go of older windows again once it holds two windows' worth, so that the window it
+// reconciles stays bounded while the conversation, or one run, grows.
 
 /** Messages and tool rows in one window: the newest on open, then one more per scroll past the top. */
 export const HISTORY_WINDOW_ITEMS = 200
 
-/** The first run of the loaded history when older history exists; null when the whole history is loaded. */
-export type HistoryFloor = { runId: string; createdAt: string } | null
+/** A history position: a run, and the run sequence inside it where the window starts (null: the run's start). */
+export type HistoryCursor = { runId: string; runSequence: number | null }
+
+/** The first position of the loaded history when older history exists; null when the whole history is loaded. */
+export type HistoryFloor = (HistoryCursor & { createdAt: string }) | null
 
 type RunKey = { id: string; createdAt: string }
 
@@ -22,79 +27,167 @@ export const compareRunOrder = (left: RunKey, right: RunKey) =>
 
 const conversationPath = (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}`
 
-/** Where the newest window before `beforeRunId` (or the newest of all) starts; null when it reaches the first run. */
-export async function readHistoryWindowStart(conversationId: string, beforeRunId: string | null,
-  signal: AbortSignal, request: typeof api = api): Promise<string | null> {
+const isRunSequence = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
+
+/** Where the newest window before `before` (or the newest of all) starts; null when it reaches the first run. A server
+ * without run sequences answers whole runs. */
+export async function readHistoryWindowStart(conversationId: string, before: HistoryCursor | null,
+  signal: AbortSignal, request: typeof api = api): Promise<HistoryCursor | null> {
   const query = new URLSearchParams({ limit: String(HISTORY_WINDOW_ITEMS) })
-  if (beforeRunId !== null) query.set('beforeRunId', beforeRunId)
+  if (before !== null) {
+    query.set('beforeRunId', before.runId)
+    if (before.runSequence !== null) query.set('beforeRunSequence', String(before.runSequence))
+  }
   const value = await request<unknown>(`${conversationPath(conversationId)}/history-window?${query}`, { signal })
-  if (!isRecord(value) || !(value.fromRunId === null || typeof value.fromRunId === 'string'))
+  const runSequence = isRecord(value) ? value.fromRunSequence ?? null : undefined
+  if (!isRecord(value) || !(value.fromRunId === null || typeof value.fromRunId === 'string')
+    || !(runSequence === null || isRunSequence(runSequence)) || value.fromRunId === null && runSequence !== null)
     throw new Error('History window returned an invalid response.')
-  return value.fromRunId
+  return value.fromRunId === null ? null : { runId: value.fromRunId, runSequence }
 }
 
 export type HistoryList = 'messages' | 'reasoning-messages?includeContent=false' | 'runs' | 'tool-executions?includeOutput=false'
 
-/** A list read narrowed to the runs from `fromRunId` (inclusive) to `beforeRunId` (exclusive); whole without either. */
-export function historyListPath(conversationId: string, list: HistoryList, fromRunId: string | null,
-  beforeRunId: string | null = null): string {
+/** A list read narrowed to the positions from `from` (inclusive) to `before` (exclusive); whole without either. */
+export function historyListPath(conversationId: string, list: HistoryList, from: HistoryCursor | null,
+  before: HistoryCursor | null = null): string {
   const [name, own] = list.split('?') as [string, string | undefined]
   const query = new URLSearchParams(own)
-  if (fromRunId !== null) query.set('fromRunId', fromRunId)
-  if (beforeRunId !== null) query.set('beforeRunId', beforeRunId)
+  for (const [prefix, cursor] of [['from', from], ['before', before]] as const) {
+    if (cursor === null) continue
+    query.set(`${prefix}RunId`, cursor.runId)
+    if (cursor.runSequence !== null) query.set(`${prefix}RunSequence`, String(cursor.runSequence))
+  }
   const text = query.toString()
   return `${conversationPath(conversationId)}/${name}${text ? `?${text}` : ''}`
 }
 
-/** The floor after a read of the window that starts at `fromRunId`; that run is among the read runs. */
-export function historyFloorAfterRead(fromRunId: string | null, runs: readonly RunKey[]): HistoryFloor {
-  if (fromRunId === null) return null
-  const run = runs.find((row) => row.id === fromRunId)
+/** The floor after a read of the window that starts at `from`; its run is among `runs`: the read runs (a run sits at its
+ * end, so a window starting inside it lists it), and for an older window that ends inside that same run, the floor it was
+ * read before. */
+export function historyFloorAfterRead(from: HistoryCursor | null, runs: readonly RunKey[]): HistoryFloor {
+  if (from === null) return null
+  const run = runs.find((row) => row.id === from.runId)
   if (!run) throw new Error('The history window changed while it was read. Reload the conversation.')
-  return { runId: run.id, createdAt: run.createdAt }
+  return { runId: run.id, createdAt: run.createdAt, runSequence: from.runSequence }
 }
 
-type SnapshotWindow = {
-  messages: { runId: string | null }[]; reasoningMessages: { runId: string }[]; runs: RunKey[]; toolExecutions: { runId: string }[]
+/** A row of the floor's run lies before the floor when the window starts inside that run after it. */
+const beforeFloorInRun = (floor: HistoryCursor, row: { runId: string; runSequence: number | null }) =>
+  row.runId === floor.runId && floor.runSequence !== null && (row.runSequence ?? -1) < floor.runSequence
+
+type RunRows = {
+  messages: readonly { runId: string | null; runSequence: number | null; role: 'user' | 'assistant' }[]
+  reasoningMessages: readonly { runId: string; runSequence: number }[]
+  toolExecutions: readonly { runId: string; runSequence: number; providerTurnId?: string | null }[]
+}
+
+type SnapshotWindow = RunRows & {
+  runs: RunKey[]
   coverage?: { messagesComplete: boolean; reasoningComplete: boolean; runsComplete: boolean; toolsComplete: boolean }
 }
 
 /** The window a live snapshot sets when it is applied before any read has set one (the first read failed, or a view that
- * reads only for a partial snapshot): the whole history when the snapshot lists all its rows, else from the newest run
- * at which each partial list still holds every row (its oldest listed row's run). What the snapshot puts in that window
- * is its newest rows, and every later read of the window covers them. Undefined when the snapshot cannot say. */
+ * reads only for a partial snapshot): the whole history when the snapshot lists all its rows, else from the newest
+ * position at which each partial list still holds every row (its oldest listed row; for runs, its oldest run's start),
+ * moved on to the next provider turn that starts inside that run so that no turn is held in part. What the snapshot puts
+ * in that window is its newest rows, and every later read of the window covers them. Undefined when the snapshot cannot
+ * say. */
 export function historyFloorOfSnapshot(snapshot: SnapshotWindow): HistoryFloor | undefined {
   const coverage = snapshot.coverage
   if (coverage === undefined) return undefined
   if (coverage.messagesComplete && coverage.reasoningComplete && coverage.runsComplete && coverage.toolsComplete) return null
   const runs = new Map(snapshot.runs.map((run) => [run.id, run]))
-  const oldest = (keys: Iterable<RunKey | undefined>) => {
-    let found: RunKey | undefined
-    for (const key of keys) if (key !== undefined && (found === undefined || compareRunOrder(key, found) < 0)) found = key
+  type Position = { run: RunKey; runSequence: number | null }
+  const compare = (left: Position, right: Position) =>
+    compareRunOrder(left.run, right.run) || (left.runSequence ?? -1) - (right.runSequence ?? -1)
+  const oldest = (positions: Iterable<Position | undefined>) => {
+    let found: Position | undefined
+    for (const position of positions) if (position !== undefined && (found === undefined || compare(position, found) < 0)) found = position
     return found
   }
-  const oldestOf = (rows: { runId: string | null }[]) => oldest(rows.map((row) => row.runId === null ? undefined : runs.get(row.runId)))
+  const oldestOf = (rows: readonly { runId: string | null; runSequence: number | null }[]) => oldest(rows.map((row) => {
+    const run = row.runId === null ? undefined : runs.get(row.runId)
+    return run === undefined ? undefined : { run, runSequence: row.runSequence }
+  }))
   const starts = [
     coverage.messagesComplete ? undefined : oldestOf(snapshot.messages),
     coverage.reasoningComplete ? undefined : oldestOf(snapshot.reasoningMessages),
     coverage.toolsComplete ? undefined : oldestOf(snapshot.toolExecutions),
-    coverage.runsComplete ? undefined : oldest(snapshot.runs),
+    coverage.runsComplete ? undefined : oldest(snapshot.runs.map((run) => ({ run, runSequence: null }))),
   ]
-  let floor: RunKey | undefined
-  for (const start of starts) if (start !== undefined && (floor === undefined || compareRunOrder(start, floor) > 0)) floor = start
-  return floor === undefined ? undefined : { runId: floor.id, createdAt: floor.createdAt }
+  let floor: Position | undefined
+  for (const start of starts) if (start !== undefined && (floor === undefined || compare(start, floor) > 0)) floor = start
+  if (floor === undefined) return undefined
+  let runSequence = floor.runSequence
+  if (runSequence !== null) {
+    // The first turn that starts after the floor's own row, judged by the row before it, which the snapshot holds.
+    const rows = cutRowsOfRun(snapshot, floor.run.id).sort((left, right) => left.runSequence - right.runSequence || cutRank(left) - cutRank(right))
+    for (let index = 1; index < rows.length; index += 1) {
+      const row = rows[index]!, previous = rows[index - 1]!
+      if (row.runSequence > runSequence && row.runSequence !== previous.runSequence && !historyCutLinked(previous, row)) {
+        runSequence = row.runSequence
+        break
+      }
+    }
+  }
+  return { runId: floor.run.id, createdAt: floor.run.createdAt, runSequence }
 }
 
 /** Messages and tool rows a view following the newest history holds before it releases all but the newest window. */
 export const HISTORY_RELEASE_ITEMS = 2 * HISTORY_WINDOW_ITEMS
 
-type HeldRows = { messages: readonly { runId: string | null }[]; toolExecutions: readonly { runId: string }[]; runs: readonly RunKey[] }
+/** A run's row as the window cut sees it: 0 the user message, 1 a reply, 2 a tool call (with its provider turn), 3 reasoning. */
+export type HistoryCutRow = { runSequence: number; kind: 0 | 1 | 2 | 3; turn: string | null }
+
+/** A window never starts between reasoning and what follows it, a reply and its tool calls, or two tool calls of one
+ * provider turn (FeatureEndpoints.HistoryCutLinked). */
+export const historyCutLinked = (previous: HistoryCutRow, row: HistoryCutRow) => previous.kind === 3
+  || previous.kind === 1 && row.kind === 2 || previous.kind === 2 && row.kind === 2 && row.turn !== null && row.turn === previous.turn
+
+// At one sequence: messages, tool calls, then reasoning, as the transcript orders them.
+const cutRank = (row: HistoryCutRow) => row.kind <= 1 ? 0 : row.kind - 1
+
+/** One run's held rows as the window cut sees them. */
+function cutRowsOfRun(rows: RunRows, runId: string): HistoryCutRow[] {
+  const cut: HistoryCutRow[] = []
+  for (const row of rows.messages) if (row.runId === runId && row.runSequence !== null)
+    cut.push({ runSequence: row.runSequence, kind: row.role === 'user' ? 0 : 1, turn: null })
+  for (const row of rows.toolExecutions) if (row.runId === runId)
+    cut.push({ runSequence: row.runSequence, kind: 2, turn: row.providerTurnId ?? null })
+  for (const row of rows.reasoningMessages) if (row.runId === runId) cut.push({ runSequence: row.runSequence, kind: 3, turn: null })
+  return cut
+}
+
+/** Where a window of at most `budget` messages and tool rows starts among one run's rows, as the server's
+ * history-window cuts a run (FeatureEndpoints.HistoryWindowCutAsync): the oldest provider turn from which the rows fit,
+ * else the newest turn. Null is the run's start. */
+export function historyWindowCut(rows: readonly HistoryCutRow[], budget: number): number | null {
+  // Newest first.
+  const sorted = [...rows].sort((left, right) => right.runSequence - left.runSequence || cutRank(right) - cutRank(left))
+  let cut: number | null = null
+  let items = 0
+  for (let index = 0; index < sorted.length; index += 1) {
+    const row = sorted[index]!
+    if (row.kind !== 3) items += 1
+    const previous = sorted[index + 1]
+    if (previous !== undefined && previous.runSequence === row.runSequence) continue
+    if (previous !== undefined && historyCutLinked(previous, row)) continue
+    const at = previous === undefined ? null : row.runSequence
+    if (items > budget) return cut ?? at
+    cut = at
+  }
+  return cut
+}
+
+type HeldRows = RunRows & { runs: readonly RunKey[] }
 
 /** The floor a view that follows the newest history moves to once it holds more than HISTORY_RELEASE_ITEMS messages and
  * tool rows, so that each repair keeps reading about one window instead of everything that arrived while it was open:
- * where the newest window of HISTORY_WINDOW_ITEMS starts among the held runs (whole runs, at least one, counted as
- * `history-window` counts), and never after a run in `keep`. Undefined when nothing would be released. The rows before
- * it are released (historyRelease) and read again as the next older window, so the server keeps every one of them. */
+ * where the newest window of HISTORY_WINDOW_ITEMS starts among the held rows, counted and cut as `history-window` does
+ * (whole runs, or inside the newest run when it alone is larger, at a provider turn), and never after the start of a run
+ * in `keep`. Undefined when nothing would be released. The rows before it are released (historyRelease) and read again
+ * as the next older window, so the server keeps every one of them. */
 export function releasedHistoryFloor(floor: HistoryFloor | undefined, rows: HeldRows,
   keep: ReadonlySet<string> = new Set()): HistoryFloor | undefined {
   if (floor === undefined || rows.messages.length + rows.toolExecutions.length <= HISTORY_RELEASE_ITEMS) return undefined
@@ -106,28 +199,40 @@ export function releasedHistoryFloor(floor: HistoryFloor | undefined, rows: Held
   // An older queued or running run is held but outside the window (withinHistoryWindow).
   const held = rows.runs.filter((run) => start === null || compareRunOrder(run, start) >= 0).sort(compareRunOrder)
   let first = held.length
+  let runSequence: number | null = null
   let total = 0
   for (let index = held.length - 1; index >= 0; index -= 1) {
-    total += items.get(held[index]!.id) ?? 0
-    if (first < held.length && total > HISTORY_WINDOW_ITEMS) break
-    first = index
+    const run = held[index]!
+    total += items.get(run.id) ?? 0
+    if (total <= HISTORY_WINDOW_ITEMS) { first = index; continue }
+    if (first === held.length) {
+      // The newest run alone is larger than a window: cut it, as the server's history-window does.
+      runSequence = historyWindowCut(cutRowsOfRun(rows, run.id), HISTORY_WINDOW_ITEMS)
+      first = index
+    }
+    break
   }
   const kept = held.findIndex((run) => keep.has(run.id))
-  if (kept >= 0 && kept < first) first = kept
-  if (first <= 0) return undefined
-  return { runId: held[first]!.id, createdAt: held[first]!.createdAt }
+  if (kept >= 0 && kept <= first) { first = kept; runSequence = null }
+  if (first >= held.length) return undefined
+  const run = held[first]!
+  // Nothing before the held window's own start is released.
+  if (start !== null && run.id === start.id && (runSequence ?? -1) <= (floor!.runSequence ?? -1)) return undefined
+  if (first === 0 && runSequence === null) return undefined
+  return { runId: run.id, createdAt: run.createdAt, runSequence }
 }
 
 /** What a view keeps when it releases the rows before `floor` (releasedHistoryFloor): what a read of the window from
  * `floor` returns, as withinHistoryWindow. `heldRuns` are the runs it held; a row of any other run arrived since and
  * is kept, as is a queued or running run, which the window's runs read lists however old. */
-export function historyRelease(floor: { runId: string; createdAt: string }, heldRuns: readonly RunKey[]) {
+export function historyRelease(floor: NonNullable<HistoryFloor>, heldRuns: readonly RunKey[]) {
   const start = { id: floor.runId, createdAt: floor.createdAt }
   const released = new Set(heldRuns.filter((run) => compareRunOrder(run, start) < 0).map((run) => run.id))
+  const ofRun = (row: { runId: string; runSequence: number | null }) => !released.has(row.runId) && !beforeFloorInRun(floor, row)
   return {
-    message: (row: { runId: string | null; createdAt: string }) => row.runId === null
-      ? compareTimestamps(row.createdAt, floor.createdAt) >= 0 : !released.has(row.runId),
-    ofRun: (row: { runId: string }) => !released.has(row.runId),
+    message: (row: { runId: string | null; runSequence: number | null; createdAt: string }) => row.runId === null
+      ? compareTimestamps(row.createdAt, floor.createdAt) >= 0 : ofRun({ runId: row.runId, runSequence: row.runSequence }),
+    ofRun,
     run: (run: { id: string; status: string }) => !released.has(run.id) || run.status === 'queued' || run.status === 'running',
   }
 }
@@ -135,14 +240,14 @@ export function historyRelease(floor: { runId: string; createdAt: string }, held
 type WindowRows<M, R, U, T> = { messages: M[]; reasoningMessages: R[]; runs: U[]; toolExecutions: T[] }
 
 /** The rows of a live snapshot that belong to the held window, so that every later read of the window still covers
- * everything held: runs from the floor on (and any queued or running run, as the runs read lists them), the rows of
- * those runs, and messages without a run created from the floor run's time on. `knownRuns` are the runs already held;
- * a row of a run neither holds is older than the floor. */
+ * everything held: runs from the floor's run on (and any queued or running run, as the runs read lists them), the rows of
+ * those runs from the floor's position on, and messages without a run created from the floor run's time on. `knownRuns`
+ * are the runs already held; a row of a run neither holds is older than the floor. */
 export function withinHistoryWindow<
-  M extends { runId: string | null; createdAt: string },
-  R extends { runId: string },
+  M extends { runId: string | null; runSequence: number | null; createdAt: string },
+  R extends { runId: string; runSequence: number },
   U extends RunKey & { status: string },
-  T extends { runId: string },
+  T extends { runId: string; runSequence: number },
 >(floor: HistoryFloor, rows: WindowRows<M, R, U, T>, knownRuns: readonly RunKey[]): WindowRows<M, R, U, T> {
   if (floor === null) return rows
   const start = { id: floor.runId, createdAt: floor.createdAt }
@@ -150,15 +255,27 @@ export function withinHistoryWindow<
   const runs = new Map<string, RunKey>()
   for (const run of knownRuns) runs.set(run.id, run)
   for (const run of rows.runs) runs.set(run.id, run)
-  const ofWindowRun = (row: { runId: string }) => {
+  const ofWindowRun = (row: { runId: string; runSequence: number | null }) => {
     const run = runs.get(row.runId)
-    return run !== undefined && inWindow(run)
+    return run !== undefined && inWindow(run) && !beforeFloorInRun(floor, row)
   }
   return {
     messages: rows.messages.filter((message) => message.runId === null
-      ? compareTimestamps(message.createdAt, floor.createdAt) >= 0 : ofWindowRun({ runId: message.runId })),
+      ? compareTimestamps(message.createdAt, floor.createdAt) >= 0 : ofWindowRun({ runId: message.runId, runSequence: message.runSequence })),
     reasoningMessages: rows.reasoningMessages.filter(ofWindowRun),
     runs: rows.runs.filter((run) => inWindow(run) || run.status === 'queued' || run.status === 'running'),
     toolExecutions: rows.toolExecutions.filter(ofWindowRun),
   }
+}
+
+/** The rows hold where a summary boundary is shown (transcript.ts insertCompactionBoundaries): its cutoff turn, run or
+ * provider turn. A window that starts inside a run may hold a boundary made during that run or not. */
+export function compactionAnchorHeld(boundary: { cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn'; cutoffSourceId: string },
+  rows: { messages: readonly { id: string; runId: string | null }[]; reasoningMessages: readonly { runId: string }[];
+    toolExecutions: readonly { runId: string; providerTurnId?: string | null }[] }): boolean {
+  const source = boundary.cutoffSourceId
+  if (boundary.cutoffKind === 'ordinary_turn') return rows.messages.some((row) => row.id === source)
+  if (boundary.cutoffKind === 'provider_turn') return rows.toolExecutions.some((row) => row.providerTurnId === source)
+  return rows.messages.some((row) => row.runId === source) || rows.toolExecutions.some((row) => row.runId === source)
+    || rows.reasoningMessages.some((row) => row.runId === source)
 }

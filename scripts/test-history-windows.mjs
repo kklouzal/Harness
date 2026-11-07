@@ -55,28 +55,91 @@ function history(conversationId, prefix, runCount, { failed = [] } = {}) {
   return { conversationId, runs, messages, tools }
 }
 
-// The server's history-window semantics over one fixture conversation (FeatureEndpoints.HistoryWindow).
+// One conversation whose whole history is one run, still running: its user message, then per turn a reply and two tool
+// calls of one provider turn (3 items).
+function longRun(conversationId, prefix, turns) {
+  const runId = id(prefix + '1', 1)
+  const data = { conversationId, runs: [{ id: runId, ownerUserId: owner, conversationId, status: 'running', createdAt: at(1, 0),
+    startedAt: at(1, 0), completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null, totalTokens: null,
+    cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-a', providerName: 'Fixture provider',
+    providerModel: 'fixture-model', providerReasoningEffort: null }],
+  messages: [{ id: id(prefix + '2', 0), conversationId, runId, runSequence: 0, role: 'user', content: 'Long task', createdAt: at(1, 0) }],
+  tools: [] }
+  data.turns = 0
+  data.grow = (count) => {
+    for (; data.turns < count; data.turns++) {
+      const t = data.turns + 1, sequence = 3 * t - 2
+      data.messages.push({ id: id(prefix + '2', t), conversationId, runId, runSequence: sequence, role: 'assistant', content: `Step ${t}`,
+        createdAt: new Date(Date.parse(at(1, 0)) + sequence).toISOString() })
+      for (let k = 1; k <= 2; k++) data.tools.push({ id: id(prefix + '3', 2 * t + k), ownerUserId: owner, agentId, conversationId, runId,
+        sequence: 2 * t + k, runSequence: sequence + k, providerCallId: `call-${t}-${k}`, providerTurnId: `turn-${t}`, providerToolName: 'exec',
+        providerArgumentsJson: '{"command":"ls"}', command: 'ls', status: 'succeeded', stdout: `listing ${t}.${k}`, stderr: '', error: null,
+        exitCode: 0, requestedAt: new Date(Date.parse(at(1, 0)) + sequence + k).toISOString(),
+        startedAt: at(1, 0), completedAt: at(1, 0), question: null })
+    }
+    return data
+  }
+  return data.grow(turns)
+}
+// The first sequence of turn t in longRun.
+const stepSequence = (t) => 3 * t - 2
+
+// Where the server's history-window starts a window inside one run (FeatureEndpoints.HistoryWindowCutAsync): the oldest
+// provider turn from which the rows fit, else the newest turn; null is the run's start. Rows: { runSequence, kind, turn }
+// with kind 0 user, 1 reply, 2 tool call, 3 reasoning.
+function windowCut(rows, budget) {
+  const rank = (row) => row.kind <= 1 ? 0 : row.kind - 1
+  const linked = (previous, row) => previous.kind === 3 || previous.kind === 1 && row.kind === 2
+    || previous.kind === 2 && row.kind === 2 && row.turn !== null && row.turn === previous.turn
+  const sorted = [...rows].sort((a, b) => b.runSequence - a.runSequence || rank(b) - rank(a))
+  let cut = null, items = 0
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].kind !== 3) items++
+    const previous = sorted[i + 1]
+    if (previous && (previous.runSequence === sorted[i].runSequence || linked(previous, sorted[i]))) continue
+    const start = previous ? sorted[i].runSequence : null
+    if (items > budget) return cut ?? start
+    cut = start
+  }
+  return cut
+}
+
+// The server's history-window semantics over one fixture conversation (FeatureEndpoints.HistoryWindow): positions are a
+// run and a run sequence; a run sits at its end.
 function historyRoute(data, tail, url) {
   const index = new Map(data.runs.map((run, i) => [run.id, i]))
-  const from = url.searchParams.get('fromRunId'), before = url.searchParams.get('beforeRunId')
-  if ([from, before].some((cursor) => cursor !== null && !index.has(cursor))) return { status: 404, json: { error: 'Not found.' } }
-  const low = from === null ? 0 : index.get(from), high = before === null ? data.runs.length : index.get(before)
-  const inWindow = (runId) => index.get(runId) >= low && index.get(runId) < high
+  const cursor = (prefix) => {
+    const runId = url.searchParams.get(`${prefix}RunId`), sequence = url.searchParams.get(`${prefix}RunSequence`)
+    return runId === null ? null : { run: runId, at: [index.get(runId), sequence === null ? -1 : Number(sequence)] }
+  }
+  const from = cursor('from'), before = cursor('before')
+  if ([from, before].some((value) => value !== null && value.at[0] === undefined)) return { status: 404, json: { error: 'Not found.' } }
+  const compare = (a, b) => a[0] - b[0] || a[1] - b[1]
+  const inWindow = (position) => (from === null || compare(position, from.at) >= 0) && (before === null || compare(position, before.at) < 0)
+  const ofWindow = (row) => inWindow([index.get(row.runId), row.runSequence])
   if (tail === 'history-window') {
     const limit = Number(url.searchParams.get('limit'))
     assert.ok(limit >= 1 && limit <= 500)
+    const below = (row) => before === null || compare([index.get(row.runId), row.runSequence], before.at) < 0
+    const counted = [...data.messages, ...data.tools].filter(below)
     let items = 0, start = null
-    for (let i = high - 1; i >= 0; i--) {
-      items += [...data.messages, ...data.tools].filter((row) => row.runId === data.runs[i].id).length
-      if (start !== null && items > limit) return { json: { fromRunId: data.runs[start].id } }
-      start = i
+    for (let i = before === null ? data.runs.length - 1 : before.at[1] >= 0 ? before.at[0] : before.at[0] - 1; i >= 0; i--) {
+      const runId = data.runs[i].id
+      items += counted.filter((row) => row.runId === runId).length
+      if (items <= limit) { start = i; continue }
+      if (start !== null) return { json: { fromRunId: data.runs[start].id, fromRunSequence: null } }
+      const cut = windowCut([...data.messages.filter(below).filter((row) => row.runId === runId)
+        .map((row) => ({ runSequence: row.runSequence, kind: row.role === 'user' ? 0 : 1, turn: null })),
+      ...data.tools.filter(below).filter((row) => row.runId === runId)
+        .map((row) => ({ runSequence: row.runSequence, kind: 2, turn: row.providerTurnId }))], limit)
+      return { json: cut === null && i === 0 ? { fromRunId: null, fromRunSequence: null } : { fromRunId: runId, fromRunSequence: cut } }
     }
-    return { json: { fromRunId: null } }
+    return { json: { fromRunId: null, fromRunSequence: null } }
   }
-  if (tail === 'messages') return { json: data.messages.filter((row) => inWindow(row.runId)) }
-  if (tail === 'runs') return { json: data.runs.filter((run) => inWindow(run.id)
+  if (tail === 'messages') return { json: data.messages.filter(ofWindow) }
+  if (tail === 'runs') return { json: data.runs.filter((run) => inWindow([index.get(run.id), Infinity])
     || before === null && (run.status === 'queued' || run.status === 'running')) }
-  if (tail === 'tool-executions') return { json: data.tools.filter((row) => inWindow(row.runId))
+  if (tail === 'tool-executions') return { json: data.tools.filter(ofWindow)
     .map(({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) })) }
   if (tail === 'reasoning-messages') return { json: [] }
   return null
@@ -163,6 +226,10 @@ async function openPage(routes) {
 const historyReads = (state, conversationId, start = 0) => state.reads.slice(start)
   .filter((read) => read.conversationId === conversationId)
   .map((read) => ({ tail: read.tail, from: read.search.get('fromRunId'), before: read.search.get('beforeRunId'), limit: read.search.get('limit') }))
+// The same with the run sequences inside the cursor runs (null at a run's start).
+const sequenceReads = (state, conversationId, start = 0) => state.reads.slice(start)
+  .filter((read) => read.conversationId === conversationId)
+  .map((read) => ({ tail: read.tail, fromSequence: read.search.get('fromRunSequence'), beforeSequence: read.search.get('beforeRunSequence') }))
 const lists = ['messages', 'reasoning-messages', 'runs', 'tool-executions']
 
 try {
@@ -299,9 +366,9 @@ try {
   })
 
   // A subagent's transcript holds a window too, and its coalesced repair runs after the read before it has committed.
-  async function child(prefix, runs, snapshot = liveWindow) {
+  async function child(prefix, runs, snapshot = liveWindow, make = history) {
     const childId = id(prefix, 0)
-    const childData = history(childId, prefix, runs)
+    const childData = make(childId, prefix, runs)
     const held = []
     const control = { hold: 0 }
     const view = await openPage(async (url, route) => {
@@ -471,6 +538,104 @@ try {
     assert.equal(await loadOlderIn(view.page).count(), 1)
     await loadOlderIn(view.page).click()
     await shownHere('Reply 41').waitFor()
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+  // One run longer than a window (a task with hundreds of tool calls) is split into windows at provider turns: positions
+  // inside the run carry its run sequence, and a rewind earlier in the run is seen by the repair of a later window.
+  const windowOf = (reads, list) => reads.filter((read) => read.tail === list).map((read) => [read.fromSequence, read.beforeSequence])
+  await check('a conversation that is one long run opens on its newest window inside the run, sees a rewind made earlier in it, and loads older turns', async () => {
+    const long = longRun('55555555-5555-4555-8555-555555555555', 'iiiiiii', 233)
+    const view = await openApp(long, 'One long run')
+    const shownHere = (text) => view.page.locator('.messages').getByText(text, { exact: true })
+    await view.page.goto(view.origin)
+    await shownHere('Step 233').waitFor()
+    await view.idle()
+    // 66 turns of 3 items fit in 200: the window starts at turn 168.
+    const floor = String(stepSequence(168))
+    const opened = sequenceReads(view.state, long.conversationId)
+    for (const list of lists) assert.deepEqual(windowOf(opened, list), [[floor, null]], list)
+    assert.equal(await shownHere('Step 168').count(), 1)
+    assert.equal(await shownHere('Step 167').count(), 0)
+    // A repair reads the same window, and removes a row deleted inside it.
+    let start = view.state.reads.length
+    long.messages = long.messages.filter((row) => row.content !== 'Step 200')
+    await view.emit('conversation-history-invalidated', { conversationId: long.conversationId })
+    await shownHere('Step 200').waitFor({ state: 'detached' })
+    await view.idle()
+    let reads = sequenceReads(view.state, long.conversationId, start)
+    assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort(), 'one read of each list, no window start')
+    for (const list of lists) assert.deepEqual(windowOf(reads, list), [[floor, null]], list)
+    // A rewind to turn 30 (Edit and resend, or a checkpoint rewind) hides every later row, the held ones among them: the
+    // repair of the held window shows them rewound.
+    for (const row of [...long.messages, ...long.tools]) if (row.runSequence > stepSequence(31) - 1) row.rewound = true
+    start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: long.conversationId })
+    await view.page.locator('.messages details.rewound-history').getByText('Step 233', { exact: true }).waitFor({ state: 'attached' })
+    await view.idle()
+    assert.equal(await view.page.locator('.messages details.rewound-history').getByText('Step 168', { exact: true }).count(), 1)
+    reads = sequenceReads(view.state, long.conversationId, start)
+    for (const list of lists) assert.deepEqual(windowOf(reads, list), [[floor, null]], list)
+    // Older windows, one at a time: turns 102 to 167, then 36 to 101, then the rest from the start of the history.
+    for (const [first, next] of [[102, 168], [36, 102], [1, 36]]) {
+      start = view.state.reads.length
+      await loadOlderIn(view.page).click()
+      await shownHere(`Step ${first}`).waitFor({ state: 'attached' })
+      await view.idle()
+      reads = sequenceReads(view.state, long.conversationId, start)
+      for (const list of lists)
+        assert.deepEqual(windowOf(reads, list), [[first === 1 ? null : String(stepSequence(first)), String(stepSequence(next))]], list)
+    }
+    assert.equal(await loadOlderIn(view.page).count(), 0, 'the whole history is held')
+    assert.equal(await shownHere('Long task').count(), 1)
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
+  await check('a subagent opened on a partial snapshot of one long run holds the snapshot\'s turns, reads from inside the run, and loads older turns', async () => {
+    const view = await child('kkkkkkk', 233, liveWindow, longRun)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Step 233').waitFor()
+    await view.idle()
+    // Its newest 50 replies start at turn 184 and its newest 100 calls inside that turn: the window starts at turn 185.
+    const opened = sequenceReads(view.state, view.childId)
+    assert.equal(opened.filter((read) => read.tail === 'history-window').length, 0)
+    for (const list of lists) assert.deepEqual(windowOf(opened, list), [[String(stepSequence(185)), null]], list)
+    assert.equal(await shownIn('Step 185').count(), 1)
+    assert.equal(await shownIn('Step 184').count(), 0)
+    const start = view.state.reads.length
+    await loadOlderIn(view.region).click()
+    await shownIn('Step 119').waitFor()
+    await view.idle()
+    for (const list of lists)
+      assert.deepEqual(windowOf(sequenceReads(view.state, view.childId, start), list), [[String(stepSequence(119)), String(stepSequence(185))]], list)
+    assert.equal(await shownIn('Step 118').count(), 0)
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
+  await check('a subagent following one growing run releases its older turns: a repair reads from inside the run', async () => {
+    const view = await child('lllllll', 20, completeWindow, longRun)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Step 20').waitFor()
+    await view.idle()
+    // 150 turns (451 items) are more than two windows: the view keeps the newest 66 turns, from turn 85.
+    view.childData.grow(150)
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Step 150').waitFor()
+    await shownIn('Step 84').waitFor({ state: 'detached' })
+    await view.idle()
+    view.childData.grow(160)
+    const start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await shownIn('Step 160').waitFor()
+    await view.idle()
+    const reads = sequenceReads(view.state, view.childId, start)
+    assert.deepEqual(reads.map((read) => read.tail).sort(), [...lists].sort(), 'one read of each list, no window start')
+    for (const list of lists) assert.deepEqual(windowOf(reads, list), [[String(stepSequence(85)), null]], list)
+    assert.equal(await shownIn('Step 85').count(), 1, 'a row of the held window stays')
+    await loadOlderIn(view.region).click()
+    await shownIn('Step 84').waitFor()
     assert.deepEqual(view.state.errors, [])
     await view.page.close()
   })

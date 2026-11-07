@@ -156,7 +156,8 @@ public sealed class FeatureEndpointTests
     }
 
     // The message, reasoning, run and tool lists stay whole without a window. History windows from the newest back to the
-    // first run read every row exactly once, each within its item budget unless one run alone exceeds it.
+    // first run read every row exactly once, each within its item budget unless the rows of one run alone exceed it. A
+    // client that ignores run sequences (reading each window from its run's start) also reads every row exactly once.
     [PostgreSqlFact]
     public async Task HistoryWindowsWalkBackThroughTheWholeList()
     {
@@ -212,47 +213,37 @@ public sealed class FeatureEndpointTests
                 queuedRun = (Guid)(await queued.ExecuteScalarAsync())!;
             }
 
-            string Path(string list, params string?[] query) =>
-                $"/api/conversations/{conversation.Id}/{list}?{string.Join('&', query.OfType<string>())}";
+            string Path(string list, params string?[] query) => HistoryPath(conversation.Id, list, query);
             async Task<JsonElement[]> Read(string list, params string?[] query) =>
                 (await client.GetFromJsonAsync<JsonElement[]>(Path(list, query)))!;
-            async Task<Guid?> WindowStart(int limit, Guid? before)
-            {
-                var value = await client.GetFromJsonAsync<JsonElement>(Path("history-window", $"limit={limit}",
-                    before is { } id ? $"beforeRunId={id}" : null));
-                var from = value.GetProperty("fromRunId");
-                return from.ValueKind == JsonValueKind.Null ? null : from.GetGuid();
-            }
-            string[] Rows(IEnumerable<JsonElement> rows) => rows.Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray();
-            var lists = new[] { ("messages", (string?)null), ("reasoning-messages", "includeContent=false"), ("runs", null),
-                ("tool-executions", "includeOutput=false") };
+            async Task<Guid?> WindowStart(int limit, Guid? before) => (await HistoryWindowStart(client, conversation.Id, limit, (before, null))).RunId;
+            var lists = HistoryLists;
             var whole = new Dictionary<string, JsonElement[]>();
             foreach (var (list, extra) in lists) whole[list] = await Read(list, extra);
             Assert.Equal([15, 7, 7, 12], lists.Select(list => whole[list.Item1].Length));
 
             foreach (var limit in new[] { 1, 5, 9, FeatureEndpoints.MaxHistoryWindow })
-            {
-                var walked = lists.ToDictionary(list => list.Item1, _ => new List<JsonElement>());
-                Guid? before = null;
-                while (true)
+                foreach (var sequences in new[] { true, false })
                 {
-                    var from = await WindowStart(limit, before);
-                    var cursors = new[] { from is { } start ? $"fromRunId={start}" : null, before is { } end ? $"beforeRunId={end}" : null };
-                    var window = new Dictionary<string, JsonElement[]>();
-                    foreach (var (list, extra) in lists) window[list] = await Read(list, [extra, .. cursors]);
-                    // The newest window also lists the old queued run; it is counted with its own window below.
-                    var runs = window["runs"].Where(run => before is not null || run.GetProperty("id").GetGuid() != queuedRun
-                        || from is null).ToArray();
-                    if (before is null && from is not null)
-                        Assert.Contains(window["runs"], run => run.GetProperty("id").GetGuid() == queuedRun);
-                    Assert.True(window["messages"].Length + window["tool-executions"].Length <= limit || runs.Length == 1,
-                        $"limit {limit}: a window of {runs.Length} runs holds more items than its budget");
-                    foreach (var (list, _) in lists) walked[list].AddRange(list == "runs" ? runs : window[list]);
-                    if (from is null) break;
-                    before = from;
+                    var windows = await WalkHistoryWindows(client, conversation.Id, limit, sequences);
+                    foreach (var window in windows)
+                    {
+                        // The newest window also lists the old queued run; it is counted with its own window below.
+                        if (window.Before.RunId is null && window.From.RunId is not null)
+                            Assert.Contains(window.Lists["runs"], run => run.GetProperty("id").GetGuid() == queuedRun);
+                        // Messages without a run come with the window of their time, whatever its budget.
+                        var rowRuns = window.Lists["messages"].Concat(window.Lists["tool-executions"])
+                            .Select(RunOf).OfType<Guid>().Distinct().Count();
+                        // A client that ignores run sequences reads whole runs: the windows still partition the history.
+                        Assert.True(!sequences || window.Lists["messages"].Length + window.Lists["tool-executions"].Length <= limit
+                            || rowRuns == 1, $"limit {limit}: a window of the rows of {rowRuns} runs holds more items than its budget");
+                    }
+                    foreach (var (list, _) in lists)
+                        Assert.Equal(Rows(whole[list]), Rows(windows.SelectMany(window => list == "runs"
+                            ? window.Lists[list].Where(run => window.Before.RunId is not null
+                                || run.GetProperty("id").GetGuid() != queuedRun || window.From.RunId is null)
+                            : window.Lists[list])));
                 }
-                foreach (var (list, _) in lists) Assert.Equal(Rows(whole[list]), Rows(walked[list]));
-            }
             // The first window of a generous budget is the whole history.
             Assert.Null(await WindowStart(FeatureEndpoints.MaxHistoryWindow, null));
 
@@ -267,6 +258,237 @@ public sealed class FeatureEndpointTests
                 foreach (var cursor in new[] { "fromRunId", "beforeRunId" })
                     using (var missing = await client.GetAsync(Path(list, extra, $"{cursor}={message}")))
                         Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private static readonly (string, string?)[] HistoryLists =
+        [("messages", null), ("reasoning-messages", "includeContent=false"), ("runs", null), ("tool-executions", "includeOutput=false")];
+
+    private static string HistoryPath(Guid conversationId, string list, params string?[] query) =>
+        $"/api/conversations/{conversationId}/{list}?{string.Join('&', query.OfType<string>())}";
+
+    private static Guid? RunOf(JsonElement row) =>
+        row.GetProperty("runId").ValueKind == JsonValueKind.Null ? null : row.GetProperty("runId").GetGuid();
+
+    private static string[] Rows(IEnumerable<JsonElement> rows) => rows.Select(row => row.GetRawText()).Order(StringComparer.Ordinal).ToArray();
+
+    private sealed record HistoryWindowRead((Guid? RunId, int? RunSequence) From, (Guid? RunId, int? RunSequence) Before,
+        Dictionary<string, JsonElement[]> Lists);
+
+    private static async Task<(Guid? RunId, int? RunSequence)> HistoryWindowStart(HttpClient client, Guid conversationId, int limit,
+        (Guid? RunId, int? RunSequence) before)
+    {
+        var value = await client.GetFromJsonAsync<JsonElement>(HistoryPath(conversationId, "history-window", $"limit={limit}",
+            before.RunId is { } id ? $"beforeRunId={id}" : null, before.RunSequence is { } sequence ? $"beforeRunSequence={sequence}" : null));
+        var run = value.GetProperty("fromRunId");
+        // A server without run sequences answers whole runs.
+        return run.ValueKind == JsonValueKind.Null ? (null, null)
+            : (run.GetGuid(), value.TryGetProperty("fromRunSequence", out var runSequence) && runSequence.ValueKind != JsonValueKind.Null
+                ? runSequence.GetInt32() : null);
+    }
+
+    // Walks the history windows from the newest back to the first, reading each list for each window. Without sequences the
+    // walk is an older client's: it reads every window from its run's start, and asks for the next older window before it.
+    private static async Task<List<HistoryWindowRead>> WalkHistoryWindows(HttpClient client, Guid conversationId, int limit,
+        bool sequences = true)
+    {
+        var windows = new List<HistoryWindowRead>();
+        (Guid? RunId, int? RunSequence) before = (null, null);
+        while (true)
+        {
+            var from = await HistoryWindowStart(client, conversationId, limit, before);
+            if (!sequences) from = (from.RunId, null);
+            string? Cursor(string name, Guid? run, int? sequence) => run is { } id
+                ? $"{name}RunId={id}" + (sequence is { } at ? $"&{name}RunSequence={at}" : "") : null;
+            var lists = new Dictionary<string, JsonElement[]>();
+            foreach (var (list, extra) in HistoryLists)
+                lists[list] = (await client.GetFromJsonAsync<JsonElement[]>(HistoryPath(conversationId, list, extra,
+                    Cursor("from", from.RunId, from.RunSequence), Cursor("before", before.RunId, before.RunSequence))))!;
+            windows.Add(new(from, before, lists));
+            if (from.RunId is null) return windows;
+            Assert.True(windows.Count <= 2000, "the walk back must end");
+            before = from;
+        }
+    }
+
+    // One run longer than a window (the subagent task with thousands of tool calls) is split into windows at provider turns:
+    // the windows still partition every list, each holds at most its budget unless one turn alone exceeds it, a window inside
+    // the run starts at the oldest turn from which it fits, and a rewind earlier in the run marks the rows of a later window.
+    [PostgreSqlFact]
+    public async Task HistoryWindowsSplitALongRunAtProviderTurns()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"history-long-run-{Guid.NewGuid():N}", "Long Run Owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            const int turns = 120;
+            // Every turn's rows, by sequence, and the turn of each (0 is the user message).
+            var turnOf = new Dictionary<int, int> { [0] = 0 };
+            var itemsOf = new Dictionary<int, int> { [0] = 1 };
+            var shape = new List<(int Sequence, string Kind, int Turn)> { (0, "user", 0) };
+            var next = 1;
+            for (var turn = 1; turn <= turns; turn++)
+            {
+                // Four shapes in turn: reasoning, reply and two tool calls; a reply and one call; three calls alone; reasoning
+                // and a reply without calls.
+                string[] kinds = (turn % 4) switch
+                {
+                    1 => ["reasoning", "assistant", "tool", "tool"],
+                    2 => ["assistant", "tool"],
+                    3 => ["tool", "tool", "tool"],
+                    _ => ["reasoning", "assistant"],
+                };
+                foreach (var kind in kinds)
+                {
+                    shape.Add((next, kind, turn));
+                    turnOf[next++] = turn;
+                    if (kind != "reasoning") itemsOf[turn] = itemsOf.GetValueOrDefault(turn) + 1;
+                }
+            }
+
+            // Two conversations: the long run between two short runs and a message without a run posted during it, and the
+            // long run alone, still running (a subagent's view of its own task).
+            async Task<(Guid Conversation, Guid LongRun)> Seed(bool neighbours)
+            {
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var longRun = Guid.NewGuid();
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,completed_at)
+                    SELECT CASE n WHEN 2 THEN @long ELSE gen_random_uuid() END,@owner,@conversation,
+                        CASE WHEN n=2 AND NOT @neighbours THEN 'running' ELSE 'succeeded' END,
+                        timestamp '2026-01-01'+n*interval '1 hour',
+                        CASE WHEN n=2 AND NOT @neighbours THEN NULL ELSE timestamp '2026-01-01'+n*interval '1 hour' END
+                    FROM generate_series(1,3) n WHERE @neighbours OR n=2;
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,run.id,k,CASE k WHEN 0 THEN 'user' ELSE 'assistant' END,
+                        'message '||k,run.created_at+k*interval '1 second'
+                    FROM runs run, generate_series(0,1) k WHERE run.conversation_id=@conversation AND run.id<>@long;
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,@long,item.sequence,item.kind,'long '||item.sequence,
+                        timestamp '2026-01-01 02:00'+item.sequence*interval '1 second'
+                    FROM unnest(@sequences,@kinds,@turns) item(sequence,kind,turn) WHERE item.kind IN ('user','assistant');
+                    INSERT INTO reasoning_messages(id,owner_user_id,conversation_id,run_id,run_sequence,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,@long,item.sequence,'thinking '||item.sequence,
+                        timestamp '2026-01-01 02:00'+item.sequence*interval '1 second'
+                    FROM unnest(@sequences,@kinds,@turns) item(sequence,kind,turn) WHERE item.kind='reasoning';
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                        provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,stdout,stderr,
+                        requested_at,started_at,completed_at,exit_code)
+                    SELECT gen_random_uuid(),@owner,@agent,@conversation,@long,item.sequence,item.sequence,'call-'||item.sequence,
+                        md5(@conversation::text||item.turn)::uuid,'exec','{}','true','succeeded','','',
+                        timestamp '2026-01-01 02:00'+item.sequence*interval '1 second',
+                        timestamp '2026-01-01 02:00'+item.sequence*interval '1 second',
+                        timestamp '2026-01-01 02:00'+item.sequence*interval '1 second',0
+                    FROM unnest(@sequences,@kinds,@turns) item(sequence,kind,turn) WHERE item.kind='tool';
+                    INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,'user','posted during the long run',timestamp '2026-01-01 02:30'
+                    WHERE @neighbours;
+                    """, connection);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("agent", conversation.AgentId);
+                seed.Parameters.AddWithValue("conversation", conversation.Id);
+                seed.Parameters.AddWithValue("long", longRun);
+                seed.Parameters.AddWithValue("neighbours", neighbours);
+                seed.Parameters.AddWithValue("sequences", shape.Select(item => item.Sequence).ToArray());
+                seed.Parameters.AddWithValue("kinds", shape.Select(item => item.Kind).ToArray());
+                seed.Parameters.AddWithValue("turns", shape.Select(item => item.Turn).ToArray());
+                await seed.ExecuteNonQueryAsync();
+                return (conversation.Id, longRun);
+            }
+
+            foreach (var neighbours in new[] { true, false })
+            {
+                var (conversationId, longRun) = await Seed(neighbours);
+                var whole = new Dictionary<string, JsonElement[]>();
+                foreach (var (list, extra) in HistoryLists)
+                    whole[list] = (await client.GetFromJsonAsync<JsonElement[]>(HistoryPath(conversationId, list, extra)))!;
+                var longItems = itemsOf.Values.Sum();
+                Assert.Equal(longItems + (neighbours ? 5 : 0), whole["messages"].Length + whole["tool-executions"].Length);
+
+                foreach (var limit in new[] { 1, 7, 50, 200, FeatureEndpoints.MaxHistoryWindow })
+                {
+                    var windows = await WalkHistoryWindows(client, conversationId, limit);
+                    foreach (var (list, _) in HistoryLists)
+                        Assert.Equal(Rows(whole[list]), Rows(windows.SelectMany(window => window.Lists[list])));
+                    // A window never holds part of a turn: each turn's rows are all in one window.
+                    var windowOfTurn = new Dictionary<int, int>();
+                    for (var index = 0; index < windows.Count; index++)
+                        foreach (var row in windows[index].Lists["messages"].Concat(windows[index].Lists["tool-executions"])
+                            .Concat(windows[index].Lists["reasoning-messages"]).Where(row => RunOf(row) == longRun))
+                            Assert.Equal(index, windowOfTurn.TryAdd(turnOf[row.GetProperty("runSequence").GetInt32()], index)
+                                ? index : windowOfTurn[turnOf[row.GetProperty("runSequence").GetInt32()]]);
+                    Assert.Equal(turns + 1, windowOfTurn.Count);
+                    foreach (var window in windows)
+                    {
+                        var rows = window.Lists["messages"].Concat(window.Lists["tool-executions"]).ToArray();
+                        var longTurns = rows.Concat(window.Lists["reasoning-messages"]).Where(row => RunOf(row) == longRun)
+                            .Select(row => turnOf[row.GetProperty("runSequence").GetInt32()]).ToHashSet();
+                        Assert.True(rows.Length <= limit || longTurns.Count == 1 && rows.All(row => RunOf(row) is null || RunOf(row) == longRun),
+                            $"limit {limit}: a window of {rows.Length} items is over its budget");
+                        // A window that starts inside the long run starts at the oldest turn from which it fits.
+                        if (window.From.RunId == longRun && window.From.RunSequence is { } start)
+                        {
+                            var first = turnOf[start];
+                            Assert.Equal(start, shape.First(item => item.Turn == first).Sequence);
+                            if (rows.Length <= limit) Assert.True(rows.Length + itemsOf[first - 1] > limit,
+                                $"limit {limit}: the window from turn {first} could also hold turn {first - 1}");
+                        }
+                    }
+                    // The runs list of a window inside the long run lists it only in the window holding its end.
+                    Assert.Single(windows, window => window.Lists["runs"].Any(run => run.GetProperty("id").GetGuid() == longRun));
+                    if (limit < longItems && !neighbours)
+                        Assert.NotNull(windows[0].From.RunSequence);
+                }
+
+                if (neighbours) continue;
+                // A rewind earlier in the run than the held window starts (Edit and resend, or a checkpoint rewind) marks
+                // the window's rows: reading the window again sees it.
+                var newest = (await WalkHistoryWindows(client, conversationId, 200))[0];
+                var from = newest.From.RunSequence!.Value;
+                string[] cursor = [$"fromRunId={longRun}", $"fromRunSequence={from}"];
+                foreach (var (list, extra) in HistoryLists)
+                    Assert.DoesNotContain((await client.GetFromJsonAsync<JsonElement[]>(HistoryPath(conversationId, list, [extra, .. cursor])))!,
+                        row => row.TryGetProperty("rewound", out _));
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var rewind = new NpgsqlCommand("UPDATE runs SET visible_through_sequence=@through WHERE id=@run", connection);
+                    rewind.Parameters.AddWithValue("through", from / 2);
+                    rewind.Parameters.AddWithValue("run", longRun);
+                    Assert.Equal(1, await rewind.ExecuteNonQueryAsync());
+                }
+                var rewound = new Dictionary<string, JsonElement[]>();
+                foreach (var (list, extra) in HistoryLists)
+                    rewound[list] = (await client.GetFromJsonAsync<JsonElement[]>(HistoryPath(conversationId, list, [extra, .. cursor])))!;
+                foreach (var list in new[] { "messages", "reasoning-messages", "tool-executions" })
+                {
+                    Assert.Equal(Rows(newest.Lists[list]).Length, rewound[list].Length);
+                    Assert.All(rewound[list], row => Assert.True(row.GetProperty("rewound").GetBoolean()));
+                }
+
+                // A sequence needs its run, and is never negative; a cursor alone is still its run's start.
+                foreach (var (list, extra) in HistoryLists.Append(("history-window", "limit=5")))
+                    foreach (var query in new[] { "fromRunSequence=3", "beforeRunSequence=3", $"fromRunId={longRun}&fromRunSequence=-1",
+                        $"beforeRunId={longRun}&beforeRunSequence=-1" })
+                    {
+                        if (list == "history-window" && query.StartsWith("from", StringComparison.Ordinal)) continue;
+                        using var invalid = await client.GetAsync(HistoryPath(conversationId, list, extra, query));
+                        Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+                    }
+                Assert.Equal(whole["tool-executions"].Length, (await client.GetFromJsonAsync<JsonElement[]>(
+                    HistoryPath(conversationId, "tool-executions", "includeOutput=false", $"fromRunId={longRun}")))!.Length);
+                Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>(
+                    HistoryPath(conversationId, "tool-executions", "includeOutput=false", $"beforeRunId={longRun}")))!);
+            }
         }
         finally
         {

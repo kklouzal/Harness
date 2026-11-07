@@ -1410,14 +1410,17 @@ internal static class FeatureEndpoints
     private static async Task<IResult> ListMessagesAsync(
         Guid conversationId,
         Guid? fromRunId,
+        int? fromRunSequence,
         Guid? beforeRunId,
+        int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         // A window's attachments are read once its messages are known: a later statement's snapshot could already see a
         // message the first did not.
-        var window = new HistoryWindow(fromRunId, beforeRunId);
+        var window = new HistoryWindow(fromRunId, fromRunSequence, beforeRunId, beforeRunSequence);
+        if (window.Error is { } invalidWindow) return Invalid(invalidWindow);
         var narrowed = window.Narrowed;
         var messagesSql = $"""
             SELECT EXISTS (
@@ -1498,14 +1501,26 @@ internal static class FeatureEndpoints
     internal const int MaxHistoryWindow = 500;
 
     /// <summary>
-    /// Run cursors that narrow the messages, reasoning, runs and tool lists to one window of runs: the rows of the runs from
-    /// <paramref name="FromRunId"/> (inclusive) to <paramref name="BeforeRunId"/> (exclusive) in the runs' (created_at, id)
-    /// order, and the messages without a run created from the first cursor run's <c>created_at</c> to the second's. Without
-    /// either cursor a list is whole. A cursor names a run of the conversation, or the request is 404.
+    /// Cursors that narrow the messages, reasoning, runs and tool lists to one window of the history, from the position
+    /// <paramref name="FromRunId"/>/<paramref name="FromRunSequence"/> (inclusive) to
+    /// <paramref name="BeforeRunId"/>/<paramref name="BeforeRunSequence"/> (exclusive); docs/api.md "History windows".
+    /// Positions order a run's rows by (run created_at, run id, run_sequence), and a cursor without a sequence is its run's
+    /// start. A run itself sits at its end, after its rows: a window that starts inside a run lists that run, one that ends
+    /// inside it does not. A message without a run sits at its created_at after every run created then or earlier, so a
+    /// window holds those created from its first cursor run's <c>created_at</c> to its second's. Consecutive windows
+    /// therefore partition every list. Without either cursor a list is whole. A cursor names a run of the conversation, or
+    /// the request is 404.
     /// </summary>
-    private sealed record HistoryWindow(Guid? FromRunId, Guid? BeforeRunId)
+    private sealed record HistoryWindow(Guid? FromRunId, int? FromRunSequence, Guid? BeforeRunId, int? BeforeRunSequence)
     {
         internal bool Narrowed => FromRunId is not null || BeforeRunId is not null;
+
+        /// <summary>Why the cursors are not a window, or null.</summary>
+        internal string? Error =>
+            FromRunSequence is not null && FromRunId is null ? "fromRunSequence needs fromRunId."
+            : BeforeRunSequence is not null && BeforeRunId is null ? "beforeRunSequence needs beforeRunId."
+            : FromRunSequence < 0 || BeforeRunSequence < 0 ? "A run sequence cursor must not be negative."
+            : null;
 
         internal const string CursorsExistSql = """
              AND (@from_run_id::uuid IS NULL OR EXISTS (
@@ -1521,23 +1536,51 @@ internal static class FeatureEndpoints
                       AND cursor.conversation_id = @conversation_id AND cursor.owner_user_id = @owner_user_id)
             """;
 
-        /// <summary>The run <paramref name="run"/> (an alias of <c>runs</c>) is in the window.</summary>
+        private static string FromSql(string run) =>
+            $"(@from_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) >= {Cursor("from_run_id", "cursor.created_at, cursor.id")})";
+
+        /// <summary>The run <paramref name="run"/> (an alias of <c>runs</c>) is in the window: its end is.</summary>
         internal static string RunSql(string run) => $"""
-            (@from_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) >= {Cursor("from_run_id", "cursor.created_at, cursor.id")})
+            {FromSql(run)}
                   AND (@before_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) < {Cursor("before_run_id", "cursor.created_at, cursor.id")})
             """;
 
-        // The window's runs through their conversation order index, then each run's rows by run_id; messages without a run
-        // through the conversation's (created_at, id) index.
-        internal static string RunIdsSql => $"""
-            SELECT window_run.id FROM runs window_run
-                    WHERE window_run.conversation_id = @conversation_id AND window_run.owner_user_id = @owner_user_id
-                      AND {RunSql("window_run")}
+        /// <summary>Rows of the run <paramref name="run"/> can be in the window: it is, or the window ends inside it.</summary>
+        internal static string RowRunSql(string run) => $"""
+            {FromSql(run)}
+                  AND (@before_run_id::uuid IS NULL OR ({run}.created_at, {run}.id) < {Cursor("before_run_id", "cursor.created_at, cursor.id")}
+                       OR @before_run_sequence::integer IS NOT NULL AND {run}.id = @before_run_id)
             """;
 
+        /// <summary>
+        /// The row <paramref name="row"/> of the run <paramref name="run"/> lies inside the window's sequence bounds, as an
+        /// index range on (run_id, run_sequence). Sequences are never negative.
+        /// </summary>
+        internal static string SequenceSql(string run, string row) => $"""
+            {row}.run_sequence >= CASE WHEN {run}.id = @from_run_id THEN coalesce(@from_run_sequence::integer, 0) ELSE 0 END
+                      AND {row}.run_sequence <= CASE WHEN {run}.id = @before_run_id THEN @before_run_sequence::integer - 1 ELSE 2147483647 END
+            """;
+
+        /// <summary>
+        /// The ids of the window's rows of <paramref name="table"/> (messages, reasoning_messages): the runs through their
+        /// conversation order index, then each run's rows by its (run_id, run_sequence) index. A run's messages are its user
+        /// message and its replies (the role check), each read through its own partial index.
+        /// </summary>
+        private static string RowIdsSql(string table, params string[] predicates) => $"""
+            SELECT window_row.id FROM runs window_run
+                    CROSS JOIN LATERAL ({string.Join(" UNION ALL ", predicates.Select(predicate => $"""
+                        SELECT item.id FROM {table} item
+                        WHERE item.run_id = window_run.id{predicate} AND {SequenceSql("window_run", "item")}
+                        """))}) window_row
+                    WHERE window_run.conversation_id = @conversation_id AND window_run.owner_user_id = @owner_user_id
+                      AND {RowRunSql("window_run")}
+            """;
+
+        internal static string ReasoningIdsSql => RowIdsSql("reasoning_messages", "");
+
+        // Messages without a run through the conversation's (created_at, id) index.
         internal static string MessageIdsSql => $"""
-            SELECT window_message.id FROM messages window_message
-                    WHERE window_message.run_id IN ({RunIdsSql})
+            {RowIdsSql("messages", " AND item.role = 'user'", " AND item.role = 'assistant'")}
                     UNION ALL
                     SELECT window_message.id FROM messages window_message
                     WHERE window_message.conversation_id = @conversation_id AND window_message.owner_user_id = @owner_user_id
@@ -1549,39 +1592,51 @@ internal static class FeatureEndpoints
         internal void AddParameters(NpgsqlCommand command)
         {
             command.Parameters.Add("from_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)FromRunId ?? DBNull.Value;
+            command.Parameters.Add("from_run_sequence", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)FromRunSequence ?? DBNull.Value;
             command.Parameters.Add("before_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)BeforeRunId ?? DBNull.Value;
+            command.Parameters.Add("before_run_sequence", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)BeforeRunSequence ?? DBNull.Value;
         }
     }
 
     /// <summary>
-    /// Where the newest window of at most <paramref name="limit"/> items (messages and tool rows) before the optional
-    /// <paramref name="beforeRunId"/> starts: <c>{ fromRunId }</c>, the oldest run whose rows, every newer run's (up to
-    /// the cursor) and the messages without a run in that time fit, and at least the newest run even when it alone does
-    /// not. <c>fromRunId</c> is null when that reaches the conversation's first run, so the window is the rest of the
-    /// history (with any messages without a run older than that run). Counting stops after <c>limit + 1</c> runs.
+    /// Where the newest window of at most <paramref name="limit"/> items (messages and tool rows) before the optional cursor
+    /// <paramref name="beforeRunId"/>/<paramref name="beforeRunSequence"/> starts: <c>{ fromRunId, fromRunSequence }</c>.
+    /// Whole runs while they fit: the oldest run whose rows, every newer run's (up to the cursor) and the messages without
+    /// a run in that time fit. When the newest run (or the part of it before the cursor) alone does not fit, the window
+    /// starts inside it, at the oldest provider turn from which it fits (<see cref="HistoryWindowCutAsync"/>), and holds at
+    /// least that run's newest turn. <c>fromRunSequence</c> is null at a run's start; <c>fromRunId</c> is null when the
+    /// window reaches the conversation's first run, so it is the rest of the history (with any messages without a run older
+    /// than that run). Counting stops after <c>limit + 1</c> runs, and after <c>limit + 1</c> replies and tool calls of a run.
     /// </summary>
     private static async Task<IResult> HistoryWindowAsync(
         Guid conversationId,
         int? limit,
         Guid? beforeRunId,
+        int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         if (limit is not (>= 1 and <= MaxHistoryWindow)) return Invalid($"limit must be from 1 to {MaxHistoryWindow}.");
-        var window = new HistoryWindow(null, beforeRunId);
+        var window = new HistoryWindow(null, null, beforeRunId, beforeRunSequence);
+        if (window.Error is { } invalid) return Invalid(invalid);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             ){HistoryWindow.CursorsExistSql};
 
+            -- A run's items are counted up to limit + 1 of each kind: past the budget only "more" matters.
             WITH candidate AS MATERIALIZED (
                 SELECT run.id, run.created_at,
-                       (SELECT count(*) FROM messages message WHERE message.run_id = run.id)
-                       + (SELECT count(*) FROM tool_executions tool WHERE tool.run_id = run.id) AS items
+                       (SELECT count(*) FROM messages message WHERE message.run_id = run.id AND message.role = 'user'
+                            AND {HistoryWindow.SequenceSql("run", "message")})
+                       + (SELECT count(*) FROM (SELECT FROM messages message WHERE message.run_id = run.id
+                            AND message.role = 'assistant' AND {HistoryWindow.SequenceSql("run", "message")} LIMIT @runs) replies)
+                       + (SELECT count(*) FROM (SELECT FROM tool_executions tool WHERE tool.run_id = run.id
+                            AND {HistoryWindow.SequenceSql("run", "tool")} LIMIT @runs) calls) AS items
                 FROM runs run
-                WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RunSql("run")}
+                WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RowRunSql("run")}
                 ORDER BY run.created_at DESC, run.id DESC
                 LIMIT @runs),
             -- Messages without a run join the window of the runs around their time, so they count against it too.
@@ -1597,28 +1652,113 @@ internal static class FeatureEndpoints
             ORDER BY candidate.created_at DESC, candidate.id DESC;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
-        command.Parameters.AddWithValue("conversation_id", conversationId);
-        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-        command.Parameters.AddWithValue("runs", limit.Value + 1);
-        window.AddParameters(command);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
-        await reader.NextResultAsync(cancellationToken);
         Guid? from = null;
-        long items = 0;
-        var runs = 0;
-        while (await reader.ReadAsync(cancellationToken))
+        Guid split;
+        long budget;
+        bool older;
+        await using (var command = new NpgsqlCommand(sql, ownerDb.Connection))
         {
-            runs++;
-            items += reader.GetInt64(1);
-            if (from is not null && items + reader.GetInt64(2) > limit) return Results.Ok(new { fromRunId = from });
-            from = reader.GetGuid(0);
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            command.Parameters.AddWithValue("runs", limit.Value + 1);
+            window.AddParameters(command);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (!reader.GetBoolean(0)) return Results.NotFound();
+            await reader.NextResultAsync(cancellationToken);
+            long items = 0;
+            var runs = 0;
+            while (true)
+            {
+                if (!await reader.ReadAsync(cancellationToken))
+                    // Every run up to the cursor fit: the window reaches the start unless counting stopped early.
+                    return Results.Ok(new { fromRunId = runs > limit ? from : null, fromRunSequence = (int?)null });
+                runs++;
+                items += reader.GetInt64(1);
+                if (items + reader.GetInt64(2) > limit) break;
+                from = reader.GetGuid(0);
+            }
+            if (from is not null) return Results.Ok(new { fromRunId = from, fromRunSequence = (int?)null });
+            split = reader.GetGuid(0);
+            budget = limit.Value - reader.GetInt64(2);
+            older = await reader.ReadAsync(cancellationToken);
         }
-        // Every run up to the cursor fit: the window reaches the start unless counting stopped early.
-        return Results.Ok(new { fromRunId = runs > limit ? from : null });
+        var cut = await HistoryWindowCutAsync(ownerDb.Connection, split, split == beforeRunId ? beforeRunSequence : null,
+            budget, limit.Value, cancellationToken);
+        // The first run's start is the start of the history.
+        return Results.Ok(cut is null && !older
+            ? new { fromRunId = (Guid?)null, fromRunSequence = (int?)null }
+            : new { fromRunId = (Guid?)split, fromRunSequence = cut });
     }
+
+    /// <summary>
+    /// Where a window of at most <paramref name="budget"/> messages and tool rows starts inside the run
+    /// <paramref name="runId"/>, among its rows before the sequence <paramref name="below"/> (all of them when null): the
+    /// oldest provider turn from which the rows fit, or the newest turn when none does. Null is the run's start. A turn starts
+    /// at any row except reasoning's next row, a reply's tool call and a tool call of the same provider turn as the one
+    /// before (historyWindow.ts <c>historyCutLinked</c>); rows sharing a sequence stay together. At most
+    /// <c>4 × (limit + 2)</c> rows are read; a turn that has not ended by then starts the window at the run's start.
+    /// </summary>
+    private static async Task<int?> HistoryWindowCutAsync(NpgsqlConnection connection, Guid runId, int? below, long budget,
+        int limit, CancellationToken cancellationToken)
+    {
+        // Kinds: 0 user message, 1 reply, 2 tool call, 3 reasoning; at one sequence they sort as the transcript does
+        // (messages, tool calls, reasoning). Each kind reads only its newest rows, backwards through its (run_id,
+        // run_sequence) index.
+        const string sql = """
+            SELECT run_sequence, kind, provider_turn_id FROM (
+                (SELECT run_sequence, 0 AS kind, NULL::uuid AS provider_turn_id FROM messages
+                 WHERE run_id = @run_id AND role = 'user' AND run_sequence < @below)
+                UNION ALL
+                (SELECT run_sequence, 1, NULL FROM messages WHERE run_id = @run_id AND role = 'assistant' AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)
+                UNION ALL
+                (SELECT run_sequence, 2, provider_turn_id FROM tool_executions WHERE run_id = @run_id AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)
+                UNION ALL
+                (SELECT run_sequence, 3, NULL FROM reasoning_messages WHERE run_id = @run_id AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)) item
+            ORDER BY run_sequence DESC, kind DESC
+            LIMIT @rows;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        command.Parameters.AddWithValue("below", below ?? int.MaxValue);
+        var rows = 4 * (limit + 2);
+        command.Parameters.AddWithValue("rows", rows);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        int? cut = null;
+        (int Sequence, int Kind, Guid? Turn)? next = null;
+        long items = 0;
+        var read = 0;
+        // Rows newest first: the row read last starts its sequence's group, and the row read after it ends the group before.
+        while (true)
+        {
+            (int Sequence, int Kind, Guid? Turn)? row = await reader.ReadAsync(cancellationToken)
+                ? (reader.GetInt32(0), reader.GetInt32(1), reader.IsDBNull(2) ? null : reader.GetGuid(2))
+                : null;
+            if (row is not null) read++;
+            if (next is { } start && (row is null || row.Value.Sequence != start.Sequence))
+            {
+                if (row is null && read == rows) return cut;
+                var starts = row is null || !HistoryCutLinked(row.Value.Kind, row.Value.Turn, start.Kind, start.Turn);
+                if (starts)
+                {
+                    var at = row is null ? (int?)null : start.Sequence;
+                    if (items > budget) return cut ?? at;
+                    cut = at;
+                }
+            }
+            if (row is null) return cut;
+            if (row.Value.Kind != 3) items++;
+            next = row;
+        }
+    }
+
+    // A window never starts between reasoning and what follows it, a reply and its tool calls, or two tool calls of one
+    // provider turn (historyWindow.ts historyCutLinked).
+    private static bool HistoryCutLinked(int previousKind, Guid? previousTurn, int kind, Guid? turn) =>
+        previousKind == 3 || previousKind == 1 && kind == 2 || previousKind == 2 && kind == 2 && turn is not null && turn == previousTurn;
 
     /// <summary>An optional <c>true</c>/<c>false</c> query flag; absent means <c>true</c>.</summary>
     internal static bool TryParseIncludeFlag(string? value, out bool include)
@@ -1638,14 +1778,17 @@ internal static class FeatureEndpoints
         Guid conversationId,
         string? includeContent,
         Guid? fromRunId,
+        int? fromRunSequence,
         Guid? beforeRunId,
+        int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         if (!TryParseIncludeFlag(includeContent, out var withContent))
             return Invalid("includeContent must be true or false.");
-        var window = new HistoryWindow(fromRunId, beforeRunId);
+        var window = new HistoryWindow(fromRunId, fromRunSequence, beforeRunId, beforeRunSequence);
+        if (window.Error is { } invalidWindow) return Invalid(invalidWindow);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -1657,7 +1800,7 @@ internal static class FeatureEndpoints
                    NOT {TranscriptVisibility.ToolSql("reasoning_messages")}
             FROM reasoning_messages
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-            {(window.Narrowed ? $"AND run_id IN ({HistoryWindow.RunIdsSql})" : "")}
+            {(window.Narrowed ? $"AND id IN ({HistoryWindow.ReasoningIdsSql})" : "")}
             ORDER BY created_at, id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2298,14 +2441,17 @@ internal static class FeatureEndpoints
     private static async Task<IResult> ListRunsAsync(
         Guid conversationId,
         Guid? fromRunId,
+        int? fromRunSequence,
         Guid? beforeRunId,
+        int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         // A window that reaches the newest run also lists every queued or running run, however old: whether the
         // conversation is busy never depends on how much history a reader has loaded.
-        var window = new HistoryWindow(fromRunId, beforeRunId);
+        var window = new HistoryWindow(fromRunId, fromRunSequence, beforeRunId, beforeRunSequence);
+        if (window.Error is { } invalidWindow) return Invalid(invalidWindow);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -2554,14 +2700,17 @@ internal static class FeatureEndpoints
         Guid conversationId,
         string? includeOutput,
         Guid? fromRunId,
+        int? fromRunSequence,
         Guid? beforeRunId,
+        int? beforeRunSequence,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
         if (!TryParseIncludeFlag(includeOutput, out var withOutput))
             return Invalid("includeOutput must be true or false.");
-        var window = new HistoryWindow(fromRunId, beforeRunId);
+        var window = new HistoryWindow(fromRunId, fromRunSequence, beforeRunId, beforeRunSequence);
+        if (window.Error is { } invalidWindow) return Invalid(invalidWindow);
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -2585,11 +2734,12 @@ internal static class FeatureEndpoints
                 WHERE run_id = recent_runs.id
                   AND owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id
+                  {(window.Narrowed ? $"AND {HistoryWindow.SequenceSql("recent_runs", "tool_executions")}" : "")}
                 ORDER BY run_sequence, id
             ) te
             WHERE recent_runs.conversation_id = @conversation_id
               AND recent_runs.owner_user_id = @owner_user_id
-              {(window.Narrowed ? $"AND {HistoryWindow.RunSql("recent_runs")}" : "")}
+              {(window.Narrowed ? $"AND {HistoryWindow.RowRunSql("recent_runs")}" : "")}
             ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
             """;
 
