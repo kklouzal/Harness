@@ -1,9 +1,9 @@
 using System.Text;
 
 // cmd.exe for the device protections: statements split on & && || | and newlines, "…" quoting and
-// ^ escapes, %VAR% expansion (%USERPROFILE% is the device's home, %TEMP% and %TMP% its temp folder;
-// anything else is only known at run time), ( … ) blocks, if/else and for … do, and nesting through
-// cmd /c and powershell -Command.
+// ^ escapes, %VAR% expansion (%USERPROFILE% is the device's home; %TEMP%, %TMP%, %APPDATA%, %LOCALAPPDATA%
+// and %PROGRAMDATA% their folders; anything else is only known at run time), ( … ) blocks, if/else and
+// for … do, and nesting through cmd /c and powershell -Command.
 internal sealed partial class DeviceShellAnalysis
 {
     private abstract class CmdNode;
@@ -315,7 +315,7 @@ internal sealed partial class DeviceShellAnalysis
             _pos = close + 1;
             if (name.Equals("USERPROFILE", StringComparison.OrdinalIgnoreCase) && paths.Model.IsWindows && paths.Home is { } home)
                 value.Append(home);
-            else if (paths.Model.IsWindows && paths.TempFolder(name) is { } temp) value.Append(temp);
+            else if (paths.WindowsFolder(name) is { } folder) value.Append(folder);
             else dynamic = true;
         }
     }
@@ -378,6 +378,9 @@ internal sealed partial class DeviceShellAnalysis
             case "cd" or "chdir" or "pushd":
                 CmdChangeDirectory(arguments, name == "pushd", cwd);
                 return;
+            case "copy" or "move":
+                CmdCopy(name, arguments, cwd);
+                return;
             case "popd":
                 cwd.Widen();
                 return;
@@ -398,7 +401,7 @@ internal sealed partial class DeviceShellAnalysis
         Native(DeviceShellFamily.Cmd, name, arguments, display, display, cwd, depth, null);
     }
 
-    [System.Text.RegularExpressions.GeneratedRegex(@"^(?:del|erase|rd|rmdir|cd|chdir|pushd)(?=[/\\.,;=+])",
+    [System.Text.RegularExpressions.GeneratedRegex(@"^(?:del|erase|rd|rmdir|cd|chdir|pushd|copy|move)(?=[/\\.,;=+])",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
     private static partial System.Text.RegularExpressions.Regex InternalCommandPrefix();
 
@@ -407,6 +410,26 @@ internal sealed partial class DeviceShellAnalysis
     {
         if (!rest.StartsWith('/')) return [DeviceArg.Literal(rest)];
         return rest.Split('/', StringSplitOptions.RemoveEmptyEntries).Select(part => DeviceArg.Literal("/" + part));
+    }
+
+    /// <summary>
+    /// copy SOURCE[+SOURCE…] [DESTINATION] and move SOURCE DESTINATION write the destination (copy: the working directory when
+    /// it is left out) and, in a folder, each source's name in it; copy a+b with no destination appends b to a.
+    /// </summary>
+    private void CmdCopy(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd)
+    {
+        var words = arguments.Where(argument => argument.Text?.StartsWith('/') != true).ToArray();
+        if (words.Length == 0) return;
+        var directories = cwd.Everything;
+        bool Joins(DeviceArg word) => word.Text?.Contains('+') == true;
+        // A destination is a last word that is not joined to the one before it by +.
+        if (words.Length >= 2 && !Joins(words[^1]) && words[^2].Text?.EndsWith('+') != true)
+            CopyWrites(Target(words[^1] with { Glob = -1 }, directories), words[^1], [.. words[..^1].Where(word => !Joins(word))], directories);
+        else if (words.Any(Joins))
+        {
+            if (words[0].Text?.Split('+')[0] is { Length: > 0 } first) Write(Target(DeviceArg.Literal(first), directories));
+        }
+        else if (name == "copy") CopyWrites(null, null, words, directories);
     }
 
     private void CmdChangeDirectory(IReadOnlyList<DeviceArg> arguments, bool pushd, DeviceCwd cwd)

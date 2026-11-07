@@ -171,8 +171,11 @@ internal static class DeviceActionPolicy
 /// Whether <c>~</c>, <c>$HOME</c>, <c>%USERPROFILE%</c> and <c>$env:USERPROFILE</c> still name the device's home: false when
 /// the command itself may change HOME or USERPROFILE (devint C3), as for the temp variables.
 /// </param>
+/// <param name="appDataVariables">
+/// Whether the Windows APPDATA, LOCALAPPDATA and PROGRAMDATA variables still name their usual folders: the temp variables' rule.
+/// </param>
 internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false,
-    bool homeVariables = true)
+    bool homeVariables = true, bool appDataVariables = false)
 {
     internal DevicePathModel Model { get; } = model;
 
@@ -199,6 +202,25 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
             _ => null,
         };
     }
+
+    /// <summary>
+    /// The folder a Windows folder variable names (<c>%NAME%</c>, <c>$env:NAME</c>), or null: the temp variables, and
+    /// APPDATA, LOCALAPPDATA and PROGRAMDATA as <c>&lt;home&gt;\AppData\Roaming</c>, <c>&lt;home&gt;\AppData\Local</c> and
+    /// <c>C:\ProgramData</c>, so a write to <c>%APPDATA%\…\Startup</c> is seen as one.
+    /// </summary>
+    internal string? WindowsFolder(string name)
+    {
+        if (!Model.IsWindows) return null;
+        if (TempFolder(name) is { } temp) return temp;
+        if (!appDataVariables) return null;
+        return name.ToUpperInvariant() switch
+        {
+            "APPDATA" when home is not null => Model.Combine(home, "AppData", "Roaming"),
+            "LOCALAPPDATA" when home is not null => Model.Combine(home, "AppData", "Local"),
+            "PROGRAMDATA" => @"C:\ProgramData",
+            _ => null,
+        };
+    }
 }
 
 /// <summary>The rules that turn analysed actions into findings (device-protections.md "What asks").</summary>
@@ -221,7 +243,8 @@ internal sealed class DeviceRules
         var directory = workingDirectory is null ? null : _model.NormalizeAbsolute(workingDirectory);
         Paths = new(_model, _home, directory,
             tempVariables: directory is not null && command is not null && !DeviceShellAnalysis.MayChangeTempVariables(command, _model.IsWindows),
-            homeVariables: command is null || !DeviceShellAnalysis.MayChangeHomeVariables(command, _model.IsWindows));
+            homeVariables: command is null || !DeviceShellAnalysis.MayChangeHomeVariables(command, _model.IsWindows),
+            appDataVariables: directory is not null && command is not null && !DeviceShellAnalysis.MayChangeAppDataVariables(command));
         // A folder that may not be approved (a system folder, say) never makes deletes inside it free.
         _approved = approvedFolders.Select(_model.NormalizeAbsolute).OfType<string>().Where(IsApprovable).ToArray();
     }
