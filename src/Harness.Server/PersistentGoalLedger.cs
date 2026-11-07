@@ -115,7 +115,6 @@ internal static class PersistentGoalLedgerContract
             throw new GoalLedgerUnavailableException(rejected.Message + " (" + string.Join(" ", corrections) + ")", rejected)
             {
                 ProposalRejected = true,
-                TextLengthViolation = rejected.TextLengthViolation,
                 TextLengthViolations = rejected.TextLengthViolations
             };
         }
@@ -587,7 +586,6 @@ internal static class PersistentGoalLedgerContract
             throw new GoalLedgerUnavailableException($"{operationPath}: {exception.Message}", exception)
             {
                 ProposalRejected = true,
-                TextLengthViolation = violations.Length == 1 ? violations[0] : null,
                 TextLengthViolations = violations
             };
         }
@@ -739,7 +737,6 @@ internal static class PersistentGoalLedgerContract
         return new GoalLedgerUnavailableException(message)
         {
             ProposalRejected = true,
-            TextLengthViolation = lengthViolations.Count == 1 ? lengthViolations[0] : null,
             TextLengthViolations = lengthViolations.ToArray()
         };
     }
@@ -754,7 +751,6 @@ internal static class PersistentGoalLedgerContract
         return new GoalLedgerUnavailableException(message)
         {
             ProposalRejected = true,
-            TextLengthViolation = violations.Count == 1 ? violations[0] : null,
             TextLengthViolations = violations.ToArray()
         };
     }

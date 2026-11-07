@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -8,6 +9,7 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ModelContextProtocol;
 using ModelContextProtocol.AspNetCore;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
@@ -141,7 +143,7 @@ internal sealed class McpReferenceServer : IAsyncDisposable
 
     internal static async Task<McpReferenceServer> StartAsync(McpEra era, string? instructions = null,
         Action<WebApplication>? configure = null, IPAddress? address = null, bool prompts = false, bool resources = false,
-        bool completions = false)
+        bool completions = false, bool listen = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -204,6 +206,22 @@ internal sealed class McpReferenceServer : IAsyncDisposable
                     server.servingSession.Value = context.Server.SessionId;
                     return await server.Complete(context.Params!, token);
                 };
+            // A stateless 2026-07-28 server pushes list changes only on a subscriptions/listen stream, and the SDK
+            // announces listChanged in server/discover only when a handler owns that stream.
+            if (listen)
+                options.Handlers.SubscriptionsListenHandler = async (context, token) =>
+                {
+                    var listener = new Listener(context.Server, context.JsonRpcRequest.Id);
+                    await listener.SendAsync(NotificationMethods.SubscriptionsAcknowledgedNotification,
+                        JsonSerializer.SerializeToNode(new SubscriptionsAcknowledgedNotificationParams
+                        {
+                            Notifications = new() { ToolsListChanged = context.Params?.Notifications?.ToolsListChanged }
+                        }, McpJsonUtilities.DefaultOptions)!.AsObject(), token);
+                    server!.Listeners.Enqueue(listener);
+                    try { await Task.Delay(Timeout.Infinite, token); }
+                    catch (OperationCanceledException) { }
+                    return new EmptyResult();
+                };
             options.Handlers.ListToolsHandler = (context, _) =>
             {
                 server!.Sessions.Add(context.Server);
@@ -255,6 +273,26 @@ internal sealed class McpReferenceServer : IAsyncDisposable
         bound = bound.Replace("://0.0.0.0:", "://127.0.0.1:", StringComparison.Ordinal).Replace("://[::]:", "://127.0.0.1:", StringComparison.Ordinal);
         server = new McpReferenceServer(built, new Uri(bound.TrimEnd('/') + "/"), era);
         return server;
+    }
+
+    // A held subscriptions/listen request: its notifications travel on the request's own response stream,
+    // tagged with the request's id.
+    internal sealed record Listener(McpServer Server, RequestId Id)
+    {
+        internal Task SendAsync(string method, JsonObject parameters, CancellationToken token)
+        {
+            parameters["_meta"] = new JsonObject { [MetaKeys.SubscriptionId] = JsonSerializer.SerializeToNode(Id, McpJsonUtilities.DefaultOptions) };
+            return Server.SendMessageAsync(new JsonRpcNotification { Method = method, Params = parameters }, token);
+        }
+    }
+
+    internal ConcurrentQueue<Listener> Listeners { get; } = new();
+
+    /// <summary>Notifies every held 2026-07-28 listen stream that the tool list changed.</summary>
+    internal async Task NotifyListenersAsync()
+    {
+        foreach (var listener in Listeners)
+            await listener.SendAsync(NotificationMethods.ToolListChangedNotification, [], CancellationToken.None);
     }
 
     /// <summary>Notifies connected legacy sessions that the tool list changed.</summary>

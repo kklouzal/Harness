@@ -708,6 +708,7 @@ internal sealed partial class DeviceShellAnalysis
                 cwd.Widen();
                 return;
             case "set-content" or "add-content" or "out-file" or "tee-object":
+            case "clear-content" or "clc": // empties its files: the write `$null > file` makes
             case "sc" when windowsPowerShell:
             case "ac" or "tee" when windows:
                 ContentWrite(name is "out-file" or "tee-object" or "tee", tokens, cwd);

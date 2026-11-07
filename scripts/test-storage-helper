@@ -2,7 +2,7 @@
 # Real NFS and SMB verification of the storage-mount helper (docs/remote-storage.md), using only
 # disposable local containers: a kernel NFS server, a Samba server, the helper image (host
 # network, privileged, rshared workspace bind like the DaemonSet) and the execution image as the
-# unprivileged consumer (uid 1654, rslave bind like the sidecar's HostToContainer mount).
+# unprivileged consumer (uid 1654, rslave bind like an owner Pod's HostToContainer mount).
 # No Kubernetes, no existing volumes, no production hosts. Requires root (sudo), Docker, curl, jq
 # and the host's nfsd module (`sudo modprobe nfsd`; the NFS fixture serves from its own network
 # namespace).

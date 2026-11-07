@@ -200,7 +200,7 @@ await withRuntimeFixture(async ({ workspace, request }) => {
     directory: false, waitMilliseconds: 20_000 });
   assert.equal(jsonc.status, 'ok', JSON.stringify(jsonc));
   assert.deepEqual(jsonc.files[0].diagnostics, [], 'tsconfig.json is JSON with comments');
-  // Every session's resident memory after one housekeeping sample, with the sidecar's limits.
+  // Every session's resident memory after one housekeeping sample, with the execution container's limits.
   await new Promise(resolve => setTimeout(resolve, 16_000));
   summary.sessionsAfterNewPacks = (await call('/v1/language/status', {})).sessions
     .map(session => ({ pack: session.packId, state: session.state, rssMiB: session.rssBytes === null ? null : Math.round(session.rssBytes / 1048576),

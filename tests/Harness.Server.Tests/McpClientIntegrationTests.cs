@@ -122,6 +122,31 @@ public sealed class McpClientIntegrationTests
         await changed.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
+    [Fact]
+    public async Task July2026ListChangeNotificationsReachTheAdapterOverTheListenStream()
+    {
+        // A 2026-07-28 server that announces tools.listChanged: a session with a handler holds one
+        // subscriptions/listen stream and receives the notification on it; one without (an owner's) opens none.
+        await using var server = await McpReferenceServer.StartAsync(McpEra.July2026, listen: true);
+        server.Tools = [McpReferenceServer.Tool("one")];
+        var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var listening = await ConnectAsync(ReferenceConfig(server.Url), changed: () =>
+        {
+            changed.TrySetResult();
+            return ValueTask.CompletedTask;
+        });
+        Assert.Equal("2026-07-28", listening.ProtocolVersion);
+        await TestWait.UntilAsync(() => !server.Listeners.IsEmpty);
+        // An owner's session: no list-change handler (McpConnectRequest.ListsChanged null).
+        await using (var owner = await new McpSdkClientFactory(McpHttp.AddressPolicy.Production).ConnectAsync(
+                         new(ReferenceConfig(server.Url), null, null, null), TestContext.Current.CancellationToken))
+            await owner.ListToolsAsync(TestContext.Current.CancellationToken);
+        await server.NotifyListenersAsync();
+        await changed.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Single(server.Methods, method => method == RequestMethods.SubscriptionsListen);
+        Assert.Single(server.Listeners);
+    }
+
     [Theory]
     [InlineData(McpEra.July2026)]
     [InlineData(McpEra.November2025)]

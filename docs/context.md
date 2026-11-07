@@ -165,12 +165,6 @@ Not shown: separate model calls (compaction, goal analysis, memory curation, Dre
 
 Each card holds up to 262,144 characters (longer text is cut, with a note of how many characters were not stored), and a conversation keeps its newest 2,000. A run queues at most 16 captures; one that finds the queue full is skipped with a warning in the log, and the messages it would have compared are compared with the next request. Cards are removed with their conversation; a skill's are removed when it is deleted or withdrawn, and a run's when its channel message is deleted.
 
-## Implementation reference
-
-[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationTurnEdit.cs`](../src/Harness.Server/ConversationTurnEdit.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
-
-[Documentation index](README.md) · [Project README](../README.md)
-
 ## Browsing long conversations
 
 The chat window loads the newest window of a conversation's history, about 200 messages and tool calls in whole turns, or in whole provider turns inside one long turn ([history windows](api.md#history-windows)), and renders it from the most recent completed summarization boundary in it through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section, or when none is left loads the next older window, while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. A subagent's transcript loads in the same windows, starting from the one its first live update holds. While you follow the latest output, a view that has come to hold more than two windows (older ones you loaded, or a conversation or a long turn that grew while it was open) lets go of all but the newest; scrolling up loads them again.
@@ -180,3 +174,9 @@ Returning to the bottom releases the older rendered sections again. An unanswere
 Neither window deletes stored messages or changes model context. Live reconciliation rereads exactly the loaded history window, so a change inside it is repaired as before; a change to older history is seen when that history is loaded. The summary window reduces mounted components, markdown rendering and layout work; the history window also bounds what each open and each repair reads (a long run is split at provider turns; a single provider turn larger than a window is read whole).
 
 Current-boundary labels follow live activity information rather than delayed history responses. When a bounded live snapshot cannot establish an older summary’s current activity, the history labels its status unavailable instead of asserting it is current or inactive.
+
+## Implementation reference
+
+[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationTurnEdit.cs`](../src/Harness.Server/ConversationTurnEdit.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

@@ -273,20 +273,24 @@ internal sealed class StorageGovernanceStore
                 candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
                     reader.GetGuid(3)));
         }
-        foreach (var candidate in candidates)
+        // The whole batch in one round trip, in the same transaction and order: every receipt, then the index jobs,
+        // then the vectors. Any failure still rolls back every candidate, as a failure of one did when each was sent alone.
+        if (candidates.Count > 0)
         {
             await using var command = new NpgsqlCommand("""
                 INSERT INTO memory_index_retirements (
                     source_message_id, owner_user_id, agent_id, memory_id, reason)
-                VALUES (@message, @owner, @agent, @memory, 'dreamed_and_consolidated')
+                SELECT item.message, item.owner, item.agent, item.memory, 'dreamed_and_consolidated'
+                FROM unnest(@messages::uuid[], @owners::uuid[], @agents::uuid[], @memories::uuid[])
+                    AS item(message, owner, agent, memory)
                 ON CONFLICT (source_message_id) DO NOTHING;
-                DELETE FROM memory_index_jobs WHERE source_message_id=@message;
-                DELETE FROM agent_memories WHERE source_message_id=@message;
+                DELETE FROM memory_index_jobs WHERE source_message_id=ANY(@messages);
+                DELETE FROM agent_memories WHERE source_message_id=ANY(@messages);
                 """, connection, transaction);
-            command.Parameters.AddWithValue("message", candidate.MessageId);
-            command.Parameters.AddWithValue("owner", candidate.OwnerUserId);
-            command.Parameters.AddWithValue("agent", candidate.AgentId);
-            command.Parameters.AddWithValue("memory", candidate.MemoryId);
+            command.Parameters.AddWithValue("messages", candidates.Select(candidate => candidate.MessageId).ToArray());
+            command.Parameters.AddWithValue("owners", candidates.Select(candidate => candidate.OwnerUserId).ToArray());
+            command.Parameters.AddWithValue("agents", candidates.Select(candidate => candidate.AgentId).ToArray());
+            command.Parameters.AddWithValue("memories", candidates.Select(candidate => candidate.MemoryId).ToArray());
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);

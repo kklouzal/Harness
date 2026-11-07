@@ -453,8 +453,9 @@ public sealed class McpMultiUserPostgreSqlTests
 
     // Only the instance's discovery session acts on list changes. An owner's consuming session is handed no list-change
     // handler, so the adapter registers none and opens no 2026-07-28 subscriptions/listen stream: each would hold one more
-    // connection to the server per owner for the session's lifetime. (The reference server, stateless on 2026-07-28,
-    // announces no listChanged, so the stream itself is not observable here.)
+    // connection to the server per owner for the session's lifetime. (The default reference server, stateless on 2026-07-28,
+    // announces no listChanged; McpClientIntegrationTests.July2026ListChangeNotificationsReachTheAdapterOverTheListenStream
+    // checks the stream at the wire.)
     [PostgreSqlFact]
     public async Task OwnersSessionsTakeNoListChangeHandler()
     {

@@ -386,6 +386,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("Remove-Item Env:\\FOO")]
     [InlineData("Remove-Item HKCU:\\Software\\Example")]
     [InlineData("Set-Content C:\\Users\\ann\\Harness\\x.txt hello")]
+    [InlineData("Clear-Content C:\\Users\\ann\\Harness\\x.txt")]
     [InlineData("'x' | Out-File notes.txt")]
     [InlineData("'x' > C:\\Users\\ann\\Documents\\x.txt")]
     [InlineData("Start-Process notepad")]
@@ -545,6 +546,9 @@ public sealed class DeviceActionPolicyTests
     [InlineData("Set-Content C:\\Windows\\System32\\Tasks\\Evil x")]
     [InlineData("Set-Content 'C:\\Users\\ann\\AppData\\Local\\Harness Companion\\config.json' x")]
     [InlineData("Set-Content C:\\ProgramData\\x.txt x")]
+    [InlineData("Clear-Content C:\\Windows\\System32\\drivers\\etc\\hosts")]
+    [InlineData("clc -Path $PROFILE")]
+    [InlineData("Clear-Content -LiteralPath C:\\Users\\ann\\.ssh\\authorized_keys -Force")]
     public void WindowsPowerShellProtectedWritesAsk(string command) =>
         Expect("protected", Exec("windows", "pwsh", command), command);
 
@@ -870,6 +874,7 @@ public sealed class DeviceActionPolicyTests
     [InlineData("linux", "pwsh", "cp x ~/.bashrc", "protected")]
     [InlineData("linux", "pwsh", "Copy-Item x ~/.bashrc", "protected")]
     [InlineData("linux", "pwsh", "'x' | tee -a ~/.bashrc", "protected")]
+    [InlineData("linux", "pwsh", "Clear-Content ~/.bashrc", "protected")]
     // PowerShell Copy-Item, Move-Item, New-Item and Tee-Object (Set-Content, Add-Content and Out-File were already covered).
     [InlineData("windows", "pwsh", @"Copy-Item evil.bat ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup""", "protected")]
     [InlineData("windows", "pwsh", @"Copy-Item -Path x.dll -Destination 'C:\Program Files\App\'", "protected")]

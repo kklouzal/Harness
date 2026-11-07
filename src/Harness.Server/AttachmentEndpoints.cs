@@ -53,6 +53,9 @@ internal static class AttachmentLimits
     /// <summary>Decided by content, never by a declared type or name.</summary>
     internal static bool FitsFileLimit(ReadOnlySpan<byte> content) =>
         content.Length <= (MediaViewTool.TryDetectMediaType(content) is null ? MaxFileBytes : MediaCeilingBytes);
+
+    internal static readonly string FileLimitMessage =
+        $"Attachments may not exceed {MediaLimits.Describe(MediaCeilingBytes)} for an image, video or WAV file, or {MediaLimits.Describe(MaxFileBytes)} for any other file.";
 }
 
 internal static class AttachmentMedia

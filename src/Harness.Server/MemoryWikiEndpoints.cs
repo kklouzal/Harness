@@ -165,11 +165,13 @@ internal static class MemoryWikiEndpoints
             return Results.BadRequest(new { error = "Wiki query must contain 1–200 valid Unicode characters." });
         var size = limit ?? DefaultLimit;
         if (size is < 1 or > MaxLimit) return Results.BadRequest(new { error = "Wiki page limit must be from 1 to 100." });
-        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var exists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", connection);
-        exists.Parameters.AddWithValue("agent", agentId); exists.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        if (await exists.ExecuteScalarAsync(cancellationToken) is not true) return Results.NotFound(new { error = "Memory wiki not found." });
+        // The agent check's scope ends before the store opens its own, so the request holds one connection at a time.
+        await using (var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken))
+        {
+            await using var exists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", ownerDb.Connection);
+            exists.Parameters.AddWithValue("agent", agentId); exists.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            if (await exists.ExecuteScalarAsync(cancellationToken) is not true) return Results.NotFound(new { error = "Memory wiki not found." });
+        }
         try
         {
             var page = await wikiStore.DirectoryAsync(currentIdentity.User.Id, agentId, normalized, after, size, cancellationToken);

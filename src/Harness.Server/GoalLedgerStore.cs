@@ -843,16 +843,25 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (budget <= 0 || budget > GoalLedgerSettings.MaxObserverInputBytes)
             throw new ArgumentOutOfRangeException(nameof(budget));
         var selected = new List<GoalLedgerObservedEvent>();
-        int Size() => GoalLedgerTokenBudget.MaximumInstructionBytes + Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
-            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, selected, false, state, contextEvidence));
-        if (Size() > budget)
+        // The prompt's size with the selected events, without reserializing the ledger view for each one: the payload
+        // with no events, plus each event's element and the comma before every element after the first.
+        var emptySize = GoalLedgerTokenBudget.MaximumInstructionBytes + Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
+            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, [], false, state, contextEvidence));
+        if (emptySize > budget)
             throw new GoalLedgerUnavailableException("Goal context exceeds configured observer headroom; progress was preserved.");
+        var selectedSize = emptySize;
+        int SizeWith(GoalLedgerObservedEvent item) =>
+            selectedSize + (selected.Count > 0 ? 1 : 0) + GoalLedgerObserver.EventPayloadBytes(item);
         foreach (var candidate in candidates.Take(MaxObservedEvents))
         {
-            selected.Add(candidate);
-            if (Size() > budget)
+            var size = SizeWith(candidate);
+            if (size <= budget)
             {
-                selected.RemoveAt(selected.Count - 1);
+                selected.Add(candidate);
+                selectedSize = size;
+            }
+            else
+            {
                 if (selected.Count > 0) break;
                 var runes = candidate.Content.EnumerateRunes().ToArray();
                 var low = 0;
@@ -860,9 +869,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 while (low < high)
                 {
                     var count = low + (high - low + 1) / 2;
-                    selected.Clear();
-                    selected.Add(candidate with { Content = string.Concat(runes.Take(count).Select(r => r.ToString())) });
-                    if (Size() <= budget) low = count; else high = count - 1;
+                    if (SizeWith(candidate with { Content = string.Concat(runes.Take(count).Select(r => r.ToString())) }) <= budget)
+                        low = count;
+                    else high = count - 1;
                 }
                 if (low == 0) throw new GoalLedgerUnavailableException("Goal-ledger budget cannot fit its previous ledger and one evidence character within configured headroom.");
                 selected.Clear();

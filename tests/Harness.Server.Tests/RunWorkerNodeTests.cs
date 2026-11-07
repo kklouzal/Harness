@@ -90,7 +90,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true)
+    private static async Task<NodeRig> NodeRigAsync(string hostname = "dev-01", bool online = true, MediaMemoryGate? memory = null)
     {
         var fixture = await CreateFixture();
         await ConfigureCodexProvider(fixture);
@@ -101,7 +101,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var workspaces = Workspace(fixture);
         var books = new CountingBookSource(new CompanionNodeBookSource(new CompanionDeviceStore(configuration)));
         var service = new NodeToolService(router, new PostgresDeviceCallJournal(configuration), books,
-            configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System),
+            configuration, workspaces, TimeProvider.System, new MediaAdmission(workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System, memory: memory),
             options: new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) });
         return new NodeRig { Fixture = fixture, Device = device, Router = router, Service = service, Workspaces = workspaces, Books = books };
     }
@@ -758,6 +758,50 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal(NodeErrors.ModelLacksModality, (string)view["code"]!);
         Assert.Null(results[0].Image);
         Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)view["workspace_path"]!)));
+    }
+
+    // A capture or recording the model is not shown is saved without being read back into server memory, so it needs no
+    // media lease: a full media budget does not refuse it.
+    [PostgreSqlFact]
+    public async Task ACaptureOrRecordingTheModelCannotSeeIsSavedWithoutAMediaLease()
+    {
+        var full = new MediaMemoryGate(1024, maximumWaiters: 0);
+        using var held = await full.AcquireAsync(1024, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await using var rig = await NodeRigAsync(memory: full);
+        ScriptDesktop(rig, TinyPng());
+        var view = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!,
+            [(NodeTools.DesktopViewName, new { node = "dev-01" })], images: false, videos: false);
+        var receipt = JsonNode.Parse(view[0].Content)!;
+        Assert.Equal("saved_not_visible", (string)receipt["status"]!);
+        Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)receipt["workspace_path"]!)));
+        Assert.Equal(1024, full.HeldBytes);
+    }
+
+    [PostgreSqlFact]
+    public async Task ARecordingTheModelCannotSeeIsSavedWithoutAMediaLease()
+    {
+        var full = new MediaMemoryGate(1024, maximumWaiters: 0);
+        using var held = await full.AcquireAsync(1024, TimeSpan.FromSeconds(5), CancellationToken.None);
+        await using var rig = await NodeRigAsync(memory: full);
+        rig.Router.OnCall = (call, _) => call.Method switch
+        {
+            CompanionProtocol.Methods.DesktopAcquire => FakeDeviceRouter.Ok(call, new CompanionAcquireResult("desktop-1", 120)),
+            CompanionProtocol.Methods.RecordingStart => FakeDeviceRouter.Ok(call, new CompanionRecordingStartResult("rec-1")),
+            CompanionProtocol.Methods.RecordingStop => FakeDeviceRouter.Ok(call, new CompanionRecordingResult("rec-1", "complete", "artifact-1", 4, 3, 64, 64, "video/mp4", null, null)),
+            _ => FakeDeviceRouter.Ok(call, new { })
+        };
+        rig.Router.OnDownload = async (_, destination) =>
+        {
+            await destination.WriteAsync(new byte[] { 0, 0, 0, 0 });
+            return new(new(Guid.NewGuid(), "ok", null, null, true), null, 4);
+        };
+        var results = await NodeTurnAsync(rig, (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!, [
+            (NodeTools.DesktopRecordName, new { node = "dev-01", action = "start", seconds = 10 }),
+            (NodeTools.DesktopRecordName, new { node = "dev-01", action = "stop", recording_id = "rec-1" })], videos: false);
+        var stop = JsonNode.Parse(results[1].Content)!;
+        Assert.False((bool)stop["model_can_see"]!, results[1].Content);
+        Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)stop["workspace_path"]!)));
+        Assert.Equal(1024, full.HeldBytes);
     }
 
     [PostgreSqlFact]

@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Checks the owner-Pod admission policy (deploy/kubernetes/execution.yaml) on a disposable local API server before a
+# release applies it. The policy is failurePolicy: Fail, so a mistake in it stops every owner Pod. The check:
+#   - the policy type-checks with no warnings (the status the controller writes, as `kubectl apply` would show);
+#   - the server's real owner and sign-in Pod templates (OwnerPodTemplate, written by an opt-in test) are admitted;
+#   - each listed variant of them is denied.
+# Uses only local containers (etcd, kube-apiserver, kube-controller-manager) on a private Docker network.
+# No cluster, no existing volumes. Requires Docker, kubectl, jq, openssl and the .NET SDK.
+set -euo pipefail
+IFS=$'\n\t'
+
+repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+readonly repository
+readonly kubernetes_version=${HARNESS_ADMISSION_KUBERNETES_VERSION:-v1.36.6}
+readonly etcd_image=${HARNESS_ADMISSION_ETCD_IMAGE:-registry.k8s.io/etcd:3.6.6-0}
+readonly policy="$repository/deploy/kubernetes/execution.yaml"
+readonly name="harness-admission-$$"
+work=$(mktemp -d /tmp/harness-admission.XXXXXX)
+readonly work
+
+cleanup() {
+  docker rm -f "$name-controller" "$name-apiserver" "$name-etcd" >/dev/null 2>&1 || true
+  docker network rm "$name" >/dev/null 2>&1 || true
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+
+die() { printf 'error: %s\n' "$1" >&2; exit 1; }
+for tool in docker kubectl jq openssl dotnet; do command -v "$tool" >/dev/null || die "$tool is required"; done
+
+# The images and node the policy pins, read from the policy itself.
+pinned() { sed -n "s/^ *expression: \"'\\($1:[^']*\\)'\"\$/\\1/p" "$policy"; }
+exec_image=$(pinned harness-exec-runtime)
+native_image=$(pinned harness-native-worker)
+node=$(sed -n "s/.*nodeSelector\['kubernetes.io\/hostname'\] == '\([^']*\)'.*/\1/p" "$policy")
+[[ -n $exec_image && -n $native_image && -n $node ]] || die "cannot read the pinned images and node from $policy"
+
+echo "== templates (OwnerPodTemplate.Build/BuildSignIn) =="
+mkdir -p "$work/templates"
+HARNESS_ADMISSION_TEMPLATES="$work/templates" HARNESS_ADMISSION_EXEC_IMAGE="$exec_image" \
+  HARNESS_ADMISSION_NATIVE_IMAGE="$native_image" HARNESS_ADMISSION_NODE="$node" \
+  dotnet test --project "$repository/tests/Harness.Server.Tests" -- \
+  --filter-method 'Harness.Server.Tests.OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck' >"$work/templates.log" 2>&1 \
+  || { cat "$work/templates.log" >&2; die "writing the templates failed"; }
+[[ -s $work/templates/owner-pod.json && -s $work/templates/signin-pod.json ]] || die "the templates were not written"
+
+echo "== API server $kubernetes_version =="
+mkdir -p "$work/keys"
+openssl genrsa -out "$work/keys/sa.key" 2048 2>/dev/null
+openssl rsa -in "$work/keys/sa.key" -pubout -out "$work/keys/sa.pub" 2>/dev/null
+token=$(openssl rand -hex 24)
+printf '%s,admin,admin,system:masters\n' "$token" >"$work/keys/tokens.csv"
+cat >"$work/keys/kubeconfig" <<EOF
+apiVersion: v1
+kind: Config
+clusters: [{name: local, cluster: {server: "https://$name-apiserver:6443", insecure-skip-tls-verify: true}}]
+users: [{name: admin, user: {token: "$token"}}]
+contexts: [{name: local, context: {cluster: local, user: admin}}]
+current-context: local
+EOF
+chmod 0644 "$work/keys/"*
+docker network create "$name" >/dev/null
+docker run -d --name "$name-etcd" --network "$name" "$etcd_image" etcd --data-dir=/tmp/etcd \
+  --listen-client-urls=http://0.0.0.0:2379 --advertise-client-urls="http://$name-etcd:2379" >/dev/null
+docker run -d --name "$name-apiserver" --network "$name" -p 127.0.0.1::6443 -v "$work/keys:/keys:ro" \
+  "registry.k8s.io/kube-apiserver:$kubernetes_version" kube-apiserver --etcd-servers="http://$name-etcd:2379" \
+  --secure-port=6443 --cert-dir=/tmp/certs --authorization-mode=RBAC --token-auth-file=/keys/tokens.csv \
+  --service-account-issuer=https://kubernetes.default.svc --service-account-key-file=/keys/sa.pub \
+  --service-account-signing-key-file=/keys/sa.key --service-cluster-ip-range=10.96.0.0/12 >/dev/null
+port=$(docker port "$name-apiserver" 6443/tcp | head -1 | sed 's/.*://')
+sed "s|https://$name-apiserver:6443|https://127.0.0.1:$port|" "$work/keys/kubeconfig" >"$work/kubeconfig"
+export KUBECONFIG="$work/kubeconfig"
+for _ in $(seq 1 120); do
+  kubectl get --raw /readyz >/dev/null 2>&1 && break
+  sleep 1
+done
+kubectl get --raw /readyz >/dev/null || { docker logs "$name-apiserver" 2>&1 | tail -20 >&2; die "the API server did not become ready"; }
+# The policy status (type checking) is written by the controller manager.
+docker run -d --name "$name-controller" --network "$name" -v "$work/keys:/keys:ro" \
+  "registry.k8s.io/kube-controller-manager:$kubernetes_version" kube-controller-manager \
+  --kubeconfig=/keys/kubeconfig --authentication-kubeconfig=/keys/kubeconfig --authorization-kubeconfig=/keys/kubeconfig \
+  --leader-elect=false --controllers=validatingadmissionpolicy-status-controller >/dev/null
+
+echo "== policy =="
+# The Namespace, RBAC and admission objects; the Cilium policy needs its CRD and is not under test here.
+awk -v RS='\n---\n' -v ORS='\n---\n' '/\nkind: (Namespace|Role|RoleBinding|ValidatingAdmissionPolicy|ValidatingAdmissionPolicyBinding)\n/' \
+  <(printf '\n'; cat "$policy") >"$work/policy.yaml"
+kubectl apply -f "$work/policy.yaml" >/dev/null
+# The namespace's default service account, which the controller manager's service-account controller would make.
+kubectl -n harness-execution create serviceaccount default --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+for _ in $(seq 1 60); do
+  checked=$(kubectl get validatingadmissionpolicy harness-owner-pods -o json | jq -c '.status.typeChecking // empty')
+  [[ -n $checked ]] && break
+  sleep 1
+done
+[[ -n ${checked:-} ]] || die "the controller wrote no type-checking status"
+warnings=$(jq -c '.expressionWarnings // []' <<<"$checked")
+if [[ $warnings != '[]' ]]; then
+  jq . <<<"$warnings" >&2
+  die "the policy does not type-check cleanly"
+fi
+echo "type checking: no warnings"
+# The binding takes effect once the API server's policy informer has it: wait for a variant only it denies.
+jq -c '.spec.hostNetwork = true' "$work/templates/owner-pod.json" >"$work/probe.json"
+for _ in $(seq 1 60); do
+  kubectl create --dry-run=server --as=system:serviceaccount:harness:harness-server -f "$work/probe.json" -o name >/dev/null 2>&1 || break
+  sleep 1
+done
+
+echo "== admission matrix =="
+failures=0
+expect() {
+  local outcome=$1 label=$2 file=$3 as=${4:-system:serviceaccount:harness:harness-server} result
+  if result=$(kubectl create --dry-run=server --as="$as" -f "$file" -o name 2>&1); then actual=admitted; else actual=denied; fi
+  # A denial counts only when the policy made it (or RBAC, for another account), not a missing prerequisite.
+  if [[ $actual == denied && $result != *"ValidatingAdmissionPolicy 'harness-owner-pods'"* \
+        && ! ( $as != system:serviceaccount:harness:harness-server && $result == *"cannot create resource"* ) ]]; then
+    actual="denied for another reason"
+  fi
+  if [[ $actual == "$outcome" ]]; then
+    printf 'ok    %-8s %s\n' "$actual" "$label"
+  else
+    printf 'FAIL  %-8s %s (expected %s): %s\n' "$actual" "$label" "$outcome" "$(head -c 300 <<<"$result")"
+    failures=$((failures + 1))
+  fi
+}
+variant() { jq -c "$2" "$work/templates/$1" >"$work/variant.json"; printf '%s' "$work/variant.json"; }
+owner="$work/templates/owner-pod.json"
+signin="$work/templates/signin-pod.json"
+expect admitted "owner template" "$owner"
+expect admitted "sign-in template" "$signin"
+expect denied "owner template from another account" "$owner" system:serviceaccount:harness:other
+expect admitted "exec-tmp 1024Mi (equal to 1Gi)" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="exec-tmp") .emptyDir.sizeLimit) = "1024Mi"')"
+expect denied "exec-tmp 2Gi" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="exec-tmp") .emptyDir.sizeLimit) = "2Gi"')"
+expect denied "exec-shm without a size limit" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="exec-shm") .emptyDir) |= del(.sizeLimit)')"
+expect denied "exec-tmp disk-backed" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="exec-tmp") .emptyDir) |= del(.medium)')"
+expect denied "an extra memory volume" "$(variant owner-pod.json '.spec.volumes += [{"name":"extra","emptyDir":{"medium":"Memory","sizeLimit":"1Gi"}}]')"
+expect denied "sign-in native-tmp 1024Mi" "$(variant signin-pod.json '(.spec.volumes[] | select(.name=="native-tmp") .emptyDir.sizeLimit) = "1024Mi"')"
+expect denied "another exec image" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .image) = "harness-exec-runtime:other"')"
+expect denied "a host path outside the owner's leaves" "$(variant owner-pod.json '(.spec.volumes[] | select(.name=="tools") .hostPath.path) = "/srv/harness"')"
+expect denied "host networking" "$(variant owner-pod.json '.spec.hostNetwork = true')"
+expect denied "an exec container running as root" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .securityContext.runAsUser) = 0')"
+expect denied "an owner Pod without the network-policy label" "$(variant owner-pod.json 'del(.metadata.labels["app.kubernetes.io/managed-by"])')"
+expect denied "another node" "$(variant owner-pod.json '.spec.nodeSelector["kubernetes.io/hostname"] = "elsewhere"')"
+[[ $failures -eq 0 ]] || die "$failures admission case(s) did not match"
+echo "passed"
