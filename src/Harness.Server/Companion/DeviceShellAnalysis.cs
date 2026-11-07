@@ -446,6 +446,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:HOME|(?i:USERPROFILE))(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex WindowsHomeName();
 
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:APPDATA|LOCALAPPDATA|PROGRAMDATA)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex WindowsAppDataName();
+
     // What follows a name that assigns it: =, +=, := (${NAME:=x}) and the other compound forms, but not ==.
     [GeneratedRegex(@"^\s*(?:[-+*/%:?]|\?\?)?=(?!=)", RegexOptions.CultureInvariant)]
     private static partial Regex AssignmentAfterName();
@@ -465,6 +468,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     /// </summary>
     internal static bool MayChangeHomeVariables(string command, bool windows) =>
         MayChange(command, windows ? WindowsHomeName() : PosixHomeName());
+
+    /// <summary>Whether a command may set APPDATA, LOCALAPPDATA or PROGRAMDATA: the same test as <see cref="MayChangeTempVariables"/>.</summary>
+    internal static bool MayChangeAppDataVariables(string command) => MayChange(command, WindowsAppDataName());
 
     private static bool MayChange(string command, Regex names)
     {
@@ -648,6 +654,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     private static readonly string[] BootTools = ["bcdedit", "bcdboot", "efibootmgr", "grub-install", "update-grub"];
     private static readonly string[] ElevationTools = ["sudo", "su", "doas", "pkexec", "runas", "gsudo"];
     private static readonly string[] PowerTools = ["shutdown", "reboot", "poweroff", "halt", "restart-computer", "stop-computer"];
+    // macOS diskutil verbs that erase or repartition (diskutil reads its verbs in any case); apfs takes a second verb.
+    private static readonly string[] DiskutilErasures = ["erasedisk", "erasevolume", "partitiondisk", "zerodisk", "randomdisk", "secureerase", "reformat"];
+    private static readonly string[] DiskutilApfsErasures = ["deletecontainer", "deletevolume", "erasevolume"];
     private static readonly string[] DeleteNames = ["rm", "rmdir", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd"];
     private static readonly string[] DeviceWritesAllowed = ["/dev/null", "/dev/zero", "/dev/full", "/dev/stdout", "/dev/stderr", "/dev/tty"];
 
@@ -655,7 +664,8 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     private static readonly string[] RecognisedNames =
     [
         .. DeleteNames, .. DiskTools, .. BootTools, .. ElevationTools, .. PowerTools, "mkfs", "format", "dd", "find", "chmod", "chown",
-        "systemctl", "vssadmin", "wbadmin", "wmic", "cipher", "reg", "icacls", "takeown", "pwsh", "powershell", "cmd", "fish",
+        "systemctl", "init", "telinit", "diskutil", "vssadmin", "wbadmin", "wmic", "cipher", "reg", "icacls", "takeown", "pwsh", "powershell",
+        "cmd", "fish",
     ];
 
     /// <summary>Why running this program is catastrophic (device-protections.md "kind catastrophic"), or null.</summary>
@@ -673,8 +683,14 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         var subcommand = operandIndex < 0 ? null : arguments[operandIndex].Text?.ToLowerInvariant();
         switch (name)
         {
-            case "systemctl" when subcommand is "poweroff" or "reboot" or "halt":
+            case "systemctl" when subcommand is "poweroff" or "reboot" or "halt" or "kexec":
                 return $"Runs systemctl {subcommand}, which shuts down or restarts the device.";
+            case "init" or "telinit" when subcommand is "0" or "6":
+                return $"Runs {name} {subcommand}, which shuts down or restarts the device.";
+            case "diskutil" when DiskutilErasures.Contains(subcommand)
+                                 || subcommand == "apfs" && operandIndex + 1 < arguments.Count
+                                 && DiskutilApfsErasures.Contains(arguments[operandIndex + 1].Text?.ToLowerInvariant()):
+                return $"Runs diskutil {(subcommand == "apfs" ? "apfs " + arguments[operandIndex + 1].Text : arguments[operandIndex].Text)}, which can erase disks or partitions.";
             case "dd":
                 foreach (var argument in arguments)
                 {
@@ -746,6 +762,16 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                 break;
             case "forfiles" when windows:
                 ForFiles(arguments, display, cwd, depth);
+                break;
+            case "cp" or "mv" or "install" or "ln" when posixTools:
+                PosixCopy(name, arguments, cwd, msys);
+                break;
+            case "tee" when posixTools && family != DeviceShellFamily.Bash: // the Bash analyser reports tee's files itself
+                foreach (var file in arguments.Where(argument => argument.Text is not { Length: > 1 } text || text[0] != '-'))
+                    Write(Target(file with { Glob = -1 }, cwd.Everything, msys));
+                break;
+            case "xcopy" or "robocopy" when windows:
+                WindowsCopyProgram(name, arguments, cwd, msys);
                 break;
             case "bash" or "sh" or "zsh" or "dash" when family != DeviceShellFamily.Bash:
                 {
@@ -846,6 +872,130 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     [GeneratedRegex(@"^-[rwxXst]+$", RegexOptions.CultureInvariant)]
     private static partial Regex ChmodOptionMode();
 
+    // ---- Copies, moves, links and creates: writes to their destinations ----
+
+    /// <summary>
+    /// The files a copy, move or link writes: its destination and, when that is certainly a folder, each named source's name in
+    /// it (<c>cp .bashrc ~</c> writes <c>~/.bashrc</c>). A destination that may be the new file itself (<c>cp ~/.bashrc
+    /// ~/.bashrc.bak</c>) is only checked itself. A source whose name is a wildcard or only known at run time adds nothing more, and
+    /// neither do the files inside a copied folder.
+    /// </summary>
+    /// <param name="destination">The destination; null for the working directory (<c>ln -s x</c>, <c>xcopy x</c>), which is not itself written.</param>
+    /// <param name="written">The destination as written, to tell a folder from a file; null with a folder known to be one (<c>-t DIR</c>).</param>
+    private void CopyWrites(DeviceTarget? destination, DeviceArg? written, IReadOnlyList<DeviceArg> sources, IReadOnlyList<string>? directories)
+    {
+        if (destination is not null) Write(destination);
+        if (destination is not null && written is { } text && sources.Count < 2 && !IsFolder(text, destination, directories)) return;
+        var folders = destination?.Paths ?? directories ?? [];
+        foreach (var source in sources)
+            if (SourceName(source) is { } name)
+                Write(new(source.Source, [.. folders.Select(folder => Model.Resolve(name, folder)).OfType<string>()], false));
+    }
+
+    /// <summary>
+    /// Whether a copy's destination is certainly a folder: written with a trailing separator, or the home folder, a working
+    /// directory or a folder above one.
+    /// </summary>
+    private bool IsFolder(DeviceArg written, DeviceTarget destination, IReadOnlyList<string>? directories) =>
+        written.Text is { Length: > 0 } text && (text[^1] == '/' || Model.IsWindows && text[^1] == '\\')
+        || destination.Paths.Count > 0 && destination.Paths.All(path => paths.Home is { } home && Model.IsWithin(home, path)
+            || directories?.Any(directory => Model.IsWithin(directory, path)) == true);
+
+    /// <summary>The last component of a source as written, or null when it is a wildcard, unknown, <c>.</c> or <c>..</c>.</summary>
+    private string? SourceName(DeviceArg source)
+    {
+        if (source.Text is not { } text) return null;
+        var separators = Model.IsWindows ? new[] { '/', '\\', ':' } : ['/'];
+        var trimmed = text.TrimEnd(separators);
+        var start = trimmed.LastIndexOfAny(separators) + 1;
+        if (source.Glob >= start) return null;
+        var name = trimmed[start..];
+        return name is "" or "." or ".." ? null : name;
+    }
+
+    /// <summary>
+    /// cp, mv, install and ln (GNU and BSD): options anywhere before <c>--</c>; <c>-t DIR</c> names the destination folder,
+    /// <c>-T</c> makes the last operand the destination itself, and <c>install -d</c> creates every operand.
+    /// </summary>
+    private void PosixCopy(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
+    {
+        var gnu = !Model.IsMacOs;
+        // Short options that take a value: GNU -S SUFFIX and -t DIR, and install's -m, -o and -g; BSD install's -B, -f, -g, -m and -o.
+        var valueOptions = name == "install" ? gnu ? "mogSt" : "Bfgmo" : gnu ? "St" : "";
+        string[] longValueOptions = ["--target-directory", "--suffix", "--mode", "--owner", "--group", "--strip-program"];
+        var ended = false;
+        var itself = false;
+        var directoriesOnly = false;
+        DeviceArg? folder = null;
+        var operands = new List<DeviceArg>();
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var argument = arguments[index];
+            if (!ended && argument.Text == "--")
+            {
+                ended = true;
+                continue;
+            }
+            if (ended || argument.Text is not { Length: > 1 } option || option[0] != '-')
+            {
+                // An option word built at run time (-$FLAGS) is not a path.
+                if (ended || argument.Text is not null || !argument.Source.StartsWith('-')) operands.Add(argument);
+                continue;
+            }
+            if (option.StartsWith("--", StringComparison.Ordinal))
+            {
+                var equals = option.IndexOf('=');
+                var written = equals < 0 ? option : option[..equals];
+                if (written.Length < 4) continue;
+                if (gnu && written.Length >= 6 && "--no-target-directory".StartsWith(written, StringComparison.Ordinal)) itself = true;
+                if (longValueOptions.FirstOrDefault(value => value.StartsWith(written, StringComparison.Ordinal)) is not { } longOption) continue;
+                DeviceArg? value = equals >= 0 ? argument with { Text = option[(equals + 1)..], Glob = -1 } : index + 1 < arguments.Count ? arguments[++index] : null;
+                if (longOption == "--target-directory" && value is not null) folder = value;
+                continue;
+            }
+            for (var at = 1; at < option.Length; at++)
+            {
+                var flag = option[at];
+                if (gnu && flag == 'T') itself = true;
+                if (name == "install" && flag == 'd') directoriesOnly = true;
+                if (!valueOptions.Contains(flag)) continue;
+                DeviceArg? value = at + 1 < option.Length ? argument with { Text = option[(at + 1)..], Glob = -1 } : index + 1 < arguments.Count ? arguments[++index] : null;
+                if (flag == 't' && gnu && value is not null) folder = value;
+                break;
+            }
+        }
+        var directories = cwd.Everything;
+        if (directoriesOnly)
+            foreach (var operand in operands) Write(Target(operand with { Glob = -1 }, directories, msys));
+        else if (folder is { } target) CopyWrites(Target(target with { Glob = -1 }, directories, msys), null, operands, directories);
+        else if (operands.Count >= 2)
+        {
+            var destination = Target(operands[^1] with { Glob = -1 }, directories, msys);
+            if (itself) Write(destination);
+            else CopyWrites(destination, operands[^1], operands[..^1], directories);
+        }
+        else if (operands.Count == 1 && name == "ln") CopyWrites(null, null, operands, directories); // ln -s TARGET links it here
+    }
+
+    /// <summary>
+    /// xcopy SOURCE [DESTINATION] and robocopy SOURCE DESTINATION [FILE…]: options start with /. xcopy copies into the working
+    /// directory without a destination; robocopy copies the source folder's files (or the named ones) into the destination.
+    /// </summary>
+    private void WindowsCopyProgram(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
+    {
+        var directories = cwd.Everything;
+        if (name == "xcopy")
+        {
+            var operands = arguments.Where(argument => argument.Text?.StartsWith('/') != true).ToArray();
+            if (operands.Length == 0) return;
+            CopyWrites(operands.Length > 1 ? Target(operands[1] with { Glob = -1 }, directories, msys) : null, operands.Length > 1 ? operands[1] : null,
+                operands[..1], directories);
+            return;
+        }
+        var positional = arguments.TakeWhile(argument => argument.Text?.StartsWith('/') != true).ToArray();
+        if (positional.Length >= 2) CopyWrites(Target(positional[1] with { Glob = -1 }, directories, msys), null, positional[2..], directories);
+    }
+
     // ---- Unreadable shells (fish, unknown) and text a parser cannot read ----
 
     [GeneratedRegex(@"[^\s\p{Cc}'""`;|&(){}\[\]<>,$]+", RegexOptions.CultureInvariant)]
@@ -853,6 +1003,15 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     [GeneratedRegex(@"\[\s*(?:(?:System\s*\.\s*)?IO\s*\.\s*)?(?<type>File|Directory)\s*\]\s*::\s*Delete\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex StaticDeleteCall();
+
+    // A .Delete(…) method call on an object (FileInfo, DirectoryInfo or any other), not a static ::Delete.
+    [GeneratedRegex(@"\.\s*Delete\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex InstanceDeleteCall();
+
+    // PowerShell code built from text: [scriptblock]::Create(…) and $ExecutionContext.InvokeCommand.NewScriptBlock(…) or InvokeScript(…).
+    [GeneratedRegex(@"\[\s*(?:(?:System\s*\.\s*)?Management\s*\.\s*Automation\s*\.\s*)?ScriptBlock\s*\]\s*::\s*Create\s*\(|\.\s*InvokeCommand\s*\.\s*(?:NewScriptBlock|InvokeScript)\s*\(",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex ScriptBlockCreation();
 
     /// <summary>
     /// Text whose commands cannot be read asks only when it mentions a recognised delete or catastrophic
@@ -882,6 +1041,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                 PermissionChange(new(display, [], false));
         }
         if (StaticDeleteCall().Match(code) is { Success: true } call) deletes ??= call.Value.TrimEnd('(', ' ');
+        if (InstanceDeleteCall().IsMatch(code)) deletes ??= ".Delete()";
+        if (ScriptBlockCreation().Match(code) is { Success: true } creation)
+            Catastrophe($"Runs PowerShell code built when the command runs ({creation.Value.TrimEnd('(', ' ')}), which can't be checked before it runs.", display);
         if (deletes is not null && Admit())
             Deletes.Add(new(new(display, [], false), FolderItself: false, (shell, deletes)));
     }

@@ -419,9 +419,9 @@ internal sealed partial class DeviceShellAnalysis
 
         /// <summary>
         /// $name, ${name}, $env:NAME, $scope:name and $( … ). The home variables expand to the device's
-        /// home ($HOME; $env:USERPROFILE on Windows, $env:HOME elsewhere), $env:TEMP and $env:TMP on Windows
-        /// to its temp folder (<see cref="DevicePathContext.TempFolder"/>) and $PROFILE to the profile path;
-        /// any other value is only known at run time.
+        /// home ($HOME; $env:USERPROFILE on Windows, $env:HOME elsewhere), $env:TEMP, $env:TMP, $env:APPDATA,
+        /// $env:LOCALAPPDATA and $env:ProgramData on Windows to their folders (<see cref="DevicePathContext.WindowsFolder"/>)
+        /// and $PROFILE to the profile path; any other value is only known at run time.
         /// </summary>
         private void Variable(PsElement element, Action<string> appendText, ref bool dynamic, bool quoted)
         {
@@ -483,9 +483,8 @@ internal sealed partial class DeviceShellAnalysis
 
         private string? KnownValue(string name, string? member)
         {
-            if (member is null && paths.Model.IsWindows && name.StartsWith("env:", StringComparison.OrdinalIgnoreCase)
-                && paths.TempFolder(name[4..]) is { } temp)
-                return temp;
+            if (member is null && name.StartsWith("env:", StringComparison.OrdinalIgnoreCase) && paths.WindowsFolder(name[4..]) is { } variableFolder)
+                return variableFolder;
             if (paths.Home is not { } home) return null;
             var windows = paths.Model.IsWindows;
             var lower = name.ToLowerInvariant();
@@ -582,6 +581,15 @@ internal sealed partial class DeviceShellAnalysis
             return false;
         }
 
+        /// <summary>The text inside the parentheses that open at <paramref name="position"/>; null when they are unbalanced.</summary>
+        internal string? CaptureAt(int position, out int end)
+        {
+            _pos = position;
+            var inner = Capture('(', ')');
+            end = _pos;
+            return inner;
+        }
+
         /// <summary>The argument of a .NET call such as <c>[IO.File]::Delete(…)</c> starting at <paramref name="position"/>.</summary>
         internal PsToken? ArgumentAt(int position, out int end)
         {
@@ -616,6 +624,8 @@ internal sealed partial class DeviceShellAnalysis
         var cwd = new DeviceCwd(start, exact);
         PowerShellStatements(statements, windowsPowerShell, cwd, depth, 0);
         StaticDeletes(code, windowsPowerShell, cwd);
+        InstanceDeletes(code, windowsPowerShell, cwd);
+        ScriptBlockCreations(code, windowsPowerShell, cwd, depth);
     }
 
     private void PowerShellStatements(List<PsStatement> statements, bool windowsPowerShell, DeviceCwd cwd, int depth, int level)
@@ -697,10 +707,20 @@ internal sealed partial class DeviceShellAnalysis
             case "pop-location" or "popd":
                 cwd.Widen();
                 return;
-            case "set-content" or "add-content" or "out-file":
+            case "set-content" or "add-content" or "out-file" or "tee-object":
             case "sc" when windowsPowerShell:
-            case "ac" when windows:
-                ContentWrite(name == "out-file", tokens, cwd);
+            case "ac" or "tee" when windows:
+                ContentWrite(name is "out-file" or "tee-object" or "tee", tokens, cwd);
+                return;
+            case "copy-item" or "copy" or "cpi" or "move-item" or "move" or "mi":
+            case "cp" or "mv" when windows: // on Linux and macOS these run the native programs
+                CopyItem(tokens, cwd);
+                return;
+            case "new-item" or "ni":
+                NewItem(tokens, cwd);
+                return;
+            case "invoke-command" or "icm":
+                InvokeCommand(tokens, display);
                 return;
             case "start-process" or "saps":
             case "start" when windows:
@@ -714,7 +734,7 @@ internal sealed partial class DeviceShellAnalysis
         Native(windowsPowerShell ? DeviceShellFamily.WindowsPowerShell : DeviceShellFamily.PowerShell, name, arguments, display, display, cwd, depth, null);
     }
 
-    private enum PsParameter { Unknown, Path, LiteralPath, Recurse, Value, Switch }
+    private enum PsParameter { Unknown, Path, LiteralPath, Recurse, Value, Switch, Destination, Name }
 
     private static readonly string[] CommonValueParameters =
     [
@@ -807,6 +827,18 @@ internal sealed partial class DeviceShellAnalysis
 
     private void RemoveItem(List<PsToken> tokens, bool piped, string display, DeviceCwd cwd)
     {
+        var (targets, recursive, bound) = ItemTargets(tokens);
+        if (!bound && piped)
+        {
+            Delete(new("the items piped to Remove-Item", [], false), folderItself: false);
+            return;
+        }
+        DeleteItems(targets, recursive, display, cwd);
+    }
+
+    /// <summary>The paths a Remove-Item or Get-Item names (-Path, -LiteralPath or positional), whether it recurses, and whether any is named.</summary>
+    private static (List<(PsToken Token, bool Literal)> Targets, bool Recursive, bool Bound) ItemTargets(List<PsToken> tokens)
+    {
         var targets = new List<(PsToken Token, bool Literal)>();
         var recursive = false;
         var bound = false;
@@ -837,11 +869,12 @@ internal sealed partial class DeviceShellAnalysis
             bound = true;
             targets.Add((token, false));
         }
-        if (!bound && piped)
-        {
-            Delete(new("the items piped to Remove-Item", [], false), folderItself: false);
-            return;
-        }
+        return (targets, recursive, bound);
+    }
+
+    /// <summary>Deletes of PowerShell item paths: registry keys under HKLM or HKCR are catastrophic, other providers are not files.</summary>
+    private void DeleteItems(List<(PsToken Token, bool Literal)> targets, bool recursive, string display, DeviceCwd cwd)
+    {
         foreach (var (token, literal) in targets)
         {
             if (token.Splat)
@@ -995,6 +1028,7 @@ internal sealed partial class DeviceShellAnalysis
         ["stream"] = PsParameter.Value,
         ["width"] = PsParameter.Value,
         ["delimiter"] = PsParameter.Value,
+        ["variable"] = PsParameter.Value,
     };
 
     private void ContentWrite(bool outFile, List<PsToken> tokens, DeviceCwd cwd)
@@ -1019,11 +1053,257 @@ internal sealed partial class DeviceShellAnalysis
                 }
                 continue;
             }
-            // The first positional is the path (Out-File: FilePath); later ones are the value or encoding.
+            // The first positional is the path (Out-File and Tee-Object: FilePath); later ones are the value or encoding.
             if (!positional && !(outFile && targets.Count > 0)) targets.Add(token);
             positional = true;
         }
         foreach (var target in targets) Write(PowerShellPath(target.Argument with { Glob = -1 }, cwd.Everything));
+    }
+
+    private static readonly Dictionary<string, PsParameter> CopyItemParameters = new(StringComparer.Ordinal)
+    {
+        ["path"] = PsParameter.Path,
+        ["literalpath"] = PsParameter.LiteralPath,
+        ["pspath"] = PsParameter.LiteralPath,
+        ["lp"] = PsParameter.LiteralPath,
+        ["destination"] = PsParameter.Destination,
+        ["filter"] = PsParameter.Value,
+        ["include"] = PsParameter.Value,
+        ["exclude"] = PsParameter.Value,
+        ["credential"] = PsParameter.Value,
+        ["tosession"] = PsParameter.Value,
+        ["fromsession"] = PsParameter.Value,
+        ["container"] = PsParameter.Switch,
+        ["recurse"] = PsParameter.Switch,
+        ["force"] = PsParameter.Switch,
+        ["passthru"] = PsParameter.Switch,
+        ["whatif"] = PsParameter.Switch,
+        ["confirm"] = PsParameter.Switch,
+    };
+
+    /// <summary>
+    /// Copy-Item and Move-Item ([-Path] SOURCE [-Destination] DESTINATION) write their destination and, in a folder (the current
+    /// location when it is left out), each source's name in it.
+    /// </summary>
+    private void CopyItem(List<PsToken> tokens, DeviceCwd cwd)
+    {
+        var sources = new List<DeviceArg>();
+        PsToken? destination = null;
+        var named = new HashSet<PsParameter>();
+        var positionals = new List<List<PsToken>>();
+        for (var index = 0; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Kind == PsKind.Comma) continue;
+            if (token.IsParameter)
+            {
+                var (written, attached) = ParameterName(token);
+                var kind = BindParameter(written, CopyItemParameters);
+                switch (kind)
+                {
+                    case PsParameter.Path or PsParameter.LiteralPath:
+                        named.Add(PsParameter.Path);
+                        sources.AddRange(ParameterValues(tokens, ref index, attached, token).Select(value =>
+                            kind == PsParameter.LiteralPath ? value.Argument with { Glob = -1 } : value.Argument));
+                        break;
+                    case PsParameter.Destination:
+                        named.Add(PsParameter.Destination);
+                        destination = ParameterValues(tokens, ref index, attached, token).FirstOrDefault();
+                        break;
+                    case PsParameter.Value:
+                        if (attached is null) ParameterValues(tokens, ref index, null, token);
+                        break;
+                }
+                continue;
+            }
+            var values = new List<PsToken> { token };
+            while (index + 2 < tokens.Count && tokens[index + 1].Kind == PsKind.Comma)
+            {
+                values.Add(tokens[index + 2]);
+                index += 2;
+            }
+            positionals.Add(values);
+        }
+        // Positional arguments fill the positions a name did not bind: Path, then Destination.
+        var positional = 0;
+        if (!named.Contains(PsParameter.Path) && positional < positionals.Count) sources.AddRange(positionals[positional++].Select(value => value.Argument));
+        if (!named.Contains(PsParameter.Destination) && positional < positionals.Count) destination = positionals[positional][0];
+        var directories = cwd.Everything;
+        DeviceTarget? folder = null;
+        if (destination is not null)
+        {
+            if (PowerShellWriteTarget(destination, directories) is not { } resolved) return;
+            folder = resolved;
+        }
+        CopyWrites(folder, destination?.Argument, [.. sources.Select(PowerShellSourceName)], directories);
+    }
+
+    /// <summary>A PowerShell source as <see cref="SourceName"/> reads it: a source on another provider has no file name.</summary>
+    private static DeviceArg PowerShellSourceName(DeviceArg source) =>
+        source.Text is { } text && PowerShellProvider(text, out _) == PsProvider.FileSystem ? source : source with { Text = null };
+
+    /// <summary>A file system path a PowerShell command writes, resolved; null when it is only known at run time or not a file.</summary>
+    private DeviceTarget? PowerShellWriteTarget(PsToken token, IReadOnlyList<string>? directories)
+    {
+        if (token.Splat || token.ScriptBlock || token.Text is not { } text || PowerShellProvider(text, out var path) != PsProvider.FileSystem) return null;
+        return PowerShellPath(token.Argument with { Text = path, Glob = -1 }, directories);
+    }
+
+    private static readonly Dictionary<string, PsParameter> NewItemParameters = new(StringComparer.Ordinal)
+    {
+        ["path"] = PsParameter.Path,
+        ["pspath"] = PsParameter.Path,
+        ["lp"] = PsParameter.Path,
+        ["name"] = PsParameter.Name,
+        ["itemtype"] = PsParameter.Value,
+        ["type"] = PsParameter.Value,
+        ["value"] = PsParameter.Value,
+        ["target"] = PsParameter.Value,
+        ["credential"] = PsParameter.Value,
+        ["force"] = PsParameter.Switch,
+        ["whatif"] = PsParameter.Switch,
+        ["confirm"] = PsParameter.Switch,
+    };
+
+    /// <summary>New-Item [-Path] PATH… [-Name NAME]: creates each path, or NAME in each (the current location when no path is given).</summary>
+    private void NewItem(List<PsToken> tokens, DeviceCwd cwd)
+    {
+        var paths = new List<PsToken>();
+        PsToken? name = null;
+        var positional = false;
+        for (var index = 0; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Kind == PsKind.Comma) continue;
+            if (token.IsParameter)
+            {
+                var (written, attached) = ParameterName(token);
+                switch (BindParameter(written, NewItemParameters))
+                {
+                    case PsParameter.Path:
+                        paths.AddRange(ParameterValues(tokens, ref index, attached, token));
+                        break;
+                    case PsParameter.Name:
+                        name = ParameterValues(tokens, ref index, attached, token).FirstOrDefault();
+                        break;
+                    case PsParameter.Value:
+                        if (attached is null) ParameterValues(tokens, ref index, null, token);
+                        break;
+                }
+                continue;
+            }
+            if (positional) continue;
+            positional = true;
+            paths.Add(token);
+            while (index + 2 < tokens.Count && tokens[index + 1].Kind == PsKind.Comma)
+            {
+                paths.Add(tokens[index + 2]);
+                index += 2;
+            }
+        }
+        var directories = cwd.Everything;
+        var folders = paths.Select(path => PowerShellWriteTarget(path, directories)).OfType<DeviceTarget>().ToList();
+        if (name is null)
+        {
+            foreach (var folder in folders) Write(folder);
+            return;
+        }
+        if (name.Text is not { } created) return;
+        if (paths.Count == 0) folders.Add(new(".", directories ?? [], false));
+        foreach (var folder in folders)
+            Write(new(name.Source, [.. folder.Paths.Select(path => Model.Resolve(created, path)).OfType<string>()], false));
+    }
+
+    private static readonly Dictionary<string, PsParameter> InvokeCommandParameters = new(StringComparer.Ordinal)
+    {
+        ["scriptblock"] = PsParameter.Path,
+        ["command"] = PsParameter.Path,
+        ["filepath"] = PsParameter.LiteralPath,
+        ["pspath"] = PsParameter.LiteralPath,
+        ["computername"] = PsParameter.Value,
+        ["cn"] = PsParameter.Value,
+        ["session"] = PsParameter.Value,
+        ["argumentlist"] = PsParameter.Value,
+        ["args"] = PsParameter.Value,
+        ["inputobject"] = PsParameter.Value,
+        ["credential"] = PsParameter.Value,
+        ["port"] = PsParameter.Value,
+        ["applicationname"] = PsParameter.Value,
+        ["throttlelimit"] = PsParameter.Value,
+        ["configurationname"] = PsParameter.Value,
+        ["connectionuri"] = PsParameter.Value,
+        ["uri"] = PsParameter.Value,
+        ["cu"] = PsParameter.Value,
+        ["authentication"] = PsParameter.Value,
+        ["certificatethumbprint"] = PsParameter.Value,
+        ["sessionoption"] = PsParameter.Value,
+        ["jobname"] = PsParameter.Value,
+        ["sessionname"] = PsParameter.Value,
+        ["hostname"] = PsParameter.Value,
+        ["username"] = PsParameter.Value,
+        ["keyfilepath"] = PsParameter.Value,
+        ["idkeyfilepath"] = PsParameter.Value,
+        ["subsystem"] = PsParameter.Value,
+        ["connectingtimeout"] = PsParameter.Value,
+        ["vmid"] = PsParameter.Value,
+        ["vmguid"] = PsParameter.Value,
+        ["vmname"] = PsParameter.Value,
+        ["containerid"] = PsParameter.Value,
+        ["sshconnection"] = PsParameter.Value,
+        ["options"] = PsParameter.Value,
+        ["asjob"] = PsParameter.Switch,
+        ["hidecomputername"] = PsParameter.Switch,
+        ["hcn"] = PsParameter.Switch,
+        ["indisconnectedsession"] = PsParameter.Switch,
+        ["disconnected"] = PsParameter.Switch,
+        ["enablenetworkaccess"] = PsParameter.Switch,
+        ["nonewscope"] = PsParameter.Switch,
+        ["usessl"] = PsParameter.Switch,
+        ["allowredirection"] = PsParameter.Switch,
+        ["remotedebug"] = PsParameter.Switch,
+        ["runasadministrator"] = PsParameter.Switch,
+        ["sshtransport"] = PsParameter.Switch,
+    };
+
+    /// <summary>
+    /// Invoke-Command runs a script block: a literal one was analysed with the statement's blocks, but one only known at run time
+    /// (-ScriptBlock $sb, or no literal block among its positional arguments) is unreadable, like iex. -FilePath runs a script.
+    /// </summary>
+    private void InvokeCommand(List<PsToken> tokens, string display)
+    {
+        var namedBlock = false;
+        PsToken? block = null;
+        var file = false;
+        var literalBlock = false;
+        var positional = false;
+        for (var index = 0; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Kind == PsKind.Comma) continue;
+            if (token.IsParameter)
+            {
+                var (written, attached) = ParameterName(token);
+                switch (BindParameter(written, InvokeCommandParameters))
+                {
+                    case PsParameter.Path:
+                        namedBlock = true;
+                        block = ParameterValues(tokens, ref index, attached, token).FirstOrDefault();
+                        break;
+                    case PsParameter.LiteralPath:
+                        file = true;
+                        ParameterValues(tokens, ref index, attached, token);
+                        break;
+                    case PsParameter.Value:
+                        if (attached is null) ParameterValues(tokens, ref index, null, token);
+                        break;
+                }
+                continue;
+            }
+            if (token.ScriptBlock) literalBlock = true;
+            else positional = true;
+        }
+        if (namedBlock ? block is not { ScriptBlock: true } : !file && !literalBlock && positional)
+            Catastrophe("Runs a PowerShell script block built when the command runs (Invoke-Command), which can't be checked before it runs.", display);
     }
 
     private static readonly Dictionary<string, PsParameter> StartProcessParameters = new(StringComparer.Ordinal)
@@ -1228,11 +1508,135 @@ internal sealed partial class DeviceShellAnalysis
             var argument = lexer.ArgumentAt(call.Index + call.Length, out var end);
             var close = code.IndexOf(')', end);
             var display = code[call.Index..(close < 0 ? code.Length : close + 1)];
-            var resolved = argument is { Kind: PsKind.Word, ScriptBlock: false, Splat: false, Text: not null }
-                ? PowerShellPath(argument.Argument with { Glob = -1 }, cwd.Everything)
-                : new DeviceTarget(display, [], false);
+            var resolved = DotNetPath(argument, cwd.Everything) ?? new DeviceTarget(display, [], false);
             Delete(resolved.Paths.Count == 0 ? resolved with { Display = display } : resolved,
                 folderItself: call.Groups["type"].Value.Equals("Directory", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>
+    /// A path passed to .NET: resolved against the process's directory as written (.NET expands no <c>~</c>); null when
+    /// it is not one literal value. The directories a command may run in include the process's own, where it started.
+    /// </summary>
+    private DeviceTarget? DotNetPath(PsToken? argument, IReadOnlyList<string>? directories) =>
+        argument is { Kind: PsKind.Word, ScriptBlock: false, Splat: false, Text: not null } ? Target(argument.Argument with { Glob = -1 }, directories) : null;
+
+    [GeneratedRegex(@"\(\s*(?:Get-Item|gi|New-Object)\s|\[\s*(?:System\s*\.\s*)?IO\s*\.\s*(?<type>FileInfo|DirectoryInfo)\s*\]\s*::\s*new\s*\(",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex FileObject();
+
+    [GeneratedRegex(@"^(?:System\.)?IO\.(?<type>FileInfo|DirectoryInfo)$", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex FileObjectType();
+
+    [GeneratedRegex(@"\G\s*\.\s*Delete\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex DeleteCallHere();
+
+    /// <summary>
+    /// .Delete() on a file or folder object: <c>(Get-Item X).Delete()</c>, <c>[IO.DirectoryInfo]::new(X).Delete($true)</c> or
+    /// <c>(New-Object IO.FileInfo X).Delete()</c> deletes X; any other object's .Delete() ($item.Delete()) has a target only
+    /// known at run time, so it asks.
+    /// </summary>
+    private void InstanceDeletes(string code, bool windowsPowerShell, DeviceCwd cwd)
+    {
+        var placed = new HashSet<int>();
+        foreach (Match match in FileObject().Matches(code))
+        {
+            var lexer = new PsLexer(code, paths, windowsPowerShell);
+            List<(PsToken Token, bool Literal)>? items = null;
+            DeviceTarget? target = null;
+            var directory = match.Groups["type"].Success && match.Groups["type"].Value.Equals("DirectoryInfo", StringComparison.OrdinalIgnoreCase);
+            int end;
+            if (match.Groups["type"].Success)
+            {
+                // [IO.FileInfo]::new(X): one argument, then the closing parenthesis.
+                var argument = lexer.ArgumentAt(match.Index + match.Length, out end);
+                while (end < code.Length && IsBlank(code[end])) end++;
+                if (end >= code.Length || code[end] != ')') continue;
+                end++;
+                target = DotNetPath(argument, cwd.Everything);
+            }
+            else
+            {
+                var inner = lexer.CaptureAt(match.Index, out end);
+                if (inner is null || new PsLexer(inner, paths, windowsPowerShell).Lex() is not [{ Elements: [var element] }]
+                    || element.Tokens is not [{ Text: { } command }, .. var arguments]) continue;
+                if (command.Equals("New-Object", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (NewFileObject(arguments) is not var (type, argument)) continue;
+                    directory = type.Equals("DirectoryInfo", StringComparison.OrdinalIgnoreCase);
+                    target = DotNetPath(argument, cwd.Everything);
+                }
+                else
+                {
+                    var (targets, _, bound) = ItemTargets(arguments);
+                    if (bound) items = targets;
+                }
+            }
+            if (DeleteCallHere().Match(code, end) is not { Success: true } call) continue;
+            placed.Add(call.Index + call.Length - 1);
+            var display = code[match.Index..ArgumentsEnd(code, call.Index + call.Length)];
+            // Delete($true) deletes a folder with everything in it.
+            var folderItself = directory || code.AsSpan(call.Index + call.Length).TrimStart().Length > 0 && code.AsSpan(call.Index + call.Length).TrimStart()[0] != ')';
+            if (items is not null) DeleteItems(items, folderItself, display, cwd);
+            else Delete(target is { Paths.Count: > 0 } ? target : new(display, [], false), folderItself);
+        }
+        foreach (Match call in InstanceDeleteCall().Matches(code))
+        {
+            if (placed.Contains(call.Index + call.Length - 1)) continue;
+            var start = code.LastIndexOfAny([';', '\n', '\r', '|', '{'], Math.Max(0, call.Index - 1)) + 1;
+            Delete(new(code[start..ArgumentsEnd(code, call.Index + call.Length)].Trim(), [], false), folderItself: false);
+        }
+    }
+
+    // New-Object [-TypeName] IO.FileInfo|IO.DirectoryInfo [-ArgumentList] X: the type and its one argument.
+    private static (string Type, PsToken Argument)? NewFileObject(IReadOnlyList<PsToken> tokens)
+    {
+        PsToken? type = null;
+        var arguments = new List<PsToken>();
+        for (var index = 0; index < tokens.Count; index++)
+        {
+            var token = tokens[index];
+            if (token.Kind == PsKind.Comma) continue;
+            if (token.IsParameter)
+            {
+                var (written, attached) = ParameterName(token);
+                var parameter = written.ToLowerInvariant();
+                var values = ParameterValues([.. tokens], ref index, attached, token);
+                if ("typename".StartsWith(parameter, StringComparison.Ordinal)) type = values.FirstOrDefault();
+                else if ("argumentlist".StartsWith(parameter, StringComparison.Ordinal) || parameter == "args") arguments.AddRange(values);
+                else return null; // -ComObject, -Property: not a file object
+                continue;
+            }
+            if (type is null) type = token;
+            else arguments.Add(token);
+        }
+        return type?.Text is { } name && FileObjectType().Match(name) is { Success: true } match && arguments is [var argument]
+            ? (match.Groups["type"].Value, argument) : null;
+    }
+
+    /// <summary>The end of a call's arguments: just past the parenthesis that closes the one before <paramref name="start"/>.</summary>
+    private static int ArgumentsEnd(string code, int start)
+    {
+        var close = code.IndexOf(')', start);
+        return close < 0 ? code.Length : close + 1;
+    }
+
+    /// <summary>
+    /// [scriptblock]::Create(…), $ExecutionContext.InvokeCommand.NewScriptBlock(…) and InvokeScript(…): code from one literal
+    /// string is analysed like iex 'code'; code built at run time is unreadable.
+    /// </summary>
+    private void ScriptBlockCreations(string code, bool windowsPowerShell, DeviceCwd cwd, int depth)
+    {
+        foreach (Match call in ScriptBlockCreation().Matches(code))
+        {
+            var argument = new PsLexer(code, paths, windowsPowerShell).ArgumentAt(call.Index + call.Length, out var end);
+            while (end < code.Length && IsBlank(code[end])) end++;
+            var display = code[call.Index..ArgumentsEnd(code, end)];
+            if (argument is { Kind: PsKind.Word, ScriptBlock: false, Splat: false, Text: { } text } && end < code.Length && code[end] == ')')
+                Nested(windowsPowerShell ? DeviceShellFamily.WindowsPowerShell : DeviceShellFamily.PowerShell,
+                    windowsPowerShell ? "powershell" : "pwsh", text, cwd.Current, depth, display);
+            else
+                Catastrophe($"Runs PowerShell code built when the command runs ({call.Value.TrimEnd('(', ' ')}), which can't be checked before it runs.", display);
         }
     }
 }

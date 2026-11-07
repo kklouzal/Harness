@@ -822,6 +822,208 @@ public sealed class DeviceActionPolicyTests
     public void FileToolWritesThatCannotBePlacedAsk(string os, string path) =>
         Expect("protected", Files(os, "file_create", path), path);
 
+    // ---- Recognition gaps closed in review (devlist, 2026-11-07): equivalents of listed items ----
+
+    [Theory]
+    // Disks: macOS diskutil verbs that erase or repartition, in any case.
+    [InlineData("macos", "zsh", "diskutil eraseDisk APFS Blank disk2", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil eraseVolume JHFS+ Untitled disk2s1", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil partitionDisk disk2 GPT JHFS+ Data 100%", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil zeroDisk disk2", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil randomDisk 3 disk2", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil secureErase 0 disk2", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil reformat disk2s1", "catastrophic")]
+    [InlineData("macos", "zsh", "/usr/sbin/diskutil apfs deleteContainer disk3", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil apfs deleteVolume disk3s5", "catastrophic")]
+    [InlineData("macos", "zsh", "diskutil apfs eraseVolume disk3s5 -name Data", "catastrophic")]
+    [InlineData("macos", "bash", "diskutil erasedisk apfs x disk4", "catastrophic")]
+    [InlineData("macos", "fish", "diskutil eraseDisk APFS Blank disk2", "catastrophic")]
+    // Power: init and telinit to runlevels 0 and 6, and systemctl kexec; halt -p and shutdown -r were already covered.
+    [InlineData("linux", "bash", "init 0", "catastrophic")]
+    [InlineData("linux", "bash", "/sbin/init 6", "catastrophic")]
+    [InlineData("linux", "bash", "telinit 0", "catastrophic")]
+    [InlineData("linux", "sh", "telinit 6", "catastrophic")]
+    [InlineData("linux", "bash", "systemctl kexec", "catastrophic")]
+    [InlineData("linux", "bash", "systemctl --force kexec", "catastrophic")]
+    [InlineData("linux", "bash", "halt -p", "catastrophic")]
+    [InlineData("linux", "bash", "shutdown -r now", "catastrophic")]
+    // Protected-path writes through POSIX cp, mv, install and ln (tee was already covered).
+    [InlineData("linux", "bash", "cp evil.sh ~/.bashrc", "protected")]
+    [InlineData("linux", "bash", "cp dotfiles/.bashrc ~", "protected")]
+    [InlineData("linux", "bash", "cp dotfiles/.zshrc dotfiles/.profile /home/ann", "protected")]
+    [InlineData("linux", "bash", "cp -f x/.gitconfig ~/", "protected")]
+    [InlineData("linux", "bash", "cp payload.desktop ~/.config/autostart/", "protected")]
+    [InlineData("linux", "bash", "mv x.service ~/.config/systemd/user", "protected")]
+    [InlineData("linux", "bash", "install -m 755 tool /usr/local/bin/", "protected")]
+    [InlineData("linux", "bash", "install -D -m 600 key ~/.ssh/authorized_keys", "protected")]
+    [InlineData("linux", "bash", "install -d /etc/myapp", "protected")]
+    [InlineData("linux", "bash", "cp -t ~/.ssh id_ed25519", "protected")]
+    [InlineData("linux", "bash", "cp --target-directory=/etc hosts", "protected")]
+    [InlineData("linux", "bash", "cp hosts -t /etc", "protected")]
+    [InlineData("linux", "bash", "ln -s ~/Harness/evil.sh ~/.bashrc", "protected")]
+    [InlineData("linux", "bash", "ln -sf ~/dotfiles/.zshrc ~", "protected")]
+    [InlineData("linux", "bash", "cd ~/.ssh && ln -s ../Harness/k authorized_keys", "protected")]
+    [InlineData("linux", "bash", "cd /etc && ln -s /tmp/x", "protected")]
+    [InlineData("linux", "bash", "echo x | tee ~/.bashrc", "protected")]
+    [InlineData("macos", "zsh", "cp agent.plist ~/Library/LaunchAgents/", "protected")]
+    [InlineData("windows", "bash", "cp x.bat \"/c/Users/ann/AppData/Roaming/Microsoft/Windows/Start Menu/Programs/Startup/\"", "protected")]
+    [InlineData("linux", "pwsh", "cp x ~/.bashrc", "protected")]
+    [InlineData("linux", "pwsh", "Copy-Item x ~/.bashrc", "protected")]
+    [InlineData("linux", "pwsh", "'x' | tee -a ~/.bashrc", "protected")]
+    // PowerShell Copy-Item, Move-Item, New-Item and Tee-Object (Set-Content, Add-Content and Out-File were already covered).
+    [InlineData("windows", "pwsh", @"Copy-Item evil.bat ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup""", "protected")]
+    [InlineData("windows", "pwsh", @"Copy-Item -Path x.dll -Destination 'C:\Program Files\App\'", "protected")]
+    [InlineData("windows", "pwsh", @"Copy-Item -Destination C:\Windows\System32 -Path x.dll", "protected")]
+    [InlineData("windows", "pwsh", "copy x.ps1 $PROFILE", "protected")]
+    [InlineData("windows", "pwsh", @"cp D:\dotfiles\.gitconfig ~", "protected")]
+    [InlineData("windows", "pwsh", @"Copy-Item D:\dotfiles\.gitconfig, D:\dotfiles\.npmrc C:\Users\ann", "protected")]
+    [InlineData("windows", "pwsh", @"Move-Item task.xml C:\Windows\System32\Tasks\Evil", "protected")]
+    [InlineData("windows", "pwsh", @"mi a.dll C:\Windows\a.dll", "protected")]
+    [InlineData("windows", "pwsh", "New-Item -Path $PROFILE -Force", "protected")]
+    [InlineData("windows", "pwsh", @"New-Item -ItemType File -Path C:\Users\ann\.ssh -Name authorized_keys -Value k", "protected")]
+    [InlineData("windows", "pwsh", @"ni C:\ProgramData\x.txt", "protected")]
+    [InlineData("windows", "pwsh", @"New-Item -ItemType SymbolicLink -Path C:\Users\ann\.gitconfig -Target D:\x", "protected")]
+    [InlineData("windows", "pwsh", @"'x' | Tee-Object -FilePath C:\Windows\x.txt", "protected")]
+    [InlineData("windows", "pwsh", @"'x' | tee C:\Users\ann\.npmrc", "protected")]
+    [InlineData("windows", "pwsh", @"robocopy C:\src C:\Windows\x", "protected")]
+    // cmd copy, xcopy, move and robocopy.
+    [InlineData("windows", "cmd", @"copy evil.bat ""%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup""", "protected")]
+    [InlineData("windows", "cmd", @"copy /y x.dll ""C:\Program Files\App""", "protected")]
+    [InlineData("windows", "cmd", @"copy/y x.dll C:\Windows\x.dll", "protected")]
+    [InlineData("windows", "cmd", @"copy D:\dotfiles\.gitconfig %USERPROFILE%", "protected")]
+    [InlineData("windows", "cmd", @"copy %USERPROFILE%\.gitconfig+extra.txt", "protected")]
+    [InlineData("windows", "cmd", @"cd /d C:\Windows && copy D:\x.dll", "protected")]
+    [InlineData("windows", "cmd", @"xcopy /y x.dll C:\Windows\System32\", "protected")]
+    [InlineData("windows", "cmd", @"move task.xml C:\Windows\System32\Tasks\", "protected")]
+    [InlineData("windows", "cmd", @"robocopy D:\src ""%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup"" evil.bat /r:0", "protected")]
+    // %APPDATA%, %LOCALAPPDATA%, %PROGRAMDATA% and their $env: forms name their folders.
+    [InlineData("windows", "cmd", @"echo x > ""%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\x.bat""", "protected")]
+    [InlineData("windows", "pwsh", @"Set-Content ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\x.bat"" x", "protected")]
+    [InlineData("windows", "pwsh", @"'{}' > ""$env:LOCALAPPDATA\Harness Companion\config.json""", "protected")]
+    [InlineData("windows", "pwsh", @"Set-Content ${env:ProgramData}\x.txt x", "protected")]
+    [InlineData("windows", "cmd", "rd /s /q %PROGRAMDATA%", "catastrophic")]
+    [InlineData("windows", "pwsh", "Remove-Item $env:ProgramData -Recurse", "catastrophic")]
+    // Code built from text, like iex: [scriptblock]::Create and Invoke-Command of a run-time block; literal code is analysed.
+    [InlineData("windows", "pwsh", "[scriptblock]::Create($code).Invoke()", "catastrophic")]
+    [InlineData("windows", "pwsh", "& ([scriptblock]::Create((Get-Content x.txt -Raw)))", "catastrophic")]
+    [InlineData("windows", "powershell", "[System.Management.Automation.ScriptBlock]::Create(\"Remove-Item $p\").Invoke()", "catastrophic")]
+    [InlineData("windows", "pwsh", "$ExecutionContext.InvokeCommand.NewScriptBlock($s).Invoke()", "catastrophic")]
+    [InlineData("windows", "pwsh", "$ExecutionContext.InvokeCommand.InvokeScript($s)", "catastrophic")]
+    [InlineData("windows", "pwsh", "Invoke-Command -ScriptBlock $sb", "catastrophic")]
+    [InlineData("windows", "pwsh", "icm $sb", "catastrophic")]
+    [InlineData("windows", "pwsh", "Invoke-Command -ComputerName srv -ScriptBlock $sb", "catastrophic")]
+    [InlineData("linux", "pwsh", "Invoke-Command srv $sb", "catastrophic")]
+    [InlineData("windows", "pwsh", @"[scriptblock]::Create('Remove-Item C:\Users\ann\Documents -Recurse').Invoke()", "delete")]
+    [InlineData("windows", "pwsh", @"Invoke-Command -ScriptBlock { Remove-Item C:\Users\ann\Documents -Recurse }", "delete")]
+    [InlineData("windows", "pwsh", "}[scriptblock]::Create('x')", "catastrophic")]
+    // .Delete() on file and folder objects deletes their path; on any other object the target is unknown, so it asks.
+    [InlineData("windows", "pwsh", @"(Get-Item C:\Users\ann\Documents\x.txt).Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"(gi -LiteralPath 'C:\Users\ann\Documents\d').Delete($true)", "delete")]
+    [InlineData("windows", "pwsh", @"[IO.DirectoryInfo]::new('C:\Users\ann\Documents').Delete($true)", "delete")]
+    [InlineData("windows", "pwsh", @"[System.IO.FileInfo]::new('C:\Windows\win.ini').Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"[IO.DirectoryInfo]::new('C:\Windows').Delete($true)", "catastrophic")]
+    [InlineData("windows", "pwsh", @"(New-Object IO.DirectoryInfo 'C:\Users\ann').Delete($true)", "catastrophic")]
+    [InlineData("windows", "pwsh", @"(New-Object -TypeName System.IO.FileInfo -ArgumentList C:\x\y.txt).Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"(Get-Item $p).Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"$f = Get-Item C:\Users\ann\Harness\x; $f.Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"Get-ChildItem C:\Users\ann\Harness\x | ForEach-Object { $_.Delete() }", "delete")]
+    [InlineData("linux", "pwsh", "(Get-Item ~/Documents/x).Delete()", "delete")]
+    [InlineData("windows", "pwsh", @"}(Get-Item C:\x).Delete()", "delete")]
+    // .NET expands no ~: this is <cwd>\~\Harness\x, outside the approved folders.
+    [InlineData("windows", "pwsh", @"[IO.File]::Delete('~\Harness\x')", "delete")]
+    public void ListedItemEquivalentsAsk(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
+
+    [Theory]
+    [InlineData("macos", "zsh", "diskutil list")]
+    [InlineData("macos", "zsh", "diskutil info disk2")]
+    [InlineData("macos", "zsh", "diskutil apfs list")]
+    [InlineData("macos", "zsh", "diskutil mount disk2s1")]
+    [InlineData("macos", "zsh", "diskutil eject disk2")]
+    [InlineData("linux", "bash", "git init")]
+    [InlineData("linux", "bash", "npm init -y")]
+    [InlineData("linux", "bash", "telinit q")]
+    [InlineData("linux", "bash", "systemctl status kexec-tools")]
+    [InlineData("linux", "bash", "cp a.txt ~/Harness/b.txt")]
+    [InlineData("linux", "bash", "cp -r src dist")]
+    [InlineData("linux", "bash", "mv build.log /tmp/")]
+    [InlineData("linux", "bash", "install -m 755 bin/tool ~/.local/bin/")]
+    [InlineData("linux", "bash", "ln -s ../lib lib")]
+    [InlineData("linux", "bash", "cp ~/.bashrc ~/.bashrc.bak")]
+    [InlineData("linux", "bash", "cp ~/.gitconfig ~/Harness/backup/gitconfig")]
+    [InlineData("linux", "bash", "cp -t ~/Harness/out a.txt b.txt")]
+    [InlineData("windows", "pwsh", @"Copy-Item C:\Users\ann\Harness\a.txt C:\Users\ann\Documents\b.txt")]
+    [InlineData("windows", "pwsh", @"Copy-Item -Recurse .\src .\dist")]
+    [InlineData("windows", "pwsh", @"Move-Item x.log $env:TEMP\")]
+    [InlineData("windows", "pwsh", @"Copy-Item C:\Users\ann\.gitconfig C:\Users\ann\Harness\gitconfig.bak")]
+    [InlineData("windows", "pwsh", @"New-Item -ItemType Directory C:\Users\ann\Harness\new")]
+    [InlineData("windows", "pwsh", @"ni notes.txt -Value hi")]
+    [InlineData("windows", "pwsh", @"'x' | Tee-Object -Variable out | Out-Null")]
+    [InlineData("windows", "pwsh", @"Copy-Item HKCU:\Software\A HKCU:\Software\B")]
+    [InlineData("windows", "cmd", @"copy a.txt b.txt")]
+    [InlineData("windows", "cmd", @"copy /y C:\Users\ann\Harness\a.txt %TEMP%\")]
+    [InlineData("windows", "cmd", @"xcopy /e /i src C:\Users\ann\Harness\dist")]
+    [InlineData("windows", "cmd", @"move a.txt C:\Users\ann\Documents")]
+    [InlineData("windows", "cmd", @"robocopy C:\Users\ann\Harness\src D:\backup /e /xf *.tmp")]
+    [InlineData("windows", "pwsh", @"Remove-Item $env:LOCALAPPDATA\Temp\x -Recurse")]
+    [InlineData("windows", "cmd", @"del %LOCALAPPDATA%\Temp\x.log")]
+    [InlineData("windows", "pwsh", @"Get-ChildItem $env:APPDATA")]
+    [InlineData("windows", "pwsh", "[scriptblock]::Create('Get-Date').Invoke()")]
+    [InlineData("windows", "pwsh", "Invoke-Command -ScriptBlock { Get-Date }")]
+    [InlineData("windows", "pwsh", "Invoke-Command -ComputerName srv -Port 5986 { Get-Date }")]
+    [InlineData("windows", "pwsh", @"Invoke-Command -FilePath .\deploy.ps1 -ComputerName srv")]
+    [InlineData("windows", "pwsh", @"(Get-Item C:\Users\ann\Harness\x.txt).Delete()")]
+    [InlineData("windows", "pwsh", @"[IO.DirectoryInfo]::new(""$env:TEMP\build"").Delete($true)")]
+    [InlineData("windows", "pwsh", @"(New-Object IO.FileInfo 'C:\Users\ann\Harness\x').Delete()")]
+    [InlineData("windows", "pwsh", @"(Get-Item C:\Users\ann\Harness\x).LastWriteTime")]
+    [InlineData("windows", "pwsh", @"[IO.File]::Delete('C:\Users\ann\Harness\x')")]
+    public void ListedItemLookAlikesRunFreely(string os, string shell, string command) => Expect("", Exec(os, shell, command), command);
+
+    [Theory]
+    // The Windows app-data variables follow the temp variables' rule: not trusted in a command that may set them or with no
+    // known working directory (a terminal's later lines), so a delete with them asks and a write with them is not placed.
+    [InlineData("pwsh", @"$env:LOCALAPPDATA = 'D:\x'; Remove-Item $env:LOCALAPPDATA\Temp\y", "", "delete")]
+    [InlineData("cmd", @"set LOCALAPPDATA=D:\x&& del %LOCALAPPDATA%\Temp\y", "", "delete")]
+    [InlineData("pwsh", @"Remove-Item $env:LOCALAPPDATA\Temp\y", null, "delete")]
+    [InlineData("pwsh", @"$env:APPDATA = 'D:\x'; Set-Content ""$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\a.bat"" x", "", "")]
+    public void AppDataVariablesAreNotTrustedWhenTheyMayHaveChanged(string shell, string command, string? cwd, string expected) =>
+        Expect(expected, Exec("windows", shell, command, cwd), command);
+
+    [Fact]
+    public void AppDataVariablesNameTheirFolders()
+    {
+        Assert.Equal([@"C:\Users\ann\AppData\Roaming\Code\x.txt"],
+            Assert.Single(Exec("windows", "cmd", @"del %APPDATA%\Code\x.txt").Findings).Targets);
+        Assert.Equal([@"C:\Users\ann\AppData\Local\Programs\x"],
+            Assert.Single(Exec("windows", "pwsh", @"Remove-Item $env:LOCALAPPDATA\Programs\x").Findings).Targets);
+        Assert.Equal([@"C:\ProgramData\x.txt"], Assert.Single(Exec("windows", "pwsh", @"'x' > $env:PROGRAMDATA\x.txt").Findings).Targets);
+    }
+
+    [Fact]
+    public void ACopyChecksEachSourcesNameInADestinationFolder()
+    {
+        var finding = Assert.Single(Exec("linux", "bash", "cp dotfiles/.bashrc notes.txt ~").Findings);
+        Assert.Equal(DeviceActionKind.ProtectedPath, finding.Kind);
+        Assert.Equal(["/home/ann/.bashrc"], finding.Targets);
+        Assert.Equal(["C:\\Users\\ann\\.ssh\\authorized_keys"],
+            Assert.Single(Exec("windows", "pwsh", @"New-Item C:\Users\ann\.ssh -Name authorized_keys -ItemType File").Findings).Targets);
+    }
+
+    [Fact]
+    public void AnObjectsDeleteNamesItsPathAndAFolderWithEverythingInIt()
+    {
+        var file = Assert.Single(Exec("windows", "pwsh", @"(Get-Item C:\Users\ann\Documents\x.txt).Delete()").Findings);
+        Assert.Equal([@"C:\Users\ann\Documents\x.txt"], file.Targets);
+        Assert.DoesNotContain(@"C:\Users\ann\Documents\x.txt", file.FolderChoices);
+        var folder = Assert.Single(Exec("windows", "pwsh", @"[IO.DirectoryInfo]::new('C:\Users\ann\Documents\d').Delete($true)").Findings);
+        Assert.Equal([@"C:\Users\ann\Documents\d"], folder.Targets);
+        Assert.Contains(@"C:\Users\ann\Documents\d", folder.FolderChoices);
+        var unknown = Assert.Single(Exec("windows", "pwsh", "$item.Delete()").Findings);
+        Assert.Equal(DeviceActionKind.DeleteOutsideFolders, unknown.Kind);
+        Assert.Equal(["$item.Delete()"], unknown.Targets);
+        Assert.Empty(unknown.FolderChoices);
+    }
+
     // ---- File tools ----
 
     [Theory]

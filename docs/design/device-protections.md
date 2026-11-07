@@ -34,7 +34,7 @@ Any delete whose target, resolved against the call's working directory, lies out
 
 The deletes to recognise:
 - **POSIX:** `rm`, `rmdir`, `unlink`, `shred`, `find … -delete`, and `find … -exec rm`. The `mv` and `rsync --delete` forms are out of scope (see below).
-- **PowerShell:** `Remove-Item` and its aliases `rm`, `del`, `erase`, `rd`, `ri` and `rmdir`, plus `[System.IO.File]::Delete` and `[System.IO.Directory]::Delete`.
+- **PowerShell:** `Remove-Item` and its aliases `rm`, `del`, `erase`, `rd`, `ri` and `rmdir`, plus `[System.IO.File]::Delete` and `[System.IO.Directory]::Delete`, and `.Delete()` on a file or folder object: `(Get-Item X).Delete()`, `[IO.FileInfo]::new(X).Delete()`, `[IO.DirectoryInfo]::new(X).Delete($true)` and `(New-Object IO.DirectoryInfo X).Delete()` delete X; `.Delete()` on any other object (`$item.Delete()`) has a target that can't be resolved, so it asks.
 - **cmd:** `del`, `erase`, `rd` and `rmdir`.
 - **File tools:** none of them delete today.
 
@@ -46,17 +46,18 @@ Inside or outside the approved folders:
 - **Disks and boot:**
   - `mkfs*`, `dd` with `of=/dev/…`, `wipefs`, `fdisk`, `parted` and `sgdisk`;
   - `diskpart`, `format`, `Format-Volume`, `Clear-Disk`, `Initialize-Disk` and `Remove-Partition`;
+  - `diskutil` (macOS) with `eraseDisk`, `eraseVolume`, `partitionDisk`, `zeroDisk`, `randomDisk`, `secureErase` or `reformat`, or `apfs deleteContainer`, `apfs deleteVolume` or `apfs eraseVolume` (verbs in any case; `diskutil list`, `info` and the other verbs run freely);
   - `bcdedit`, `bcdboot`, `efibootmgr`, `grub-install` and `update-grub`.
 - **Elevation:** `sudo`, `su`, `doas` and `pkexec`; `runas` and `Start-Process … -Verb RunAs`; `gsudo`.
 - **System recovery and keys:**
   - `vssadmin delete`, `wbadmin delete`, `wmic shadowcopy delete` and `cipher /w`;
   - `reg delete` or `Remove-Item` on `HKLM:` or `HKCR:`;
   - `chmod`, `chown`, `icacls` or `takeown` applied recursively to a critical path.
-- **Power:** `shutdown`, `reboot`, `poweroff` and `halt`; `systemctl poweroff`, `systemctl reboot` and `systemctl halt`; `Restart-Computer` and `Stop-Computer`.
-- **Unreadable commands** (fail closed): `-EncodedCommand`/`-enc`, `Invoke-Expression`/`iex` of a non-literal, `eval` of a non-literal, and nesting beyond the analyser's depth.
+- **Power:** `shutdown`, `reboot`, `poweroff` and `halt` (with any options); `systemctl poweroff`, `systemctl reboot`, `systemctl halt` and `systemctl kexec`; `init 0`, `init 6`, `telinit 0` and `telinit 6`; `Restart-Computer` and `Stop-Computer`.
+- **Unreadable commands** (fail closed): `-EncodedCommand`/`-enc`, `Invoke-Expression`/`iex` of a non-literal, `[scriptblock]::Create(…)` (and `$ExecutionContext.InvokeCommand.NewScriptBlock`/`InvokeScript`) of a non-literal, `Invoke-Command` with a script block known only at run time (`-ScriptBlock $sb`), `eval` of a non-literal, and nesting beyond the analyser's depth. Literal code passed to them is analysed instead.
 
 ### What asks for writes: kind `protected_path`
-These apply to `file_write`, `file_edit`, `file_create`, a `node_copy` destination, and shell redirection or `Set-Content`/`Out-File` targets where the analyser can resolve them. Writes elsewhere run freely.
+These apply to `file_write`, `file_edit`, `file_create`, a `node_copy` destination, and shell writes where the analyser can resolve them: redirection; `tee`; `Set-Content`, `Add-Content`, `Out-File` and `Tee-Object`; and the destinations of copies, moves, links and creates (`cp`, `mv`, `install`, `ln`; `Copy-Item`, `Move-Item`, `New-Item`; `copy`, `xcopy`, `move`, `robocopy`). A destination that is certainly a folder (a trailing separator, the home folder, a working directory or a folder above one, `-t DIR`, or several sources) also counts as writing each source's name in it, so `cp dotfiles/.bashrc ~` writes `~/.bashrc`; files inside a copied folder are not seen. Writes elsewhere run freely.
 - **System folders:** the critical paths above and their contents. Examples: `X:\Windows\…`, `X:\Program Files…\…`, `/usr/…`, `/etc/…`, `/boot/…`, `/System/…`.
 - **Files that run code later:**
   - shell rc and profile files (`.bashrc`, `.bash_profile`, `.profile`, `.zshrc`, `.zprofile`, `config.fish`) and PowerShell profile files;
@@ -69,7 +70,7 @@ These apply to `file_write`, `file_edit`, `file_create`, a `node_copy` destinati
 
 ### Out of scope, documented as limits
 - **Desktop control:** the device's Stop Agent and the Wayland portal remain its controls.
-- **Commands that delete through other means:** programs, scripts, `mv` over a file, `rsync --delete`, package managers, `git clean`/`reset`.
+- **Commands that delete through other means:** programs, scripts, `mv` over a file, `rsync --delete`, `robocopy /mir` and `/purge`, package managers, `git clean`/`reset`.
 - **Reads:** reads are never gated.
 
 These limits are stated in docs and in the model's node notice. Avoiding false "workspace-only" claims stays a rule (`companion-implementation.md` line 1284).
@@ -84,6 +85,7 @@ These limits are stated in docs and in the model's node notice. Avoiding false "
   - Script blocks, `&` invocation of a non-literal, splatting and variables in a target fail closed for deletes (they ask).
 - **Interactive terminals** (`exec_interactive`) on a device: the starting command, and every line later submitted as input (text up to each newline), are analysed with the terminal's shell. Raw keystrokes without a newline (editor keys, arrows) are not commands and are not analysed.
 - **Temp variables** name the OS temp folder of the defaults (`DevicePathContext.TempFolder`): `%TEMP%`, `%TMP%`, `$env:TEMP` and `$env:TMP` on Windows are `<home>\AppData\Local\Temp`; `$TMPDIR`, `$TEMP` and `$TMP` (also `${NAME:-/fallback}`) at the start of a Bash word are `/tmp`, and macOS `$TMPDIR` is `/private/var/folders`, the folder its per-user value lies in. A POSIX one may be unset (Linux usually leaves `TMPDIR` unset), so both values are checked: `"$TMPDIR"/*` is also `/*`. They are not trusted when the working directory is unknown (a terminal's later lines) or the command mentions the name other than as a plain read (an assignment, `export`, `read`, `Set-Item Env:`, `set NAME=`).
+- **App-data variables** on Windows follow the temp variables' rule: `%APPDATA%`/`$env:APPDATA` is `<home>\AppData\Roaming`, `%LOCALAPPDATA%`/`$env:LOCALAPPDATA` is `<home>\AppData\Local` and `%PROGRAMDATA%`/`$env:ProgramData` is `C:\ProgramData`, so a write to `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` is a protected write. They are not trusted with an unknown working directory or when the command mentions them other than as a plain read; a delete then asks and a write is not placed.
 - **Home variables** (`~`, `$HOME`, `%USERPROFILE%`, `$env:USERPROFILE`) follow the same rule: a command that may set `HOME` or `USERPROFILE` does not trust them, so a target written with them asks (devint C3). Deleting the reported home itself stays catastrophic.
 - **Recognition details** (review D13, 2026-11-07, closing gaps in the listed items, not new items): Bash brace lists expand before the other expansions (more than 32 values ask); a wildcard expands in the folder above it after `..` is applied; GNU `chmod`/`chown` read options after their operands; `forfiles /c` runs its command for each file under `/p`; `Start-Process` of a run-time program is unreadable like `&` of a non-literal; `\\localhost\X$` is drive `X:`; a Windows path component of only dots and spaces cannot be placed and asks; a file tool's path the policy cannot place asks as `protected_path`.
 - **Path semantics follow the device's OS:**
