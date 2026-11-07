@@ -2001,8 +2001,10 @@ function recoveryTarget() {
 
 function recoveryOptions(maximumHistoryPages) {
   const ingested = []
-  return { ingested, alreadySeen: (messageId) => ingested.includes(messageId),
-    ingest: (message) => { ingested.push(message.messageId); return true }, maximumHistoryPages }
+  const drops = []
+  return { ingested, drops, alreadySeen: (messageId) => ingested.includes(messageId),
+    ingest: (message) => { ingested.push(message.messageId); return true },
+    dropped: (reason, messageId) => drops.push({ reason: reason.dropReason, messageId }), maximumHistoryPages }
 }
 
 test('forum recovery past a post\'s page bound keeps the cursor reached and finishes on later polls', async () => {
@@ -2077,8 +2079,9 @@ test('forum recovery fails closed on a millisecond that fills a whole history pa
   assert.equal(target.scanFloor, 0)
 })
 
-test('forum recovery still fails the forum closed on transient errors and malformed starters', async () => {
-  const options = { alreadySeen: () => false, ingest: () => true, maximumHistoryPages: 2 }
+test('forum recovery still fails the forum closed on transient errors', async () => {
+  const options = { alreadySeen: () => false, ingest: () => true, maximumHistoryPages: 2,
+    dropped: () => assert.fail('a transient error is not a dropped message') }
   const failures = [
     [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
       fetchMessages: async () => null }, /invalid forum history/],
@@ -2090,15 +2093,48 @@ test('forum recovery still fails the forum closed on transient errors and malfor
         messageId: `extra-${index}`, createdAt: new Date(20 + index) })) }, /invalid forum history/],
     [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
       fetchMessages: async () => { throw new Error('network down') } }, /network down/],
-    [recoveryForum([{ postId: 'post', start: 10, count: 1, serverId: 'server',
-      forumChannelId: 'forum', starterMessageId: 'starter', starterContent: 'hello', authorId: '' }]),
-    /invalid forum starter message/],
+    [{ ...recoveryForum([{ postId: 'post', start: 10, count: 1 }]),
+      fetchForumPosts: async () => { throw new Error('listing down') } }, /listing down/],
   ]
   for (const [client, error] of failures) {
     const target = recoveryTarget()
     await assert.rejects(() => recoverForumTarget(client, target, 1_000_000, options), error)
     assert.equal(target.scanFloor, 0)
   }
+})
+
+// channels-r3 recommendation 2 (owner decision 2026-11-07): one malformed starter is dropped, as live ingestion drops
+// an invalid message, instead of failing the whole forum's recovery on every poll.
+test('forum recovery drops a malformed starter once and still recovers its history and the other posts', async () => {
+  const starterFields = { serverId: 'server', forumChannelId: 'forum', authorId: 'author', starterContent: 'hello' }
+  const client = recoveryForum([
+    { postId: 'bad', start: 1_000_101, count: 2, ...starterFields, starterMessageId: 'bad-starter', authorId: '',
+      createdAt: new Date(1_000_100) },
+    { postId: 'good', start: 1_000_001, count: 2, ...starterFields, starterMessageId: 'good-starter',
+      createdAt: new Date(1_000_000) },
+  ])
+  const target = recoveryTarget()
+  const options = recoveryOptions(10)
+  // Both posts stay inside the overlap window, so compaction keeps their per-post state.
+  const pollStartedAt = 1_030_000
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt, options), { postCount: 2, recovered: 5 })
+  assert.deepEqual(options.drops, [{ reason: 'invalid_inbound', messageId: 'bad-starter' }])
+  assert.deepEqual(options.ingested, ['bad-1', 'bad-2', 'good-starter', 'good-1', 'good-2'])
+  assert.ok(target.starterIds.has('bad'), 'the malformed starter is marked seen')
+  // The pass completed, so the forum's floor advanced.
+  assert.equal(target.scanFloor, pollStartedAt - 60_000)
+  assert.deepEqual(await recoverForumTarget(client, target, pollStartedAt + 2_000, options), { postCount: 2, recovered: 0 })
+  assert.equal(options.drops.length, 1, 'a malformed starter is dropped once')
+})
+
+test('forum recovery does not drop again a malformed starter an earlier pass already covered', async () => {
+  const client = recoveryForum([{ postId: 'bad', start: 2001, count: 1, serverId: 'server', forumChannelId: 'forum',
+    authorId: '', starterContent: 'hello', starterMessageId: 'bad-starter', createdAt: new Date(2000) }])
+  // Per-post state compacted away after an earlier pass: the floor is past the starter.
+  const target = { ...recoveryTarget(), scanFloor: 2000 }
+  const options = recoveryOptions(10)
+  assert.deepEqual(await recoverForumTarget(client, target, 1_000_000, options), { postCount: 1, recovered: 1 })
+  assert.deepEqual(options.drops, [])
 })
 
 test('activity history recovery scopes thread and forum-post targets to their parents', () => {

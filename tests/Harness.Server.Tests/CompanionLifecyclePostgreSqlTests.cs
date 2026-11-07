@@ -32,7 +32,7 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
         internal KubernetesHttpsAutomation Automation = null!;
         internal CompanionLifecycleWorker Worker = null!;
 
-        internal static async Task<Fixture> CreateAsync(PrivatePostgresSchema schema, bool manageIngress = true)
+        internal static async Task<Fixture> CreateAsync(PrivatePostgresSchema schema)
         {
             var fixture = new Fixture { ConnectionString = schema.ConnectionString };
             fixture.Owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -46,8 +46,8 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
             var tokenPath = Path.Combine(fixture.Directory, "token");
             await File.WriteAllTextAsync(tokenPath, new string('t', 32));
             var settings = new HttpsAutomationSettings(true, new Uri("https://kubernetes.invalid/"), "harness",
-                tokenPath, "/ca.crt", Path.Combine(fixture.Directory, "root.crt"), "nginx", "172.16.8.17", "172.16.8.19",
-                Path.Combine(fixture.Directory, "device-ca.crt"), ManageIngress: manageIngress);
+                tokenPath, "/ca.crt", Path.Combine(fixture.Directory, "root.crt"), "172.16.8.17", "172.16.8.19",
+                Path.Combine(fixture.Directory, "device-ca.crt"));
             var client = settings.CreateApiClient(new HttpClient(fixture.Api, disposeHandler: false) { BaseAddress = settings.ApiBaseUrl });
             fixture.Automation = new KubernetesHttpsAutomation(settings, client, fixture.Instances, fixture.Trust, fixture.Time, NullLogger<KubernetesHttpsAutomation>.Instance);
             var readiness = new DatabaseInitializationReadiness();
@@ -485,44 +485,34 @@ public sealed class CompanionLifecyclePostgreSqlTests(PrivatePostgresSchema sche
             Assert.False(fixture.Api.Objects.ContainsKey(CompanionFakeKubernetes.Certificate(removed)), removed);
         foreach (var kept in new[] { "harness-local-ca", "harness-device-ca" })
             Assert.True(fixture.Api.Objects.ContainsKey(CompanionFakeKubernetes.Certificate(kept)), kept);
-        Assert.DoesNotContain(fixture.Api.Objects.Keys, key => key.EndsWith("/ingresses/harness", StringComparison.Ordinal));
         var instance = await fixture.Instances.GetInstanceAsync(Token);
         Assert.Null(instance.ManagedHostname);
         Assert.Null(instance.CompanionHostname);
         Assert.Equal(new ManagedHostname(true, null), await fixture.Instances.GetAsync(Token));
     }
 
-    // In production the server's Ingress Role is gone, so one Ingress request would fail the whole
-    // operation. The fake refuses them as that Role's absence would, and the log shows none was sent.
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task IngressRequestsFollowTheSetting(bool manageIngress)
+    // The server holds no Ingress permission, so one Ingress request would fail the whole operation.
+    // The fake refuses them as the cluster would; configure, status and disable send none.
+    [PostgreSqlFact]
+    public async Task HttpsAutomationSendsNoIngressRequests()
     {
-        await using var fixture = await Fixture.CreateAsync(schema, manageIngress);
+        await using var fixture = await Fixture.CreateAsync(schema);
         fixture.Api.AddRootIssuer("harness-local-ca", fixture.Pki.Root, fixture.Pki.RootKey);
-        if (!manageIngress) fixture.Api.FailWhen = (_, path) => path.Contains("/ingresses/", StringComparison.Ordinal);
+        fixture.Api.FailWhen = (_, path) => path.Contains("/ingresses/", StringComparison.Ordinal);
 
         var configured = await fixture.Automation.ConfigureAsync("harness.example.test", CompanionHostnameUpdate.Set("companion.example.test"), Token);
         Assert.Equal("harness.example.test", configured.Hostname);
         var status = await fixture.Automation.GetStatusAsync(Token);
         Assert.Equal("harness.example.test", status.Hostname);
-        if (!manageIngress) Assert.Equal("ready", status.State);
+        Assert.Equal("ready", status.State);
         var disabled = await fixture.Automation.DisableAsync(Token);
         Assert.False(disabled.Configured);
         Assert.False(fixture.Api.Objects.ContainsKey(CompanionFakeKubernetes.Certificate("harness-tls")));
 
         string[] requests;
         lock (fixture.Api.Requests) requests = [.. fixture.Api.Requests];
-        var ingress = requests.Where(request => request.Contains("/ingresses/", StringComparison.Ordinal)).ToArray();
-        if (manageIngress)
-        {
-            // The sensitivity of the assertion below: these operations do reach the Ingress when managing it.
-            Assert.Contains(ingress, request => request.StartsWith("PATCH ", StringComparison.Ordinal));
-            Assert.Contains(ingress, request => request.StartsWith("GET ", StringComparison.Ordinal));
-            Assert.Contains(ingress, request => request.StartsWith("DELETE ", StringComparison.Ordinal));
-        }
-        else Assert.Empty(ingress);
+        Assert.NotEmpty(requests);
+        Assert.DoesNotContain(requests, request => request.Contains("/ingresses/", StringComparison.Ordinal));
     }
 
     [PostgreSqlFact]

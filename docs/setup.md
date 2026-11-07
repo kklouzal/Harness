@@ -127,7 +127,7 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 ## Kubernetes and HTTPS
 
-Native companions need this deployment, because cert-manager issues their certificates. **A signed-in account's web access means command execution on every computer that account enrolled, as the enrolling user**, and a command running on a device can reach the web API over the LAN and use any browser session stored on that computer; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) records the move off the Ingress and how to undo it.
+Native companions need this deployment, because cert-manager issues their certificates. **A signed-in account's web access means command execution on every computer that account enrolled, as the enrolling user**, and a command running on a device can reach the web API over the LAN and use any browser session stored on that computer; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. `harness-web` serves browser HTTPS on its own TLS listener ([runbook](../deploy/kubernetes/README.md#browser-https)); Harness manages no Ingress.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 
@@ -137,7 +137,7 @@ Have the operator align any externally managed proxy in front of it with this bo
 
 `Accounts:PublicOrigin` and the managed browser hostname name one origin. `DELETE /api/https` refuses (`public_origin_required`) while that hostname is the only browser HTTPS origin, and `PUT /api/https` refuses a hostname the configured origin does not name (`public_origin_mismatch`): to rename, change the setting and restart, then set the hostname, and sign in again at the new origin.
 
-Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Browser push requires the appropriate trustworthy origin and separate permission.
+Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Every response on the TLS listener carries `Strict-Transport-Security: max-age=31536000` (one year, without `includeSubDomains` or `preload`, because other services may share the parent domain); plain HTTP never carries it. A browser that has seen it goes to HTTPS for that hostname by itself and offers no click-through past a certificate error, so trust the CA before opening the page; the CA download on port 80 stays reachable by address. Browser push requires the appropriate trustworthy origin and separate permission.
 
 ## Implementation reference
 

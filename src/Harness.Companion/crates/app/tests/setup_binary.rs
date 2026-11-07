@@ -232,6 +232,72 @@ async fn a02_the_generic_installer_takes_a_registration_file() {
     assert_eq!(env.config()["device_id"], DEVICE);
 }
 
+/// I15: a repair from a chosen registration file moves this device's session only to an address that answers
+/// for this instance under a root the device already had, and takes the file's roots and trust generation only
+/// from a trust step a person confirmed. A setup file's own trailer still repairs everything (a01_a45_a07).
+// The fakes answer while this thread waits on the setup process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a07_a_repair_from_a_file_proves_its_origin_and_takes_no_unconfirmed_roots() {
+    let harness = FakeHarness::start().await;
+    let stranger = FakeHarness::start().await;
+    let env = Env::new();
+    let setup = env.setup_file("setup", &serde_json::to_vec(&harness.registration(now() + 3600)).unwrap());
+    assert!(env.run_setup(&setup, &[]).status.success());
+    // Bound to an operation, so a later file is a repair, and with an address a repair visibly replaces.
+    let mut bound = env.config();
+    bound["enrollment"]["operation_id"] = serde_json::json!("6f3e1a44-5c0e-4f6a-9d7e-444444444444");
+    bound["enrollment"]["csr_der_b64"] = serde_json::json!("AAAA");
+    bound["harness_url"] = serde_json::json!("https://old.example");
+    std::fs::write(env.install_root().join("state/config.json"), serde_json::to_vec(&bound).unwrap()).unwrap();
+    let before = env.config();
+    let generic = env.root.join("downloads/generic");
+    std::fs::copy(BIN, &generic).unwrap();
+    // The platform store: this Harness's root, and the stranger's standing in for a public CA.
+    let platform_roots = env.root.join("platform-roots.pem");
+    std::fs::write(&platform_roots, harness.root_ca().cert.pem() + &stranger.root_ca().cert.pem()).unwrap();
+    let file = env.root.join("downloads/registration.json");
+    let repair = |registration: &harness_companion::registration::Registration, roots: Option<&Path>| {
+        std::fs::write(&file, serde_json::to_vec(registration).unwrap()).unwrap();
+        let mut command = env.command(&generic);
+        command.args(["setup", "--no-launch", "--no-trust-prompt", "--registration"]).arg(&file);
+        if let Some(roots) = roots {
+            command.env("SSL_CERT_FILE", roots);
+        }
+        command.output().unwrap()
+    };
+
+    // This instance's identifiers, this Harness's root beside the stranger's, and the stranger's address.
+    let mut redirect = stranger.registration(now() + 3600);
+    redirect.root_certificates_pem.extend(harness.registration(now() + 3600).root_certificates_pem);
+    let output = repair(&redirect, Some(&platform_roots));
+    assert!(!output.status.success(), "the session moved to an address that did not prove itself");
+    // Refused by the TLS check against this instance's roots: the stranger answers, as this instance even.
+    assert!(stderr(&output).contains("could not be verified") && stderr(&output).contains("server_untrusted"), "{}", stderr(&output));
+    assert_eq!(env.config(), before, "nothing changed");
+
+    // None of this instance's roots is in the store, so nothing can prove the address.
+    let output = repair(&harness.registration(now() + 3600), None);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("trust_repair_required"), "{}", stderr(&output));
+    assert_eq!(env.config(), before);
+
+    // The real address proves itself and the addresses are repaired. The prompt was not approved, so the file's
+    // extra root and inflated generation, both unsigned, are not taken.
+    let mut honest = harness.registration(now() + 3600);
+    honest.trust_generation = 9;
+    honest.root_certificates_pem.push(stranger.root_ca().cert.pem());
+    let output = repair(&honest, Some(&platform_roots));
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("trust_approval_required"), "{}", stderr(&output));
+    let after = env.config();
+    assert_eq!(after["harness_url"], harness.url.as_str());
+    assert_eq!(after["companion_url"], before["companion_url"]);
+    assert_eq!(after["root_fingerprints"], before["root_fingerprints"]);
+    assert_eq!(after["trust_generation"], 1);
+    assert_eq!(after["device_id"], DEVICE);
+    assert_eq!(after["enrollment"], before["enrollment"], "a repair redeems nothing");
+}
+
 #[tokio::test]
 async fn a73a_a_slot_or_launcher_can_neither_run_setup_nor_the_trust_step() {
     let harness = FakeHarness::start().await;

@@ -220,9 +220,6 @@ public sealed class OwnerOriginGateTests
         Assert.Equal(HttpStatusCode.NotFound, admitted.StatusCode);
     }
 
-    private static CompanionInstance InstanceWithHostname(string? hostname) => new(
-        Guid.NewGuid(), hostname, null, null, null, 1, "stable", null, null, null, null, null, null, null, null, null);
-
     private static HttpRequest Forwarded(string host, string? proto)
     {
         var context = new DefaultHttpContext();
@@ -231,26 +228,25 @@ public sealed class OwnerOriginGateTests
         return context.Request;
     }
 
-    private static HttpsAutomationSettings Settings(bool manageIngress) => new(
-        true, new Uri("https://kubernetes.invalid/"), "harness", "/token", "/ca.crt", "/public-ca.crt", "nginx", "", ManageIngress: manageIngress);
-
-    // Section 8.5: the HTTPS rule before and after the Ingress leaves.
+    // Section 8.5: only NGINX's truthful $scheme, forwarded as X-Forwarded-Proto, makes a request HTTPS.
+    // The managed hostname in Host never does: http://<hostname> reaches port 80 too.
     [Theory]
-    [InlineData(true, "harness.example.test", "http", true)] // Through the Ingress, $scheme is http.
-    [InlineData(true, "172.16.8.18", "http", false)] // The plain-HTTP address.
-    [InlineData(true, "172.16.8.18", "https", true)] // Harness's own TLS listener.
-    [InlineData(true, "harness.example.test", "https", true)]
-    [InlineData(false, "harness.example.test", "http", false)] // http://<hostname> on port 80 after the move.
-    [InlineData(false, "harness.example.test", "https", true)]
-    [InlineData(false, "harness.example.test", null, false)]
-    public void TheHttpsRuleFollowsTheIngress(bool manageIngress, string host, string? proto, bool expected) =>
-        Assert.Equal(expected, new CompanionHttpsRule(Settings(manageIngress)).IsHttps(Forwarded(host, proto), InstanceWithHostname("harness.example.test")));
+    [InlineData("harness.example.test", "http", false)] // http://<hostname> on port 80.
+    [InlineData("harness.example.test", null, false)]
+    [InlineData("harness.example.test", "https", true)]
+    [InlineData("172.16.8.18", "http", false)] // The plain-HTTP address.
+    [InlineData("172.16.8.18", "https", true)] // Harness's own TLS listener.
+    [InlineData("localhost", "https", true)]
+    [InlineData("harness.example.test", "HTTPS", false)]
+    public void OnlyATruthfulSchemeSatisfiesTheHttpsRule(string host, string? proto, bool expected) =>
+        Assert.Equal(expected, CompanionHttpsRule.IsHttps(Forwarded(host, proto)));
 
     [Fact]
-    public void WithNoManagedHostnameOnlyATruthfulSchemeCounts()
+    public void TwoForwardedProtoValuesAreNotHttps()
     {
-        var rule = new CompanionHttpsRule(Settings(true));
-        Assert.False(rule.IsHttps(Forwarded("localhost", "http"), InstanceWithHostname(null)));
-        Assert.True(rule.IsHttps(Forwarded("localhost", "https"), InstanceWithHostname(null)));
+        var request = Forwarded("harness.example.test", null);
+        request.Headers.Append("X-Forwarded-Proto", "https");
+        request.Headers.Append("X-Forwarded-Proto", "https");
+        Assert.False(CompanionHttpsRule.IsHttps(request));
     }
 }

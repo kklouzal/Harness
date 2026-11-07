@@ -87,7 +87,7 @@ internal static class CompanionOwnerEndpoints
 
     private static async Task<IResult> SupportAsync(
         HttpRequest request, HttpsAutomationSettings settings, CompanionInstanceStore instances, CompanionTrustView trust,
-        CompanionPayloadStore payloads, ICompanionHttpsRule https, CancellationToken cancellationToken)
+        CompanionPayloadStore payloads, CancellationToken cancellationToken)
     {
         var instance = await instances.GetInstanceAsync(cancellationToken);
         var document = trust.Document;
@@ -103,7 +103,7 @@ internal static class CompanionOwnerEndpoints
             available = unavailable.Code is null,
             code = unavailable.Code,
             reason = unavailable.Reason,
-            https = https.IsHttps(request, instance),
+            https = CompanionHttpsRule.IsHttps(request),
             httpsUrl = instance.ManagedHostname is { } host ? $"https://{host}/" : null,
             companionUrl = instance.CompanionUrl,
             payloadProblem = payloads.Problem,
@@ -133,12 +133,12 @@ internal static class CompanionOwnerEndpoints
 
     private static async Task<IResult> CreateEnrollmentAsync(
         CreateEnrollmentRequest request, HttpRequest http, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionTrustView trust,
-        CompanionPayloadStore payloads, HttpsAutomationSettings settings, ICompanionHttpsRule https, TimeProvider time, CancellationToken cancellationToken)
+        CompanionPayloadStore payloads, HttpsAutomationSettings settings, TimeProvider time, CancellationToken cancellationToken)
     {
         if (request.Delivery is not ("installer" or "registration"))
             return Results.BadRequest(new { error = "Delivery must be installer or registration.", code = "setup_invalid" });
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        if (!https.IsHttps(http, instance)) return HttpsRequired(instance);
+        if (!CompanionHttpsRule.IsHttps(http)) return HttpsRequired(instance);
         if (!settings.Enabled || instance.CompanionUrl is null || instance.HarnessUrl is null || trust.Document is null)
             return Results.Json(new { error = "Devices are not available yet. See /api/devices/support.", code = "setup_unavailable" }, statusCode: StatusCodes.Status409Conflict);
         var target = payloads.Find(request.Platform, request.Architecture);
@@ -189,12 +189,12 @@ internal static class CompanionOwnerEndpoints
     // the secret, so the comparison of section 6.2 works from any browser.
     private static async Task DownloadSetupAsync(
         Guid id, HttpContext context, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
-        CompanionPayloadStore payloads, ICompanionHttpsRule https, TimeProvider time)
+        CompanionPayloadStore payloads, TimeProvider time)
     {
         var cancellationToken = context.RequestAborted;
         var owner = identity.User.Id;
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        if (!https.IsHttps(context.Request, instance))
+        if (!CompanionHttpsRule.IsHttps(context.Request))
         {
             await HttpsRequired(instance).ExecuteAsync(context);
             return;
@@ -240,11 +240,11 @@ internal static class CompanionOwnerEndpoints
 
     private static async Task<IResult> DownloadRegistrationAsync(
         Guid id, HttpContext context, CurrentIdentity identity, CompanionDeviceStore devices, CompanionInstanceStore instances, CompanionDeviceManagement management,
-        ICompanionHttpsRule https, TimeProvider time, CancellationToken cancellationToken)
+        TimeProvider time, CancellationToken cancellationToken)
     {
         var owner = identity.User.Id;
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        if (!https.IsHttps(context.Request, instance)) return HttpsRequired(instance);
+        if (!CompanionHttpsRule.IsHttps(context.Request)) return HttpsRequired(instance);
         var enrollment = await devices.GetEnrollmentAsync(owner, id, cancellationToken);
         if (enrollment is null) return RefuseSetup(SetupSecretResult.NotFound)!;
         var registration = await management.BuildRegistrationAsync(enrollment, cancellationToken);
@@ -273,11 +273,11 @@ internal static class CompanionOwnerEndpoints
     // Section 6.3: the same binary with no trailer, which asks for a registration file. It holds no
     // secret, but it is what gets the elevation prompt, so it comes over HTTPS like setup material.
     private static async Task DownloadGenericInstallerAsync(
-        string platform, string architecture, HttpContext context, CompanionInstanceStore instances, CompanionPayloadStore payloads, ICompanionHttpsRule https)
+        string platform, string architecture, HttpContext context, CompanionInstanceStore instances, CompanionPayloadStore payloads)
     {
         var cancellationToken = context.RequestAborted;
         var instance = await instances.GetInstanceAsync(cancellationToken);
-        if (!https.IsHttps(context.Request, instance))
+        if (!CompanionHttpsRule.IsHttps(context.Request))
         {
             await HttpsRequired(instance).ExecuteAsync(context);
             return;
@@ -303,23 +303,15 @@ internal static class CompanionOwnerEndpoints
             : Results.NotFound(new { error = "This device does not exist." });
 }
 
-// Section 8.5's HTTPS requirement. While the Ingress terminates TLS, NGINX's $scheme is http for
-// HTTPS browsers, so the managed hostname in Host is the check. A TLS listener on Harness's own NGINX
-// makes $scheme truthful; once the Ingress is gone only $scheme counts, because http://<hostname>
-// would otherwise satisfy the Host check on port 80. X-Forwarded-Proto is set by NGINX on every
-// proxied request, and forging Host or it exposes only the forger's own download.
-internal interface ICompanionHttpsRule
+// Section 8.5's HTTPS requirement: setup material leaves only over HTTPS. NGINX sets X-Forwarded-Proto
+// from its truthful $scheme on every proxied request (https only on its TLS listener), and forging it
+// exposes only the forger's own download. OwnerOriginGate already refuses a scheme other than the public
+// origin's, so this matters on a loopback http development origin, where no setup material may leave.
+internal static class CompanionHttpsRule
 {
-    bool IsHttps(HttpRequest request, CompanionInstance instance);
-}
-
-internal sealed class CompanionHttpsRule(HttpsAutomationSettings settings) : ICompanionHttpsRule
-{
-    public bool IsHttps(HttpRequest request, CompanionInstance instance)
+    internal static bool IsHttps(HttpRequest request)
     {
-        var forwarded = request.Headers["X-Forwarded-Proto"];
-        if (forwarded.Count == 1 && string.Equals(forwarded[0], "https", StringComparison.Ordinal)) return true;
-        return settings.ManageIngress && instance.ManagedHostname is { } hostname
-            && string.Equals(OwnerOriginGate.NormalizeHost(request.Host.Host), hostname, StringComparison.OrdinalIgnoreCase);
+        var forwarded = request.Headers[OwnerOriginGate.ForwardedProtoHeader];
+        return forwarded.Count == 1 && string.Equals(forwarded[0], "https", StringComparison.Ordinal);
     }
 }

@@ -1622,6 +1622,7 @@ internal sealed class ChannelOutboxStore(
         {
             await using var command = new NpgsqlCommand(_presentationSelectSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
                 source = new(
@@ -1835,6 +1836,9 @@ internal sealed class ChannelOutboxStore(
               -- A run's final reply waits (bounded) until the run's changes are recorded,
               -- holding later replies of its route behind it.
               AND NOT {{HeldFinalReplySql(turnChanges)}}
+              -- A stale reply (MaximumReplyAge) is not projected, and does not hold the replies behind it: the claim
+              -- that follows fails it.
+              AND o.created_at >= statement_timestamp() - @maximum_age
               AND NOT EXISTS (
                   SELECT 1
                   FROM channel_outbox earlier
@@ -1846,7 +1850,8 @@ internal sealed class ChannelOutboxStore(
                     AND earlier.native_thread_id IS NOT DISTINCT FROM o.native_thread_id
                     AND earlier.native_target_user_id IS NOT DISTINCT FROM o.native_target_user_id
                     AND earlier.native_group_id IS NOT DISTINCT FROM o.native_group_id
-                    AND earlier.status IN ('queued','sending')
+                    AND (earlier.status='sending'
+                         OR earlier.status='queued' AND earlier.created_at >= statement_timestamp() - @maximum_age)
                     AND CASE
                         WHEN earlier.source_run_id IS NOT NULL
                          AND earlier.source_run_id=o.source_run_id
@@ -2162,8 +2167,16 @@ internal sealed class ChannelOutboxStore(
 
     private async Task<ChannelOutboxItem?> ClaimAsync(Guid owner, CancellationToken cancellationToken)
     {
+        // stale: a reply still queued an hour after it was written fails unsent (MaximumReplyAge), and stops
+        // holding later replies of its address in this same claim.
         const string sql = """
-            WITH recovered AS (
+            WITH stale AS (
+                UPDATE channel_outbox
+                SET status='failed', presentation_pending=FALSE, lease_until=NULL,
+                    last_error=@stale_error, updated_at=clock_timestamp()
+                WHERE owner_user_id=@owner AND status='queued'
+                  AND created_at < statement_timestamp() - @maximum_age
+            ), recovered AS (
                 UPDATE channel_outbox
                 SET status='indeterminate', lease_until=NULL,
                     dispatched_at=COALESCE(dispatched_at, clock_timestamp()),
@@ -2186,6 +2199,7 @@ internal sealed class ChannelOutboxStore(
                   AND harness_channel_lineage_current(o.binding_id, o.route_generation, o.connection_generation)
                   AND o.available_at <= clock_timestamp()
                   AND o.status='queued' AND NOT o.presentation_pending
+                  AND o.created_at >= statement_timestamp() - @maximum_age
                   AND NOT EXISTS (
                       SELECT 1
                       FROM channel_outbox earlier
@@ -2197,7 +2211,8 @@ internal sealed class ChannelOutboxStore(
                         AND earlier.native_thread_id IS NOT DISTINCT FROM o.native_thread_id
                         AND earlier.native_target_user_id IS NOT DISTINCT FROM o.native_target_user_id
                         AND earlier.native_group_id IS NOT DISTINCT FROM o.native_group_id
-                        AND earlier.status IN ('queued','sending')
+                        AND (earlier.status='sending'
+                             OR earlier.status='queued' AND earlier.created_at >= statement_timestamp() - @maximum_age)
                         AND CASE
                             WHEN earlier.source_run_id IS NOT NULL
                              AND earlier.source_run_id=o.source_run_id
@@ -2249,6 +2264,8 @@ internal sealed class ChannelOutboxStore(
         var transaction = ownerDb.Transaction;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
+        command.Parameters.AddWithValue("stale_error", StaleReplyError);
         Guid id;
         Guid accountId;
         string channelType;
@@ -2539,14 +2556,24 @@ internal sealed class ChannelOutboxStore(
     // hint before its next claim, which waits its turn in the budget again.
     internal static readonly TimeSpan DeferredDelay = TimeSpan.FromSeconds(MediaMemoryGate.RetryAfterSeconds);
 
-    // A delivery whose account is not connected is deferred the same way, so an outage of any length delays it but cannot
-    // fail it. Its bound is its route: disabling or removing the binding or the account, or a changed bot identity, fences
-    // it, and route maintenance then fails it unsent. The account's reconnection releases it at once (ReleaseAccountAsync);
-    // the delay only bounds a reconnection that release missed (it raced the deferral, or storage failed), at one claim and
-    // one deferral per waiting address per interval. The fixed last_error marks the rows a release may hasten.
+    // A delivery whose account is not connected is deferred the same way, without using an attempt. Two things end the
+    // wait unsent: its route closing (disabling or removing the binding or the account, or a changed bot identity fences
+    // it, and route maintenance fails it), and MaximumReplyAge. The account's reconnection releases it at once
+    // (ReleaseAccountAsync); the delay only bounds a reconnection that release missed (it raced the deferral, or storage
+    // failed), at one claim and one deferral per waiting address per interval. The fixed last_error marks the rows a
+    // release may hasten.
     internal static readonly TimeSpan AccountUnavailableDelay = TimeSpan.FromSeconds(30);
     internal const string AccountUnavailableError =
-        "The channel account is not connected; this reply is sent, in order, once it reconnects.";
+        "The channel account is not connected; this reply is sent, in order, once it reconnects within an hour of the reply.";
+
+    // No reply is sent more than an hour after it was written: the claim fails it instead. Runs keep going while an
+    // account is disconnected (a yield_until loop or a job's completion wake in a channel conversation), so without a
+    // bound an outage queued their replies without limit and delivered them, days old, in one burst on reconnect. One
+    // hour is the horizon the bridge already reconciles across an outage in the other direction: disconnect recovery
+    // reads back at most the most recent hour of missed messages.
+    internal static readonly TimeSpan MaximumReplyAge = TimeSpan.FromHours(1);
+    internal const string StaleReplyError =
+        "This reply was not sent: it could not be delivered within an hour of being written, so it would have arrived out of date.";
 
     private async Task DeferAsync(ChannelOutboxItem item, string? error, TimeSpan delay, CancellationToken cancellationToken)
     {

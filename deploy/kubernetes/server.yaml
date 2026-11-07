@@ -173,10 +173,6 @@ spec:
               value: https://172.16.0.12:6443/
             - name: HttpsAutomation__Namespace
               value: harness
-            - name: HttpsAutomation__IngressClassName
-              value: nginx
-            - name: HttpsAutomation__ManageIngress
-              value: "false"
             - name: HttpsAutomation__ExternalAddress
               value: 172.16.8.18
             - name: HttpsAutomation__CompanionExternalAddress

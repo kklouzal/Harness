@@ -272,7 +272,6 @@ builder.Services.AddSingleton<IHttpsAutomation>(sp =>
 builder.Services.AddSingleton<CompanionDeviceStore>();
 builder.Services.AddSingleton<CompanionPayloadStore>();
 builder.Services.AddSingleton<CompanionClientAuthenticator>();
-builder.Services.AddSingleton<ICompanionHttpsRule, CompanionHttpsRule>();
 builder.Services.AddSingleton<ICompanionCertificateSigner>(sp =>
     new KubernetesCertificateSigner(sp.GetRequiredService<HttpsAutomationSettings>(), sp.GetRequiredService<KubernetesApiClient>()));
 builder.Services.AddSingleton<CompanionEnrollmentService>();

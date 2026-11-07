@@ -12,11 +12,9 @@ internal sealed record HttpsAutomationSettings(
     string TokenPath,
     string CaCertificatePath,
     string PublicCaCertificatePath,
-    string IngressClassName,
     string ExternalAddress,
     string CompanionExternalAddress = "",
-    string PublicDeviceCaCertificatePath = "/var/run/harness-device-ca/ca.crt",
-    bool ManageIngress = true)
+    string PublicDeviceCaCertificatePath = "/var/run/harness-device-ca/ca.crt")
 {
     internal const int CertificateDurationDays = 825;
     internal const int CertificateRenewBeforeDays = 95;
@@ -26,7 +24,6 @@ internal sealed record HttpsAutomationSettings(
     internal const string CertificateAuthoritySecretName = "harness-local-ca";
     internal const string CertificateName = "harness-tls";
     internal const string CertificateSecretName = "harness-tls";
-    internal const string IngressName = "harness";
     internal const string DeviceCaName = "harness-device-ca";
     internal const string DeviceCaSecretName = "harness-device-ca";
     internal const string DeviceIssuerName = "harness-device-issuer";
@@ -54,11 +51,8 @@ internal sealed record HttpsAutomationSettings(
         }
 
         var targetNamespace = configuration["HttpsAutomation:Namespace"] ?? "harness";
-        var ingressClassName = configuration["HttpsAutomation:IngressClassName"] ?? "nginx";
         if (!IsDnsLabel(targetNamespace))
             throw new InvalidOperationException("Configuration 'HttpsAutomation:Namespace' is invalid.");
-        if (!IsDnsSubdomain(ingressClassName))
-            throw new InvalidOperationException("Configuration 'HttpsAutomation:IngressClassName' is invalid.");
 
         var tokenPath = configuration["HttpsAutomation:TokenPath"]
             ?? "/var/run/secrets/harness-kubernetes/token";
@@ -89,11 +83,9 @@ internal sealed record HttpsAutomationSettings(
             tokenPath,
             caCertificatePath,
             publicCaCertificatePath,
-            ingressClassName,
             externalAddress,
             companionExternalAddress,
-            publicDeviceCaCertificatePath,
-            configuration.GetValue("HttpsAutomation:ManageIngress", true));
+            publicDeviceCaCertificatePath);
     }
 
     internal KubernetesApiClient CreateApiClient(HttpClient? client = null) =>
@@ -102,10 +94,6 @@ internal sealed record HttpsAutomationSettings(
     private static bool IsDnsLabel(string value) =>
         value.Length is >= 1 and <= 63
         && Regex.IsMatch(value, "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$", RegexOptions.CultureInvariant);
-
-    private static bool IsDnsSubdomain(string value) =>
-        value.Length is >= 1 and <= 253
-        && value.Split('.').All(IsDnsLabel);
 }
 
 internal sealed record HttpsAutomationStatus(
@@ -209,13 +197,7 @@ internal sealed class KubernetesHttpsAutomation(
             if (certificate is null)
                 return DisabledStatus(supported: true, rootCertificate?.RootElement) with { Companion = companion, Trust = trustStatus };
 
-            using var ingress = settings.ManageIngress
-                ? await api.GetAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken)
-                : null;
-            return ReadStatus(
-                certificate.RootElement,
-                rootCertificate?.RootElement,
-                ingress?.RootElement) with
+            return ReadStatus(certificate.RootElement, rootCertificate?.RootElement) with
             { Companion = companion, Trust = trustStatus };
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
@@ -266,10 +248,6 @@ internal sealed class KubernetesHttpsAutomation(
                 CertificatePath(HttpsAutomationSettings.CertificateName),
                 ServerCertificate(normalizedHostname, generation), cancellationToken);
             await ApplyCompanionHostnameAsync(instance, normalizedCompanion, generation, cancellationToken);
-            if (settings.ManageIngress)
-                await api.ApplyAsync(
-                    IngressPath(HttpsAutomationSettings.IngressName),
-                    Ingress(normalizedHostname), cancellationToken);
             await state.SetManagedHostnameAsync(normalizedHostname, cancellationToken);
             return await GetStatusAsync(cancellationToken);
         }
@@ -335,8 +313,6 @@ internal sealed class KubernetesHttpsAutomation(
         try
         {
             // The roots and the device CA stay, for trust continuity.
-            if (settings.ManageIngress)
-                await api.DeleteAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken);
             await api.DeleteAsync(CertificatePath(HttpsAutomationSettings.CertificateName), cancellationToken);
             await api.DeleteAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName), cancellationToken);
             await state.SetManagedHostnameAsync(null, cancellationToken);
@@ -661,65 +637,6 @@ internal sealed class KubernetesHttpsAutomation(
         }
     };
 
-    internal object Ingress(string hostname) => new
-    {
-        apiVersion = "networking.k8s.io/v1",
-        kind = "Ingress",
-        metadata = new
-        {
-            name = HttpsAutomationSettings.IngressName,
-            @namespace = settings.Namespace,
-            labels = ManagedLabels(),
-            annotations = new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["nginx.ingress.kubernetes.io/proxy-body-size"] =
-                    AttachmentLimits.MaxMultipartBytes.ToString(CultureInfo.InvariantCulture),
-                ["nginx.ingress.kubernetes.io/proxy-buffering"] = "off",
-                ["nginx.ingress.kubernetes.io/proxy-request-buffering"] = "off",
-                ["nginx.ingress.kubernetes.io/proxy-read-timeout"] = "75",
-                ["nginx.ingress.kubernetes.io/ssl-redirect"] = "true"
-            }
-        },
-        spec = new
-        {
-            ingressClassName = settings.IngressClassName,
-            tls = new[]
-            {
-                new
-                {
-                    hosts = new[] { hostname },
-                    secretName = HttpsAutomationSettings.CertificateSecretName
-                }
-            },
-            rules = new[]
-            {
-                new
-                {
-                    host = hostname,
-                    http = new
-                    {
-                        paths = new[]
-                        {
-                            new
-                            {
-                                path = "/",
-                                pathType = "Prefix",
-                                backend = new
-                                {
-                                    service = new
-                                    {
-                                        name = "harness-web",
-                                        port = new { number = 80 }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    };
-
     private object Metadata(string name) => new
     {
         name,
@@ -735,24 +652,20 @@ internal sealed class KubernetesHttpsAutomation(
         ["app.kubernetes.io/managed-by"] = "harness-server"
     };
 
-    private HttpsAutomationStatus ReadStatus(
-        JsonElement certificate,
-        JsonElement? rootCertificate,
-        JsonElement? ingress)
+    private HttpsAutomationStatus ReadStatus(JsonElement certificate, JsonElement? rootCertificate)
     {
         var hostname = TryGet(certificate, out var dnsName, "spec", "dnsNames", "0")
                 ? ReadMetadataString(dnsName)
                 : null;
         var ready = ReadReadyCondition(certificate, out var message);
-        var routeReady = hostname is not null
-            && (!settings.ManageIngress
-                || (ingress is JsonElement ingressValue && IngressMatchesHostname(ingressValue, hostname)));
-        if (ready && !routeReady) message = "The certificate is ready; the HTTPS route is reconciling.";
+        // Harness always names the hostname; a certificate without one is not this deployment's yet.
+        var named = hostname is not null;
+        if (ready && !named) message = "The certificate is ready but names no hostname yet.";
         return new HttpsAutomationStatus(
             Supported: true,
             Configured: !string.IsNullOrWhiteSpace(hostname),
             Hostname: hostname,
-            State: ready && routeReady ? "ready" : "provisioning",
+            State: ready && named ? "ready" : "provisioning",
             Message: message,
             HttpsUrl: hostname is null ? null : $"https://{hostname}/",
             ExternalAddress: EmptyToNull(settings.ExternalAddress),
@@ -825,14 +738,6 @@ internal sealed class KubernetesHttpsAutomation(
         return false;
     }
 
-    private static bool IngressMatchesHostname(JsonElement ingress, string hostname) =>
-        TryGet(ingress, out var ruleHost, "spec", "rules", "0", "host")
-        && ReadMetadataString(ruleHost) == hostname
-        && TryGet(ingress, out var tlsHost, "spec", "tls", "0", "hosts", "0")
-        && ReadMetadataString(tlsHost) == hostname
-        && TryGet(ingress, out var secretName, "spec", "tls", "0", "secretName")
-        && ReadMetadataString(secretName) == HttpsAutomationSettings.CertificateSecretName;
-
     // Missing/null controller fields remain incomplete. A present value used as
     // text must not escape as an internal exception or become a readiness fact.
     private static string? ReadMetadataString(JsonElement value)
@@ -892,9 +797,6 @@ internal sealed class KubernetesHttpsAutomation(
 
     private string CertificatePath(string name) =>
         $"apis/cert-manager.io/v1/namespaces/{Uri.EscapeDataString(settings.Namespace)}/certificates/{Uri.EscapeDataString(name)}";
-
-    private string IngressPath(string name) =>
-        $"apis/networking.k8s.io/v1/namespaces/{Uri.EscapeDataString(settings.Namespace)}/ingresses/{Uri.EscapeDataString(name)}";
 
     private void EnsureEnabled()
     {
