@@ -409,7 +409,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         RegexOptions.CultureInvariant)]
     private static partial Regex BashTempReference();
 
-    // A temp variable's name as a word of its own, in any case on Windows.
+    // A temp variable's name as a word of its own: exact on POSIX, in any case on Windows, whose names ignore case.
     [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex PosixTempName();
 
