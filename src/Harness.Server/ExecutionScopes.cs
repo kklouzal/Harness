@@ -17,7 +17,7 @@ internal static class ExecutionScopes
                AND kind='ordinary'))
         """;
 
-    internal const string MigrationSql = """
+    internal static readonly string MigrationSql = $$"""
         CREATE TABLE IF NOT EXISTS execution_scopes (
             id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
             owner_user_id uuid NOT NULL,
@@ -178,18 +178,7 @@ internal static class ExecutionScopes
             IF NEW.execution_scope_id IS NULL THEN
                 SELECT r.execution_scope_id INTO NEW.execution_scope_id FROM runs r
                 WHERE r.owner_user_id=NEW.owner_user_id AND r.conversation_id=NEW.conversation_id
-                    AND r.id=CASE NEW.kind
-                        WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=NEW.source_id)
-                        WHEN 'exec_job' THEN (SELECT COALESCE(task.parent_run_id, job.originating_run_id)
-                            FROM exec_jobs job LEFT JOIN subagent_tasks task
-                                ON task.id=job.originating_run_id AND task.owner_user_id=job.owner_user_id
-                                AND task.parent_conversation_id=NEW.conversation_id
-                            WHERE job.id=NEW.source_id AND job.owner_user_id=NEW.owner_user_id
-                              AND (job.conversation_id=NEW.conversation_id OR task.id IS NOT NULL))
-                        WHEN 'runtime' THEN NEW.source_id
-                        WHEN 'subagent' THEN (SELECT task.parent_run_id FROM subagent_tasks task
-                            WHERE task.id=NEW.source_id AND task.owner_user_id=NEW.owner_user_id
-                              AND task.parent_conversation_id=NEW.conversation_id) END;
+                    AND r.id={{WakeSourceRunSql("NEW")}};
                 IF NEW.execution_scope_id IS NULL AND NEW.kind='runtime' THEN
                     SELECT id INTO NEW.execution_scope_id FROM execution_scopes
                         WHERE conversation_id=NEW.conversation_id AND owner_user_id=NEW.owner_user_id AND kind='ordinary';
@@ -200,7 +189,34 @@ internal static class ExecutionScopes
         DROP TRIGGER IF EXISTS harness_assign_wake_scope_trigger ON conversation_wakes;
         CREATE TRIGGER harness_assign_wake_scope_trigger BEFORE INSERT OR UPDATE OF execution_scope_id
             ON conversation_wakes FOR EACH ROW EXECUTE FUNCTION harness_assign_wake_scope();
-        UPDATE conversation_wakes SET execution_scope_id=NULL WHERE execution_scope_id IS NULL;
+        -- Re-resolves through the trigger only a wake it would now give a scope: one whose source run exists, or a
+        -- runtime wake (its conversation's ordinary scope). One still unresolvable is left as it is, so a start with
+        -- nothing to resolve rewrites no row.
+        UPDATE conversation_wakes wake SET execution_scope_id=NULL
+        WHERE wake.execution_scope_id IS NULL
+          AND (EXISTS (SELECT 1 FROM runs r
+                  WHERE r.owner_user_id=wake.owner_user_id AND r.conversation_id=wake.conversation_id
+                    AND r.id={{WakeSourceRunSql("wake")}})
+               OR (wake.kind='runtime' AND EXISTS (SELECT 1 FROM execution_scopes
+                  WHERE conversation_id=wake.conversation_id AND owner_user_id=wake.owner_user_id AND kind='ordinary')));
+        """;
+
+    // The run a wake's source names, which gives the wake its scope (a runtime wake falls back to the ordinary
+    // scope). One text for the scope trigger (NEW) and the start-up re-resolution (wake), so the two cannot drift.
+    // Its continuation lines are indented for the trigger, whose function text stays as it was.
+    private static string WakeSourceRunSql(string wake) => $"""
+        CASE {wake}.kind
+                        WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id={wake}.source_id)
+                        WHEN 'exec_job' THEN (SELECT COALESCE(task.parent_run_id, job.originating_run_id)
+                            FROM exec_jobs job LEFT JOIN subagent_tasks task
+                                ON task.id=job.originating_run_id AND task.owner_user_id=job.owner_user_id
+                                AND task.parent_conversation_id={wake}.conversation_id
+                            WHERE job.id={wake}.source_id AND job.owner_user_id={wake}.owner_user_id
+                              AND (job.conversation_id={wake}.conversation_id OR task.id IS NOT NULL))
+                        WHEN 'runtime' THEN {wake}.source_id
+                        WHEN 'subagent' THEN (SELECT task.parent_run_id FROM subagent_tasks task
+                            WHERE task.id={wake}.source_id AND task.owner_user_id={wake}.owner_user_id
+                              AND task.parent_conversation_id={wake}.conversation_id) END
         """;
 
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,

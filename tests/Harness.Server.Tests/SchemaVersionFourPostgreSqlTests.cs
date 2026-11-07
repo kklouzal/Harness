@@ -239,6 +239,58 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Assert.False(await ScalarAsync<bool>(cs, "SELECT to_regclass(format('%I.harness_schema_version', current_schema())) IS NOT NULL"));
     }
 
+    // Every start re-resolves wakes without a scope (review/whole-audit-20261106/last.md item 2). It gives a scope to a wake
+    // whose source run appeared since and leaves one it still cannot resolve unwritten, so a start with nothing to resolve
+    // rewrites no row: an unchanged xmin is a row the start did not write.
+    [PostgreSqlFact]
+    public async Task AStartRewritesOnlyTheWakesItCanNowGiveAScope()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var configuration = PostgresTestSupport.Configuration(schema.ConnectionString, $"schema4-wakes-{Guid.NewGuid():N}", "Wakes");
+        var owner = (await TestDatabase.InitializeAsync(configuration, token)).Id;
+        var cs = schema.ConnectionString;
+        Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid(), run = Guid.NewGuid(), tool = Guid.NewGuid(),
+            held = Guid.NewGuid(), late = Guid.NewGuid(), runtime = Guid.NewGuid();
+        await ExecuteAsync(cs, """
+            INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Agent', '');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Conversation');
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp(), clock_timestamp());
+            -- A timer whose tool execution never existed, one whose tool execution is written after it, and a runtime
+            -- wake (which always has its conversation's ordinary scope).
+            INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
+                VALUES (@held, @owner, @conversation, 'timer', gen_random_uuid(), 'Held', clock_timestamp()),
+                       (@late, @owner, @conversation, 'timer', @tool, 'Late', clock_timestamp()),
+                       (@runtime, @owner, @conversation, 'runtime', gen_random_uuid(), 'Runtime', clock_timestamp());
+            INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, command, status, stdout, stderr, exit_code, requested_at, completed_at)
+                VALUES (@tool, @owner, @agent, @conversation, @run, 1, 1, 'call', 'true', 'succeeded', '', '', 0,
+                    clock_timestamp(), clock_timestamp());
+            """, ("agent", agent), ("owner", owner), ("conversation", conversation), ("run", run), ("tool", tool),
+            ("held", held), ("late", late), ("runtime", runtime));
+        const string XminSql = "SELECT xmin::text FROM conversation_wakes WHERE id = @id";
+        const string StateSql = """
+            SELECT string_agg(id::text || ':' || xmin::text || ':' || COALESCE(execution_scope_id::text, 'none'), ',' ORDER BY id)
+            FROM conversation_wakes
+            """;
+        Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE execution_scope_id IS NULL"));
+        var heldBefore = await ScalarAsync<string>(cs, XminSql, ("id", held));
+        var runtimeBefore = await ScalarAsync<string>(cs, XminSql, ("id", runtime));
+
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(await ScalarAsync<Guid>(cs, "SELECT execution_scope_id FROM runs WHERE id = @id", ("id", run)),
+            await ScalarAsync<Guid>(cs, "SELECT execution_scope_id FROM conversation_wakes WHERE id = @id", ("id", late)));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT execution_scope_id IS NULL FROM conversation_wakes WHERE id = @id", ("id", held)));
+        Assert.Equal(heldBefore, await ScalarAsync<string>(cs, XminSql, ("id", held)));
+        Assert.Equal(runtimeBefore, await ScalarAsync<string>(cs, XminSql, ("id", runtime)));
+
+        var afterFirst = await ScalarAsync<string>(cs, StateSql);
+        await DatabaseInitializer.MigrateAsync(configuration, token);
+        Assert.Equal(afterFirst, await ScalarAsync<string>(cs, StateSql));
+    }
+
     // The schema's shape, independent of its name and of column numbers that dropped columns leave behind.
     private static async Task<string[]> CatalogAsync(string connectionString)
     {
