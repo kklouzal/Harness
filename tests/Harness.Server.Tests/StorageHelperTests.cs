@@ -681,6 +681,7 @@ public sealed class StorageHelperTests : IDisposable
             var report = GitCompatibilityProbe.Run(root);
 
             Assert.True(report.Supported, report.RefusalReason);
+            Assert.True(GitCompatibilityProbe.Observe(root).NoReplaceRename);
             Assert.True(report.ExclusiveCreate);
             Assert.True(report.AtomicRename);
             Assert.True(report.Symlinks);
@@ -742,29 +743,41 @@ public sealed class StorageHelperTests : IDisposable
     [Fact]
     public void CompatibilityDecisionMapsObservationsToGitConfigOrRefusal()
     {
-        var smbLike = GitCompatibilityProbe.Decide(new(null, true, true, true, false, false, true, null));
+        var smbLike = GitCompatibilityProbe.Decide(new(null, true, true, true, false, false, true, true, null));
         Assert.True(smbLike.Supported);
         Assert.Equal("true", smbLike.GitConfig["core.symlinks"]);
         Assert.Equal("false", smbLike.GitConfig["core.filemode"]);
         Assert.Equal("true", smbLike.GitConfig["core.ignorecase"]);
         Assert.Equal(2, smbLike.Notes.Count);
 
-        var noLinks = GitCompatibilityProbe.Decide(new(null, true, true, false, true, true, false, "left a directory"));
+        var noLinks = GitCompatibilityProbe.Decide(new(null, true, true, false, true, true, false, true, "left a directory"));
         Assert.Equal("false", noLinks.GitConfig["core.symlinks"]);
         Assert.Contains(noLinks.Notes, note => note.Contains("pnpm", StringComparison.Ordinal));
         Assert.Contains("left a directory", noLinks.Notes);
 
-        var noExclusive = GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, null));
+        var noExclusive = GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, true, null));
         Assert.False(noExclusive.Supported);
         Assert.Contains("O_EXCL", noExclusive.RefusalReason, StringComparison.Ordinal);
         Assert.Empty(noExclusive.GitConfig);
 
-        var noRename = GitCompatibilityProbe.Decide(new(null, true, false, true, true, true, true, null));
+        var noRename = GitCompatibilityProbe.Decide(new(null, true, false, true, true, true, true, true, null));
         Assert.False(noRename.Supported);
         Assert.Contains("atomically", noRename.RefusalReason, StringComparison.Ordinal);
 
-        var broken = GitCompatibilityProbe.Decide(new("Basic file operations failed", true, true, true, true, true, true, null));
+        var broken = GitCompatibilityProbe.Decide(new("Basic file operations failed", true, true, true, true, true, true, true, null));
         Assert.Equal("Basic file operations failed", broken.RefusalReason);
+
+        // An NFS share: the client refuses RENAME_NOREPLACE, so Harness creates new files with a hard link.
+        var nfs = GitCompatibilityProbe.Decide(new(null, true, true, true, true, true, true, false, null));
+        Assert.True(nfs.Supported, nfs.RefusalReason);
+        Assert.Empty(nfs.Notes);
+
+        // Without hard links too, every new file would fail with EPERM: the share is refused at creation instead.
+        var nfsWithoutLinks = GitCompatibilityProbe.Decide(new(null, true, true, true, true, true, false, false, null));
+        Assert.False(nfsWithoutLinks.Supported);
+        Assert.Contains("RENAME_NOREPLACE", nfsWithoutLinks.RefusalReason, StringComparison.Ordinal);
+        Assert.Contains("hard links", nfsWithoutLinks.RefusalReason, StringComparison.Ordinal);
+        Assert.Empty(nfsWithoutLinks.GitConfig);
     }
 
     [Fact]
@@ -905,7 +918,7 @@ public sealed class StorageHelperTests : IDisposable
                     break;
                 case "setpriv":
                     result = Ok(CompatibilityOutput ?? JsonSerializer.Serialize(
-                        GitCompatibilityProbe.Decide(new(null, true, true, true, true, true, true, null)), Json));
+                        GitCompatibilityProbe.Decide(new(null, true, true, true, true, true, true, true, null)), Json));
                     break;
                 default:
                     throw new InvalidOperationException($"Unexpected executable {call[0]}");

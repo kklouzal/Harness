@@ -38,7 +38,7 @@ public sealed class ManagedAttachmentRetirementDirectoryTests
         var relative = $"inbox/{id:D}/fixture.txt";
         var original = Path.Combine(root.FullName, "workspace", relative);
         var quarantined = Path.Combine(root.FullName, WorkspaceFileSystem.RetirementDirectoryName, id.ToString("D"), "fixture.txt");
-        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        WorkspaceFileSystem.RenameForTesting.Value = WorkspaceFileSystem.RefuseRenameFlags;
         try
         {
             Directory.CreateDirectory(Path.GetDirectoryName(original)!);
@@ -66,7 +66,7 @@ public sealed class ManagedAttachmentRetirementDirectoryTests
         }
         finally
         {
-            WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false;
+            WorkspaceFileSystem.RenameForTesting.Value = null;
             root.Delete(recursive: true);
         }
     }

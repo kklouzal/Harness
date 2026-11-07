@@ -261,7 +261,11 @@ UTF-8 result, not its character count. First-party edits of the same path are
 serialized and revalidated before atomic replacement. This is optimistic conflict
 detection, not a filesystem transaction with arbitrary `exec` processes or external
 writers; coordinate concurrent writers instead of relying on a revision hash as a
-cross-process lock.
+cross-process lock. `node_copy` replacing a Harness file against its `expected_sha256`
+reads the destination's identity (device, inode, size, modification and change times)
+before hashing it and again just before its rename, so a command that replaced, wrote or
+removed the file during the copy gets `file_changed` and keeps its version; only the
+rename's own instant remains uncovered.
 
 The prepared content is written in a service-only staging directory beside the root
 (`users/<owner>/.harness-staging` under `Workspaces:RootPath` for an agent workspace,

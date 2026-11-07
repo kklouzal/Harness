@@ -55,7 +55,14 @@ Before the first public-name move or absence observation, the service commits a
 unique capture intent. Only that confirmed operation may act on the original name
 once. After a crash or lost response, an existing private copy can prove capture;
 an unresolved intent without a private copy is blocked as `capture_unconfirmed`,
-not permission to act on a potentially replaced original name. Capture ownership
+not permission to act on a potentially replaced original name. The one exception
+is an intent whose move provably never happened, which its owner releases under
+the journal's row lock so a later automatic attempt can capture again: no rename
+was issued, or the rename failed with an errno that means the kernel or the
+share's server refused it (EIO or ESTALE, for example, but never a transport
+timeout) and, asking the server rather than its caches, the quarantine holds
+nothing and the original's path still names the entry it named just before,
+with the same device, inode, size and modification and change times. Capture ownership
 is durably recorded before any private unlink.
 
 A DELETE returning503 with `stagedRetired:true` and `cleanupPending:true` has

@@ -54,7 +54,27 @@ public sealed class SchemaVersionFourPostgreSqlTests
         DROP INDEX message_attachments_owner_staged_idx;
         CREATE INDEX message_attachments_staged_cleanup_idx ON message_attachments (created_at, id) WHERE message_id IS NULL;
         DROP FUNCTION harness_owners_with_queued_runs(), harness_owners_with_queued_exec_jobs(), harness_owners_with_pending_wakes();
+        CREATE OR REPLACE FUNCTION harness_preserve_attachment_retirement_identity()
+        RETURNS trigger LANGUAGE plpgsql AS $retirement$
+        BEGIN
+            IF ROW(NEW.attachment_id,NEW.owner_user_id,NEW.agent_id,NEW.conversation_id,NEW.workspace_relative_path,
+                NEW.original_file_name,NEW.managed_area,NEW.byte_length,NEW.sha256,NEW.source_tool_execution_id,
+                NEW.source_channel_event_id,NEW.native_source_attachment_id,NEW.channel_source_mutation_revision,NEW.reason,NEW.created_at)
+                IS DISTINCT FROM ROW(OLD.attachment_id,OLD.owner_user_id,OLD.agent_id,OLD.conversation_id,OLD.workspace_relative_path,
+                OLD.original_file_name,OLD.managed_area,OLD.byte_length,OLD.sha256,OLD.source_tool_execution_id,
+                OLD.source_channel_event_id,OLD.native_source_attachment_id,OLD.channel_source_mutation_revision,OLD.reason,OLD.created_at)
+                OR (OLD.capture_attempt_id IS NOT NULL AND ROW(NEW.capture_attempt_id,NEW.capture_started_at)
+                    IS DISTINCT FROM ROW(OLD.capture_attempt_id,OLD.capture_started_at))
+                OR (OLD.captured_at IS NOT NULL AND NEW.captured_at IS DISTINCT FROM OLD.captured_at)
+                OR (OLD.completed_at IS NOT NULL AND NEW.completed_at IS DISTINCT FROM OLD.completed_at) THEN
+                RAISE EXCEPTION 'attachment retirement identity/lifecycle receipt is immutable' USING ERRCODE='23514';
+            END IF;
+            RETURN NEW;
+        END $retirement$;
         """;
+
+    private const string ReleaseCaptureIntentSql =
+        "UPDATE managed_attachment_retirements SET capture_attempt_id = NULL, capture_started_at = NULL WHERE attachment_id = @id";
 
     [PostgreSqlFact]
     public async Task SchemaThreeMigratesInPlaceKeepingItsRowsAndMatchesAFreshSchema()
@@ -74,7 +94,7 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid(), run = Guid.NewGuid(), userMessage = Guid.NewGuid(),
             assistant = Guid.NewGuid(), tool = Guid.NewGuid(), project = Guid.NewGuid(), cron = Guid.NewGuid(),
             goal = Guid.NewGuid(), maintenance = Guid.NewGuid(), account = Guid.NewGuid(), binding = Guid.NewGuid(),
-            inbound = Guid.NewGuid(), card = Guid.NewGuid(), elicitation = Guid.NewGuid();
+            inbound = Guid.NewGuid(), card = Guid.NewGuid(), elicitation = Guid.NewGuid(), retirement = Guid.NewGuid();
         await ExecuteAsync(cs, """
             INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Agent', '');
             INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Conversation');
@@ -125,10 +145,19 @@ public sealed class SchemaVersionFourPostgreSqlTests
                 SELECT @card, @owner, @account, @inbound, @elicitation, 'group', 'server', 'channel', 'Choose',
                     '{"kind":"question"}'::jsonb, FALSE, 'sent', id, route_generation, 1
                 FROM channel_bindings WHERE id = @binding;
+            -- A retired copy whose capture is under way.
+            INSERT INTO managed_attachment_retirements (attachment_id, owner_user_id, agent_id, conversation_id,
+                    workspace_relative_path, original_file_name, managed_area, byte_length, sha256, reason, capture_attempt_id,
+                    capture_started_at)
+                VALUES (@retirement, @owner, @agent, @conversation, 'inbox/' || @retirement || '/kept.txt', 'kept.txt', 'inbox', 4,
+                    sha256('kept'::bytea), 'user_deleted', gen_random_uuid(), clock_timestamp());
             """, ("owner", owner), ("agent", agent), ("conversation", conversation), ("run", run), ("user_message", userMessage),
             ("assistant", assistant), ("tool", tool), ("project", project), ("cron", cron), ("goal", goal),
             ("maintenance", maintenance), ("account", account), ("binding", binding), ("inbound", inbound), ("card", card),
-            ("elicitation", elicitation));
+            ("elicitation", elicitation), ("retirement", retirement));
+        // Schema 3 never releases a capture intent; schema 4 releases one whose move provably never happened.
+        var held = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs, ReleaseCaptureIntentSql, ("id", retirement)));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, held.SqlState);
 
         // The schema-4 server refuses a schema-3 database until the migration has run, as the schema-3 server refuses
         // a schema-4 one.
@@ -164,6 +193,10 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Assert.Equal("succeeded", await ScalarAsync<string>(cs, "SELECT status FROM memory_maintenance_runs WHERE id = @id", ("id", maintenance)));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT source_run_id IS NULL FROM channel_outbox WHERE id = @id", ("id", card)));
         Assert.Equal(elicitation, await ScalarAsync<Guid>(cs, "SELECT source_elicitation_id FROM channel_outbox WHERE id = @id", ("id", card)));
+        await ExecuteAsync(cs, ReleaseCaptureIntentSql, ("id", retirement));
+        Assert.True(await ScalarAsync<bool>(cs,
+            "SELECT capture_attempt_id IS NULL AND capture_started_at IS NULL FROM managed_attachment_retirements WHERE attachment_id = @id",
+            ("id", retirement)));
 
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));
     }

@@ -21,6 +21,8 @@ internal static class Native
     internal const uint SymbolicLinkType = 0xa000;
     internal const int ErrorNotFound = 2;
     internal const int ErrorExists = 17;
+    private const int ErrorInvalidArgument = 22;
+    private const uint RenameNoReplace = 0x01;
 
     internal readonly record struct Metadata(uint Mode, uint UserId, uint GroupId, uint LinkCount,
         ulong Inode = 0, uint DeviceMajor = 0, uint DeviceMinor = 0)
@@ -170,6 +172,18 @@ internal static class Native
             throw Failure($"Could not rename {from}", Marshal.GetLastPInvokeError());
     }
 
+    /// <summary>
+    /// renameat2 with RENAME_NOREPLACE of two names in one directory; false when the filesystem refuses the flag (EINVAL: the
+    /// Linux NFS client accepts no rename flags), which is when Harness's create-only publication needs a hard link instead.
+    /// </summary>
+    internal static bool TryRenameNoReplaceAt(SafeFileHandle directory, string from, string to)
+    {
+        if (renameat2(Descriptor(directory), from, Descriptor(directory), to, RenameNoReplace) == 0) return true;
+        var error = Marshal.GetLastPInvokeError();
+        if (error == ErrorInvalidArgument) return false;
+        throw Failure($"Could not rename {from} without replacing", error);
+    }
+
     /// <summary>symlinkat; false when the filesystem refuses it.</summary>
     internal static bool TrySymbolicLinkAt(string target, SafeFileHandle directory, string name) =>
         symlinkat(target, Descriptor(directory), name) == 0;
@@ -208,6 +222,9 @@ internal static class Native
 
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int renameat(int fromDirectory, string from, int toDirectory, string to);
+
+    [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int renameat2(int fromDirectory, string from, int toDirectory, string to, uint flags);
 
     [DllImport("libc", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int symlinkat(string target, int directory, string path);

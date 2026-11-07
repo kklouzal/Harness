@@ -956,7 +956,7 @@ public sealed class FileToolsTests : IDisposable
     [Fact]
     public async Task CreateWorksWhereRenameFlagsAreRefused()
     {
-        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        WorkspaceFileSystem.RenameForTesting.Value = WorkspaceFileSystem.RefuseRenameFlags;
         try
         {
             var result = await Create("share/new.txt", "on the share");
@@ -967,7 +967,7 @@ public sealed class FileToolsTests : IDisposable
             Assert.Equal("on the share", await File.ReadAllTextAsync(Path("share/new.txt")));
             AssertNoStagedFiles();
         }
-        finally { WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false; }
+        finally { WorkspaceFileSystem.RenameForTesting.Value = null; }
     }
 
     [Fact]

@@ -91,18 +91,25 @@ internal sealed partial class NodeRunSession
     }
 
     // Atomic within the workspace, without following links. An existing file is replaced only against
-    // its expected digest, matching file.write on a device. The bytes are prepared in the workspace's
-    // publication staging (WorkspaceFileSystem.OpenPublicationStaging), which no workspace writer can
-    // reach, so the published file is exactly the copy the receipt reports. beforePublish is a test seam.
+    // its expected digest, matching file.write on a device, and only while it is still the file that was
+    // hashed: its identity (device, inode, size, modification and change times) is read before the hash
+    // and again just before the rename, so a command that replaced or wrote it meanwhile gets a conflict
+    // instead of losing its write. That re-check costs one statx where a second hash would read up to the
+    // whole copy limit again; the window left is the rename's own microseconds. The bytes are prepared in
+    // the workspace's publication staging (WorkspaceFileSystem.OpenPublicationStaging), which no workspace
+    // writer can reach, so the published file is exactly the copy the receipt reports. beforePublish is a
+    // test seam.
     internal static async Task<string?> PublishToWorkspaceAsync(string local, string relativePath, string? expectedSha256, string workspace,
         CancellationToken cancellationToken, Func<Task>? beforePublish = null)
     {
         if (Path.IsPathFullyQualified(relativePath)) return WorkspacePathNormalization.OutsideWorkspaceMessage(workspace);
         using var parent = WorkspaceFileSystem.OpenParent(workspace, relativePath, createParents: true);
         string? current = null;
+        WorkspaceFileSystem.EntryIdentity? hashed = null;
         try
         {
             await using var existing = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
+            hashed = WorkspaceFileSystem.Identity(existing);
             current = Convert.ToHexString(await SHA256.HashDataAsync(existing, cancellationToken)).ToLowerInvariant();
         }
         catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { }
@@ -128,6 +135,8 @@ internal sealed partial class NodeRunSession
                 }
             }
             if (beforePublish is not null) await beforePublish();
+            if (hashed is not null && parent.Identity() != hashed)
+                return $"{relativePath} changed on Harness while it was being copied; its newer content was kept and nothing was copied.";
             // Replaces only what was checked above: a file that appeared since is a conflict, not a casualty.
             try { parent.PublishFrom(staging, temporary, overwrite: current is not null); }
             catch (IOException exception) when (current is null && WorkspaceFileSystem.IsAlreadyExists(exception))
