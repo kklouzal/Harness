@@ -2476,7 +2476,12 @@ internal sealed class ChannelOutboxStore(
         result.Validate();
         if (result.Outcome == ChannelSendOutcome.Deferred)
         {
-            await DeferAsync(item, result.Error, cancellationToken);
+            await DeferAsync(item, result.Error, DeferredDelay, cancellationToken);
+            return;
+        }
+        if (result.Outcome == ChannelSendOutcome.AccountUnavailable)
+        {
+            await DeferAsync(item, AccountUnavailableError, AccountUnavailableDelay, cancellationToken);
             return;
         }
         var (status, attemptOutcome, delay) = result.Outcome switch
@@ -2533,7 +2538,16 @@ internal sealed class ChannelOutboxStore(
     // hint before its next claim, which waits its turn in the budget again.
     internal static readonly TimeSpan DeferredDelay = TimeSpan.FromSeconds(MediaMemoryGate.RetryAfterSeconds);
 
-    private async Task DeferAsync(ChannelOutboxItem item, string? error, CancellationToken cancellationToken)
+    // A delivery whose account is not connected is deferred the same way, so an outage of any length delays it but cannot
+    // fail it. Its bound is its route: disabling or removing the binding or the account, or a changed bot identity, fences
+    // it, and route maintenance then fails it unsent. The account's reconnection releases it at once (ReleaseAccountAsync);
+    // the delay only bounds a reconnection that release missed (it raced the deferral, or storage failed), at one claim and
+    // one deferral per waiting address per interval. The fixed last_error marks the rows a release may hasten.
+    internal static readonly TimeSpan AccountUnavailableDelay = TimeSpan.FromSeconds(30);
+    internal const string AccountUnavailableError =
+        "The channel account is not connected; this reply is sent, in order, once it reconnects.";
+
+    private async Task DeferAsync(ChannelOutboxItem item, string? error, TimeSpan delay, CancellationToken cancellationToken)
     {
         const string sql = """
             WITH deferred AS (
@@ -2554,12 +2568,37 @@ internal sealed class ChannelOutboxStore(
             command.Parameters.AddWithValue("id", item.Id);
             command.Parameters.AddWithValue("owner", item.OwnerUserId);
             command.Parameters.AddWithValue("attempt", item.AttemptNumber);
-            command.Parameters.AddWithValue("delay", DeferredDelay);
+            command.Parameters.AddWithValue("delay", delay);
             ChannelInboxStore.AddNullableText(command, "error", error is null ? null : ChannelInboxStore.Bound(error, 1_000));
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         wakeSignal.Signal();
         activityWakeSignal.Signal();
+    }
+
+    /// <summary>
+    /// The account is connected again: its deliveries deferred while it was not become claimable now rather than after
+    /// their delay. Only their availability changes; the claim still keeps each address's order and checks the route.
+    /// </summary>
+    internal async Task ReleaseAccountAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_outbox
+            SET available_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE owner_user_id=@owner AND account_id=@account_id AND status='queued'
+              AND last_error=@error AND available_at > clock_timestamp();
+            """;
+        var released = 0;
+        foreach (var owner in await ChannelOwners.OfConnectionAsync(_connectionString, accountId, cancellationToken))
+        {
+            await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("account_id", accountId);
+            command.Parameters.AddWithValue("error", AccountUnavailableError);
+            released += await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        if (released > 0) wakeSignal.Signal();
     }
 
     private static TimeSpan RetryDelay(ChannelOutboxItem item)
