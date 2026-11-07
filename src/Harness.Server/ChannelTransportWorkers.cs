@@ -1,3 +1,4 @@
+using System.Data;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Npgsql;
@@ -2217,7 +2218,12 @@ internal sealed class ChannelOutboxStore(
                     lease_until=clock_timestamp()+interval '3 minutes',
                     updated_at=clock_timestamp()
                 FROM candidate WHERE o.id=candidate.id
-                RETURNING o.*
+                -- Every column but the generated file's bytes, which are read when the transport sends them.
+                RETURNING o.id, o.account_id, o.attempt_count, o.conversation_kind, o.native_scope_id,
+                    o.native_conversation_id, o.native_thread_id, o.native_target_user_id, o.native_group_id,
+                    o.content, o.presentation, o.source_event_id, o.source_message_id, o.owner_user_id,
+                    o.generated_file_name, o.generated_file_media_type,
+                    octet_length(o.generated_file)::bigint AS generated_file_length
             ), attempt AS (
                 INSERT INTO channel_delivery_attempts (
                     id, outbox_id, attempt_number, outcome)
@@ -2232,7 +2238,7 @@ internal sealed class ChannelOutboxStore(
                    e.native_message_id, e.native_user_id, e.occurred_at,
                    claimed.source_message_id, claimed.owner_user_id,
                    claimed.generated_file_name, claimed.generated_file_media_type,
-                   claimed.generated_file
+                   claimed.generated_file_length
             FROM claimed
             INNER JOIN channel_accounts a ON a.id=claimed.account_id
             INNER JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
@@ -2289,9 +2295,9 @@ internal sealed class ChannelOutboxStore(
             sourceMessageId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
             if (!reader.IsDBNull(17))
             {
-                var bytes = (byte[])reader.GetValue(19);
-                generated = new(reader.GetString(17), "file", reader.GetString(18), bytes.LongLength,
-                    _ => Task.FromResult<Stream>(new MemoryStream(bytes, writable: false)));
+                var fileName = reader.GetString(17);
+                generated = new(fileName, "file", reader.GetString(18), reader.GetInt64(19),
+                    token => OpenStoredFileAsync(GeneratedFileSql, owner, id, null, fileName, token));
             }
         }
         IReadOnlyList<ChannelAttachmentUpload> attachments = sourceMessageId is { } messageId
@@ -2310,7 +2316,10 @@ internal sealed class ChannelOutboxStore(
         return new(id, owner, accountId, channelType, attempt, delivery);
     }
 
-    private static async Task<IReadOnlyList<ChannelAttachmentUpload>> ReadAttachmentsAsync(
+    // The claim reads each file's description; its bytes are read only when the transport opens it (ChannelAttachmentUpload).
+    // An assistant message's files are never rewritten (content = byte_length by constraint), so a later read returns the
+    // claim's bytes or, when the message was deleted meanwhile, nothing.
+    private async Task<IReadOnlyList<ChannelAttachmentUpload>> ReadAttachmentsAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid ownerUserId,
@@ -2318,7 +2327,7 @@ internal sealed class ChannelOutboxStore(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT original_file_name, kind, media_type, byte_length, content
+            SELECT id, original_file_name, kind, media_type, byte_length
             FROM message_attachments
             WHERE owner_user_id=@owner AND message_id=@message
             ORDER BY ordinal, id;
@@ -2331,18 +2340,132 @@ internal sealed class ChannelOutboxStore(
         long totalBytes = 0;
         while (await reader.ReadAsync(cancellationToken))
         {
-            var bytes = (byte[])reader.GetValue(4);
-            totalBytes = checked(totalBytes + bytes.LongLength);
+            var attachmentId = reader.GetGuid(0);
+            var fileName = reader.GetString(1);
+            var byteLength = reader.GetInt64(4);
+            totalBytes = checked(totalBytes + byteLength);
             if (result.Count >= AttachmentLimits.MaxFilesPerTurn
                 || totalBytes > AttachmentLimits.MaxTurnBytes)
                 throw new ChannelProtocolException(
                     "Outbound channel attachments exceed the delivery limit.");
             result.Add(new(
-                reader.GetString(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetInt64(3),
-                _ => Task.FromResult<Stream>(new MemoryStream(bytes, writable: false))));
+                fileName, reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), byteLength,
+                token => OpenStoredFileAsync(AttachmentContentSql, ownerUserId, attachmentId, messageId, fileName, token)));
         }
         return result.AsReadOnly();
+    }
+
+    private const string AttachmentContentSql = """
+        SELECT content FROM message_attachments
+        WHERE id=@id AND owner_user_id=@owner AND message_id=@message;
+        """;
+
+    private const string GeneratedFileSql = """
+        SELECT generated_file FROM channel_outbox
+        WHERE id=@id AND owner_user_id=@owner AND generated_file IS NOT NULL;
+        """;
+
+    // Streams one stored file from PostgreSQL in its own owner scope, so neither the claim nor the transport holds the
+    // whole file: the scope lasts until the stream is disposed.
+    private async Task<Stream> OpenStoredFileAsync(
+        string sql, Guid ownerUserId, Guid id, Guid? messageId, string fileName, CancellationToken cancellationToken)
+    {
+        OwnerTransaction? ownerDb = null;
+        NpgsqlCommand? command = null;
+        NpgsqlDataReader? reader = null;
+        try
+        {
+            ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+            command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            if (messageId is { } message) command.Parameters.AddWithValue("message", message);
+            reader = await command.ExecuteReaderAsync(
+                CommandBehavior.SequentialAccess | CommandBehavior.SingleRow, cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new ChannelAttachmentUnavailableException(
+                    $"The attached file '{fileName}' is no longer stored; this delivery was not dispatched.", retryable: true);
+            return new StoredFileStream(await reader.GetStreamAsync(0, cancellationToken), reader, command, ownerDb);
+        }
+        catch (Exception primary)
+        {
+            var failure = StoredFileStream.Translate(primary);
+            try { await StoredFileStream.DisposeAllAsync(null, reader, command, ownerDb); }
+            catch (Exception cleanup) { throw new AggregateException("Reading a stored file and releasing its storage scope failed.", failure, cleanup); }
+            if (ReferenceEquals(failure, primary)) throw;
+            throw failure;
+        }
+    }
+
+    // A stored file's content, with the reader and owner scope it is read through. Storage failures surface as the retryable
+    // ChannelAttachmentUnavailableException of the ChannelAttachmentUpload contract.
+    private sealed class StoredFileStream(Stream content, NpgsqlDataReader reader, NpgsqlCommand command, OwnerTransaction ownerDb)
+        : Stream
+    {
+        private int _disposed;
+
+        internal static Exception Translate(Exception exception) =>
+            exception is NpgsqlException or TimeoutException
+                ? new ChannelAttachmentUnavailableException(
+                    "Harness could not read an attached file from its storage; this delivery was not dispatched.",
+                    retryable: true, exception)
+                : exception;
+
+        internal static async Task DisposeAllAsync(
+            Stream? content, NpgsqlDataReader? reader, NpgsqlCommand? command, OwnerTransaction? ownerDb)
+        {
+            try
+            {
+                if (content is not null) await content.DisposeAsync();
+                if (reader is not null) await reader.DisposeAsync();
+            }
+            finally
+            {
+                try { if (command is not null) await command.DisposeAsync(); }
+                finally { if (ownerDb is not null) await ownerDb.DisposeAsync(); }
+            }
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            try { return content.Read(buffer, offset, count); }
+            catch (Exception exception) when (Translate(exception) is ChannelAttachmentUnavailableException failure) { throw failure; }
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            try { return await content.ReadAsync(buffer, cancellationToken); }
+            catch (Exception exception) when (Translate(exception) is ChannelAttachmentUnavailableException failure) { throw failure; }
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            try { await DisposeAllAsync(content, reader, command, ownerDb); }
+            catch (Exception exception) when (Translate(exception) is ChannelAttachmentUnavailableException failure) { throw failure; }
+            finally { GC.SuppressFinalize(this); }
+        }
+
+        // The owner scope has only an asynchronous release; callers dispose this stream asynchronously.
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) DisposeAsync().AsTask().GetAwaiter().GetResult();
+            base.Dispose(disposing);
+        }
     }
 
     internal async Task CompleteAsync(
@@ -2351,6 +2474,11 @@ internal sealed class ChannelOutboxStore(
         CancellationToken cancellationToken)
     {
         result.Validate();
+        if (result.Outcome == ChannelSendOutcome.Deferred)
+        {
+            await DeferAsync(item, result.Error, cancellationToken);
+            return;
+        }
         var (status, attemptOutcome, delay) = result.Outcome switch
         {
             ChannelSendOutcome.Sent => ("sent", "sent", TimeSpan.Zero),
@@ -2397,6 +2525,40 @@ internal sealed class ChannelOutboxStore(
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         if (status == "queued") wakeSignal.Signal();
+        activityWakeSignal.Signal();
+    }
+
+    // A deferred delivery (the media budget busy) is queued again as it was before its claim: its attempt is withdrawn,
+    // never counted toward the eight, so a long saturation delays it but cannot fail it. It waits the budget's own retry
+    // hint before its next claim, which waits its turn in the budget again.
+    internal static readonly TimeSpan DeferredDelay = TimeSpan.FromSeconds(MediaMemoryGate.RetryAfterSeconds);
+
+    private async Task DeferAsync(ChannelOutboxItem item, string? error, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            WITH deferred AS (
+                UPDATE channel_outbox
+                SET status='queued', attempt_count=attempt_count-1,
+                    available_at=clock_timestamp()+@delay, lease_until=NULL, last_error=@error,
+                    updated_at=clock_timestamp()
+                WHERE id=@id AND owner_user_id=@owner AND status='sending' AND attempt_count=@attempt
+                RETURNING id
+            )
+            DELETE FROM channel_delivery_attempts d
+            USING deferred
+            WHERE d.outbox_id=deferred.id AND d.attempt_number=@attempt AND d.outcome='sending';
+            """;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("id", item.Id);
+            command.Parameters.AddWithValue("owner", item.OwnerUserId);
+            command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+            command.Parameters.AddWithValue("delay", DeferredDelay);
+            ChannelInboxStore.AddNullableText(command, "error", error is null ? null : ChannelInboxStore.Bound(error, 1_000));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        wakeSignal.Signal();
         activityWakeSignal.Signal();
     }
 

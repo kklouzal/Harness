@@ -1340,12 +1340,14 @@ internal sealed partial class CloakBridgeProcess(
                     delivery.Id, skipped.Count, string.Join(",", skipped.Select(item => item.Reason).Distinct()));
             // The bridge holds every included file in memory, and encrypts each, until the send completes, beside a
             // download it may be running on its own queue: the server-wide media budget counts both (downloads are
-            // counted by ChannelAttachmentIngressService). Waiting stays short of the outbox lease; nothing is sent yet.
+            // counted by ChannelAttachmentIngressService). Waiting stays short of the outbox lease; nothing is sent yet, and
+            // Core reads the files only below, under the lease. A busy budget is back-pressure: the outbox defers the
+            // delivery without counting an attempt.
             var includedBytes = included.Sum(attachment => attachment.ByteLength);
             using var mediaLease = includedBytes == 0 ? null
                 : await memory.AcquireAsync(includedBytes, MediaMemoryGate.ChannelSendWait, cancellationToken);
             if (includedBytes > 0 && mediaLease is null)
-                return new(ChannelSendOutcome.Retryable,
+                return new(ChannelSendOutcome.Deferred,
                     "The server has too much media in memory to send these attachments now; this delivery was not dispatched.");
             // The bridge may have stopped while this send waited its turn, and its stop settles every send it holds as
             // dispatched. This one was not.
@@ -1473,6 +1475,12 @@ internal sealed partial class CloakBridgeProcess(
         {
             // The bridge closed before this send was dispatched, for example while it waited for the media budget.
             return new(ChannelSendOutcome.Retryable, "The Cloak bridge stopped before dispatch.");
+        }
+        catch (ChannelAttachmentUnavailableException exception) when (
+            exception.Retryable && !dispatchAttempted && !cancellationToken.IsCancellationRequested)
+        {
+            // Core could not read a file it stores: nothing was sent, and the next claim reads the delivery again.
+            return new(ChannelSendOutcome.Retryable, exception.Message);
         }
         catch (Exception exception) when (
             !dispatchAttempted && !cancellationToken.IsCancellationRequested)

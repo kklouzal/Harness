@@ -3402,7 +3402,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Guid agentId,
         Guid conversationId,
         Guid messageId,
-        byte[] bytes)
+        byte[] bytes,
+        int ordinal = 0,
+        string fileName = "answer.txt")
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -3412,9 +3414,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 ordinal, original_file_name, kind, media_type, byte_length,
                 sha256, content, workspace_relative_path, attached_at)
             VALUES (gen_random_uuid(), @owner, @agent, @conversation, @message,
-                0, 'answer.txt', 'file', 'text/plain', @length,
-                @sha, @content, 'outbox/answer.txt', clock_timestamp());
+                @ordinal, @name, 'file', 'text/plain', @length,
+                @sha, @content, 'outbox/' || @name, clock_timestamp());
             """, connection);
+        command.Parameters.AddWithValue("ordinal", ordinal);
+        command.Parameters.AddWithValue("name", fileName);
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("agent", agentId);
         command.Parameters.AddWithValue("conversation", conversationId);
