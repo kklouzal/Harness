@@ -288,33 +288,11 @@ A leaked root key is not protected by this: whoever holds it can sign cross-cert
 - Forward again needs nothing done by hand.
 - Not supported: rolling back past a completed root transition, because that release's HTTPS code applies generation 1's objects again. Not run: a rollback with a device job running, or to a release older than `65bcd87dc6dc`.
 
-## Moving browser HTTPS off the Ingress
+## Browser HTTPS
 
-`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for the CA download and health, redirecting pages to HTTPS. During a root transition it adds the cross-certificate to the chain. `proxy-body-size` is NGINX's own setting. ingress-nginx itself stays for Matrix.
+`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for the CA download and health, redirecting pages to HTTPS. During a root transition it adds the cross-certificate to the chain. Its TLS responses carry `Strict-Transport-Security: max-age=31536000`, without `includeSubDomains` or `preload`; port 80 never sends it. `proxy-body-size` is NGINX's own setting. Harness manages no Ingress; ingress-nginx stays in the cluster for Matrix.
 
-This site made the move on 2026-11-04 (receipt in `review/companion-20261102/release/97c7ad051779/`), and the checked-in manifests are in the moved state. A deployment still on the Ingress moves in this order, because the browser path must never be without a route:
-
-1. Check `https://172.16.8.18` presents the certificate for the browser hostname: `openssl s_client -connect 172.16.8.18:443 -servername harness.ad.kklouzal.com </dev/null`.
-2. Move the DNS record of the hostname to the `harness-web-lan` address, and wait out its TTL. Rollback until here is restoring the DNS record.
-3. Roll the server with the checked-in manifests, which stop Harness managing the Ingress, report the proxy's address, and make the HTTPS rule read only NGINX's truthful `$scheme`.
-4. Remove what the kustomization no longer manages:
-
-   ```bash
-   kubectl -n harness delete ingress harness
-   kubectl -n harness delete rolebinding,role harness-ingress-automation
-   kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy harness-server-ingress
-   ```
-
-To go back to the Ingress (tested here on 2026-11-04, with `curl --resolve` standing in for the DNS record):
-
-```bash
-git apply -R deploy/kubernetes/remove-ingress.patch
-kubectl apply -f deploy/kubernetes/ingress-automation.yaml
-kubectl apply -f deploy/kubernetes/server.yaml
-kubectl -n harness rollout status deployment/harness-server --timeout=10m
-```
-
-Then save the same hostname again, from Settings over HTTPS or with `PUT /api/https`, which recreates the Ingress, and restore the DNS record to `172.16.8.17`.
+This site moved off the Harness-managed Ingress on 2026-11-04 (receipt in `review/companion-20261102/release/97c7ad051779/`), and the Ingress mode was removed on 2026-11-07 (`review/whole-audit-20261106/decisions.md`): since the 2026-11-05 releases the web proxy redirects every page on port 80 and the server refuses owner routes not forwarded as HTTPS, so traffic through an Ingress to port 80 no longer worked. A deployment still running a release that manages the Ingress follows that release's runbook to move first. The server ignores the old `HttpsAutomation__ManageIngress` and `HttpsAutomation__IngressClassName` keys.
 
 ## Build, distribute, and deploy
 

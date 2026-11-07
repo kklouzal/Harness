@@ -68,14 +68,6 @@ public sealed class DeploymentConfigurationTests
         Assert.Equal(AttachmentLimits.MaxMultipartBytes,
             long.Parse(limit.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture));
         Assert.True(AttachmentLimits.MaxMultipartBytes > AttachmentLimits.MaxFileBytes);
-
-        var settings = HttpsAutomationSettings.FromConfiguration(
-            new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
-        var automation = HttpsAutomationTests.Automation(settings);
-        using var ingress = JsonDocument.Parse(JsonSerializer.Serialize(automation.Ingress("harness.example.test")));
-        var annotations = ingress.RootElement.GetProperty("metadata").GetProperty("annotations");
-        Assert.Equal(AttachmentLimits.MaxMultipartBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            annotations.GetProperty("nginx.ingress.kubernetes.io/proxy-body-size").GetString());
     }
 
     [Fact]
@@ -627,7 +619,7 @@ public sealed class DeploymentConfigurationTests
     [Fact]
     public void TheServerHasNoSecretAccessAndOnlyPublicCertificatesAreProjected()
     {
-        var rbac = Deploy("kubernetes/tls-automation-rbac.yaml") + Deploy("kubernetes/ingress-automation.yaml");
+        var rbac = Deploy("kubernetes/tls-automation-rbac.yaml");
         Assert.DoesNotContain("secrets", rbac, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("pods", rbac, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("jobs", rbac, StringComparison.OrdinalIgnoreCase);
@@ -669,11 +661,6 @@ public sealed class DeploymentConfigurationTests
             "variables.name == 'harness-trust-bundle'"
         })
             Assert.Contains(required, policy, StringComparison.Ordinal);
-        var ingress = Deploy("kubernetes/ingress-automation.yaml");
-        Assert.Contains("object.metadata.name == 'harness'", ingress, StringComparison.Ordinal);
-        Assert.Contains("backend.service.name == 'harness-web'", ingress, StringComparison.Ordinal);
-        Assert.Contains("secretName == 'harness-tls'", ingress, StringComparison.Ordinal);
-        Assert.Contains("validationActions:", ingress, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -889,23 +876,21 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("/etc/nginx/nginx-companion.conf", web, StringComparison.Ordinal);
     }
 
+    // Browser HTTPS terminates in harness-web's own NGINX (since 2026-11-04); Harness manages no Ingress
+    // and its server account may not touch one.
     [Fact]
-    public void TheIngressIsGoneAndItsRemovalStillReverses()
+    public void TheServerManagesNoIngress()
     {
-        var kustomization = Deploy("kubernetes/kustomization.yaml");
-        Assert.DoesNotContain("ingress-automation.yaml", kustomization, StringComparison.Ordinal);
-        var server = Deploy("kubernetes/server.yaml");
-        Assert.Matches(@"name: HttpsAutomation__ManageIngress\s+value: ""false""", server);
-        Assert.Matches(@"name: HttpsAutomation__ExternalAddress\s+value: 172\.16\.8\.18", server);
-        var readme = Deploy("kubernetes/README.md");
-        Assert.Contains("git apply -R deploy/kubernetes/remove-ingress.patch", readme, StringComparison.Ordinal);
-        // The rollback is only real while the reversed patch still applies to these manifests.
-        var check = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = RepositoryRoot };
-        foreach (var argument in new[] { "apply", "-R", "--check", "deploy/kubernetes/remove-ingress.patch" }) check.ArgumentList.Add(argument);
-        using var process = Process.Start(check)!;
-        var error = process.StandardError.ReadToEnd();
-        process.WaitForExit();
-        Assert.True(process.ExitCode == 0, error);
+        var kubernetes = Path.Combine(RepositoryRoot, "deploy/kubernetes");
+        foreach (var path in Directory.GetFiles(kubernetes, "*.yaml"))
+        {
+            var text = File.ReadAllText(path);
+            Assert.DoesNotMatch(@"(?m)^\s*-\s*ingresses\s*$", text);
+            Assert.DoesNotContain("HttpsAutomation__ManageIngress", text, StringComparison.Ordinal);
+            Assert.DoesNotContain("HttpsAutomation__IngressClassName", text, StringComparison.Ordinal);
+        }
+        Assert.Empty(Directory.GetFiles(kubernetes, "*ingress*"));
+        Assert.Matches(@"name: HttpsAutomation__ExternalAddress\s+value: 172\.16\.8\.18", Deploy("kubernetes/server.yaml"));
     }
 
     [Fact]

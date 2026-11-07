@@ -125,7 +125,7 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
                 services.AddSingleton<ICompanionCertificateSigner>(Signer);
                 services.RemoveAll<HttpsAutomationSettings>();
                 services.AddSingleton(new HttpsAutomationSettings(
-                    true, new Uri("https://kubernetes.invalid/"), "harness", "/token", "/ca.crt", "/public-ca.crt", "nginx", "172.16.8.17", "172.16.8.19"));
+                    true, new Uri("https://kubernetes.invalid/"), "harness", "/token", "/ca.crt", "/public-ca.crt", "172.16.8.17", "172.16.8.19"));
                 services.RemoveAll<CompanionPayloadStore>();
                 services.AddSingleton(sp => new CompanionPayloadStore(
                     new ConfigurationBuilder().AddInMemoryCollection(
@@ -400,20 +400,6 @@ public sealed class CompanionPostgreSqlTests(PrivatePostgresSchema schema) : ICl
         }
         using var create = await plain.PostAsJsonAsync("/api/devices/enrollments", new { platform = "linux", architecture = "x86_64", delivery = "installer" }, TestContext.Current.CancellationToken);
         Assert.Equal(HttpStatusCode.Forbidden, create.StatusCode);
-    }
-
-    // While the Ingress terminates TLS, the managed hostname in Host is the check.
-    [PostgreSqlFact]
-    public async Task TheManagedHostnameSatisfiesTheHttpsRuleWhileTheIngressExists()
-    {
-        await using var fixture = await Fixture.CreateAsync(schema);
-        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/devices/enrollments")
-        {
-            Content = JsonContent.Create(new { platform = "linux", architecture = "x86_64", delivery = "installer" })
-        };
-        request.Headers.Host = "harness.example.test";
-        using var response = await fixture.Owners.SendAsync(request, TestContext.Current.CancellationToken);
-        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
     }
 
     // A02, sections 3.2 and 6.3: the same payload with no trailer, no secret and no enrollment.

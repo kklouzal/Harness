@@ -19,7 +19,6 @@
 | `ApiAccess:CompanionProxyKey` | direct backend key only | companion proxy key: the only key that admits `/api/companion/*`, sent as `X-Harness-Companion-Proxy-Key`, same alphabet as the web proxy key, and it must differ from it. Without it those routes refuse everything, which is every deployment without a companion proxy ([Native companion](companion.md#the-companion-proxy)) |
 | `HttpsAutomation:CompanionExternalAddress` | direct backend key only | the address the companion hostname's DNS record must point to, reported by `GET /api/https` |
 | `HttpsAutomation:PublicDeviceCaCertificatePath` | direct backend key only | projected public device-CA certificate, default `/var/run/harness-device-ca/ca.crt`; read once, to create the trust bundle |
-| `HttpsAutomation:ManageIngress` | direct backend key only | default `true`: Harness manages the `harness` Ingress and the managed hostname in `Host` satisfies the HTTPS rule. `false` after [moving browser HTTPS off the Ingress](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress): only NGINX's `$scheme` does |
 | `Companion:PayloadRoot` | direct backend key only | where companion payloads are baked, default `/opt/harness/companion` |
 | `Companion:ConfirmationTimeoutSeconds` | direct backend key only | how long a [device confirmation](companion.md#device-protections) waits for the owner before the call is refused unrun, integer 30–900 (default 600) |
 | `Accounts:PublicOrigin` | `HARNESS_PUBLIC_ORIGIN` (default `http://localhost:<HARNESS_PORT>`) | the one browser origin: its scheme and port are required of every session, and account links are built from it. `https`, or `http` on a loopback address only |
@@ -61,13 +60,12 @@
 | `Mcp:OAuth:RedirectUri` | direct backend key only | optional OAuth callback URL for [MCP sign-in](#mcp-oauth): absolute `https://`, or `http://` to a loopback host; overrides the managed HTTPS hostname |
 | `Mcp:OAuth:ClientMetadataUrl` | direct backend key only | optional public `https://` URL (with a path) of Harness's OAuth client ID metadata document; unset (the default) disables CIMD |
 | `Mcp:ElicitationTimeoutSeconds` | direct backend key only | how long an MCP request for input waits for the owner before it is declined, integer 30–900 (default 600) |
-| `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
+| `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager reconciliation (browser HTTPS is served by `harness-web` itself); disabled outside a prepared Kubernetes deployment |
 | `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
 | `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |
 | `HttpsAutomation:TokenPath` | Kubernetes manifest only | absolute path to the server-only projected Kubernetes token |
 | `HttpsAutomation:CaCertificatePath` | Kubernetes manifest only | absolute path to the Kubernetes API CA certificate |
 | `HttpsAutomation:PublicCaCertificatePath` | Kubernetes manifest only | absolute path to the projection containing only the public Harness CA certificate |
-| `HttpsAutomation:IngressClassName` | Kubernetes manifest only | ingress class used for the managed route; defaults to `nginx` |
 | `HttpsAutomation:ExternalAddress` | Kubernetes manifest only | optional operator-facing DNS target shown in Settings |
 
 ## Goal observation
