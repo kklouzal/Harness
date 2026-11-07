@@ -6,12 +6,14 @@ use crate::failure::{Failure, codes};
 use crate::http::HttpClient;
 use crate::jws::{self, Challenge};
 use crate::keystore::{DeviceKey, KeyStore, key_id, spki_der};
+use crate::machine_trust;
 use crate::registration::{Registration, check_origin};
-use crate::state::{ConfigStore, Credential, PendingEnrollment, PendingRenewal, RegistrationState};
-use crate::tls::{ClientIdentity, LeafFacts};
+use crate::state::{Config, ConfigStore, Credential, PendingEnrollment, PendingRenewal, RegistrationState};
+use crate::tls::{ClientIdentity, LeafFacts, TrustSource};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use harness_companion_protocol::LEAF_RENEW_BEFORE_DAYS;
+use harness_companion_trust::MachinePaths;
 use harness_companion_trust::cert::{Cert, pem_to_der};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -145,7 +147,9 @@ pub fn begin_enrollment(store: &ConfigStore, registration: &Registration, key_ba
 }
 
 /// Applies a same-instance registration without redeeming it (spec 3.2): current origins only, the
-/// UUID, key and credential stay, and the unused secret is discarded. Trust checks are the caller's.
+/// UUID, key and credential stay, and the unused secret is discarded. Trust checks are the caller's: its roots
+/// and trust generation are taken as they are, so only for a setup file's own trailer, or for a file whose
+/// origin [`prove_repair_origin`] proved and whose roots a confirmed elevated trust step just installed.
 pub fn apply_repair(store: &ConfigStore, registration: &Registration) -> Result<(), Failure> {
     let config = store.get();
     if config.instance_id != registration.instance_id {
@@ -173,6 +177,30 @@ pub fn apply_verified_origin(store: &ConfigStore, registration: &Registration) -
         config.companion_url = registration.companion_url.clone();
         config.control_url = registration.control_url.clone();
         config.companion_url_ack_pending = None;
+    })
+}
+
+/// A repair from a registration file moves this device's session, which runs commands, to the file's
+/// address, and nothing about a file proves who wrote it: choosing one needs no elevation, and a
+/// registration's identifiers are public. So, as for a hostname change (spec 8.2), the address must first
+/// answer for this instance under a root this instance already had, not merely any root in the platform
+/// store, which holds every public CA. A file naming others too can still repair; they gain nothing here.
+/// The Settings import and setup from a file (no trailer) both require it before changing anything.
+pub async fn prove_repair_origin(trust: &TrustSource, machine: &MachinePaths, config: &Config, registration: &Registration) -> Result<(), Failure> {
+    if registration.trust_generation < config.trust_generation {
+        return Err(Failure::new(codes::SETUP_INVALID, "This registration file is older than this computer's trust generation."));
+    }
+    let mut known = config.root_fingerprints.clone();
+    known.extend(machine_trust::read_machine_view(machine, &config.instance_id).fingerprints);
+    let Some(trust) = trust.restricted_to(&known) else {
+        return Err(Failure::new(
+            codes::TRUST_REPAIR_REQUIRED,
+            "None of this Harness's root certificates is installed here. Run a freshly downloaded setup file from the Add device page.",
+        ));
+    };
+    let http = HttpClient { trust };
+    machine_trust::fetch(&http, &registration.companion_url, &config.instance_id, 0).await.map(|_| ()).map_err(|failure| {
+        Failure::new(&failure.code, format!("{} could not be verified as this Harness, so nothing changed: {}", registration.companion_url, failure.message))
     })
 }
 

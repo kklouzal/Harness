@@ -186,6 +186,10 @@ impl SetupPlan {
     pub fn run(self, progress: &mut dyn FnMut(SetupStep)) -> Result<SetupReport, Failure> {
         let Self { options, executable, paths, machine, registration, registration_file, replaces_identity, repair, now } = self;
         progress(SetupStep::Prepare);
+        // Before anything here changes, the running companion included.
+        if repair && registration_file.is_some() {
+            prove_file_origin(&paths, &machine, &registration)?;
+        }
         let keys = keystore::platform_store(&paths);
         ensure_private_dir(&paths.install_root)?;
         if !platform::executable_filesystem(&paths.install_root)? {
@@ -200,11 +204,18 @@ impl SetupPlan {
         install_files(&paths, &executable)?;
 
         progress(SetupStep::Trust);
-        let (trust_note, trust_blocked) = ensure_trust(&executable, &options, &registration, registration_file.as_deref(), repair, &machine)?;
+        let (trust_note, trust) = ensure_trust(&executable, &options, &registration, registration_file.as_deref(), repair, &machine)?;
 
         progress(SetupStep::Register);
         if repair {
-            credentials::apply_repair(&store, &registration)?;
+            // A setup file's own trailer is what Harness served it with. A chosen file's roots and trust
+            // generation are unsigned claims, taken only once a person confirmed them in the elevated step
+            // just now; otherwise only its proved addresses are (I15).
+            if registration_file.is_none() || trust == TrustStep::Installed {
+                credentials::apply_repair(&store, &registration)?;
+            } else {
+                credentials::apply_verified_origin(&store, &registration)?;
+            }
         } else {
             if replaces_identity {
                 keys.delete()?;
@@ -222,8 +233,17 @@ impl SetupPlan {
         if !options.no_launch {
             spawn_launcher(&paths)?;
         }
-        Ok(SetupReport { repair, trust_note, trust_blocked, menu_note })
+        Ok(SetupReport { repair, trust_note, trust_blocked: trust == TrustStep::Blocked, menu_note })
     }
+}
+
+/// A repair from a registration file rather than this binary's own trailer: nothing proves who wrote the
+/// file, so its address must answer for this instance first ([`credentials::prove_repair_origin`]).
+fn prove_file_origin(paths: &Paths, machine: &MachinePaths, registration: &Registration) -> Result<(), Failure> {
+    let config = crate::state::read_config(paths)?;
+    // Setup runs on the main thread or the wizard's worker, neither of which is on a runtime.
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| Failure::io("runtime", e))?;
+    runtime.block_on(credentials::prove_repair_origin(&TrustSource::Platform, machine, &config, registration))
 }
 
 /// The registration, and the file it came from when this binary has no trailer.
@@ -313,9 +333,20 @@ fn write_payload(source: &Path, length: u64, target: &Path) -> Result<(), Failur
     std::fs::rename(&temp, target).map_err(|e| Failure::io(&target.display().to_string(), e))
 }
 
+/// How the trust step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrustStep {
+    /// The ledger already showed these roots installed, so nobody was asked.
+    Present,
+    /// The elevated `trust-apply` of this file, which a person approved, succeeded.
+    Installed,
+    /// Not installed: the connection stays blocked until a run that approves it.
+    Blocked,
+}
+
 /// Skips the prompt when the ledger already shows this root installed (spec 6.3). A declined prompt
 /// finishes the local install; the connection stays blocked with `trust_approval_required`.
-fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, registration_file: Option<&Path>, repair: bool, machine: &MachinePaths) -> Result<(String, bool), Failure> {
+fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, registration_file: Option<&Path>, repair: bool, machine: &MachinePaths) -> Result<(String, TrustStep), Failure> {
     let roots = registration.roots()?;
     let ledger = Ledger::load(&machine.ledger).ok().flatten();
     let up_to_date = ledger.as_ref().is_some_and(|l| {
@@ -327,10 +358,10 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
         roots.iter().all(|r| store.contains(&r.der).unwrap_or(false))
     };
     if up_to_date && machine.helper.exists() && in_store() {
-        return Ok(("The Harness root is already installed.".to_string(), false));
+        return Ok(("The Harness root is already installed.".to_string(), TrustStep::Present));
     }
     if options.no_trust_prompt {
-        return Ok((format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED), true));
+        return Ok((format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED), TrustStep::Blocked));
     }
     let mut args: Vec<String> = vec!["trust-apply".to_string()];
     if let Some(file) = registration_file {
@@ -344,12 +375,12 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     match platform::run_elevated(executable, &refs) {
-        Ok(true) => Ok(("The Harness root was installed. Restart your browsers so they pick it up.".to_string(), false)),
+        Ok(true) => Ok(("The Harness root was installed. Restart your browsers so they pick it up.".to_string(), TrustStep::Installed)),
         Ok(false) => Ok((
             format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED),
-            true,
+            TrustStep::Blocked,
         )),
-        Err(failure) => Ok((format!("{} ({}) Run this setup file again to approve it.", failure.message, failure.code), true)),
+        Err(failure) => Ok((format!("{} ({}) Run this setup file again to approve it.", failure.message, failure.code), TrustStep::Blocked)),
     }
 }
 
