@@ -116,7 +116,7 @@ const authenticationProvider = (id, name, type) => ({ id, name, type, baseUrl: n
   requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, configuration: {}, embeddingDimensions: null,
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
   isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultGoalLedger: false,
-  isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+  isDefaultImageGeneration: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } })
 // After a cancelled sign-in the card offers to start again and says the provider stays unavailable (spec 9.2.3, AC82).
 const startAgain = (displayName) => `Start ${displayName} sign-in again`
 const cancelledNotice = (displayName) => `Sign-in cancelled. ${displayName} is unavailable until a new sign-in completes.`
@@ -944,7 +944,7 @@ try {
     const fixtureProvider = { id: 'provider-a', name: 'Fixture provider', type: 'codex', baseUrl: null, model: 'fixture-model',
       requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isDefaultChat: false, isDefaultCompaction: false,
       isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-      embeddingDimensions: null, configuration: {} }
+      embeddingDimensions: null, configuration: {}, credential: { configured: false, kind: 'none', username: null } }
     const { context, page, state, requested } = await open({ providers: [fixtureProvider] })
     const dialogs = []
     page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })

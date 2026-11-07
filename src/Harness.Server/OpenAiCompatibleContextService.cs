@@ -2,10 +2,16 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
 
+// ProviderId selects the provider's credential (ProviderHttp); Guid.Empty sends none.
 internal sealed record OpenAiCompatibleEndpoint(
     Uri BaseUrl,
     string Model,
-    TimeSpan RequestTimeout);
+    TimeSpan RequestTimeout,
+    Guid ProviderId)
+{
+    internal static OpenAiCompatibleEndpoint For(ProviderConfig provider) =>
+        new(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout, provider.Id);
+}
 
 internal sealed class OpenAiCompatibleContextService
 {
@@ -223,16 +229,14 @@ internal sealed class OpenAiCompatibleContextService
     internal async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) =>
-        (await GetLlamaMetadataAsync(new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+        (await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider),
             cancellationToken)).Metadata;
 
     internal async Task<ProviderMetadata> GetLlamaOrchestrationMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var resolved = await GetLlamaMetadataAsync(new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+        var resolved = await GetLlamaMetadataAsync(OpenAiCompatibleEndpoint.For(provider),
             cancellationToken, required: true);
         return resolved.CompletionCapable
             ? resolved.Metadata
@@ -249,8 +253,7 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(provider);
-        var endpoint = new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var endpoint = OpenAiCompatibleEndpoint.For(provider);
         var props = await TryGetPropsMetadataAsync(endpoint, cancellationToken, required: true);
         return props?.TotalSlots is > 0
             ? props.TotalSlots.Value
@@ -263,8 +266,7 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         string providerLabel = "Provider")
     {
-        var settings = new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = OpenAiCompatibleEndpoint.For(provider);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var document = await GetJsonAsync(
@@ -323,7 +325,7 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = OpenAiCompatibleEndpoint.For(provider);
         var context = (await TryGetModelMetadataAsync(
             settings, cancellationToken, "vLLM"))?.ContextMaximum;
         if (context is null)
@@ -376,8 +378,7 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var settings = new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var settings = OpenAiCompatibleEndpoint.For(provider);
         var context = (await TryGetModelMetadataAsync(
             settings, cancellationToken, "vLLM", required: true))?.ContextMaximum;
         if (context is null)
@@ -452,8 +453,7 @@ internal sealed class OpenAiCompatibleContextService
         int maxResponseBytes = MaxTemplateResponseBytes,
         bool images = false)
     {
-        var providerSettings = new OpenAiCompatibleEndpoint(
-            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var providerSettings = OpenAiCompatibleEndpoint.For(provider);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -511,7 +511,7 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
-            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, "auto", cancellationToken,
+            OpenAiCompatibleEndpoint.For(provider), messages, "auto", cancellationToken,
             thinkingProfile: await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken));
 
     internal async Task<int> CountPromptTokensAsync(
@@ -524,7 +524,7 @@ internal sealed class OpenAiCompatibleContextService
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
         return await CountPromptTokensAsync(
-            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            OpenAiCompatibleEndpoint.For(provider),
             messages, toolChoice, cancellationToken, tools,
             reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort), profile);
     }
@@ -544,7 +544,7 @@ internal sealed class OpenAiCompatibleContextService
             jsonSchema is not null, enableThinking is null ? ThinkingControl.Unknown
                 : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
         return await CountPlainPromptTokensAsync(
-            new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
+            OpenAiCompatibleEndpoint.For(provider),
             messages, cancellationToken, enableThinking, function,
             selectedControl, additionalFunction, profile);
     }
@@ -879,7 +879,7 @@ internal sealed class OpenAiCompatibleContextService
         bool promptMeasurement = false,
         bool visualInput = false)
     {
-        using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
+        using var request = ProviderHttp.Request(provider.ProviderId, method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
         {
             // Backstop only: each request kind is first bounded where it is built

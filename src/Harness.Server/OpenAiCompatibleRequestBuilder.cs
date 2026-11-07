@@ -75,12 +75,9 @@ internal static class OpenAiCompatibleRequestBuilder
         string relativePath,
         byte[] content)
     {
-        var request = new HttpRequestMessage(
-            HttpMethod.Post, new Uri(provider.Type == ProviderTypes.TensorFold
-                ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), relativePath))
-        {
-            Content = new ByteArrayContent(content)
-        };
+        var request = ProviderHttp.Request(provider, HttpMethod.Post, new Uri(provider.Type == ProviderTypes.TensorFold
+            ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), relativePath));
+        request.Content = new ByteArrayContent(content);
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         return request;
     }

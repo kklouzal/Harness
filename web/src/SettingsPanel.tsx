@@ -10,12 +10,21 @@ import { SkillModeSettings } from './SkillModeSettings.tsx'
 import {
   defaultProviderPath,
   isNativeProviderKind,
+  MAX_PROVIDER_PASSWORD,
   MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS,
+  MAX_PROVIDER_USERNAME,
+  providerCredentialAction,
+  providerCredentialOriginChanged,
   providerModelValue,
   providerSupports,
   providerSupportsPurpose,
+  providerTakesCredential,
+  type ProviderCredentialDraft,
+  type ProviderCredentialKind,
   type ProviderRecord,
 } from './providerRegistry.ts'
+import { CredentialHeaderRows, StoredCredentialActions } from './CredentialFields.tsx'
+import { MAX_CREDENTIAL_TOKEN } from './httpCredential.ts'
 import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
@@ -258,6 +267,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
         {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
           ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
           : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
+        {providerTakesCredential(providerFormPlugin) && <ProviderCredentialFieldset settings={settings} />}
         {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
         {providerForm.type === 'automatic1111'
           ? <div className="provider-wide-field"><strong>Settings from A1111</strong><small>Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.</small></div>
@@ -267,6 +277,69 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
       <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
+  )
+}
+
+const credentialKindLabels: Record<ProviderCredentialKind, string> = {
+  none: 'None', basic: 'Basic (username and password)', bearer: 'Bearer token', headers: 'Headers',
+}
+
+/** Authentication of an HTTP provider: a write-only credential, shown as configured (with the basic username) but never
+ * with its values; kept, replaced or removed on save. */
+function ProviderCredentialFieldset({ settings }: { settings: SettingsController }) {
+  const { editingProvider, providerForm, providerMutation, providerPlugins, setProviderDiscoveryConnectionStatus, setProviderForm,
+    setProviderModelCatalog, visibleProviderFormErrors } = settings
+  const draft = providerForm.credential
+  const stored = editingProvider?.credential?.configured ? editingProvider.credential : null
+  const storedForKind = stored !== null && stored.kind === draft.kind
+  const originChanged = stored !== null && providerCredentialOriginChanged(providerForm, editingProvider, providerPlugins)
+  const action = providerCredentialAction(providerForm, editingProvider, providerPlugins)
+  const error = visibleProviderFormErrors.credential
+  const invalid = error ? true : undefined
+  const described = (help?: string) => [error ? 'provider-credential-error' : null, help ?? null].filter(Boolean).join(' ') || undefined
+  // A credential change makes a discovered catalog stale, like a configuration change.
+  const set = (change: Partial<ProviderCredentialDraft>) => {
+    setProviderForm({ ...providerForm, credential: { ...draft, ...change } })
+    setProviderModelCatalog(null)
+    setProviderDiscoveryConnectionStatus(null)
+  }
+  const storedSummary = stored && (stored.kind === 'basic' ? `Configured: basic credentials for the username “${stored.username}”.`
+    : stored.kind === 'bearer' ? 'Configured: a bearer token.' : 'Configured: custom headers.')
+  return (
+    <fieldset className="provider-wide-field provider-credential" disabled={providerMutation !== null}>
+      <legend>Authentication</legend>
+      <label htmlFor="provider-credential-kind">Method<select aria-describedby="provider-credential-kind-help" id="provider-credential-kind" value={draft.kind}
+        onChange={(event) => set({ kind: event.target.value as ProviderCredentialKind })}>
+        {(Object.keys(credentialKindLabels) as ProviderCredentialKind[]).map((kind) => <option key={kind} value={kind}>{credentialKindLabels[kind]}</option>)}
+      </select><small id="provider-credential-kind-help">{draft.kind === 'none'
+        ? `Requests carry no credential.${stored ? ' Saving removes the stored credential.' : ''}`
+        : 'Sent with every request to this provider. Stored encrypted; never shown again, logged or given to the model.'}
+        {stored && !storedForKind && draft.kind !== 'none' ? ' The stored credential of the previous method is replaced.' : ''}</small></label>
+      {storedForKind && <StoredCredentialActions id="provider-auth" value={action} onChange={(value) => set({ action: value })}
+        choices={originChanged ? ['replace', 'remove'] : undefined}
+        summary={<>{storedSummary} Values are write-only and never shown.</>}>
+        {originChanged && <small>The base URL now points to another server, so the stored credential is not sent there: replace or remove it.</small>}
+        {action === 'remove' && <small>Requests then carry no credential.</small>}
+      </StoredCredentialActions>}
+      {action === 'replace' && draft.kind === 'basic' && <>
+        <label htmlFor="provider-credential">{storedForKind ? 'New username' : 'Username'}<input aria-describedby={described()} aria-invalid={invalid}
+          autoCapitalize="none" autoComplete="off" id="provider-credential" maxLength={MAX_PROVIDER_USERNAME} spellCheck={false} value={draft.username}
+          onChange={(event) => set({ username: event.target.value })} /></label>
+        <label htmlFor="provider-credential-password">{storedForKind ? 'New password' : 'Password'}<input aria-describedby={described()} aria-invalid={invalid}
+          autoCapitalize="none" autoComplete="new-password" id="provider-credential-password" maxLength={MAX_PROVIDER_PASSWORD} spellCheck={false} type="password"
+          value={draft.password} onChange={(event) => set({ password: event.target.value })} /></label>
+      </>}
+      {action === 'replace' && draft.kind === 'bearer' && <label htmlFor="provider-credential">{storedForKind ? 'New bearer token' : 'Bearer token'}<input
+        aria-describedby={described('provider-credential-token-help')} aria-invalid={invalid} autoCapitalize="none" autoComplete="new-password" id="provider-credential"
+        maxLength={MAX_CREDENTIAL_TOKEN} spellCheck={false} type="password" value={draft.token} onChange={(event) => set({ token: event.target.value })} />
+        <small id="provider-credential-token-help">Sent as <code>Authorization: Bearer …</code>.</small></label>}
+      {action === 'replace' && draft.kind === 'headers' && <fieldset aria-describedby={described()} className="mcp-headers">
+        <legend>{storedForKind ? 'New headers (replace all stored headers)' : 'Headers'}</legend>
+        <CredentialHeaderRows firstNameId="provider-credential" headers={draft.headers} id="provider-auth" invalid={Boolean(error)}
+          onChange={(headers) => set({ headers })} />
+      </fieldset>}
+      {error && <small className="field-error" id="provider-credential-error">{error}</small>}
+    </fieldset>
   )
 }
 

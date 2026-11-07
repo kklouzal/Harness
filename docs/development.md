@@ -209,7 +209,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:live-snapshots` | [`test-live-snapshots.mjs`](../scripts/test-live-snapshots.mjs) | Conversation SSE snapshots, reconnects and history reconciliation (below) |
 | `npm run test:editor-writes` | [`test-editor-writes.mjs`](../scripts/test-editor-writes.mjs) | Held write receipts: newer drafts survive, accepted identities and revisions, uploads |
 | `npm run test:agent-editor` | [`test-agent-editor.mjs`](../scripts/test-agent-editor.mjs) | Agents editor drafts, limits and stale receipts |
-| `npm run test:authority` | [`test-app-authority.mjs`](../scripts/test-app-authority.mjs) | App DOM authority: provider/model selection, context estimates, steering, HTTPS and storage settings, attachment staging and retirement |
+| `npm run test:authority` | [`test-app-authority.mjs`](../scripts/test-app-authority.mjs) | App DOM authority: provider/model selection, context estimates, steering, HTTPS and storage settings, provider Authentication (credentials), attachment staging and retirement |
 | `npm run test:coding` | [`test-coding-ui.mjs`](../scripts/test-coding-ui.mjs) | Coding mode: projects, inspector panes, terminals, rewind, pull requests, remote storage, subagents, phone layouts |
 | `npm run test:mcp` | [`test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs) | MCP servers settings and the conversation MCP panel (below) |
 | `npm run test:provider-telemetry` | [`test-provider-telemetry.mjs`](../scripts/test-provider-telemetry.mjs) | Provider call telemetry (above) |

@@ -403,6 +403,8 @@ public sealed class RuntimeSettingsEndpointTests
                 services.AddSingleton<IProviderRegistryReader>(new StaticProviderRegistryReader(provider));
                 services.AddSingleton<IRuntimeSettingsStore>(store);
                 services.AddSingleton<IRuntimeSettingsAccessor>(store);
+                // The static registry above has no credential columns behind it.
+                services.AddSingleton<IProviderCredentialSource>(NoProviderCredentials.Instance);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler ?? new MetadataHandler());
             });

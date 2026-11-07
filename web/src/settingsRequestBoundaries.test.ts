@@ -31,6 +31,7 @@ const provider = (id: string, order = 0) => ({
   isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false,
   isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
   isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false,
+  credential: { configured: false, kind: 'none', username: null },
 })
 const flush = () => new Promise<void>(resolve => setImmediate(resolve))
 const event = { preventDefault() {} }
@@ -618,3 +619,109 @@ for (const listed of [true, false]) {
     assert.equal(f.state.providerModelCatalogLoading, false)
   })
 }
+
+// ---- Write-only credentials of shared HTTP providers ----
+
+const httpPlugins = decodeProviderPlugins([{
+  type: 'vllm', displayName: 'vLLM', capabilities: 0, capabilityNames: ['health'], supportedPurposes: ['chat'],
+  configurationFields: [{ key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null,
+    maximumLength: 2000, projectionName: 'baseUrl' }],
+}])
+const SECRET = 'synthetic-provider-password'
+const httpProvider = (credential: Record<string, unknown> = { configured: true, kind: 'basic', username: 'admin' }) => decodeProviders([{
+  ...provider(idA), type: 'vllm', baseUrl: 'http://vllm.invalid', configuration: { baseUrl: 'http://vllm.invalid' }, credential,
+}], httpPlugins)[0]!
+function httpFixture(editing: boolean, credential?: Record<string, unknown>) {
+  const f = fixture(editing ? idA : null)
+  const saved = httpProvider(credential)
+  f.state.providerPlugins = httpPlugins
+  f.state.providers = [saved]
+  f.state.providerForm = editing ? providerDraft(saved, httpPlugins)
+    : { ...providerDraft(undefined, httpPlugins), name: 'New provider', model: 'test-model', configuration: { baseUrl: 'http://vllm.invalid' } }
+  f.refs.providerFormRef.current = f.state.providerForm
+  return f
+}
+const typeCredential = (f: ReturnType<typeof fixture>, change: Record<string, unknown>) => {
+  f.state.providerForm = { ...f.state.providerForm, credential: { ...f.state.providerForm.credential, ...change } }
+  f.refs.providerFormRef.current = f.state.providerForm
+}
+const bodyOf = (call: { init?: RequestInit }) => JSON.parse(String(call.init?.body))
+
+test('discovery while editing names the provider and sends the credential draft, never a typed value with keep', () => {
+  const f = httpFixture(true)
+  typeCredential(f, { password: SECRET })
+  f.render().discoverProviderModels()
+  assert.equal(f.pending[0]!.path, '/api/providers/model-catalog')
+  const kept = bodyOf(f.pending[0]!)
+  assert.equal(kept.providerId, idA)
+  assert.deepEqual(kept.credential, { action: 'keep' })
+  assert.doesNotMatch(JSON.stringify(kept), new RegExp(SECRET))
+  // A replacement is probed with the typed credential.
+  const g = httpFixture(true)
+  typeCredential(g, { action: 'replace', password: SECRET })
+  g.render().discoverProviderModels()
+  assert.deepEqual(bodyOf(g.pending[0]!).credential, { action: 'replace', kind: 'basic', username: 'admin', password: SECRET })
+  assert.doesNotMatch(g.pending[0]!.path, new RegExp(SECRET))
+  // A moved origin cannot probe with the stored credential: replace needs the new values first.
+  const h = httpFixture(true)
+  h.state.providerForm = { ...h.state.providerForm, configuration: { baseUrl: 'http://elsewhere.invalid' } }
+  h.render().discoverProviderModels()
+  assert.equal(h.pending.length, 0)
+  assert.equal(h.state.providerFormErrors.credential, 'Enter the password.')
+  typeCredential(h, { action: 'remove' })
+  h.render().discoverProviderModels()
+  assert.deepEqual(bodyOf(h.pending[0]!).credential, { action: 'remove' })
+})
+
+test('discovery for a new provider has no provider ID and sends only a credential to use', () => {
+  const f = httpFixture(false)
+  f.render().discoverProviderModels()
+  const body = bodyOf(f.pending[0]!)
+  assert.equal('providerId' in body, false)
+  assert.equal('credential' in body, false)
+  const g = httpFixture(false)
+  typeCredential(g, { kind: 'bearer', token: SECRET })
+  g.render().discoverProviderModels()
+  assert.deepEqual(bodyOf(g.pending[0]!).credential, { action: 'replace', kind: 'bearer', token: SECRET })
+})
+
+test('a credential save sends secrets only in the request body and clears them once saved', async () => {
+  const logged: unknown[] = []
+  const original = { log: console.log, info: console.info, warn: console.warn, error: console.error, debug: console.debug }
+  for (const level of Object.keys(original) as Array<keyof typeof original>) console[level] = (...values: unknown[]) => { logged.push(values) }
+  try {
+    const f = httpFixture(true)
+    typeCredential(f, { action: 'replace', password: SECRET })
+    const work = f.render().saveProvider(event)
+    const write = f.pending[0]!
+    assert.equal(write.path, `/api/providers/${idA}`)
+    assert.equal(write.init?.method, 'PUT')
+    assert.deepEqual(bodyOf(write).credential, { action: 'replace', kind: 'basic', username: 'admin', password: SECRET })
+    write.resolve(undefined)
+    await flush(); await f.finishReads(); await work
+    assert.equal(f.state.providerFormMode, 'closed')
+    assert.equal(f.state.providerForm.credential.password, '', 'a saved secret leaves the form state')
+    assert.equal(f.state.providerForm.credential.username, 'admin')
+    for (const call of f.pending) assert.doesNotMatch(call.path, new RegExp(SECRET))
+    assert.doesNotMatch(JSON.stringify([f.state.providerNotice, f.state.providerError, logged]), new RegExp(SECRET))
+    // A refused save keeps the typed values for a corrected retry, and reports the server's message.
+    const g = httpFixture(true)
+    typeCredential(g, { action: 'replace', password: SECRET })
+    const refused = g.render().saveProvider(event)
+    g.pending[0]!.reject(new Error('Provider credentials cannot be stored: the credential key is not configured.'))
+    await refused
+    assert.equal(g.state.providerForm.credential.password, SECRET)
+    assert.match(g.state.providerError, /credential key is not configured/)
+    assert.equal(logged.length, 0)
+  } finally {
+    Object.assign(console, original)
+  }
+})
+
+test('a credential that fails validation sends nothing', async () => {
+  const f = httpFixture(false)
+  typeCredential(f, { kind: 'basic', username: 'admin', password: '' })
+  await f.render().saveProvider(event)
+  assert.equal(f.pending.length, 0)
+  assert.equal(f.state.providerFormErrors.credential, 'Enter the password.')
+})

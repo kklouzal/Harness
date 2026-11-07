@@ -121,7 +121,7 @@ async function route(state, request) {
   const provider = { id: 'provider-a', name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model', requestTimeoutSeconds: 60,
     enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
     isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
-    isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+    isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
   if (p === '/api/providers') return json([{ scope: 'instance', ...provider }])
   if (p === '/api/admin/providers') return json({ providers: [provider], unavailableDefaultRoles: [] })
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',

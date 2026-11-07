@@ -182,7 +182,7 @@ internal sealed class TensorFoldContextService(
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(timeoutOverride ?? provider.RequestTimeout);
             return await contextService.SendJsonAsync(
-                new(TensorFoldEndpoint.Root(provider), provider.Model, provider.RequestTimeout),
+                new(TensorFoldEndpoint.Root(provider), provider.Model, provider.RequestTimeout, provider.Id),
                 payload is null ? HttpMethod.Get : HttpMethod.Post, endpoint, payload,
                 promptMeasurement ? OpenAiCompatibleContextService.MaxTemplateResponseBytes
                     : OpenAiCompatibleContextService.MaxMetadataResponseBytes,

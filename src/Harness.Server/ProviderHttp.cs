@@ -1,0 +1,103 @@
+using System.Net;
+
+/// <summary>
+/// The HTTP clients of shared providers (chat, streaming, counting and metadata, health, embeddings, speech, images)
+/// and the one place their credential is applied (docs/providers.md#credentials). A request names its provider with
+/// <see cref="Request(Guid, HttpMethod, Uri)"/>; <see cref="ProviderCredentialHandler"/> adds that provider's credential
+/// only to its own origin and follows redirects itself, so a credential never reaches another origin. Logged request
+/// headers are redacted.
+/// </summary>
+internal static class ProviderHttp
+{
+    internal static readonly HttpRequestOptionsKey<Guid> ProviderIdOption = new("Harness.ProviderId");
+
+    internal static readonly string[] ClientNames =
+    [
+        OpenAiCompatibleContextService.HttpClientName, OpenAiChatTransport.HttpClientName, OpenAiEmbeddingTransport.HttpClientName,
+        OpenAiSpeechTransport.HttpClientName, Automatic1111Transport.HttpClientName
+    ];
+
+    internal static IServiceCollection AddProviderHttpClients(this IServiceCollection services)
+    {
+        services.AddTransient<ProviderCredentialHandler>();
+        foreach (var name in ClientNames)
+            services.AddHttpClient(name, client => client.Timeout = Timeout.InfiniteTimeSpan)
+                // Redirects are followed by ProviderCredentialHandler, which knows where the credential may go.
+                .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false })
+                .AddHttpMessageHandler<ProviderCredentialHandler>()
+                .RedactLoggedHeaders(_ => true);
+        return services;
+    }
+
+    internal static HttpRequestMessage Request(Guid providerId, HttpMethod method, Uri uri)
+    {
+        var request = new HttpRequestMessage(method, uri);
+        request.Options.Set(ProviderIdOption, providerId);
+        return request;
+    }
+
+    internal static HttpRequestMessage Request(ProviderConfig provider, HttpMethod method, Uri uri) => Request(provider.Id, method, uri);
+
+    internal static Uri Origin(Uri uri) => new(uri.GetLeftPart(UriPartial.Authority) + "/");
+
+    internal static bool SameOrigin(Uri left, Uri right) =>
+        string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
+}
+
+/// <summary>
+/// Applies a provider's credential to requests for its origin and follows redirects with the platform's rules
+/// (at most 50; 300/301/302 turn POST into GET, 303 turns everything but HEAD into GET, 307/308 resend; never
+/// https to http). A redirect that would carry the credential to another origin is refused.
+/// </summary>
+internal sealed class ProviderCredentialHandler(IProviderCredentialSource credentials) : DelegatingHandler
+{
+    internal const int MaximumRedirects = 50;
+
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var binding = request.Options.TryGetValue(ProviderHttp.ProviderIdOption, out var providerId)
+            ? await credentials.ResolveAsync(providerId, cancellationToken) : null;
+        var carries = Apply(request, binding);
+        var response = await base.SendAsync(request, cancellationToken);
+        for (var redirects = 0; redirects < MaximumRedirects; redirects++)
+        {
+            if (response.StatusCode is not (HttpStatusCode.MultipleChoices or HttpStatusCode.MovedPermanently or HttpStatusCode.Found
+                    or HttpStatusCode.SeeOther or HttpStatusCode.TemporaryRedirect or HttpStatusCode.PermanentRedirect)
+                || response.Headers.Location is not { } location) return response;
+            var current = request.RequestUri!;
+            var target = location.IsAbsoluteUri ? location : new Uri(current, location);
+            if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps
+                || current.Scheme == Uri.UriSchemeHttps && target.Scheme == Uri.UriSchemeHttp) return response;
+            if (carries && !binding!.Covers(target))
+            {
+                response.Dispose();
+                throw new HttpRequestException(
+                    $"The provider redirected a request to another origin ({target.Scheme}://{target.Authority}); Harness sends a provider's credential only to its own origin. Set the provider's base URL to the final address.");
+            }
+            var status = response.StatusCode;
+            response.Dispose();
+            if (status is HttpStatusCode.MultipleChoices or HttpStatusCode.MovedPermanently or HttpStatusCode.Found
+                    && request.Method == HttpMethod.Post
+                || status == HttpStatusCode.SeeOther && request.Method != HttpMethod.Get && request.Method != HttpMethod.Head)
+            {
+                request.Method = HttpMethod.Get;
+                request.Content = null;
+                if (request.Headers.TransferEncodingChunked == true) request.Headers.TransferEncodingChunked = false;
+            }
+            request.RequestUri = target;
+            carries = Apply(request, binding);
+            response = await base.SendAsync(request, cancellationToken);
+        }
+        return response;
+    }
+
+    private static bool Apply(HttpRequestMessage request, ProviderCredentialBinding? binding)
+    {
+        if (binding is null) return false;
+        binding.Credential.Remove(request.Headers);
+        if (!binding.Covers(request.RequestUri!)) return false;
+        binding.Credential.Apply(request.Headers);
+        return true;
+    }
+}

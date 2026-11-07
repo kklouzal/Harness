@@ -100,41 +100,21 @@ internal sealed record McpServerInput(string? Name, string? Url, string? Transpo
 /// <summary>Decrypted static credentials. Never logged, placed in URLs or arguments, or sent to a sandbox.</summary>
 internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> Headers, string? Token)
 {
-    internal const int MaxHeaders = 32;
-    internal const int MaxHeaderNameLength = 128;
-    internal const int MaxHeaderValueLength = 8192;
     internal const int MaxTokenLength = 16384;
     internal const int MaxPlaintextBytes = 300_000;
 
-    // Headers the transport owns; credentials cannot replace them.
+    // Headers the MCP transport owns beyond every transport's own (CredentialHeaders).
     private static readonly HashSet<string> Reserved = new(StringComparer.OrdinalIgnoreCase)
     {
-        "host", "content-length", "content-type", "content-encoding", "accept", "accept-encoding", "connection",
-        "transfer-encoding", "upgrade", "te", "trailer", "keep-alive", "proxy-authorization", "proxy-connection",
-        "expect", "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "last-event-id"
+        "mcp-session-id", "mcp-protocol-version", "mcp-method", "mcp-name", "last-event-id"
     };
 
     internal IEnumerable<string> Secrets() => Headers.Values.Concat(Token is null ? [] : [Token]).Where(value => value.Length >= 4);
 
-    internal static string? ValidateHeaders(IReadOnlyDictionary<string, string> headers)
-    {
-        if (headers.Count > MaxHeaders) return $"At most {MaxHeaders} static headers are allowed.";
-        foreach (var (name, value) in headers)
-        {
-            if (name.Length is 0 or > MaxHeaderNameLength || !name.All(IsTokenCharacter))
-                return "Header names must be HTTP tokens of 1-128 characters.";
-            if (Reserved.Contains(name) || name.StartsWith("mcp-param-", StringComparison.OrdinalIgnoreCase))
-                return $"The header '{TextBounds.BoundDiagnostic(name, 80)}' is set by the MCP transport and cannot be configured.";
-            if (value.Length is 0 or > MaxHeaderValueLength || !value.All(c => c is >= ' ' and <= '~') || value != value.Trim())
-                return $"The value of header '{TextBounds.BoundDiagnostic(name, 80)}' must be 1-{MaxHeaderValueLength} printable ASCII characters without surrounding spaces.";
-        }
-        return headers.Keys.GroupBy(name => name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1)
-            ? "Header names must be unique (case-insensitively)." : null;
-    }
+    internal static string? ValidateHeaders(IReadOnlyDictionary<string, string> headers) => CredentialHeaders.Validate(headers, "MCP",
+        name => Reserved.Contains(name) || name.StartsWith("mcp-param-", StringComparison.OrdinalIgnoreCase));
 
     internal static bool ValidToken(string? token) => McpText.IsVisibleAscii(token, MaxTokenLength);
-
-    private static bool IsTokenCharacter(char c) => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c);
 
     internal byte[] Serialize() => JsonSerializer.SerializeToUtf8Bytes(new { headers = Headers, token = Token });
 

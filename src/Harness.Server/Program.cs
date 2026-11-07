@@ -93,12 +93,9 @@ builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName,
-    client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient(OpenAiChatTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient(OpenAiEmbeddingTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient(OpenAiSpeechTransport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
-builder.Services.AddHttpClient(Automatic1111Transport.HttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
+builder.Services.AddSingleton<ProviderCredentialStore>();
+builder.Services.AddSingleton<IProviderCredentialSource>(sp => sp.GetRequiredService<ProviderCredentialStore>());
+builder.Services.AddProviderHttpClients();
 builder.Services.AddSingleton<RuntimeSettingsStore>();
 builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());

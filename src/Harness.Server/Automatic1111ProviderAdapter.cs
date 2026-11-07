@@ -565,6 +565,8 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
+        // Every A1111 request passes here: name its provider so its credential applies (ProviderHttp).
+        request.Options.Set(ProviderHttp.ProviderIdOption, provider.Id);
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)

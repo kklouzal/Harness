@@ -6,6 +6,7 @@ import {
   defaultProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
+  decodeVisibleProviders,
   MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS,
   providerDraft as makeProviderDraft,
   providerModelValue,
@@ -15,6 +16,11 @@ import {
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
   validateProviderDraft as validateDraft,
+  providerCredentialAction,
+  providerCredentialOriginChanged,
+  withoutProviderCredentialSecrets,
+  type ProviderDraft,
+  type ProviderRecord,
 } from './providerRegistry.ts'
 
 const httpConfigurationFields = [
@@ -184,6 +190,7 @@ const rawProvider = (overrides: Record<string, unknown> = {}) => ({
   isDefaultTextToSpeech: false,
   embeddingDimensions: null,
   configuration: { baseUrl: 'http://local.invalid/root/' },
+  credential: { configured: false, kind: 'none', username: null },
   ...overrides,
 })
 
@@ -431,7 +438,7 @@ test('provider validation and requests preserve a selected vLLM type', () => {
     ...providerDraft(),
     name: 'Local vLLM',
     type: 'vllm' as const,
-    configuration: { baseUrl: 'http://provider.invalid/v1' },
+    configuration: { baseUrl: 'http://provider.invalid' },
     model: 'model',
   }
   assert.deepEqual(validateProviderDraft(draft), {})
@@ -463,14 +470,14 @@ test('HTTP provider drafts retain URL validation and embedding request fields', 
     name: 'HTTP embeddings',
     type: 'llama.cpp' as const,
     configuration: {
-      baseUrl: 'https://provider.invalid/v1',
+      baseUrl: 'https://provider.invalid',
       embeddingDimensions: '768',
     },
     model: 'embedding-model',
   }
   assert.deepEqual(validateProviderDraft(draft), {})
   assert.deepEqual(providerRequest(draft, 0).configuration, {
-    baseUrl: 'https://provider.invalid/v1', embeddingDimensions: 768,
+    baseUrl: 'https://provider.invalid', embeddingDimensions: 768,
   })
   assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
@@ -585,4 +592,142 @@ test('the visible union decodes without any shared endpoint or configuration', a
   assert.throws(() => decodeVisibleProviders([visible({}), visible({})], plugins), /duplicate IDs/)
   assert.deepEqual(decodeSharedProviderCatalog({ providers: [], unavailableDefaultRoles: ['compaction'] }, plugins).unavailableDefaultRoles, ['compaction'])
   assert.throws(() => decodeSharedProviderCatalog([], plugins), /invalid response/)
+})
+
+// ---- Write-only credentials of shared HTTP providers ----
+
+const none = { configured: false, kind: 'none', username: null }
+const storedBasic = { configured: true, kind: 'basic', username: 'admin' }
+const savedHttp = (credential: Record<string, unknown> = storedBasic, overrides: Record<string, unknown> = {}) =>
+  decodeProviders([rawProvider({ credential, ...overrides })])[0]!
+const credentialOf = (draft: ProviderDraft, saved?: ProviderRecord) => makeProviderRequest(draft, 0, plugins, saved).credential
+const withCredential = (draft: ProviderDraft, change: Partial<ProviderDraft['credential']>): ProviderDraft =>
+  ({ ...draft, credential: { ...draft.credential, ...change } })
+const withBaseUrl = (draft: ProviderDraft, baseUrl: string): ProviderDraft => ({ ...draft, configuration: { ...draft.configuration, baseUrl } })
+
+test('the shared catalog credential view decodes strictly and never carries a secret', () => {
+  assert.deepEqual(savedHttp().credential, storedBasic)
+  assert.deepEqual(savedHttp(none).credential, none)
+  assert.deepEqual(savedHttp({ configured: true, kind: 'bearer', username: null }).credential, { configured: true, kind: 'bearer', username: null })
+  assert.deepEqual(savedHttp({ configured: true, kind: 'headers', username: null }).credential, { configured: true, kind: 'headers', username: null })
+  // The consumer view does not report credentials.
+  assert.equal(decodeVisibleProvidersForTest()[0]!.credential, null)
+  for (const invalid of [undefined, null, { configured: true, kind: 'none', username: null }, { configured: false, kind: 'basic', username: 'admin' },
+    { configured: true, kind: 'oauth', username: null }, { configured: 'yes', kind: 'none', username: null }])
+    assert.throws(() => decodeProviders([rawProvider({ credential: invalid })]), /credential is invalid/)
+  for (const username of [null, '', 'a:b', 'tab\there', 'x'.repeat(257)])
+    assert.throws(() => savedHttp({ configured: true, kind: 'basic', username }), /username is invalid/)
+  assert.throws(() => savedHttp({ configured: true, kind: 'bearer', username: 'admin' }), /username is invalid/)
+  // Native kinds take no credential.
+  assert.throws(() => savedHttp({ configured: true, kind: 'bearer', username: null }, { type: 'codex', baseUrl: null, configuration: {} }), /credential is invalid/)
+  assert.deepEqual(savedHttp(none, { type: 'codex', baseUrl: null, configuration: {} }).credential, none)
+})
+
+function decodeVisibleProvidersForTest() {
+  return decodeVisibleProviders([{ id: 'p1', scope: 'instance', name: 'Shared', type: 'vllm', model: 'm', requestTimeoutSeconds: 120, enabled: true,
+    displayOrder: 0, embeddingDimensions: null, configuration: null, isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false,
+    isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
+    isDefaultGoalLedger: false, isDefaultSkillLearning: false }], plugins)
+}
+
+test('an edit form shows a stored credential as configured, never with its values', () => {
+  const draft = providerDraft(savedHttp())
+  assert.deepEqual(draft.credential, { kind: 'basic', action: 'keep', username: 'admin', password: '', token: '', headers: [{ name: '', value: '' }] })
+  assert.deepEqual(providerDraft(savedHttp({ configured: true, kind: 'bearer', username: null })).credential.kind, 'bearer')
+  assert.deepEqual(providerDraft(savedHttp(none)).credential, { kind: 'none', action: 'replace', username: '', password: '', token: '', headers: [{ name: '', value: '' }] })
+})
+
+test('keep and remove carry no credential values; replace carries exactly its kind\'s fields', () => {
+  const saved = savedHttp()
+  const draft = providerDraft(saved)
+  assert.deepEqual(credentialOf(draft, saved), { action: 'keep' })
+  // Typed leftovers never travel with keep or remove.
+  const typed = withCredential(draft, { password: 'p4ss', token: 'tok', headers: [{ name: 'X-Key', value: 'v' }] })
+  assert.deepEqual(credentialOf(typed, saved), { action: 'keep' })
+  assert.deepEqual(credentialOf(withCredential(typed, { action: 'remove' }), saved), { action: 'remove' })
+  assert.deepEqual(credentialOf(withCredential(typed, { action: 'replace' }), saved), { action: 'replace', kind: 'basic', username: 'admin', password: 'p4ss' })
+  // Another method replaces the stored one; None removes it.
+  assert.deepEqual(credentialOf(withCredential(typed, { kind: 'bearer', action: 'keep' }), saved), { action: 'replace', kind: 'bearer', token: 'tok' })
+  assert.deepEqual(credentialOf(withCredential(typed, { kind: 'headers', headers: [{ name: ' X-Key ', value: 'v' }, { name: 'Authorization', value: 'Token t' }] }), saved),
+    { action: 'replace', kind: 'headers', headers: { 'X-Key': 'v', Authorization: 'Token t' } })
+  assert.deepEqual(credentialOf(withCredential(typed, { kind: 'none' }), saved), { action: 'remove' })
+  // Without a stored credential an edit keeps nothing.
+  const bare = savedHttp(none)
+  assert.deepEqual(credentialOf(providerDraft(bare), bare), { action: 'keep' })
+})
+
+test('a new provider sends a credential only to store one; native kinds never send one', () => {
+  const fresh = { ...providerDraft(), name: 'New', model: 'm', configuration: { baseUrl: 'http://local.invalid' } }
+  assert.equal('credential' in makeProviderRequest(fresh, 0, plugins), false)
+  assert.deepEqual(credentialOf(withCredential(fresh, { kind: 'bearer', token: 'tok' })), { action: 'replace', kind: 'bearer', token: 'tok' })
+  const codex = withCredential({ ...fresh, type: 'codex', configuration: {} }, { kind: 'bearer', token: 'tok' })
+  assert.equal('credential' in makeProviderRequest(codex, 0, plugins), false)
+  assert.equal(validateDraft(codex, plugins).credential, undefined)
+  const codexSaved = savedHttp(none, { type: 'codex', baseUrl: null, configuration: {} })
+  assert.equal('credential' in makeProviderRequest(providerDraft(codexSaved), 0, plugins, codexSaved), false)
+})
+
+test('a changed base URL origin cannot keep a stored credential', () => {
+  const saved = savedHttp() // http://local.invalid/root/
+  const draft = providerDraft(saved)
+  assert.equal(providerCredentialOriginChanged(withBaseUrl(draft, 'http://local.invalid/other/'), saved, plugins), false)
+  assert.equal(providerCredentialAction(withBaseUrl(draft, 'http://LOCAL.invalid:80/other/'), saved, plugins), 'keep')
+  for (const moved of ['https://local.invalid/root/', 'http://other.invalid/root/', 'http://local.invalid:8080/root/', 'not a url']) {
+    const changed = withBaseUrl(draft, moved)
+    assert.equal(providerCredentialOriginChanged(changed, saved, plugins), true, moved)
+    // Keep turns into replace, which then needs the new values.
+    assert.equal(providerCredentialAction(changed, saved, plugins), 'replace', moved)
+    assert.equal(providerCredentialAction(withCredential(changed, { action: 'remove' }), saved, plugins), 'remove', moved)
+  }
+  const moved = withBaseUrl(draft, 'http://other.invalid/root/')
+  assert.equal(validateDraft(moved, plugins, saved).credential, 'Enter the password.')
+  assert.deepEqual(credentialOf(withCredential(moved, { password: 'p4ss' }), saved), { action: 'replace', kind: 'basic', username: 'admin', password: 'p4ss' })
+  assert.deepEqual(credentialOf(withCredential(moved, { action: 'remove' }), saved), { action: 'remove' })
+  // Nothing stored: nothing to protect.
+  const bare = savedHttp(none)
+  assert.equal(providerCredentialAction(withBaseUrl(providerDraft(bare), 'http://other.invalid/'), bare, plugins), 'keep')
+})
+
+test('credential values are checked against the server bounds before saving', () => {
+  const fresh = { ...providerDraft(), name: 'New', model: 'm', configuration: { baseUrl: 'http://local.invalid' } }
+  const check = (change: Partial<ProviderDraft['credential']>) => validateDraft(withCredential(fresh, change), plugins).credential
+  assert.equal(check({ kind: 'basic', username: 'admin', password: 'p4ss word' }), undefined)
+  assert.equal(check({ kind: 'basic', username: '', password: 'x' }), 'Enter the username.')
+  assert.match(check({ kind: 'basic', username: 'a:b', password: 'x' })!, /colon/)
+  assert.match(check({ kind: 'basic', username: 'a\u0085b', password: 'x' })!, /control characters/)
+  assert.match(check({ kind: 'basic', username: 'u'.repeat(257), password: 'x' })!, /1–256/)
+  assert.equal(check({ kind: 'basic', username: 'admin', password: '' }), 'Enter the password.')
+  assert.match(check({ kind: 'basic', username: 'admin', password: 'line\nbreak' })!, /control characters/)
+  assert.match(check({ kind: 'basic', username: 'admin', password: 'p'.repeat(4097) })!, /1–4,096/)
+  assert.equal(check({ kind: 'bearer', token: '' }), 'Enter the bearer token.')
+  assert.match(check({ kind: 'bearer', token: 'a b' })!, /without spaces/)
+  assert.match(check({ kind: 'bearer', token: 't'.repeat(16385) })!, /16,384/)
+  assert.equal(check({ kind: 'headers', headers: [{ name: 'Authorization', value: 'Token t' }] }), undefined)
+  assert.equal(check({ kind: 'headers', headers: [] }), 'Add at least one header.')
+  assert.equal(check({ kind: 'headers', headers: [{ name: 'Host', value: 'evil' }] }), 'Harness sets the Host header itself; it cannot be configured.')
+  assert.ok(check({ kind: 'headers', headers: [{ name: 'Proxy-Authorization', value: 'x' }] }))
+  assert.match(check({ kind: 'headers', headers: [{ name: 'X-Key', value: 'a' }, { name: 'x-key', value: 'b' }] })!, /twice/)
+  assert.match(check({ kind: 'headers', headers: [{ name: 'X-Key', value: ' padded' }] })!, /surrounding spaces/)
+  assert.match(check({ kind: 'headers', headers: Array.from({ length: 33 }, (_, index) => ({ name: `X-H${index}`, value: 'v' })) })!, /At most 32/)
+  // Keeping or removing needs no value.
+  const saved = savedHttp()
+  assert.deepEqual(validateDraft(providerDraft(saved), plugins, saved), {})
+})
+
+test('clearing typed secrets keeps the username, header names and the rest of the draft', () => {
+  const draft = withCredential(providerDraft(savedHttp()), { action: 'replace', password: 'p4ss', token: 'tok', headers: [{ name: 'X-Key', value: 'v' }] })
+  const cleared = withoutProviderCredentialSecrets(draft)
+  assert.deepEqual(cleared.credential, { kind: 'basic', action: 'replace', username: 'admin', password: '', token: '', headers: [{ name: 'X-Key', value: '' }] })
+  assert.equal(cleared.name, draft.name)
+  assert.equal(withoutProviderCredentialSecrets(cleared), cleared)
+})
+
+test('a base URL ending in /v1 is refused except for TensorFold, which splits its routes there', () => {
+  const fresh = { ...providerDraft(), name: 'New', model: 'm' }
+  for (const type of ['llama.cpp', 'vllm']) for (const baseUrl of ['http://host:8080/v1', 'http://host:8080/v1/', 'http://host/api/v1'])
+    assert.equal(validateDraft({ ...fresh, type, configuration: { baseUrl } }, plugins).configuration?.baseUrl,
+      'Enter the server address without /v1; Harness adds it.', `${type} ${baseUrl}`)
+  for (const baseUrl of ['http://host:8080', 'http://host/v1beta', 'http://host/v10/'])
+    assert.equal(validateDraft({ ...fresh, configuration: { baseUrl } }, plugins).configuration, undefined, baseUrl)
+  assert.equal(validateDraft({ ...fresh, type: 'tensorfold', configuration: { baseUrl: 'http://host:8888/v1/' } }, plugins).configuration, undefined)
 })
