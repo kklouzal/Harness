@@ -402,6 +402,7 @@ internal sealed class GoalLedgerUnavailableException(string message, Exception? 
 {
     internal bool ProposalRejected { get; init; }
     internal bool ContextRequestRejected { get; init; }
-    internal GoalLedgerTextLengthViolation? TextLengthViolation { get; init; }
     internal IReadOnlyList<GoalLedgerTextLengthViolation> TextLengthViolations { get; init; } = [];
+    // The single violation the correction prompt words specially; derived so it cannot disagree with the list.
+    internal GoalLedgerTextLengthViolation? TextLengthViolation => TextLengthViolations.Count == 1 ? TextLengthViolations[0] : null;
 }

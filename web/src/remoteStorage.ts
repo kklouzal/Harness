@@ -18,7 +18,7 @@ export const MAX_SMB_USERNAME_LENGTH = 256
 export const MAX_SMB_PASSWORD_LENGTH = 512
 export const MAX_STORAGE_OPTIONS = 16
 export const MAX_STORAGE_OPTION_LENGTH = 64
-/** The fixed workspace identity (server, sidecar and agent commands all run as 1654). */
+/** The fixed workspace identity (server, execution container and agent commands all run as 1654). */
 const WORKSPACE_UID = 1654
 
 export const nfsVersions = ['4.2', '4.1', '3'] as const

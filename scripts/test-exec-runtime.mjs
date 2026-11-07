@@ -407,7 +407,7 @@ function settled(result, status) {
   assert.equal(closedState.resetting, true);
   assert.equal((await request('/v1/execute', command(agent, randomUUID(), 'touch never-during-recovery', 5,
     { fileFence: closedState.fence }))).status, 409);
-  // TCP relay (docs/design/ssh-implementation.md section 2): the real sidecar, in this hardened container, dials
+  // TCP relay (docs/design/ssh-implementation.md section 2): the real execution runtime, in this hardened container, dials
   // from its own network and pumps bytes after 101. A server that speaks first (as SSH does) is relayed intact.
   stage = 'tcp-relay';
   const { control, overall } = fixture;

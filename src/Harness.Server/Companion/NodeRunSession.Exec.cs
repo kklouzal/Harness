@@ -295,7 +295,7 @@ internal sealed partial class NodeRunSession
             _terminals.TryRemove(open.Id, out _);
             return closed;
         }
-        if (interactive.Rows is { } newRows || interactive.Columns is not null)
+        if (interactive.Rows is not null || interactive.Columns is not null)
         {
             open.Rows = interactive.Rows ?? open.Rows;
             open.Columns = interactive.Columns ?? open.Columns;

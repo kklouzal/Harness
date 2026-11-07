@@ -393,9 +393,7 @@ internal sealed class GoalLedgerObserver(
                                 var canonical = GoalProposalRepair.CanonicalJson(result.Content);
                                 var repeatedProposal = canonical is not null
                                     && !rejectedCanonicalProposals.Add(canonical);
-                                var violations = rejected.TextLengthViolations.Count > 0
-                                    ? rejected.TextLengthViolations
-                                    : rejected.TextLengthViolation is { } violation ? [violation] : [];
+                                var violations = rejected.TextLengthViolations;
                                 var candidate = GoalProposalRepair.TryCreateSplitCandidate(
                                     result.Content, source.PersistentState, source.ScopeId,
                                     source.Events.Concat(source.ContextEvidence)
