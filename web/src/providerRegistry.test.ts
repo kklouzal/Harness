@@ -615,8 +615,13 @@ test('the shared catalog credential view decodes strictly and never carries a se
   for (const invalid of [undefined, null, { configured: true, kind: 'none', username: null }, { configured: false, kind: 'basic', username: 'admin' },
     { configured: true, kind: 'oauth', username: null }, { configured: 'yes', kind: 'none', username: null }])
     assert.throws(() => decodeProviders([rawProvider({ credential: invalid })]), /credential is invalid/)
-  for (const username of [null, '', 'a:b', 'tab\there', 'x'.repeat(257)])
+  for (const username of [7, '', 'a:b', 'tab\there', ' admin', 'x'.repeat(257)])
     assert.throws(() => savedHttp({ configured: true, kind: 'basic', username }), /username is invalid/)
+  // A basic credential the server cannot decrypt (no key, another key) comes without its username; the registry still loads.
+  const unreadable = { configured: true, kind: 'basic', username: null }
+  assert.deepEqual(savedHttp(unreadable).credential, unreadable)
+  assert.deepEqual(providerDraft(savedHttp(unreadable)).credential,
+    { kind: 'basic', action: 'keep', username: '', password: '', token: '', headers: [{ name: '', value: '' }] })
   assert.throws(() => savedHttp({ configured: true, kind: 'bearer', username: 'admin' }), /username is invalid/)
   // Native kinds take no credential.
   assert.throws(() => savedHttp({ configured: true, kind: 'bearer', username: null }, { type: 'codex', baseUrl: null, configuration: {} }), /credential is invalid/)
@@ -694,6 +699,7 @@ test('credential values are checked against the server bounds before saving', ()
   assert.equal(check({ kind: 'basic', username: 'admin', password: 'p4ss word' }), undefined)
   assert.equal(check({ kind: 'basic', username: '', password: 'x' }), 'Enter the username.')
   assert.match(check({ kind: 'basic', username: 'a:b', password: 'x' })!, /colon/)
+  assert.match(check({ kind: 'basic', username: 'admin ', password: 'x' })!, /surrounding spaces/)
   assert.match(check({ kind: 'basic', username: 'a\u0085b', password: 'x' })!, /control characters/)
   assert.match(check({ kind: 'basic', username: 'u'.repeat(257), password: 'x' })!, /1–256/)
   assert.equal(check({ kind: 'basic', username: 'admin', password: '' }), 'Enter the password.')
@@ -724,7 +730,7 @@ test('clearing typed secrets keeps the username, header names and the rest of th
 
 test('a base URL ending in /v1 is refused except for TensorFold, which splits its routes there', () => {
   const fresh = { ...providerDraft(), name: 'New', model: 'm' }
-  for (const type of ['llama.cpp', 'vllm']) for (const baseUrl of ['http://host:8080/v1', 'http://host:8080/v1/', 'http://host/api/v1'])
+  for (const type of ['llama.cpp', 'vllm']) for (const baseUrl of ['http://host:8080/v1', 'http://host:8080/v1/', 'http://host/api/v1', 'http://host/V1/'])
     assert.equal(validateDraft({ ...fresh, type, configuration: { baseUrl } }, plugins).configuration?.baseUrl,
       'Enter the server address without /v1; Harness adds it.', `${type} ${baseUrl}`)
   for (const baseUrl of ['http://host:8080', 'http://host/v1beta', 'http://host/v10/'])

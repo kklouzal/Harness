@@ -706,6 +706,11 @@ internal static class FeatureEndpoints
                 input!.BaseUrl is null ? null : new Uri(input.BaseUrl), cancellationToken);
         }
         catch (ProviderCredentialRequestException refused) { return refused.ToResult(); }
+        // The kept credential cannot be read (no key, another key): nothing is sent, and the reason names the fix.
+        catch (ProviderCredentialUnavailableException unavailable)
+        {
+            return Results.Ok(new ProviderModelsResponse(Guid.Empty, descriptor.Type, "unavailable", unavailable.Message, []));
+        }
         // An unsaved form's credential is lent under a fresh id for this discovery only.
         using var lease = credential is null ? null : credentials.Lend(credential);
         var provider = new ProviderConfig(lease?.Id ?? Guid.Empty, ProviderScope.IsNative(input.Type) ? currentIdentity.User.Id : null, input.Name, input.Type,

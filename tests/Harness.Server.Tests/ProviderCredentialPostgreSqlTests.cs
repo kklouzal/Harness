@@ -122,6 +122,9 @@ public sealed class ProviderCredentialPostgreSqlTests
             using (var invalid = await client.PutAsJsonAsync($"/api/providers/{id}", Body("https://elsewhere.test",
                 new { action = "replace", kind = "headers", headers = new Dictionary<string, string> { ["Host"] = "x" } })))
                 Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            using (var nullValue = await client.PutAsJsonAsync($"/api/providers/{id}", Body("https://elsewhere.test",
+                new { action = "replace", kind = "headers", headers = new Dictionary<string, string?> { ["X-Api-Key"] = null } })))
+                Assert.Equal(HttpStatusCode.BadRequest, nullValue.StatusCode);
             Assert.Equal("headers", (await RowAsync(connectionString, id)).Kind);
 
             using (var removed = await client.PutAsJsonAsync($"/api/providers/{id}", Body("https://elsewhere.test", new { action = "remove" })))
@@ -134,6 +137,51 @@ public sealed class ProviderCredentialPostgreSqlTests
             using var v1 = await client.PostAsJsonAsync("/api/providers", Body("https://api.friend.test/v1", null));
             Assert.Equal(HttpStatusCode.BadRequest, v1.StatusCode);
             Assert.Contains("without /v1", await v1.Content.ReadAsStringAsync());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    // An Administrator editing a provider whose stored credential cannot be read (the key is gone or another) and asking
+    // for its models is told why, not given a server error, and nothing is sent.
+    [PostgreSqlFact]
+    public async Task DiscoveryWithAnUnreadableStoredCredentialReportsItUnavailable()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var owner = await InitializeAsync(connectionString, "provider-credential-unreadable");
+        try
+        {
+            Guid id;
+            await using (var keyed = Factory(connectionString, owner, new CredentialProtector(RandomNumberGenerator.GetBytes(32))))
+            {
+                using var client = keyed.CreateClient();
+                using var created = await client.PostAsJsonAsync("/api/providers", Body("https://api.friend.test",
+                    new { action = "replace", kind = "basic", username = "friend", password = Password }));
+                Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                using var json = JsonDocument.Parse(await created.Content.ReadAsStringAsync());
+                id = json.RootElement.GetProperty("id").GetGuid();
+            }
+            await using var keyless = Factory(connectionString, owner, new CredentialProtector(new ConfigurationBuilder().Build()));
+            using var admin = keyless.CreateClient();
+            // The catalog still lists it: configured, the username unreadable.
+            Assert.Equal("""{"configured":true,"kind":"basic","username":null}""", (await SharedAsync(admin, id)).GetRawText());
+            using var discovery = await admin.PostAsJsonAsync("/api/providers/model-catalog", new
+            {
+                name = "Friend vLLM",
+                type = ProviderTypes.Vllm,
+                model = "deepseek-v4.1-flash",
+                requestTimeoutSeconds = 60,
+                enabled = true,
+                displayOrder = 0,
+                configuration = new { baseUrl = "https://api.friend.test/" },
+                credential = new { action = "keep" },
+                providerId = id
+            });
+            var text = await discovery.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, discovery.StatusCode);
+            Assert.DoesNotContain(Password, text);
+            using var result = JsonDocument.Parse(text);
+            Assert.Equal("unavailable", result.RootElement.GetProperty("availability").GetString());
+            Assert.Contains("credential", result.RootElement.GetProperty("error").GetString());
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

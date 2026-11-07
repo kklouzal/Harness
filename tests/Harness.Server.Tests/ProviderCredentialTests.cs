@@ -309,6 +309,9 @@ public sealed class ProviderCredentialTests
         Refused(new("replace", "headers", null, null, null,
             Enumerable.Range(0, CredentialHeaders.MaxHeaders + 1).ToDictionary(index => $"X-{index}", _ => "v")));
         Refused(new("replace", "headers", null, null, null, new Dictionary<string, string> { ["X-A"] = "1", ["x-a"] = "2" }));
+        // JSON null is a value the API's binder lets through: refused (400), for MCP servers too, never a fault (500).
+        Refused(Headers("X-Key", null!));
+        Assert.NotNull(McpStaticCredential.ValidateHeaders(new Dictionary<string, string> { ["X-Key"] = null! }));
     }
 
     [Fact]

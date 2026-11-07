@@ -26,7 +26,8 @@ internal static class CredentialHeaders
                 return "Header names must be HTTP tokens of 1-128 characters.";
             if (TransportOwned.Contains(name) || ownedBy?.Invoke(name) == true)
                 return $"The header '{TextBounds.BoundDiagnostic(name, 80)}' is set by the {transport} transport and cannot be configured.";
-            if (value.Length is 0 or > MaxValueLength || !value.All(c => c is >= ' ' and <= '~') || value != value.Trim())
+            // A JSON null reaches here as a null value (the API's binder does not enforce the annotation).
+            if (value is null or { Length: 0 or > MaxValueLength } || !value.All(c => c is >= ' ' and <= '~') || value != value.Trim())
                 return $"The value of header '{TextBounds.BoundDiagnostic(name, 80)}' must be 1-{MaxValueLength} printable ASCII characters without surrounding spaces.";
         }
         return headers.Keys.GroupBy(name => name, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1)
