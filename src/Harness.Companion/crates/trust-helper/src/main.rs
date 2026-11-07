@@ -20,7 +20,7 @@ fn run() -> i32 {
     let mut store = SystemStore::new();
     match apply::run(&paths, &mut store, now_unix()) {
         Ok(report) => {
-            println!("added {} removed {} refused {}", report.added.len(), report.removed.len(), report.refused.len());
+            println!("added {} removed {} kept {} refused {}", report.added.len(), report.removed.len(), report.kept.len(), report.refused.len());
             for (name, reason) in report.refused {
                 // The name is user-chosen: bound and neutralize it before logging.
                 let neutral = |text: &str, limit: usize| text.chars().take(limit).map(|c| if c.is_control() { '?' } else { c }).collect::<String>();
@@ -40,8 +40,12 @@ fn remove(remove_helper: bool) -> i32 {
     let paths = MachinePaths::system();
     let mut store = SystemStore::new();
     let code = match apply::trust_remove(&paths, &mut store) {
-        Ok(removed) => {
-            println!("removed {} owned roots", removed.len());
+        Ok(report) => {
+            println!("removed {} owned roots", report.removed.len());
+            if !report.kept.is_empty() {
+                // Listed as owned, but without this helper's mark: something else installed them.
+                println!("kept {} roots this helper did not install: {}", report.kept.len(), report.kept.join(", "));
+            }
             0
         }
         Err(reason) => {

@@ -1,7 +1,7 @@
 //! The state changes: the scheduled run, the elevated trust step and trust removal.
 use crate::cert::Cert;
 use crate::ledger::{InstanceEntry, Ledger, RootEntry};
-use crate::store::MachineStore;
+use crate::store::{MachineStore, Removal};
 use crate::validate::{self, Plan};
 use crate::{MachinePaths, spool};
 use base64::Engine;
@@ -11,7 +11,19 @@ use base64::Engine;
 pub struct RunReport {
     pub added: Vec<String>,
     pub removed: Vec<String>,
+    /// Owned roots that left the ledger while their certificate stays: it carries no mark of this
+    /// helper, so this helper did not install it (store.rs).
+    pub kept: Vec<String>,
     pub refused: Vec<(String, String)>,
+}
+
+/// What `trust-remove` did.
+#[derive(Debug, Default)]
+pub struct RemoveReport {
+    pub removed: Vec<String>,
+    /// Owned entries whose certificate carries no mark of this helper: the certificate stays, and the
+    /// ledger keeps the entry as one this product does not own.
+    pub kept: Vec<String>,
 }
 
 /// One writer of the ledger at a time: the scheduled helper and an elevated setup both load, change
@@ -84,6 +96,7 @@ pub fn run(paths: &MachinePaths, store: &mut dyn MachineStore, now: i64) -> Resu
     let _lock = lock_ledger(paths)?;
     let mut report = RunReport::default();
     let Some(mut ledger) = Ledger::load(&paths.ledger)? else { return Ok(report) };
+    adopt_earlier_roots(&ledger, store)?;
     // A root still pending is installed only by what may install it: a document validated below, or
     // the elevated step for the roots a person approved. The ledger's word alone installs nothing.
     let mut changed = false;
@@ -105,8 +118,7 @@ pub fn run(paths: &MachinePaths, store: &mut dyn MachineStore, now: i64) -> Resu
         }
     }
     for (instance, fingerprint) in validate::expired_roots(&ledger, now) {
-        remove_root(&mut ledger, store, &instance, &fingerprint)?;
-        report.removed.push(fingerprint);
+        remove_root(&mut ledger, store, &instance, &fingerprint, &mut report)?;
         changed = true;
     }
     if changed {
@@ -139,8 +151,7 @@ fn apply_plan(paths: &MachinePaths, ledger: &mut Ledger, store: &mut dyn Machine
         report.added.push(add.root.fingerprint.clone());
     }
     for (instance, fingerprint) in &plan.retire {
-        remove_root(ledger, store, instance, fingerprint)?;
-        report.removed.push(fingerprint.clone());
+        remove_root(ledger, store, instance, fingerprint, report)?;
     }
     Ok(())
 }
@@ -157,14 +168,32 @@ fn root_entry(root: &Cert, generation: i64, owned: bool, store_entry: String, pe
     }
 }
 
-fn remove_root(ledger: &mut Ledger, store: &mut dyn MachineStore, instance: &str, fingerprint: &str) -> Result<(), String> {
+/// Takes a root out of the ledger and, when this helper installed it, out of the store.
+fn remove_root(ledger: &mut Ledger, store: &mut dyn MachineStore, instance: &str, fingerprint: &str, report: &mut RunReport) -> Result<(), String> {
     let entry = ledger.instance_mut(instance).ok_or("instance vanished from the ledger")?;
     if let Some(position) = entry.roots.iter().position(|r| r.fingerprint_sha256 == fingerprint) {
         let root = &entry.roots[position];
-        if root.owned {
-            store.remove(&root.der()?, fingerprint, &root.store_entry)?;
-        }
+        let kept = root.owned && store.remove(&root.der()?, fingerprint, &root.store_entry)? == Removal::Unmarked;
         entry.roots.remove(position);
+        (if kept { &mut report.kept } else { &mut report.removed }).push(fingerprint.to_string());
+    }
+    Ok(())
+}
+
+/// Roots an earlier release installed carry no mark, and removal needs one. While no certificate in the
+/// store carries a mark, this helper has added and adopted nothing yet, so every owned root the ledger
+/// lists as installed came from an earlier release: they are marked as such, before anything here adds
+/// the first mark, and stay removable through the ledger as before. Without this, an upgrade would
+/// strand them. Once a mark exists, an unmarked certificate the ledger lists is never removed, so a
+/// ledger entry written later cannot remove a root this helper did not install. A ledger an earlier
+/// release already accepted cannot be told apart, and its owned entries are adopted with the rest.
+fn adopt_earlier_roots(ledger: &Ledger, store: &mut dyn MachineStore) -> Result<(), String> {
+    let earlier = ledger.instances.iter().flat_map(|i| i.roots.iter()).filter(|r| r.owned && !r.pending).map(RootEntry::der).collect::<Result<Vec<_>, _>>()?;
+    if earlier.is_empty() || !store.predates_marking()? {
+        return Ok(());
+    }
+    for der in &earlier {
+        store.adopt(der)?;
     }
     Ok(())
 }
@@ -199,6 +228,7 @@ pub fn trust_apply(paths: &MachinePaths, store: &mut dyn MachineStore, request: 
         parsed.push(root);
     }
     let mut ledger = Ledger::load(&paths.ledger)?.unwrap_or_else(Ledger::empty);
+    adopt_earlier_roots(&ledger, store)?;
     ledger.helper_contract = harness_companion_protocol::TRUST_HELPER_CONTRACT;
     if ledger.instance(request.instance_id).is_none() {
         ledger.instances.push(InstanceEntry { instance_id: request.instance_id.to_string(), generation: request.generation, roots: Vec::new() });
@@ -246,21 +276,28 @@ pub fn trust_apply(paths: &MachinePaths, store: &mut dyn MachineStore, request: 
     commit(paths, &mut ledger, store)
 }
 
-/// `trust-remove` (spec 11.1, 18.3): only exact owned entries; adds nothing.
-pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Result<Vec<String>, String> {
+/// `trust-remove` (spec 11.1, 18.3): only exact owned entries that carry this helper's mark; adds nothing.
+pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Result<RemoveReport, String> {
     let _lock = lock_ledger(paths)?;
-    let Some(mut ledger) = Ledger::load(&paths.ledger)? else { return Ok(Vec::new()) };
-    let mut removed = Vec::new();
+    let Some(mut ledger) = Ledger::load(&paths.ledger)? else { return Ok(RemoveReport::default()) };
+    adopt_earlier_roots(&ledger, store)?;
+    let mut report = RemoveReport::default();
+    let RemoveReport { removed, kept } = &mut report;
     let mut failures = Vec::new();
     for instance in &mut ledger.instances {
-        instance.roots.retain(|root| {
+        instance.roots.retain_mut(|root| {
             if !root.owned {
                 return true;
             }
             match root.der().and_then(|der| store.remove(&der, &root.fingerprint_sha256, &root.store_entry)) {
-                Ok(()) => {
+                Ok(Removal::Removed | Removal::Absent) => {
                     removed.push(root.fingerprint_sha256.clone());
                     false
+                }
+                Ok(Removal::Unmarked) => {
+                    kept.push(root.fingerprint_sha256.clone());
+                    root.owned = false;
+                    true
                 }
                 Err(reason) => {
                     failures.push(format!("{}: {reason}", root.fingerprint_sha256));
@@ -287,9 +324,9 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
         ledger.save(&paths.ledger)?;
     }
     if !failures.is_empty() {
-        return Err(format!("removed {} roots, but could not remove {}", removed.len(), failures.join("; ")));
+        return Err(format!("removed {} roots, but could not remove {}", report.removed.len(), failures.join("; ")));
     }
-    Ok(removed)
+    Ok(report)
 }
 
 /// Installs the helper with machine-only write access and registers its schedule (spec 10.3, 11.3).
