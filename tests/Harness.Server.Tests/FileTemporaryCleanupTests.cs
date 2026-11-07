@@ -142,6 +142,55 @@ public sealed class FileTemporaryCleanupTests
         }
     }
 
+    // A filesystem that refuses rename flags (a Linux NFS client answers RENAME_NOREPLACE with EINVAL): a new file is
+    // still published without ever replacing an existing name, from the staging directory and from a temporary name in
+    // the destination's own directory, and no temporary name is left behind.
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task CreateOnlyPublicationNeverReplacesWhereRenameFlagsAreRefused()
+    {
+        var (parent, workspace, stagingPath) = NewFixture("harness-file-noflags");
+        var target = Path.Combine(workspace, "nested", "new.txt");
+        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        try
+        {
+            using (var created = await WorkspaceFileSystem.CreateNewFileAsync("nested/new.txt", workspace, "first"u8.ToArray(),
+                       CancellationToken.None))
+                created.Commit();
+            Assert.Equal("first", await File.ReadAllTextAsync(target));
+            var refused = await Assert.ThrowsAnyAsync<IOException>(() => WorkspaceFileSystem.CreateNewFileAsync(
+                "nested/new.txt", workspace, "second"u8.ToArray(), CancellationToken.None));
+            Assert.Contains("(errno 17)", refused.Message, StringComparison.Ordinal);
+            Assert.Equal("first", await File.ReadAllTextAsync(target));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
+
+            using var directory = WorkspaceFileSystem.OpenParent(workspace, "nested/new.txt", createParents: false);
+            await using (var stream = directory.CreateNewFile("prepared.tmp")) await stream.WriteAsync("second"u8.ToArray());
+            var inPlace = Assert.ThrowsAny<IOException>(() => directory.Publish("prepared.tmp", "new.txt", overwrite: false));
+            Assert.Contains("(errno 17)", inPlace.Message, StringComparison.Ordinal);
+            Assert.Equal("first", await File.ReadAllTextAsync(target));
+            directory.Publish("prepared.tmp", "other.txt", overwrite: false);
+            Assert.Equal("second", await File.ReadAllTextAsync(Path.Combine(workspace, "nested", "other.txt")));
+            Assert.Equal(["new.txt", "other.txt"],
+                Directory.EnumerateFileSystemEntries(Path.Combine(workspace, "nested")).Select(Path.GetFileName).Order());
+
+            var agent = Guid.NewGuid();
+            using (var agentWorkspace = WorkspaceFileSystem.OpenAgentWorkspace(workspace, agent))
+            {
+                agentWorkspace.EnsureNewFile(".gitignore", "/.tmp/\n"u8);
+                agentWorkspace.EnsureNewFile(".gitignore", "replaced\n"u8);
+            }
+            var agentPath = Path.Combine(workspace, agent.ToString("D"));
+            Assert.Equal([".gitignore"], Directory.EnumerateFileSystemEntries(agentPath).Select(Path.GetFileName));
+            Assert.Equal("/.tmp/\n", await File.ReadAllTextAsync(Path.Combine(agentPath, ".gitignore")));
+        }
+        finally
+        {
+            WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false;
+            Directory.Delete(parent, recursive: true);
+        }
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

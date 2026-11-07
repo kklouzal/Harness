@@ -32,6 +32,7 @@ internal static class WorkspaceFileSystem
     private const ushort RegularFileType = 0x8000;
     private const int ErrorNotPermitted = 1;
     private const int ErrorNotFound = 2;
+    private const int ErrorInvalidArgument = 22;
     private const int ErrorNotDirectory = 20;
     private const int ErrorCrossDevice = 18;
     private const int ErrorAlreadyExists = 17;
@@ -299,7 +300,8 @@ internal static class WorkspaceFileSystem
         catch { current?.Dispose(); throw; }
     }
 
-    // Publication staging. A prepared file is published by renameat2 from its source name, so
+    // Publication staging. A prepared file is published by renameat2 from its source name (or, for a
+    // new file where the filesystem refuses RENAME_NOREPLACE, by a hard link; CreateOnlyRename), so
     // that name must stay out of reach of every workspace writer until the rename: a temporary
     // name inside the execution root can be replaced by a sandboxed command between the last
     // check and the rename, publishing other bytes under a result that reports the prepared ones.
@@ -803,12 +805,12 @@ internal static class WorkspaceFileSystem
         }
 
         // Atomically publishes a file prepared in the publication staging directory as this
-        // handle's FileName: replacement (overwrite) or create-only (RENAME_NOREPLACE).
+        // handle's FileName: replacement (overwrite) or create-only (CreateOnlyRename).
         internal void PublishFrom(DirectoryHandle staging, string stagingName, bool overwrite)
         {
-            if (RenameAt2(staging._handle, stagingName, _handle, FileName, overwrite ? 0 : RenameNoReplace) == 0)
-                return;
-            var error = Marshal.GetLastPInvokeError();
+            var error = overwrite ? Rename(staging._handle, stagingName, _handle, FileName, 0)
+                : CreateOnlyRename(staging._handle, stagingName, _handle, FileName);
+            if (error == 0) return;
             if (error == ErrorCrossDevice) throw new WorkspaceIOException(CrossMountPublicationMessage, error);
             throw NativeIOException("Could not atomically publish workspace file", error);
         }
@@ -844,21 +846,27 @@ internal static class WorkspaceFileSystem
 
         internal void Publish(string temporaryName, string destinationName, bool overwrite)
         {
-            if (RenameAt2(
-                    _handle, temporaryName,
-                    _handle, destinationName,
-                    overwrite ? 0 : RenameNoReplace) != 0)
-                throw NativeIOException("Could not atomically publish workspace file");
+            var error = overwrite ? Rename(_handle, temporaryName, _handle, destinationName, 0)
+                : CreateOnlyRename(_handle, temporaryName, _handle, destinationName);
+            if (error != 0) throw NativeIOException("Could not atomically publish workspace file", error);
         }
 
-        // Atomic ownership capture. No overwrite, symlink following or EXDEV
-        // fallback (the caller picks a destination on the source's mount); a new
-        // original name after this move is never ours to delete.
+        // Atomic ownership capture into this copy's retirement quarantine. No overwrite, symlink following or EXDEV
+        // fallback (the caller picks a destination on the source's mount); a new original name after this move is
+        // never ours to delete. Where the filesystem refuses RENAME_NOREPLACE (EINVAL: a Linux NFS client accepts no
+        // rename flags) it is a plain rename after the destination is observed absent. That observation holds until
+        // the rename: no sandbox policy grants a quarantine directory (the managed root's is service-private, a
+        // share's is a sibling of the worktrees, like the publication staging), and its entry is created only by this
+        // move, which only the owner of the copy's capture intent makes, once, under the journal row lock
+        // (ManagedAttachmentRetirements.CleanupCoreAsync). A hard link would not do: the original may be any entry,
+        // a directory included, and unlinking its agent-writable name after a link could remove a replacement.
         internal bool TryMoveTo(DirectoryHandle destination)
         {
-            if (RenameAt2(_handle, FileName, destination._handle, destination.FileName, RenameNoReplace) == 0)
-                return true;
-            var error = Marshal.GetLastPInvokeError();
+            var error = Rename(_handle, FileName, destination._handle, destination.FileName, RenameNoReplace);
+            if (error == ErrorInvalidArgument)
+                error = destination.EntryExists() ? ErrorAlreadyExists
+                    : Rename(_handle, FileName, destination._handle, destination.FileName, 0);
+            if (error == 0) return true;
             if (error == ErrorNotFound) return false;
             throw NativeIOException("Could not capture managed attachment for retirement", error);
         }
@@ -1026,6 +1034,40 @@ internal static class WorkspaceFileSystem
                 "Workspace file access requires Linux openat2 path confinement.");
     }
 
+    // Tests stand in for a filesystem without rename flags on any local one: within this async flow a renameat2
+    // with flags fails with EINVAL, as it does on a Linux NFS client (nfs_rename accepts no flags). Unlike the
+    // kernel, it fails before looking up either name.
+    internal static readonly AsyncLocal<bool> RenameFlagsUnsupportedForTesting = new();
+
+    // renameat2; 0 or the errno.
+    private static int Rename(SafeFileHandle fromDirectory, string fromName, SafeFileHandle toDirectory,
+        string toName, uint flags)
+    {
+        if (flags != 0 && RenameFlagsUnsupportedForTesting.Value) return ErrorInvalidArgument;
+        return RenameAt2(fromDirectory, fromName, toDirectory, toName, flags) == 0 ? 0 : Marshal.GetLastPInvokeError();
+    }
+
+    // Create-only publication of a file or symbolic link the service just wrote; 0 or the errno. RENAME_NOREPLACE, or
+    // where the filesystem refuses the flag (EINVAL: a Linux NFS client accepts no rename flags) a hard link, which the
+    // filesystem (for a share, the server) refuses with EEXIST when the name exists, then the unlink of the source
+    // name. Either way an existing destination is never replaced, and a filesystem without hard links refuses the
+    // publication rather than replacing. Until the unlink, the source name is a second link to the published file:
+    // in the publication staging nothing else can reach it (and a crash there is swept with the abandoned staging
+    // files); an in-directory temporary name was reachable by that directory's writers before the rename as well.
+    private static int CreateOnlyRename(SafeFileHandle fromDirectory, string fromName, SafeFileHandle toDirectory,
+        string toName)
+    {
+        var error = Rename(fromDirectory, fromName, toDirectory, toName, RenameNoReplace);
+        if (error != ErrorInvalidArgument) return error;
+        if (LinkAt(fromDirectory, fromName, toDirectory, toName, 0) != 0) return Marshal.GetLastPInvokeError();
+        if (UnlinkAt(fromDirectory, fromName, 0) == 0) return 0;
+        error = Marshal.GetLastPInvokeError();
+        if (error == ErrorNotFound) return 0; // The name we created is gone already; nothing of ours remains there.
+        throw new WorkspaceIOException(
+            $"The file was created at its destination, but its temporary name '{fromName}' (a second link to it) " +
+            $"could not be removed: {new Win32Exception(error).Message} (errno {error}).", error);
+    }
+
     private static WorkspaceIOException NativeIOException(string operation) =>
         NativeIOException(operation, Marshal.GetLastPInvokeError());
 
@@ -1108,6 +1150,16 @@ internal static class WorkspaceFileSystem
         SafeFileHandle newDirectoryFileDescriptor,
         string newPath,
         uint flags);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "linkat", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int LinkAt(
+        SafeFileHandle oldDirectoryFileDescriptor,
+        string oldPath,
+        SafeFileHandle newDirectoryFileDescriptor,
+        string newPath,
+        int flags);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "symlinkat", SetLastError = true, CharSet = CharSet.Ansi,

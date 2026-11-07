@@ -365,6 +365,13 @@ keep long-lived handles into a remote tree.
 
 - Hard links cannot cross from local storage to the share; per-project caches live on the share
   with the project, so pnpm and uv still link within it where the share supports hard links.
+- The Linux NFS client accepts no `renameat2` flags: `RENAME_NOREPLACE` fails with `EINVAL`
+  (SMB supports it). Server code that must not replace a name keeps that guarantee another way
+  there: a new file is published by a hard link from its staging name (the server refuses it
+  with `EEXIST` when the name exists) and the staging name is removed; a retired attachment copy
+  is captured by a plain rename into its quarantine after that entry is observed absent, which
+  holds because no sandbox writes the quarantine and only the capture's owner creates the entry.
+  A share without hard links refuses new-file publication instead of replacing.
 - SMB: `mfsymlinks` stores symbolic links as small files the client interprets; the fixed
   `file_mode` makes every file executable to the workspace user and chmod is ignored, so git uses
   `core.filemode=false`; Samba and Windows shares are case-insensitive by default

@@ -39,7 +39,9 @@ sandbox policy grants. A share's modes and owners are the mount's, so that
 directory's are not checked. While the share is offline such a copy waits, as an
 uncaptured one does; so does a captured worktree copy once its worktree is gone,
 since only the worktree's project leads to that quarantine. Capture never overwrites or follows a symlink and has no
-cross-filesystem copying fallback. The original's directory and its quarantine are
+cross-filesystem copying fallback. Where the filesystem refuses `RENAME_NOREPLACE` (an NFS
+share) it is a plain rename after the quarantine entry is observed absent: no sandbox writes
+the quarantine, and only this capture creates that entry, under the journal's row lock. The original's directory and its quarantine are
 opened, and their mount checked, before the capture intent below is recorded, so a
 failure there leaves nothing that blocks a later attempt. A new file subsequently
 created at the original name is never recaptured.

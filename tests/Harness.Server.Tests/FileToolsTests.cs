@@ -951,6 +951,25 @@ public sealed class FileToolsTests : IDisposable
         AssertNoStagedFiles();
     }
 
+    // file_create on a filesystem that refuses rename flags (a worktree on an NFS share answers RENAME_NOREPLACE with
+    // EINVAL) creates the file instead of reporting a conflict, and still never replaces one.
+    [Fact]
+    public async Task CreateWorksWhereRenameFlagsAreRefused()
+    {
+        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        try
+        {
+            var result = await Create("share/new.txt", "on the share");
+            Assert.Equal(("success", "written", "created"), (result.Outcome, result.Code, result.Operation));
+            Assert.Equal("on the share", await File.ReadAllTextAsync(Path("share/new.txt")));
+            var again = await Create("share/new.txt", "again");
+            Assert.Equal(("conflict", "already_exists"), (again.Outcome, again.Code));
+            Assert.Equal("on the share", await File.ReadAllTextAsync(Path("share/new.txt")));
+            AssertNoStagedFiles();
+        }
+        finally { WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false; }
+    }
+
     [Fact]
     public async Task CreateSupportsTheLinuxMaximumFileNameLength()
     {

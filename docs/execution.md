@@ -266,7 +266,9 @@ cross-process lock.
 The prepared content is written in a service-only staging directory beside the root
 (`Workspaces:RootPath/.harness-staging` for an agent workspace,
 `projects/<id>/worktrees/.harness-staging` for a worktree) and published by one atomic
-rename. No sandbox policy grants those parents, so no command, language server, check or
+rename. A new file is published create-only (`RENAME_NOREPLACE`); where the filesystem refuses
+that flag (an NFS share) it is published by a hard link, which fails when the name exists, and
+the staging name is then removed, so an existing file is never replaced. No sandbox policy grants those parents, so no command, language server, check or
 browser can see or replace the staged file: a successful result's sha256 is the content
 that was published. This also covers attachment and media files Harness writes into a
 root. The staging directory is on the root's own mount in the supported layouts (the
