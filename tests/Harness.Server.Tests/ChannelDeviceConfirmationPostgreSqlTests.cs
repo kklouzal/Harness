@@ -161,11 +161,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("folders[1]", await RefusedAsync(new { expectedRevision = revision, folders = new[] { "/srv/data", "/" } }, HttpStatusCode.BadRequest, "field"));
             Assert.Equal("expectedRevision", await RefusedAsync(new { folders = new[] { "/srv/data" } }, HttpStatusCode.BadRequest, "field"));
             Assert.Equal("revision_conflict", await RefusedAsync(new { expectedRevision = revision - 1, folders = Array.Empty<string>() }, HttpStatusCode.Conflict, "code"));
-            using (var put = await client.PutAsJsonAsync($"/api/devices/{device}/approved-folders", new { expectedRevision = revision, folders = new[] { "/opt/work/" } }, token))
+            using (var put = await client.PutAsJsonAsync($"/api/devices/{device}/approved-folders", new { expectedRevision = revision, folders = new[] { "/srv/work/" } }, token))
             {
                 Assert.Equal(HttpStatusCode.OK, put.StatusCode);
                 var replaced = await put.Content.ReadFromJsonAsync<JsonElement>(token);
-                Assert.Equal([("/opt/work", "user")], replaced.GetProperty("folders").EnumerateArray()
+                Assert.Equal([("/srv/work", "user")], replaced.GetProperty("folders").EnumerateArray()
                     .Select(folder => (folder.GetProperty("path").GetString(), folder.GetProperty("createdBy").GetString())));
                 Assert.Equal(revision + 1, replaced.GetProperty("revision").GetInt64());
             }
