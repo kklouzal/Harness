@@ -898,11 +898,16 @@ internal sealed class UserNotificationWorker(
                 OR (event.kind IN ('turn_failed', 'turn_cancelled')
                     AND subscription.notify_turn_failed))
               AND (event.kind NOT IN ('needs_input', 'needs_input_reminder')
-                   OR EXISTS (
+                   OR event.device_confirmation_id IS NULL AND EXISTS (
                        SELECT 1 FROM pending_user_questions question
                        WHERE question.conversation_id=event.conversation_id
                          AND question.owner_user_id=event.owner_user_id
-                         AND question.tool_execution_id=event.question_execution_id))
+                         AND question.tool_execution_id=event.question_execution_id)
+                   OR EXISTS (
+                       SELECT 1 FROM device_action_confirmations confirmation
+                       WHERE confirmation.id=event.device_confirmation_id
+                         AND confirmation.owner_user_id=event.owner_user_id
+                         AND confirmation.status='pending' AND confirmation.expires_at > clock_timestamp()))
             ORDER BY delivery.next_attempt_at, delivery.event_id, delivery.subscription_id
             LIMIT 10;
             """;

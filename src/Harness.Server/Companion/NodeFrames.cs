@@ -30,7 +30,12 @@ internal static class NodeFrames
         """;
 
     internal sealed record NodeLine(string Label, bool Online, bool AgentStopped, bool Updating, string? Platform,
-        IReadOnlyList<string> Shells, bool DesktopReady, DateTimeOffset? LastSeen);
+        IReadOnlyList<string> Shells, bool DesktopReady, DateTimeOffset? LastSeen, IReadOnlyList<string>? ApprovedFolders = null);
+
+    private const int MaximumFolders = 8;
+    private const int MaximumFolderLength = 200;
+    // Folders are listed only while the block stays well within its 8,192-character column.
+    private const int FolderBudget = 6_000;
 
     /// <summary>The frame text, or null when this conversation has no node tools to describe.</summary>
     internal static string? Content(bool hasNodeTools, string? defaultLabel, bool defaultRemoved, string scope,
@@ -58,9 +63,19 @@ internal static class NodeFrames
             var shells = node.Shells.Select(shell => CompanionDeviceManagement.SafeWord(shell, 32)).OfType<string>().Take(8).ToArray();
             if (shells.Length > 0) builder.Append(", shells ").Append(string.Join("/", shells));
             if (node.Online) builder.Append(node.DesktopReady ? ", desktop ready" : ", no desktop");
+            if (node.ApprovedFolders is { } folders && builder.Length < FolderBudget)
+            {
+                var shown = folders.Where(SafePath).Take(MaximumFolders).ToArray();
+                builder.Append("; approved folders: ").Append(shown.Length == 0 ? "none" : string.Join(", ", shown));
+                if (folders.Count > shown.Length) builder.Append($" (+{folders.Count - shown.Length} more)");
+            }
             builder.Append('\n');
         }
-        builder.Append("A device runs commands with its user's full authority: no sandbox, and no shell or path deny rules. ");
+        builder.Append("A device runs commands with its user's full authority: no sandbox, and no shell or path deny rules. ")
+            .Append("Before a device call deletes outside that device's approved folders, writes to a protected or system path, or runs a ")
+            .Append("catastrophic command (disks, boot, elevation, power, critical paths), Harness asks the user and runs nothing until they ")
+            .Append("approve; runs nobody attends are refused instead. This is a guardrail against accidents, not a sandbox: other ways of ")
+            .Append("deleting (programs, scripts, mv, git clean) are not checked. ");
         if (!modelSeesImages)
             builder.Append("This model cannot see images: desktop_view only saves captures, so do not act on a screen you cannot see. ");
         else if (!modelSeesVideo)
@@ -68,6 +83,14 @@ internal static class NodeFrames
         builder.Append("This list is from run start; a call's result is the authority.\n");
         return builder.Append(BlockClose).ToString();
     }
+
+    // A folder is shown only as it is, so one the block could not carry verbatim (control or format characters, a
+    // block delimiter, or a very long path) is counted instead.
+    private static bool SafePath(string path) =>
+        path.Length <= MaximumFolderLength && !path.Contains("Harness nodes]", StringComparison.OrdinalIgnoreCase)
+        && !path.Any(character => char.IsControl(character) || char.GetUnicodeCategory(character)
+            is System.Globalization.UnicodeCategory.Format or System.Globalization.UnicodeCategory.LineSeparator
+            or System.Globalization.UnicodeCategory.ParagraphSeparator);
 
     internal static string StateKey(string content) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
 

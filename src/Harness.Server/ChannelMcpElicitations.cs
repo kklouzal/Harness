@@ -140,7 +140,8 @@ internal static partial class ChannelMcpElicitations
     }
 
     // The FIFO exemption of an inbound message (alias `current`): an answer to a request presented
-    // here must not wait behind earlier messages, which can be waiting for the very run that asks.
+    // here (an MCP request for input or a device confirmation, ChannelDeviceConfirmations) must not
+    // wait behind earlier messages, which can be waiting for the very run that asks.
     // A control names its request; a typed reply qualifies while a question is pending at its
     // address, and is requeued behind the earlier messages when it turns out not to be an answer.
     internal const string AnswerBypassesQueueSql = """
@@ -153,11 +154,12 @@ internal static partial class ChannelMcpElicitations
                AND EXISTS (SELECT 1 FROM channel_outbox asked
         """ + PendingQuestionAtAddressSql + "))";
 
-    // Requests presented as a question at the address of inbound event `current` and still
-    // pending: the remainder of a query over channel_outbox `asked`.
+    // Requests (MCP requests for input and device confirmations) presented as a question at the address of inbound event
+    // `current` and still pending: the remainder of a query over channel_outbox `asked`.
     private const string PendingQuestionAtAddressSql = """
 
-        INNER JOIN mcp_elicitations request
+        INNER JOIN (SELECT id, owner_user_id, status, expires_at FROM mcp_elicitations
+                    UNION ALL SELECT id, owner_user_id, status, expires_at FROM device_action_confirmations) request
           ON request.id=asked.source_elicitation_id AND request.owner_user_id=asked.owner_user_id
         WHERE asked.source_elicitation_id IS NOT NULL
           AND asked.owner_user_id=current.owner_user_id AND asked.account_id=current.account_id
@@ -184,22 +186,25 @@ internal static partial class ChannelMcpElicitations
     /// <summary>
     /// Resolves an inbound text message of an authorized route (its conversation) that answers a
     /// request presented in this channel: a control of the request's question, or a typed number
-    /// or label while exactly one presented question is pending at the address. The answer is sent
-    /// through <paramref name="service"/> in one transaction with the event's finish and its
-    /// confirming reply (<see cref="AnswerOutcome.Finished"/>), after
+    /// or label while exactly one presented question is pending at the address. A device
+    /// confirmation is answered by <see cref="ChannelDeviceConfirmations.AnswerAsync"/>. An MCP
+    /// answer is sent through <paramref name="service"/> in one transaction with the event's
+    /// finish and its confirming reply (<see cref="AnswerOutcome.Finished"/>), after
     /// <paramref name="discardAttachments"/>; a reply says the request is no longer pending.
     /// Anything else is not an answer and continues as an ordinary message.
     /// </summary>
-    internal static async Task<Answer> ResolveAsync(string connectionString, McpElicitationService service,
+    internal static async Task<Answer> ResolveAsync(string connectionString, McpElicitationService? service, DeviceConfirmationService? devices,
         ChannelInboundReceipt receipt, Guid conversationId, Func<Task> discardAttachments, CancellationToken token)
     {
         if (receipt.Kind != "message" || receipt.ChannelMode != "text"
             || receipt.QuestionId is null && (receipt.Attachments.Count > 0 || string.IsNullOrWhiteSpace(receipt.Content)))
             return Answer.None;
         // The reads close before the files are discarded and the answer is sent.
-        McpElicitationService.View target;
-        Question question;
-        Choice? choice;
+        McpElicitationService.View? target = null;
+        Question? question = null;
+        Choice? choice = null;
+        DeviceConfirmationService.View? device = null;
+        ChannelDeviceConfirmations.Choice? deviceChoice = null;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, receipt.OwnerUserId, token))
         {
             var connection = ownerDb.Connection;
@@ -214,12 +219,27 @@ internal static partial class ChannelMcpElicitations
                     presented.Parameters.AddWithValue("owner", receipt.OwnerUserId);
                     if (!(bool)(await presented.ExecuteScalarAsync(token))!) return Answer.None;
                 }
-                var pending = await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token);
-                if (pending.FirstOrDefault(view => view.Id == questionId) is not { } view
-                    || SimpleQuestion(view.Mode, Fields(view)) is not { } asked)
-                    return Stale();
-                (target, question) = (view, asked);
-                choice = Match(question, receipt.Content, selected: true);
+                if (devices is not null)
+                {
+                    var pendingDevices = await DeviceConfirmationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId,
+                        conversationId, token);
+                    device = pendingDevices.FirstOrDefault(view => view.Id == questionId);
+                    if (device is not null)
+                        deviceChoice = ChannelDeviceConfirmations.Match(ChannelDeviceConfirmations.Choices(device.Findings, device.OnceOnly),
+                            receipt.Content, selected: true);
+                    else if (await ChannelDeviceConfirmations.ExistsAsync(connection, receipt.OwnerUserId, questionId, token))
+                        return ChannelDeviceConfirmations.Stale();
+                }
+                if (device is null)
+                {
+                    if (service is null) return Stale();
+                    var pending = await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token);
+                    if (pending.FirstOrDefault(view => view.Id == questionId) is not { } view
+                        || SimpleQuestion(view.Mode, Fields(view)) is not { } asked)
+                        return Stale();
+                    (target, question) = (view, asked);
+                    choice = Match(question, receipt.Content, selected: true);
+                }
             }
             else
             {
@@ -242,18 +262,37 @@ internal static partial class ChannelMcpElicitations
                     }
                 }
                 if (presentedIds.Count == 0) return Answer.None;
-                var pending = await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token);
-                var questions = pending.Where(view => presentedIds.Contains(view.Id))
-                    .Select(view => (View: view, Question: SimpleQuestion(view.Mode, Fields(view))))
-                    .Where(candidate => candidate.Question is not null).ToArray();
-                choice = questions is [var only] ? Match(only.Question!, receipt.Content, selected: false) : null;
+                var questions = service is null ? []
+                    : (await McpElicitationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token))
+                        .Where(view => presentedIds.Contains(view.Id))
+                        .Select(view => (View: view, Question: SimpleQuestion(view.Mode, Fields(view))))
+                        .Where(candidate => candidate.Question is not null).ToArray();
+                var confirmations = devices is null ? []
+                    : (await DeviceConfirmationService.ListPendingAsync(connection, ownerDb.Transaction, receipt.OwnerUserId, conversationId, token))
+                        .Where(view => presentedIds.Contains(view.Id)).ToArray();
+                // A typed reply answers only the one question pending at its address.
+                if (questions.Length + confirmations.Length == 1)
+                {
+                    if (confirmations is [var only])
+                    {
+                        device = only;
+                        deviceChoice = ChannelDeviceConfirmations.Match(ChannelDeviceConfirmations.Choices(only.Findings, only.OnceOnly),
+                            receipt.Content, selected: false);
+                    }
+                    else
+                    {
+                        (target, question) = (questions[0].View, questions[0].Question!);
+                        choice = Match(question, receipt.Content, selected: false);
+                    }
+                }
                 // Not an answer: it keeps its place behind the earlier messages of its address.
-                if (choice is null) return earlierWaiting ? new(AnswerOutcome.Requeue) : Answer.None;
-                (target, question) = (questions[0].View, questions[0].Question!);
+                if (choice is null && deviceChoice is null) return earlierWaiting ? new(AnswerOutcome.Requeue) : Answer.None;
             }
         }
 
-        var server = target.ServerName;
+        if (device is not null)
+            return await ChannelDeviceConfirmations.AnswerAsync(devices!, receipt, conversationId, device, deviceChoice, discardAttachments, token);
+        var server = target!.ServerName;
         if (choice is null)
             return Reply("failed", "invalid_mcp_elicitation_answer",
                 $"Harness could not match that answer to the choices of MCP server '{server}'. Answer the request in the Harness web UI.",
@@ -264,8 +303,8 @@ internal static partial class ChannelMcpElicitations
             await discardAttachments();
             // The confirmation commits with the answer, so a crash or failure leaves both or neither:
             // a retried event either answers again or finds the request answered by itself.
-            await service.AnswerAsync(receipt.OwnerUserId, conversationId, target.Id, choice.Action,
-                choice.Value is { } value ? JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement> { [question.Field.Name] = value }) : null,
+            await service!.AnswerAsync(receipt.OwnerUserId, conversationId, target.Id, choice.Action,
+                choice.Value is { } value ? JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement> { [question!.Field.Name] = value }) : null,
                 async (connection, transaction, status, recordToken) =>
                 {
                     var reply = Confirmation(status, choice.Label, server);
@@ -301,10 +340,13 @@ internal static partial class ChannelMcpElicitations
         static Answer Stale() => Reply("ignored", "stale_mcp_elicitation",
             "That MCP request for input is no longer pending. Please use the current conversation instead.",
             ChannelPresentationTone.Warning, "MCP request for input");
-        static Answer Reply(string status, string disposition, string content, ChannelPresentationTone tone, string title) =>
-            new(AnswerOutcome.Reply, status, disposition, content, new(ChannelPresentationKind.Notice, title, content,
-                [new(ChannelPresentationSectionKind.Detail, "Details", content)], Tone: tone));
     }
+
+    /// <summary>A reply that finishes an inbound message: a notice with its text as the detail.</summary>
+    internal static Answer Reply(string status, string disposition, string content, ChannelPresentationTone tone, string title) =>
+        new(AnswerOutcome.Reply, status, disposition, content, new(ChannelPresentationKind.Notice,
+            TextBounds.Ellipsize(title, ChannelPresentationContract.MaxTitleCharacters), content,
+            [new(ChannelPresentationSectionKind.Detail, "Details", content)], Tone: tone));
 
     [GeneratedRegex(@"\s+", RegexOptions.CultureInvariant)]
     private static partial Regex Whitespace();
@@ -314,24 +356,37 @@ internal static partial class ChannelMcpElicitations
 }
 
 /// <summary>
-/// Presents each new MCP request for input in the text channel its run's turn came from (the
-/// run's channel origin, as its replies are), as one outbound message keyed by the request.
-/// Runs started elsewhere (Web, schedules) and voice turns enqueue nothing: the web card stays.
+/// Presents each new MCP request for input, and each device confirmation (<see cref="ChannelDeviceConfirmations"/>), in the
+/// text channel its run's turn came from (the run's channel origin, as its replies are), as one outbound message keyed by the
+/// request. Runs started elsewhere (Web, schedules) and voice turns enqueue nothing: the web card stays.
 /// A request that is no longer pending wakes <see cref="ChannelMcpElicitationCardWorker"/>,
 /// which retires its question card.
 /// </summary>
 internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuration, ChannelTransportWakeSignal outboxWakeSignal,
     ChannelMcpElicitationCardWakeSignal cardWakeSignal)
-    : IMcpElicitationObserver
+    : IMcpElicitationObserver, IDeviceConfirmationObserver
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    public async Task CreatedAsync(McpElicitationService.Created request, CancellationToken token)
+    public Task CreatedAsync(McpElicitationService.Created request, CancellationToken token)
     {
         var projection = ChannelMcpElicitations.Present(request);
+        return PresentAsync(request.Id, request.Context.OwnerUserId, request.Context.RunId, request.Context.ConversationId, projection, projection, token);
+    }
+
+    // A multi-user channel gets the notice: the people there are not all the owner, who alone may confirm.
+    public Task CreatedAsync(DeviceConfirmationService.Created request, CancellationToken token)
+    {
+        var (question, notice) = ChannelDeviceConfirmations.Present(request);
+        return PresentAsync(request.Id, request.Context.OwnerUserId, request.Context.RunId, request.Context.ConversationId, question, notice, token);
+    }
+
+    private async Task PresentAsync(Guid id, Guid owner, Guid run, Guid conversation, ChannelOutboxStore.ChannelPresentationProjection projection,
+        ChannelOutboxStore.ChannelPresentationProjection multiUser, CancellationToken token)
+    {
         int inserted;
-        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, request.Context.OwnerUserId, token))
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token))
         {
             await using var command = new NpgsqlCommand("""
                 INSERT INTO channel_outbox (
@@ -341,7 +396,9 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
                 SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, @elicitation, e.conversation_kind,
                        e.native_scope_id, e.native_conversation_id, e.native_thread_id,
                        CASE WHEN e.conversation_kind='direct' THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, @content, @presentation, FALSE
+                       e.native_group_id,
+                       CASE WHEN r.multi_user_channel THEN @multi_content ELSE @content END,
+                       CASE WHEN r.multi_user_channel THEN @multi_presentation ELSE @presentation END, FALSE
                 FROM runs r
                 INNER JOIN channel_inbound_events e
                   ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
@@ -349,18 +406,26 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
                   AND e.status='admitted' AND e.kind='message' AND e.channel_mode='text'
                 ON CONFLICT DO NOTHING;
                 """, ownerDb.Connection);
-            command.Parameters.AddWithValue("elicitation", request.Id);
-            command.Parameters.AddWithValue("run", request.Context.RunId);
-            command.Parameters.AddWithValue("owner", request.Context.OwnerUserId);
-            command.Parameters.AddWithValue("conversation", request.Context.ConversationId);
+            command.Parameters.AddWithValue("elicitation", id);
+            command.Parameters.AddWithValue("run", run);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("conversation", conversation);
             command.Parameters.AddWithValue("content", projection.Content);
             command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = ChannelOutboxStore.SerializePresentation(projection.Presentation!);
+            command.Parameters.AddWithValue("multi_content", multiUser.Content);
+            command.Parameters.Add("multi_presentation", NpgsqlDbType.Jsonb).Value = ChannelOutboxStore.SerializePresentation(multiUser.Presentation!);
             inserted = await command.ExecuteNonQueryAsync(token);
         }
         if (inserted == 1) outboxWakeSignal.Signal();
     }
 
     public Task ResolvedAsync(McpElicitationService.Resolved request, CancellationToken token)
+    {
+        cardWakeSignal.Signal();
+        return Task.CompletedTask;
+    }
+
+    public Task ResolvedAsync(DeviceConfirmationService.Resolved request, CancellationToken token)
     {
         cardWakeSignal.Signal();
         return Task.CompletedTask;
@@ -395,7 +460,7 @@ internal sealed class ChannelMcpElicitationCardWakeSignal : CoalescingWakeSignal
 }
 
 /// <summary>
-/// Retires the question card of each presented MCP request that is no longer pending (answered
+/// Retires the question card of each presented MCP request or device confirmation that is no longer pending (answered
 /// here or in the web UI, declined, cancelled, expired, or closed at startup): the channel's
 /// <see cref="IChannelQuestionRetirementCapability"/> removes its controls and shows the outcome,
 /// as Cloak does by itself when a control is used. Driven by the durable rows, so it is idempotent
@@ -505,6 +570,9 @@ internal sealed class ChannelMcpElicitationCardWorker(
         var label = status switch
         {
             "accepted" => "Request answered",
+            "approved_once" => "Approved once",
+            "approved_conversation" => "Approved for this conversation",
+            "approved_folder" => "Approved, and the folder added",
             "declined" => "Request declined",
             "cancelled" => "Request cancelled",
             "expired" or "pending" => "Request expired",
@@ -516,19 +584,22 @@ internal sealed class ChannelMcpElicitationCardWorker(
     private async Task<IReadOnlyList<Card>> ReadAsync(Guid[] waiting, CancellationToken token)
     {
         // A pending request past its expiry can no longer be answered (an answer requires
-        // expires_at in the future), so its card is retired as expired.
+        // expires_at in the future), so its card is retired as expired. The card names an MCP
+        // request or a device confirmation; neither row means it is gone.
         const string sql = """
             SELECT o.id, a.id, a.state_namespace, a.type, a.configuration::text,
                    o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
                    o.native_target_user_id, o.native_group_id, o.external_message_id, o.source_elicitation_id,
-                   COALESCE(e.status, 'closed'), e.resolution, o.dispatched_at
+                   COALESCE(e.status, d.status, 'closed'), COALESCE(e.resolution, d.resolution), o.dispatched_at
             FROM channel_outbox o
             INNER JOIN channel_accounts a ON a.id=o.account_id
             LEFT JOIN mcp_elicitations e ON e.id=o.source_elicitation_id AND e.owner_user_id=o.owner_user_id
+            LEFT JOIN device_action_confirmations d ON d.id=o.source_elicitation_id AND d.owner_user_id=o.owner_user_id
             WHERE o.owner_user_id=@owner
               AND o.source_elicitation_id IS NOT NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
               AND o.presentation->>'kind'='question'
-              AND (e.id IS NULL OR e.status<>'pending' OR e.expires_at <= clock_timestamp())
+              AND COALESCE(e.status <> 'pending' OR e.expires_at <= clock_timestamp(),
+                           d.status <> 'pending' OR d.expires_at <= clock_timestamp(), TRUE)
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
               AND NOT (o.id = ANY(@waiting))
             ORDER BY o.created_at, o.id

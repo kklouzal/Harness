@@ -619,9 +619,12 @@ public sealed partial class RunWorkerPostgreSqlTests
             _ => FakeDeviceRouter.Ok(call, new { })
         };
         var harness = new RecordingExecRuntime(rig.Workspaces);
+        // The device's own protections still ask before a delete outside its approved folders, so this one is inside them:
+        // what is shown is that no shell deny rule reaches it.
+        await HelloAsync(rig);
         var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
         var results = await NodeTurnAsync(rig, claim, [
-            (ExecTool.Name, new { command = "rm -rf build", node = "dev-01" }),
+            (ExecTool.Name, new { command = "rm -rf build", node = "dev-01", cwd = "/home/me/Harness" }),
             (ExecTool.Name, new { command = "rm -rf build" }),
             (FileTools.ReadName, new { path = "secrets/a", node = "dev-01" }),
             (FileTools.ReadName, new { path = "secrets/a" }),

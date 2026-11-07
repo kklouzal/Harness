@@ -351,7 +351,10 @@ internal sealed class AccountLifecycle(
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         if (!await LockDeniedAccountAsync(ownerDb, owner, cancellationToken)) return;
         await using var command = new NpgsqlCommand(
-            "UPDATE mcp_elicitations SET status='cancelled', resolved_at=clock_timestamp() WHERE owner_user_id=@owner AND status='pending'",
+            """
+            UPDATE mcp_elicitations SET status='cancelled', resolved_at=clock_timestamp() WHERE owner_user_id=@owner AND status='pending';
+            UPDATE device_action_confirmations SET status='cancelled', resolved_at=clock_timestamp() WHERE owner_user_id=@owner AND status='pending';
+            """,
             ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", owner);
         await command.ExecuteNonQueryAsync(cancellationToken);

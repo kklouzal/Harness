@@ -19,7 +19,7 @@ internal static class RowLevelSecurity
         "companion_device_calls", "companion_device_outputs", "companion_devices", "companion_enrollments", "companion_issuances",
         "companion_renewal_challenges", "context_injections", "conversation_compactions", "conversation_goal_ledger_updates",
         "conversation_maintenance_failures", "conversation_node_state", "conversation_rewinds", "conversation_wakes",
-        "conversations", "cron_job_runs", "cron_jobs", "exec_jobs", "execution_scopes", "mcp_conversation_servers",
+        "conversations", "cron_job_runs", "cron_jobs", "device_action_confirmations", "device_approved_folders", "exec_jobs", "execution_scopes", "mcp_conversation_servers",
         "mcp_conversation_tools", "mcp_elicitations", "memory_consolidation_embedding_chunks", "memory_consolidation_page_state",
         "memory_dream_pages", "memory_dream_receipts", "memory_index_retirements", "memory_maintenance_runs",
         "memory_write_candidates", "message_attachments", "messages", "pending_user_questions", "project_branches",

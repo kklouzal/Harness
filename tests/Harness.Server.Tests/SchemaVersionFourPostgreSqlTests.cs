@@ -14,6 +14,9 @@ public sealed class SchemaVersionFourPostgreSqlTests
     // Everything schema 4 changed, as schema 3 had it. Column checks and index definitions are the schema-3 text.
     internal const string RestoreSchemaThreeSql = """
         UPDATE harness_schema_version SET version = 3;
+        ALTER TABLE user_notification_events DROP COLUMN device_confirmation_id;
+        DROP TABLE device_action_confirmations, device_approved_folders;
+        ALTER TABLE companion_devices DROP COLUMN approved_folders_revision;
         ALTER TABLE coding_maintenance
             ADD COLUMN attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
             ADD COLUMN last_started_at timestamptz;
@@ -94,7 +97,7 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid(), run = Guid.NewGuid(), userMessage = Guid.NewGuid(),
             assistant = Guid.NewGuid(), tool = Guid.NewGuid(), project = Guid.NewGuid(), cron = Guid.NewGuid(),
             goal = Guid.NewGuid(), maintenance = Guid.NewGuid(), account = Guid.NewGuid(), binding = Guid.NewGuid(),
-            inbound = Guid.NewGuid(), card = Guid.NewGuid(), elicitation = Guid.NewGuid(), retirement = Guid.NewGuid();
+            inbound = Guid.NewGuid(), card = Guid.NewGuid(), elicitation = Guid.NewGuid(), retirement = Guid.NewGuid(), device = Guid.NewGuid();
         await ExecuteAsync(cs, """
             INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Agent', '');
             INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Conversation');
@@ -151,10 +154,15 @@ public sealed class SchemaVersionFourPostgreSqlTests
                     capture_started_at)
                 VALUES (@retirement, @owner, @agent, @conversation, 'inbox/' || @retirement || '/kept.txt', 'kept.txt', 'inbox', 4,
                     sha256('kept'::bytea), 'user_deleted', gen_random_uuid(), clock_timestamp());
+            -- A device schema 3 already knew: schema 4 gives it no folders until its next hello.
+            INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at,
+                    capability_summary)
+                VALUES (@device, @owner, 'active', 'dev-01', 'linux', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(),
+                    '{"home":"/home/me"}'::jsonb);
             """, ("owner", owner), ("agent", agent), ("conversation", conversation), ("run", run), ("user_message", userMessage),
             ("assistant", assistant), ("tool", tool), ("project", project), ("cron", cron), ("goal", goal),
             ("maintenance", maintenance), ("account", account), ("binding", binding), ("inbound", inbound), ("card", card),
-            ("elicitation", elicitation), ("retirement", retirement));
+            ("elicitation", elicitation), ("retirement", retirement), ("device", device));
         // Schema 3 never releases a capture intent; schema 4 releases one whose move provably never happened.
         var held = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs, ReleaseCaptureIntentSql, ("id", retirement)));
         Assert.Equal(PostgresErrorCodes.CheckViolation, held.SqlState);
@@ -193,6 +201,10 @@ public sealed class SchemaVersionFourPostgreSqlTests
         Assert.Equal("succeeded", await ScalarAsync<string>(cs, "SELECT status FROM memory_maintenance_runs WHERE id = @id", ("id", maintenance)));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT source_run_id IS NULL FROM channel_outbox WHERE id = @id", ("id", card)));
         Assert.Equal(elicitation, await ScalarAsync<Guid>(cs, "SELECT source_elicitation_id FROM channel_outbox WHERE id = @id", ("id", card)));
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT approved_folders_revision = 0 AND NOT EXISTS (SELECT 1 FROM device_approved_folders WHERE device_id = @id)
+            FROM companion_devices WHERE id = @id
+            """, ("id", device)));
         await ExecuteAsync(cs, ReleaseCaptureIntentSql, ("id", retirement));
         Assert.True(await ScalarAsync<bool>(cs,
             "SELECT capture_attempt_id IS NULL AND capture_started_at IS NULL FROM managed_attachment_retirements WHERE attachment_id = @id",

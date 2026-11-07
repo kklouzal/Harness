@@ -88,7 +88,7 @@ internal sealed record DeviceHelloUpdate(
     string Hostname, string Platform, string OsVersion, string Architecture, string Version,
     string CredentialSerial, int TrustGeneration, int? SuccessorRootAck, int? SuccessorCredentialAck, string? TrustError,
     string ServerCertSerial, DateTimeOffset? ServerCertNotAfter, string? CompanionUrlAck,
-    string UpdateState, string? UpdateVersion, string? UpdateError, bool AgentStopped, string CapabilitySummary, long SessionGeneration);
+    string UpdateState, string? UpdateVersion, string? UpdateError, bool AgentStopped, string CapabilitySummary, long SessionGeneration, string Home);
 
 internal sealed record DeviceStateUpdate(
     string? Hostname, bool? AgentStopped, string? UpdateState, string? UpdateVersion, string? UpdateError,
@@ -817,7 +817,10 @@ internal sealed class CompanionDeviceStore(IConfiguration configuration)
         command.Parameters.AddWithValue("stopped", update.AgentStopped);
         command.Parameters.AddWithValue("capabilities", update.CapabilitySummary);
         command.Parameters.AddWithValue("generation", update.SessionGeneration);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        // The first report of a home and OS writes the default approved folders (device protections).
+        await DeviceApprovedFolders.SeedAsync(scope.Connection, scope.Transaction, ownerUserId, deviceId, update.Platform, update.Home, cancellationToken);
+        return true;
     }
 
     // Applies only the fields a device_state frame carried.

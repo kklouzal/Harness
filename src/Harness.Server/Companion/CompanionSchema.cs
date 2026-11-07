@@ -194,6 +194,66 @@ internal static class CompanionSchema
         );
         CREATE INDEX IF NOT EXISTS conversation_node_state_device_idx ON conversation_node_state (device_id);
 
+        -- Device protections (docs/design/device-protections.md). The folders where deletes on a device run without
+        -- asking. Every change advances approved_folders_revision, 0 until the list is first written: the defaults are
+        -- written only then, when the device first reports its home and OS, so folders the owner removes stay removed, and
+        -- an owner's edit names the revision it read.
+        ALTER TABLE companion_devices ADD COLUMN IF NOT EXISTS approved_folders_revision bigint NOT NULL DEFAULT 0
+            CHECK (approved_folders_revision >= 0);
+        CREATE TABLE IF NOT EXISTS device_approved_folders (
+            device_id uuid NOT NULL,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            path text NOT NULL CHECK (char_length(path) BETWEEN 2 AND 1024),
+            created_by text NOT NULL CHECK (created_by IN ('default', 'user', 'confirmation')),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (device_id, path),
+            FOREIGN KEY (device_id, owner_user_id)
+                REFERENCES companion_devices (id, owner_user_id) ON DELETE CASCADE
+        );
+
+        -- One device call waiting for the owner's confirmation (DeviceConfirmationService), mirroring mcp_elicitations.
+        -- An answer of this conversation (approved_conversation) is also its grant: later deletes on the same device
+        -- inside granted_folders run without asking until the conversation ends.
+        CREATE TABLE IF NOT EXISTS device_action_confirmations (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL,
+            tool_execution_id uuid NOT NULL,
+            device_id uuid NOT NULL,
+            node text NOT NULL CHECK (char_length(node) BETWEEN 1 AND 300),
+            tool_name text NOT NULL CHECK (char_length(tool_name) BETWEEN 1 AND 64),
+            summary text NOT NULL CHECK (char_length(summary) BETWEEN 1 AND 2000),
+            findings jsonb NOT NULL CHECK (jsonb_typeof(findings) = 'array' AND octet_length(findings::text) <= 65536),
+            once_only boolean NOT NULL,
+            status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved_once', 'approved_conversation',
+                'approved_folder', 'declined', 'expired', 'cancelled')),
+            granted_folders text[] CHECK (cardinality(granted_folders) BETWEEN 1 AND 64),
+            answered_by text CHECK (answered_by IN ('web', 'channel')),
+            resolution text CHECK (char_length(resolution) BETWEEN 1 AND 500),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            expires_at timestamptz NOT NULL,
+            resolved_at timestamptz,
+            CHECK ((status = 'pending') = (resolved_at IS NULL)),
+            CHECK ((status IN ('approved_once', 'approved_conversation', 'approved_folder', 'declined')) = (answered_by IS NOT NULL)),
+            CHECK ((status IN ('approved_conversation', 'approved_folder')) = (granted_folders IS NOT NULL)),
+            CHECK (NOT once_only OR status NOT IN ('approved_conversation', 'approved_folder')),
+            FOREIGN KEY (run_id, owner_user_id, conversation_id)
+                REFERENCES runs (id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            FOREIGN KEY (device_id, owner_user_id) REFERENCES companion_devices (id, owner_user_id)
+        );
+        CREATE INDEX IF NOT EXISTS device_action_confirmations_pending_idx
+            ON device_action_confirmations (conversation_id) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS device_action_confirmations_run_idx ON device_action_confirmations (run_id);
+        CREATE INDEX IF NOT EXISTS device_action_confirmations_grants_idx
+            ON device_action_confirmations (conversation_id, device_id) WHERE status = 'approved_conversation';
+        -- A waiting confirmation needs the owner's attention: its needs_input notification (UserNotifications) names it, and
+        -- carries no run, so it never takes the place of the run's own notification. It goes with the confirmation.
+        ALTER TABLE user_notification_events ADD COLUMN IF NOT EXISTS device_confirmation_id uuid
+            REFERENCES device_action_confirmations (id) ON DELETE CASCADE;
+        CREATE INDEX IF NOT EXISTS user_notification_events_device_confirmation_idx
+            ON user_notification_events (device_confirmation_id) WHERE device_confirmation_id IS NOT NULL;
+
         -- Durable duplicate suppression on the Harness side of a device call (specification 13.3):
         -- the row commits before the frame is sent, so a journal failure sends nothing, and a repeated
         -- ID with a changed request is a conflict rather than a second effect.

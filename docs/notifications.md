@@ -6,6 +6,8 @@
 
 The browser’s owner-scoped attention stream refreshes its pending-question set on connection and drives the Chat badge, title and in-page toasts. This works without browser push permission. SSE is transient presentation; PostgreSQL retains pending attention.
 
+A [device confirmation](companion.md#device-protections) waiting for the owner needs attention the same way: it sends a `needs_input` notification (push and in-page toast, under the question preference) when it is created, delivered only while it is still pending, and the attention state lists the conversations holding pending confirmations (`deviceConfirmations`). Its notification has no run, so it never takes the place of the run's own notification, and it gets no reminder: the confirmation expires first.
+
 One reminder becomes due **900 seconds** after a question is saved. The worker persists that reminder before publication. It is notification-only: it does not wake an LLM or create a run. Answer/dismissal removes associated notification retries; pending questions do not age-expire on their own.
 
 ## Web Push setup

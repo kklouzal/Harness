@@ -472,7 +472,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         {
             var connection = ownerDb.Connection;
             var transaction = ownerDb.Transaction;
-            if (await UnattendedAsync(connection, context, token))
+            if (await RunAttendance.UnattendedAsync(connection, context.RunId, context.ConversationId, token))
                 return (McpElicitationResponse.Decline, Result("declined", "Nobody attends this run (a scheduled run or a subagent), so the request was declined."));
             // Inserts of one conversation are serialized, so the limit holds under concurrent calls; a
             // request past its expiry no longer counts (closing it is best effort).
@@ -553,17 +553,6 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
 
     // The recorded status of an answer's action (accept, decline or cancel).
     private static string StatusOf(string action) => action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" };
-
-    private static async Task<bool> UnattendedAsync(NpgsqlConnection connection, CallContext context, CancellationToken token)
-    {
-        await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM cron_job_runs WHERE run_id=@run)
-                OR EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=@conversation)
-            """, connection);
-        command.Parameters.AddWithValue("run", context.RunId);
-        command.Parameters.AddWithValue("conversation", context.ConversationId);
-        return (bool)(await command.ExecuteScalarAsync(token))!;
-    }
 
     // Best effort and bounded: a row left pending expires on its own and the snapshot hides it.
     // True when this closed the row (it was still pending).

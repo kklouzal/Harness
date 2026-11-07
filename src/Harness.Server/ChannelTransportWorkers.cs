@@ -520,7 +520,8 @@ internal sealed class ChannelInboxWorker(
     McpElicitationService? mcpElicitations = null,
     RunCancellationCoordinator? runCancellation = null,
     ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null,
-    ChannelVoiceActivityLog? voiceActivity = null) : BackgroundService
+    ChannelVoiceActivityLog? voiceActivity = null,
+    DeviceConfirmationService? deviceConfirmations = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -732,11 +733,11 @@ internal sealed class ChannelInboxWorker(
             return;
         }
 
-        // An answer to an MCP server's request for input resolves that request now, even while
-        // the run that asks is active; it is never a turn or steering.
-        if (mcpElicitations is not null)
+        // An answer to an MCP server's request for input or to a device confirmation resolves it
+        // now, even while the run that asks is active; it is never a turn or steering.
+        if (mcpElicitations is not null || deviceConfirmations is not null)
         {
-            var answer = await ChannelMcpElicitations.ResolveAsync(store.ConnectionString, mcpElicitations,
+            var answer = await ChannelMcpElicitations.ResolveAsync(store.ConnectionString, mcpElicitations, deviceConfirmations,
                 receipt, prepared.ConversationId!.Value, () => DiscardAttachmentsAsync(receipt, cancellationToken), cancellationToken);
             if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Requeue)
             {
