@@ -34,14 +34,15 @@ internal sealed partial class MemoryWikiStore
                 ORDER BY term
                 LIMIT 32
             ), memories AS (
+                -- Lowercased once per row, not once per query term.
                 SELECT id, markdown AS content, updated_at,
-                       title || ' ' || path || ' ' || markdown AS searchable,
+                       lower(title || ' ' || path || ' ' || markdown) AS searchable,
                        (lower(title)=lower(@query) OR lower(path)=lower(@query)) AS exact_topic,
-                       title || ' ' || path AS topic
+                       lower(title || ' ' || path) AS topic
                 FROM agent_memory_wiki_pages
                 WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
                 UNION ALL
-                SELECT stored.id, stored.content, stored.updated_at, stored.content, false, ''
+                SELECT stored.id, stored.content, stored.updated_at, lower(stored.content), false, ''
                 FROM memory_write_candidates stored
                 WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
                   AND stored.origin = 'explicit' AND stored.action = 'remember'
@@ -53,9 +54,9 @@ internal sealed partial class MemoryWikiStore
                         AND suppression.memory_id = stored.id)
             ), scored AS (
                 SELECT id, content, updated_at, exact_topic,
-                       (SELECT count(*) FROM query_terms WHERE strpos(lower(topic),term)>0) AS topic_terms,
+                       (SELECT count(*) FROM query_terms WHERE strpos(topic,term)>0) AS topic_terms,
                        (SELECT count(*) FROM query_terms term
-                        WHERE lower(searchable) LIKE ('%' || term.term || '%')) AS matched_terms
+                        WHERE searchable LIKE ('%' || term.term || '%')) AS matched_terms
                 FROM memories
             )
             SELECT id, content
@@ -100,16 +101,19 @@ internal sealed partial class MemoryWikiStore
             ), scored AS (
                 SELECT page.*,
                        (lower(page.path)=lower(@query) OR lower(page.title)=lower(@query)) AS exact_topic,
-                       (SELECT count(*) FROM query_terms term WHERE lower(page.title || ' ' || page.path)
+                       (SELECT count(*) FROM query_terms term WHERE lowered.topic
                            LIKE ('%' || term.term || '%')) AS topic_terms,
                        COALESCE((
                            SELECT count(*)::double precision
                                   / NULLIF((SELECT count(*) FROM query_terms), 0)
                            FROM query_terms term
-                           WHERE lower(page.title || ' ' || page.path || ' ' || page.markdown)
-                                 LIKE ('%' || term.term || '%')
+                           WHERE lowered.body LIKE ('%' || term.term || '%')
                        ), 0) AS lexical_score
                 FROM agent_memory_wiki_pages page
+                -- Lowercased once per page, not once per query term. OFFSET 0 keeps this a step of its own; without it
+                -- the planner folds lower() back into every per-term comparison.
+                CROSS JOIN LATERAL (SELECT lower(page.title || ' ' || page.path) AS topic,
+                    lower(page.title || ' ' || page.path || ' ' || page.markdown) AS body OFFSET 0) lowered
                 WHERE page.owner_user_id = @owner_user_id
                   AND page.agent_id = @agent_id
             )
@@ -524,9 +528,11 @@ internal sealed partial class MemoryEditQueue
                            SELECT count(*)::double precision
                                   / NULLIF((SELECT count(*) FROM query_terms), 0)
                            FROM query_terms term
-                           WHERE lower(stored.content) LIKE ('%' || term.term || '%')
+                           WHERE lowered.content LIKE ('%' || term.term || '%')
                        ), 0) AS lexical_score
                 FROM memory_write_candidates stored
+                -- Lowercased once per memory (OFFSET 0: see SearchPagesAsync).
+                CROSS JOIN LATERAL (SELECT lower(stored.content) AS content OFFSET 0) lowered
                 WHERE stored.owner_user_id = @owner_user_id
                   AND stored.agent_id = @agent_id
                   AND stored.action = 'remember'

@@ -548,18 +548,21 @@ internal sealed partial class MemoryStore
                        SELECT count(*)::double precision
                               / NULLIF((SELECT count(*) FROM query_terms), 0)
                        FROM query_terms qt
-                       WHERE lower(c.content) LIKE ('%' || qt.term || '%')
+                       WHERE lowered.content LIKE ('%' || qt.term || '%')
                    ), 0) AS lexical_score,
                    exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - c.created_at)))
                        / (365.0 * 86400.0)) AS recency_score,
                    COALESCE(ARRAY(
                        SELECT qt.term
                        FROM query_terms qt
-                       WHERE lower(c.content) LIKE ('%' || qt.term || '%')
+                       WHERE lowered.content LIKE ('%' || qt.term || '%')
                        ORDER BY qt.term
                        LIMIT 8
                    ), ARRAY[]::text[]) AS matched_terms
             FROM candidates c
+            -- Lowercased once per candidate, not twice per query term; OFFSET 0 keeps the planner from folding
+            -- lower() back into each per-term comparison.
+            CROSS JOIN LATERAL (SELECT lower(c.content) AS content OFFSET 0) lowered
         )
         SELECT memory_id, conversation_id, role, content, created_at,
                semantic_score, lexical_score, recency_score,
@@ -860,13 +863,15 @@ internal sealed partial class MemoryStore
                            SELECT count(*)::double precision
                                   / NULLIF((SELECT count(*) FROM query_terms), 0)
                            FROM query_terms term
-                           WHERE lower(m.content) LIKE ('%' || term.term || '%')
+                           WHERE lowered.content LIKE ('%' || term.term || '%')
                        ), 0) AS lexical_score
                 FROM messages m
                 JOIN conversations c
                   ON c.id = m.conversation_id
                  AND c.owner_user_id = @owner_user_id
                  AND c.agent_id = @agent_id
+                -- Lowercased once per message, not once per query term (OFFSET 0: see SearchSql).
+                CROSS JOIN LATERAL (SELECT lower(m.content) AS content OFFSET 0) lowered
                 LEFT JOIN agent_memories am
                   ON am.source_message_id = m.id
                  AND am.owner_user_id = m.owner_user_id
