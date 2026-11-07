@@ -234,7 +234,8 @@ internal static class AccountDirectory
     /// <summary>
     /// Active owners with queued runs, queued background jobs or undelivered wakes: one statement through a narrow
     /// definer function (SystemProjections), so an idle claim poll does not open a transaction per account. The list is
-    /// a snapshot like <see cref="ActiveOwnersAsync"/>; each claim still holds its owner's account row.
+    /// a snapshot like <see cref="ActiveOwnersAsync"/>; each claim still holds its owner's account row, and work made
+    /// after it is found by the producer's signal or the next pass.
     /// </summary>
     internal static Task<IReadOnlyList<Guid>> OwnersWithQueuedRunsAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_queued_runs() AS id ORDER BY id", cancellationToken);
@@ -244,6 +245,20 @@ internal static class AccountDirectory
 
     internal static Task<IReadOnlyList<Guid>> OwnersWithPendingWakesAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_pending_wakes() AS id ORDER BY id", cancellationToken);
+
+    /// <summary>
+    /// The same for the goal-pending, memory-index and subagent workers: active owners with goal evidence an observation
+    /// may take up, active owners with index jobs that are not quarantined, and owners in any state with an unreported
+    /// subagent or a job notice in a subagent's conversation. Each is a superset of the owners whose pass finds work.
+    /// </summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithGoalEvidenceAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_goal_evidence() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithMemoryIndexJobsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_memory_index_jobs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithSubagentWorkAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_subagent_work() AS id ORDER BY id", cancellationToken);
 
     /// <summary>Every owner in any state, for settlement, retention and deletion maintenance only.</summary>
     internal static Task<IReadOnlyList<Guid>> AllOwnersAsync(string connectionString, CancellationToken cancellationToken) =>

@@ -1085,7 +1085,7 @@ internal sealed partial class MemoryStore
         // As OwnerRotation.ClaimFirstAsync, also collecting each owner's next due job.
         IndexJob? job = null;
         TimeSpan? due = null;
-        foreach (var owner in _indexClaimRotation.Order(await AccountDirectory.ActiveOwnersAsync(_connectionString, cancellationToken)))
+        foreach (var owner in _indexClaimRotation.Order(await AccountDirectory.OwnersWithMemoryIndexJobsAsync(_connectionString, cancellationToken)))
         {
             _indexClaimRotation.Served(owner);
             var claim = await ClaimNextIndexJobAsync(owner, cancellationToken);

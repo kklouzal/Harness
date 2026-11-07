@@ -49,6 +49,45 @@ internal static class SystemProjections
             WHERE account.state='active' AND account.id IN (SELECT owner_user_id FROM conversation_wakes WHERE delivered_at IS NULL)
             ORDER BY account.id
             $fn$;
+        -- The same for the background workers that used to open an owner transaction per account on every idle pass
+        -- (review/whole-audit-20261106/schema-v5.md). Each returns a superset of the accounts its worker's pass can find
+        -- work for, in the account states the worker visits: the goal and index workers start work only for active
+        -- accounts; subagent reconciliation and device-job following also settle what a disabled account left.
+        CREATE OR REPLACE FUNCTION harness_owners_with_goal_evidence() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active' AND account.id IN (
+                SELECT scope.owner_user_id FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
+                WHERE {{GoalLedgerPendingWorker.ObservableEvidenceSql}})
+            ORDER BY account.id
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_memory_index_jobs() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active'
+              AND EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.owner_user_id=account.id AND job.quarantined_at IS NULL)
+            ORDER BY account.id
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_subagent_work() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.id IN (SELECT owner_user_id FROM subagent_tasks WHERE reported_at IS NULL)
+               OR account.id IN (SELECT wake.owner_user_id FROM conversation_wakes wake
+                    WHERE wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+                      AND EXISTS (SELECT 1 FROM subagent_tasks task WHERE task.child_conversation_id=wake.conversation_id))
+            ORDER BY account.id
+            $fn$;
+        CREATE OR REPLACE FUNCTION harness_owners_with_device_jobs() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.id IN (SELECT owner_user_id FROM exec_jobs
+                WHERE device_id IS NOT NULL AND status='running' AND device_job_id IS NOT NULL)
+            ORDER BY account.id
+            $fn$;
         DO $definers$
         DECLARE definer regprocedure;
         BEGIN
@@ -56,7 +95,9 @@ internal static class SystemProjections
                 WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef
                   AND p.proname IN ('harness_exec_capacity', 'harness_retirement_journal_owners',
                       'harness_reject_retired_attachment_identity', 'harness_owners_with_queued_runs',
-                      'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes')
+                      'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
+                      'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
+                      'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);

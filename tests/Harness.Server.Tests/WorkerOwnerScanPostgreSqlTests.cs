@@ -112,6 +112,59 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         Assert.InRange(waiting.Delay, TimeSpan.FromSeconds(3) - TimeSpan.FromMilliseconds(1), TimeSpan.FromSeconds(3));
     }
 
+    // Schema 5's listers (review/whole-audit-20261106/schema-v5.md): the goal-pending, memory-index, subagent and device-job
+    // passes visit only the owners these name. Each names every owner its pass can find work for, in the account states
+    // that pass serves, and no idle owner.
+    [PostgreSqlFact]
+    public async Task WorkerListersNameOnlyTheOwnersWithWorkInTheStatesTheirPassesServe()
+    {
+        await using var fixture = await Scan.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        var busy = await fixture.OwnerAsync("busy");
+        var disabled = await fixture.OwnerAsync("disabled");
+        var idle = await fixture.OwnerAsync("idle");
+        var device = Guid.NewGuid();
+        foreach (var owner in new[] { busy, disabled, idle })
+            await fixture.SqlAsync(owner, """
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Lister');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'user','Evidence');
+                -- The message's index job, due (not quarantined).
+                UPDATE memory_index_jobs SET quarantined_at=NULL,failure_kind=NULL,failure_code=NULL WHERE owner_user_id=@owner;
+                """);
+        // The idle owner's subagent is reported and has no notice, its evidence is observed and its index job done.
+        await fixture.SubagentAsync(idle, reported: true, notice: false);
+        await fixture.SqlAsync(idle, """
+            UPDATE goal_ledgers SET observed_generation=dirty_generation
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner);
+            DELETE FROM memory_index_jobs WHERE owner_user_id=@owner;
+            """);
+        // The busy owner's subagent is reported but a job notice in its conversation still waits to be routed; the disabled
+        // owner's subagent is unreported, and it has a device job still running.
+        await fixture.SubagentAsync(busy, reported: true, notice: true);
+        await fixture.SubagentAsync(disabled, reported: false, notice: false);
+        await fixture.SqlAsync(disabled, """
+            INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at,
+                    capability_summary)
+                VALUES (@device, @owner, 'active', 'dev-01', 'linux', '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(), '{}'::jsonb);
+            INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
+                VALUES(@run,@owner,@conversation,'succeeded',clock_timestamp(),clock_timestamp());
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,
+                    provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
+                VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'bg',gen_random_uuid(),'exec','{}','exec','succeeded',
+                    clock_timestamp(),clock_timestamp(),0);
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,status,
+                    started_at,process_settled_at,device_id,device_job_id)
+                VALUES(@tool,@owner,@agent,@conversation,@run,@tool,'make','running',clock_timestamp(),clock_timestamp(),@device,'job-1');
+            """, ("device", device), ("run", Guid.NewGuid()), ("tool", Guid.NewGuid()));
+        await fixture.DisableAsync(disabled);
+
+        var cs = fixture.ConnectionString;
+        Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithGoalEvidenceAsync(cs, token));
+        Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithMemoryIndexJobsAsync(cs, token));
+        Assert.Equal(new[] { busy, disabled }.Order(), (await AccountDirectory.OwnersWithSubagentWorkAsync(cs, token)).Order());
+        Assert.Equal(new[] { disabled }, await fixture.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM harness_owners_with_device_jobs() AS id"));
+    }
+
     // The cron and wake schedule reads, which every idle pass runs for each owner, plan once per pooled connection and run on
     // that generic plan for every owner (review/whole-audit-20261106/last.md): PostgreSQL's own choice kept planning them
     // again for each owner with few rows, and planning cost more than running them.
@@ -239,6 +292,40 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                 INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
                 VALUES(gen_random_uuid(),@owner,@conversation,'runtime',@run,@content,@at);
                 """, ("run", run), ("owner", owner), ("conversation", conversation), ("content", $"Wake {++_sequence}"), ("at", wakeAt));
+        }
+
+        // Runs in the owner's newest conversation, with @owner, @agent and @conversation bound.
+        internal async Task SqlAsync(Guid owner, string sql, params (string Name, object Value)[] parameters)
+        {
+            if (_owners[owner].Conversation == Guid.Empty || sql.Contains("INSERT INTO conversations(", StringComparison.Ordinal))
+                _owners[owner] = (_owners[owner].Agent, Guid.NewGuid());
+            var (agent, conversation) = _owners[owner];
+            await ExecuteAsync(sql, [.. parameters, ("owner", owner), ("agent", agent), ("conversation", conversation)]);
+        }
+
+        // A subagent of the owner's newest conversation; with a notice, an undelivered job notice waits in its conversation.
+        internal async Task SubagentAsync(Guid owner, bool reported, bool notice)
+        {
+            Guid parentRun = Guid.NewGuid(), child = Guid.NewGuid(), childRun = Guid.NewGuid();
+            await SqlAsync(owner, """
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                    VALUES (@parent_run, @owner, @conversation, 'succeeded', clock_timestamp(), clock_timestamp());
+                INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                        provider_call_id, command, status, exit_code, started_at, completed_at)
+                    VALUES (@tool, @owner, @agent, @conversation, @parent_run, 1, 1, 'call_1', 'subagent_create', 'succeeded', 0,
+                        clock_timestamp(), clock_timestamp());
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, '[Subagent] Child');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
+                    VALUES (@child_run, @owner, @child, 'succeeded', clock_timestamp());
+                INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id,
+                        child_conversation_id, creation_tool_id, title, settled_at, summary, reported_at)
+                    SELECT @child_run, @owner, @conversation, @parent_run, execution_scope_id, @child, @tool, 'Child',
+                        clock_timestamp(), 'Done.', CASE WHEN @reported THEN clock_timestamp() END
+                    FROM runs WHERE id = @parent_run;
+                INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
+                    SELECT gen_random_uuid(), @owner, @child, 'exec_job', gen_random_uuid(), 'Job finished.', clock_timestamp() WHERE @notice;
+                """, ("parent_run", parentRun), ("tool", Guid.NewGuid()), ("child", child), ("child_run", childRun),
+                ("reported", reported), ("notice", notice));
         }
 
         internal Task DeleteWakesAsync(Guid owner) =>
