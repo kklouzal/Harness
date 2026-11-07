@@ -936,7 +936,8 @@ internal sealed partial class MemoryStore
 
     private const string EmbeddingProfilesSql = """
         embedding_profiles AS MATERIALIZED (
-            SELECT p.*,@owner::uuid AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
+            -- Named columns: the row also holds the provider's credential ciphertext, which never belongs here.
+            SELECT p.id,p.model,p.embedding_dimensions,@owner::uuid AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
                 harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
             FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
                 AND p.owner_user_id IS NULL AND p.enabled AND p.embedding_dimensions IS NOT NULL

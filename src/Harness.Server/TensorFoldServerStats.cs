@@ -130,6 +130,7 @@ internal sealed class TensorFoldServerStatsReader(
             throw new ArgumentException("Server statistics are read only from TensorFold providers.", nameof(provider));
         cancellationToken.ThrowIfCancellationRequested();
         var root = TensorFoldEndpoint.Root(provider);
+        // One reading per server, shared by its providers; it is fetched with the first asker's credential.
         var key = root.AbsoluteUri;
         Task<Fetched> fetch;
         lock (gate)
@@ -162,18 +163,18 @@ internal sealed class TensorFoldServerStatsReader(
                 var previous = existing?.Fetch is { IsCompletedSuccessfully: true } completed
                     ? completed.Result.Reading.Availability : (TensorFoldStatsAvailability?)null;
                 // Shared by every waiter: a cancelled caller must not cancel it.
-                fetch = FetchAsync(root, previous);
+                fetch = FetchAsync(provider.Id, root, previous);
                 entries[key] = new(fetch, order.AddLast(key));
             }
         }
         return (await fetch.WaitAsync(cancellationToken)).Reading;
     }
 
-    private async Task<Fetched> FetchAsync(Uri root, TensorFoldStatsAvailability? previous)
+    private async Task<Fetched> FetchAsync(Guid providerId, Uri root, TensorFoldStatsAvailability? previous)
     {
         // Started under the reader's lock: leave it before any request work runs.
         await Task.Yield();
-        var (availability, stats, diagnostic) = await RequestAsync(root);
+        var (availability, stats, diagnostic) = await RequestAsync(providerId, root);
         var reading = new TensorFoldStatsReading(availability, clock.GetUtcNow(), stats);
         var timestamp = clock.GetTimestamp();
         // Log transitions only: a steady missing route or outage is not repeated
@@ -195,12 +196,12 @@ internal sealed class TensorFoldServerStatsReader(
         return new(reading, timestamp);
     }
 
-    private async Task<(TensorFoldStatsAvailability, TensorFoldServerStats?, string?)> RequestAsync(Uri root)
+    private async Task<(TensorFoldStatsAvailability, TensorFoldServerStats?, string?)> RequestAsync(Guid providerId, Uri root)
     {
         using var timeout = new CancellationTokenSource(FetchTimeout, clock);
         try
         {
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(root, "v1/stats"));
+            using var request = ProviderHttp.Request(providerId, HttpMethod.Get, new Uri(root, "v1/stats"));
             using var client = httpClientFactory.CreateClient(OpenAiCompatibleContextService.HttpClientName);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed

@@ -71,6 +71,12 @@ internal static partial class ProviderConfiguration
                             || uri!.AbsoluteUri.Length
                                 > (field.MaximumLength ?? ProviderConfig.MaxBaseUrlLength))
                             return InvalidField(field, out normalized, out error);
+                        // Harness appends /v1/... itself, so a base ending in /v1 reaches /v1/v1/... and every
+                        // request fails. TensorFold alone accepts it: its routes split at /v1 (TensorFoldEndpoint).
+                        if (field.Projection == ProviderConfigurationProjection.BaseUrl
+                            && descriptor.Type != ProviderTypes.TensorFold
+                            && uri.AbsolutePath.EndsWith("/v1/", StringComparison.OrdinalIgnoreCase))
+                            return Fail(BaseUrlEndsInVersionError, out normalized, out error);
                         value = uri.AbsoluteUri;
                         if (field.Projection == ProviderConfigurationProjection.BaseUrl) baseUrl = uri;
                         break;
@@ -107,6 +113,8 @@ internal static partial class ProviderConfiguration
         error = null;
         return true;
     }
+
+    internal const string BaseUrlEndsInVersionError = "Base URL: enter the server address without /v1; Harness adds it.";
 
     internal static JsonElement LegacyConfiguration(
         ProviderPluginDescriptor descriptor,

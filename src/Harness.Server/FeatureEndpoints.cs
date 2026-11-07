@@ -130,7 +130,7 @@ internal static class FeatureEndpoints
     }
 
     // Full detail of the shared catalog, with the instance's defaults, for Settings.
-    private static async Task<IResult> ListSharedProvidersAsync(IConfiguration configuration, CancellationToken cancellationToken)
+    private static async Task<IResult> ListSharedProvidersAsync(IConfiguration configuration, ProviderCredentialStore credentials, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -146,7 +146,7 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.credential_ciphertext
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
             WHERE p.owner_user_id IS NULL ORDER BY p.display_order, p.id;
             """;
@@ -154,7 +154,7 @@ internal static class FeatureEndpoints
         await using var connection = await SystemDb.OpenAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), cancellationToken);
         await using (var command = new NpgsqlCommand(sql, connection))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-            while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader));
+            while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader, credentials));
         await using var unavailable = new NpgsqlCommand("SELECT unavailable_default_roles FROM provider_defaults WHERE owner_user_id IS NULL", connection);
         return Results.Ok(new SharedProvidersResponse(result, await unavailable.ExecuteScalarAsync(cancellationToken) as string[] ?? []));
     }
@@ -220,7 +220,7 @@ internal static class FeatureEndpoints
         return (IsAdministrator(identity) ? null : AdministratorRequired(), null);
     }
 
-    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> CreateProviderAsync(ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var descriptor))
             return Invalid("Provider type is not installed.");
@@ -230,6 +230,13 @@ internal static class FeatureEndpoints
         Guid? owner = ProviderScope.IsNative(descriptor.Type) ? currentIdentity.User.Id : null;
         if (owner is null && !IsAdministrator(currentIdentity)) return AdministratorRequired();
         var id = Guid.NewGuid();
+        ProviderCredentialChange? credential;
+        try
+        {
+            credential = credentials.Prepare(id, request.Credential, TakesCredential(descriptor), ProviderCredentialKinds.None, null,
+                input!.BaseUrl is null ? null : new Uri(input.BaseUrl));
+        }
+        catch (ProviderCredentialRequestException refused) { return refused.ToResult(); }
         const string sql = """
             UPDATE providers
             SET display_order = display_order + 1
@@ -248,14 +255,17 @@ internal static class FeatureEndpoints
         await using var command = ProviderCommand(sql, scope, id, input);
         command.Parameters.AddWithValue("creator", currentIdentity.User.Id);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        if (credential is not null) await ProviderCredentialStore.WriteAsync(scope.Connection, scope.Transaction, id, credential, cancellationToken);
         await scope.CommitAsync(cancellationToken);
+        credentials.Invalidate(id);
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, owner, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
-            false, false, false, false, false, false, false, false, false, false));
+            false, false, false, false, false, false, false, false, false, false,
+            credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None));
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)
     {
         var connectionString = configuration.GetConnectionString("Postgres")!;
         var (refusal, owner) = await AuthorizeProviderManagementAsync(providerId, connectionString, currentIdentity, cancellationToken);
@@ -279,7 +289,7 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -295,6 +305,8 @@ internal static class FeatureEndpoints
         bool isDefaultGoalLedger;
         bool isDefaultImageGeneration;
         bool isDefaultSkillLearning;
+        string credentialKind;
+        Uri? currentBaseUrl;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -314,6 +326,8 @@ internal static class FeatureEndpoints
             isDefaultSkillLearning = reader.GetBoolean(10);
             if (reader.GetBoolean(11))
                 return Results.Conflict(new { error = "This provider is being removed and cannot be changed." });
+            credentialKind = reader.GetString(12);
+            currentBaseUrl = reader.IsDBNull(13) ? null : new Uri(reader.GetString(13));
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -327,6 +341,13 @@ internal static class FeatureEndpoints
         if (!input.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
+        ProviderCredentialChange? credential;
+        try
+        {
+            credential = credentials.Prepare(providerId, request.Credential, TakesCredential(descriptor), credentialKind, currentBaseUrl,
+                input.BaseUrl is null ? null : new Uri(input.BaseUrl));
+        }
+        catch (ProviderCredentialRequestException refused) { return refused.ToResult(); }
         var embeddingDimensionsAvailable = true;
         if (isDefaultEmbedding)
         {
@@ -387,7 +408,10 @@ internal static class FeatureEndpoints
             """;
         await using var command = ProviderCommand(updateSql, scope, providerId, input);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        if (credential is not null) await ProviderCredentialStore.WriteAsync(connection, transaction, providerId, credential, cancellationToken);
         await scope.CommitAsync(cancellationToken);
+        // The base URL is the credential's origin, so any update can change where it applies.
+        credentials.Invalidate(providerId);
         if (isDefaultEmbedding)
         {
             memoryMaintenance.RequestScheduleScan();
@@ -660,6 +684,7 @@ internal static class FeatureEndpoints
         ProviderMutationRequest request,
         ProviderPluginDescriptorCatalog providerPlugins,
         ProviderAdapterCatalog providerAdapters,
+        ProviderCredentialStore credentials,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
@@ -674,7 +699,16 @@ internal static class FeatureEndpoints
             DisplayOrder = 0
         };
         if (!TryNormalizeProviderRequest(discoveryRequest, descriptor, out var input, out var error)) return Invalid(error!);
-        var provider = new ProviderConfig(Guid.Empty, ProviderScope.IsNative(input!.Type) ? currentIdentity.User.Id : null, input.Name, input.Type,
+        ProviderCredentialBinding? credential;
+        try
+        {
+            credential = await credentials.ForDiscoveryAsync(request.ProviderId, request.Credential, TakesCredential(descriptor),
+                input!.BaseUrl is null ? null : new Uri(input.BaseUrl), cancellationToken);
+        }
+        catch (ProviderCredentialRequestException refused) { return refused.ToResult(); }
+        // An unsaved form's credential is lent under a fresh id for this discovery only.
+        using var lease = credential is null ? null : credentials.Lend(credential);
+        var provider = new ProviderConfig(lease?.Id ?? Guid.Empty, ProviderScope.IsNative(input.Type) ? currentIdentity.User.Id : null, input.Name, input.Type,
             input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
             TimeSpan.FromSeconds(input.RequestTimeoutSeconds), true, 0, input.EmbeddingDimensions, input.ConfigurationJson);
         try
@@ -1068,13 +1102,14 @@ internal static class FeatureEndpoints
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
-    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r) => new(
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r, ProviderCredentialStore credentials) => new(
         r.GetGuid(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
         r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6),
         r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
         ProviderConfiguration.Parse(r.GetString(10)),
         r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20));
+        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
+        credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -3112,7 +3147,13 @@ internal static class FeatureEndpoints
     private sealed record ProviderMutationRequest(
         string? Name, string? Type, string? BaseUrl, string? Model,
         int RequestTimeoutSeconds, [property: System.Text.Json.Serialization.JsonRequired] bool Enabled, int DisplayOrder,
-        int? EmbeddingDimensions, JsonElement? Configuration);
+        int? EmbeddingDimensions, JsonElement? Configuration, ProviderCredentialInput? Credential = null,
+        // Model discovery only: the provider being edited, whose kept credential is lent to its own origin.
+        Guid? ProviderId = null);
+
+    // Only HTTP provider kinds (a base URL field) take a credential.
+    private static bool TakesCredential(ProviderPluginDescriptor descriptor) =>
+        descriptor.ConfigurationFields.Any(field => field.Projection == ProviderConfigurationProjection.BaseUrl);
 
     private static bool TryNormalizeProviderRequest(
         ProviderMutationRequest request,
@@ -3153,7 +3194,7 @@ internal static class FeatureEndpoints
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
         bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
-        bool Retiring);
+        bool Retiring, ProviderCredentialSummary Credential);
     private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
     // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
     // only on the caller's own native rows, where it is limited to the plugin's supported fields.

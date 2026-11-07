@@ -9,19 +9,14 @@ internal sealed class ProviderStatusProbe
     }
 
     internal async Task<ProviderHealthState> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
-        => await GetStatusAsync(provider.Type == ProviderTypes.TensorFold
-            ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), provider.RequestTimeout, cancellationToken);
-
-    private async Task<ProviderHealthState> GetStatusAsync(
-        Uri baseUrl,
-        TimeSpan requestTimeout,
-        CancellationToken cancellationToken)
     {
+        var baseUrl = provider.Type == ProviderTypes.TensorFold ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl();
+        var requestTimeout = provider.RequestTimeout;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(requestTimeout < ProbeTimeout ? requestTimeout : ProbeTimeout);
-            using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(baseUrl, "health"));
+            using var request = ProviderHttp.Request(provider, HttpMethod.Get, new Uri(baseUrl, "health"));
             using var client = _httpClientFactory.CreateClient(
                 OpenAiCompatibleContextService.HttpClientName);
             using var response = await client.SendAsync(

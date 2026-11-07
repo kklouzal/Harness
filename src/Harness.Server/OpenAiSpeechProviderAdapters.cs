@@ -13,9 +13,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         ProviderSpeechContract.Validate(input);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
-        using var request = new HttpRequestMessage(
-            HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), "v1/audio/transcriptions"));
+        using var request = ProviderHttp.Request(provider, HttpMethod.Post, new Uri(provider.RequireBaseUrl(), "v1/audio/transcriptions"));
         using var form = new MultipartFormDataContent();
         var bounded = new BoundedReadStream(
             input.Audio,

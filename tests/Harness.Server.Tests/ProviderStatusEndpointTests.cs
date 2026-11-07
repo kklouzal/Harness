@@ -437,6 +437,8 @@ public sealed class ProviderStatusEndpointTests
                 if (codexAccountService is not null)
                     NativeAdapters.UseInProcessWorker(services, new InProcessNativeWorker(codexAccountService), durableMetadata: connectionString is not null);
                 services.AddSingleton<IRuntimeSettingsAccessor>(new StaticRuntimeSettingsAccessor(4096));
+                // The static registry above has no credential columns behind it.
+                if (connectionString is null) services.AddSingleton<IProviderCredentialSource>(NoProviderCredentials.Instance);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
             });

@@ -205,7 +205,7 @@ internal sealed partial class OpenAiEmbeddingTransport
         var basePath = builder.Path.TrimEnd('/');
         if (basePath.EndsWith("/v1", StringComparison.Ordinal)) basePath = basePath[..^3];
         builder.Path = basePath + "/";
-        using var request = new HttpRequestMessage(bytes is null ? HttpMethod.Get : HttpMethod.Post, new Uri(builder.Uri, path));
+        using var request = ProviderHttp.Request(provider, bytes is null ? HttpMethod.Get : HttpMethod.Post, new Uri(builder.Uri, path));
         if (bytes is not null)
         {
             request.Content = new ByteArrayContent(bytes);
