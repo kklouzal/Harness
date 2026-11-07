@@ -1,3 +1,4 @@
+using System.Net;
 using Npgsql;
 using Xunit;
 
@@ -54,6 +55,66 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await command.ExecuteNonQueryAsync(token);
                 await ownerDb.CommitAsync(token);
             });
+        }
+    }
+
+    // Deleting a conversation, or an agent with its conversations, deletes its runs' outbox rows by cascade. The deletion
+    // locks them in id order first (ChannelOutboxStore.LockConversationDeliveryAsync, review/whole-audit-20261106/residual.md,
+    // CH-27). Before, the cascade deleted them run by run: with c's run written first, it held c while waiting on b.
+    [PostgreSqlFact]
+    public async Task ConversationAndAgentDeletionLockTheirOutboxRowsInIdOrder()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"channel-deletion-lock-order-{Guid.NewGuid():N}", "Deletion lock order"));
+        var owner = user.Id;
+        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
+        try
+        {
+            await InsertLockOrderRouteAsync(cs, owner, account, binding);
+            await using var factory = new DatabaseApplicationFactory(cs, user);
+            using var client = factory.CreateClient();
+
+            var (agent, conversation) = await InsertDeletableConversationAsync();
+            await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/conversations/{conversation}");
+            (agent, conversation) = await InsertDeletableConversationAsync();
+            await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/agents/{agent}");
+
+            async Task AssertDeletionLockedInIdOrderAsync(Guid conversation, string path)
+            {
+                var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+                for (var index = ids.Length - 1; index >= 0; index--)
+                    await LockOrderExecuteAsync(cs, $"""
+                        {LockOrderEventSql}
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
+                            VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp());
+                        INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, source_run_id, conversation_kind,
+                                native_scope_id, native_conversation_id, content, presentation_pending, status, last_error)
+                            VALUES (@id, @owner, @account, @event, @run, 'group', 'server', 'lock-order', 'Reply', FALSE,
+                                'failed', 'Not sent.');
+                        """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
+                        ("generation", 0L), ("run", Guid.NewGuid()), ("conversation", conversation), ("id", ids[index]));
+                await AssertWaitsInIdOrderAsync(cs, "channel_outbox", ids, settled: null, async () =>
+                {
+                    using var response = await client.DeleteAsync(path, token);
+                    Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                });
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(cs, owner);
+        }
+
+        async Task<(Guid Agent, Guid Conversation)> InsertDeletableConversationAsync()
+        {
+            Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid();
+            await LockOrderExecuteAsync(cs, """
+                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Deleted', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Deleted');
+                """, ("agent", agent), ("owner", owner), ("conversation", conversation));
+            return (agent, conversation);
         }
     }
 
@@ -135,8 +196,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             ("binding", binding));
 
     // Rows ids[0] < ids[1] < ids[2] of the table. With the middle one held elsewhere, the statement must wait on it holding
-    // the first only (the last, after it in id order, is still free), and once it is released settle all three.
-    private static async Task AssertWaitsInIdOrderAsync(string cs, string table, Guid[] ids, string settled, Func<Task> run)
+    // the first only (the last, after it in id order, is still free), and once it is released settle all three (null: deleted).
+    private static async Task AssertWaitsInIdOrderAsync(string cs, string table, Guid[] ids, string? settled, Func<Task> run)
     {
         var token = TestContext.Current.CancellationToken;
         var (a, b, c) = (ids[0], ids[1], ids[2]);
