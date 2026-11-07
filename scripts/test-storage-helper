@@ -13,7 +13,8 @@
 #
 # With HARNESS_TEST_STORAGE_E2E_TESTS set to the built test output directory
 # (tests/Harness.Server.Tests/bin/Debug/net10.0), RemoteStorageEndToEndTests also runs the
-# server's remote-project code path against the same helper and shares.
+# server's remote-project code path against the same helper and shares, including create-only
+# publication and attachment capture, which on NFS take the paths without RENAME_NOREPLACE.
 #
 # Measured timings (stall detection, forced detach, in-flight failure) are printed as evidence.
 set -euo pipefail
@@ -340,8 +341,9 @@ if [[ -n ${HARNESS_TEST_STORAGE_E2E_TESTS:-} ]]; then
         e2e=$?
     fi
     grep -E '^failed|total:|succeeded:|skipped:' "$fixture/e2e.log" | sed 's/^/   /'
-    # A failure's own message and stack, since the fixture directory is removed afterwards.
-    grep -A12 -E '^failed ' "$fixture/e2e.log" | grep -vE '^failed ' | sed 's/^/     /'
+    # A failure's own message and stack, since the fixture directory is removed afterwards. Output
+    # only: with no failure grep finds nothing, which must not end the script (set -e, pipefail).
+    grep -A12 -E '^failed ' "$fixture/e2e.log" | grep -vE '^failed ' | sed 's/^/     /' || true
     check 'the server code path creates NFS and SMB projects on the shares' \
         test "$e2e" = 0 -a "$(grep -cE 'succeeded: 2$' "$fixture/e2e.log")" = 1
 fi
