@@ -234,6 +234,12 @@ test('notification events are bounded and produce concise user-facing copy', () 
   }
   assert.equal(isHarnessNotification(event), true)
   assert.deepEqual(notificationText(event), { title: 'Builder needs input', body: 'Deploy' })
+  // A device confirmation's question asks for approval, not input.
+  const approval = { ...event, runId: null, deviceConfirmationId: 'confirmation-a' }
+  assert.equal(isHarnessNotification(approval), true)
+  assert.deepEqual(notificationText(approval), { title: 'Builder needs approval', body: 'Deploy' })
+  assert.deepEqual(notificationText({ ...event, deviceConfirmationId: null }), { title: 'Builder needs input', body: 'Deploy' })
+  assert.equal(isHarnessNotification({ ...event, deviceConfirmationId: 7 }), false)
   assert.equal(isHarnessNotification({ ...event, kind: 'unknown' }), false)
   assert.equal(isHarnessNotification({ ...event, id: -1 }), false)
 })

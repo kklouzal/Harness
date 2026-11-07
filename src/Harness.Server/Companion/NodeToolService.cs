@@ -241,14 +241,19 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
             if (copy.To.IsDevice)
             {
                 if (Preflight(copy.To, book, "artifact") is { } offline) return NodeToolOutcome.Failed(offline);
-                if (await ConfirmAsync(copy.To, route, request, book, cancellationToken) is { } held) return held;
+                var (held, checkedRoute, _) = await ConfirmAsync(copy.To, route, request, book, cancellationToken);
+                if (held is not null) return held;
+                copy = checkedRoute.Copy!;
             }
             return await CopyAsync(copy, book, request, cancellationToken);
         }
         var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
         if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
-        // The device protections decide after routing and the policy chain, before anything is journaled or sent.
-        if (await ConfirmAsync(target, route, request, book, cancellationToken) is { } confirmation) return confirmation;
+        // The device protections decide after routing and the policy chain, before anything is journaled or sent; dispatch
+        // then uses the directory, shell and paths they classified.
+        var (confirmation, classifiedRoute, classifiedRequest) = await ConfirmAsync(target, route, request, book, cancellationToken);
+        if (confirmation is not null) return confirmation;
+        (route, request) = (classifiedRoute, classifiedRequest);
         try
         {
             return await DispatchAsync(target, route, request, book, cancellationToken);

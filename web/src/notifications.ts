@@ -23,6 +23,8 @@ export type HarnessNotification = {
   conversationTitle: string
   agentName: string
   createdAt: string
+  /** Set when the question is a device confirmation waiting for approval (docs/design/device-protections.md). */
+  deviceConfirmationId?: string | null
 }
 
 /** A conversation whose device calls wait for the owner's confirmation (docs/design/device-protections.md). */
@@ -196,7 +198,8 @@ export function isHarnessNotification(value: unknown): value is HarnessNotificat
     isId(value.conversationId) && isId(value.agentId) &&
     (value.runId === null || isId(value.runId)) &&
     (value.questionExecutionId === null || isId(value.questionExecutionId)) &&
-    isId(value.conversationTitle) && isId(value.agentName) && isTimestamp(value.createdAt)
+    isId(value.conversationTitle) && isId(value.agentName) && isTimestamp(value.createdAt) &&
+    (value.deviceConfirmationId === undefined || value.deviceConfirmationId === null || isId(value.deviceConfirmationId))
 }
 
 export function readPushPreferences(storage: Pick<ScopedStorage, 'getItem'>): PushPreferences {
@@ -218,7 +221,10 @@ export function writePushPreferences(storage: Pick<ScopedStorage, 'setItem'>, va
 export function notificationText(notification: HarnessNotification) {
   switch (notification.kind) {
     case 'needs_input':
-      return { title: `${notification.agentName} needs input`, body: notification.conversationTitle }
+      return {
+        title: `${notification.agentName} ${notification.deviceConfirmationId ? 'needs approval' : 'needs input'}`,
+        body: notification.conversationTitle,
+      }
     case 'needs_input_reminder':
       return { title: `${notification.agentName} is still waiting`, body: notification.conversationTitle }
     case 'turn_failed':

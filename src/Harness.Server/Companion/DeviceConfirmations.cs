@@ -13,6 +13,12 @@ internal sealed record DeviceConfirmationFinding(string Kind, string Reason, IRe
     internal const int MaxReasonLength = 300;
     internal const int MaxChoices = 8;
 
+    /// <summary>
+    /// The characters a finding's choices may take together. With the reason and targets, a finding is then at most 2,524
+    /// characters of at most 3 UTF-8 bytes (control characters are shown as U+FFFD), so eight fit the column's 65,536 bytes.
+    /// </summary>
+    internal const int MaxChoicesLength = DeviceApprovedFolders.MaxPathLength;
+
     internal static string KindName(DeviceActionKind kind) => kind switch
     {
         DeviceActionKind.DeleteOutsideFolders => "delete_outside_folders",
@@ -40,12 +46,34 @@ internal sealed record DeviceConfirmationFinding(string Kind, string Reason, IRe
     }
 
     private static DeviceConfirmationFinding Stored(DeviceActionFinding finding) => new(KindName(finding.Kind),
-        TextBounds.Ellipsize(TextBounds.Repair(finding.Reason), MaxReasonLength),
-        [.. finding.Targets.Take(MaxTargets).Select(target => TextBounds.Ellipsize(TextBounds.Repair(target), MaxTargetLength))],
-        finding.Kind == DeviceActionKind.DeleteOutsideFolders
-            ? [.. finding.FolderChoices.Where(choice => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice))
-                .Take(MaxChoices)]
-            : []);
+        Shown(finding.Reason, MaxReasonLength), [.. finding.Targets.Take(MaxTargets).Select(target => Shown(target, MaxTargetLength))],
+        finding.Kind == DeviceActionKind.DeleteOutsideFolders ? StoredChoices(finding.FolderChoices) : []);
+
+    // Text for the card: bounded, and with control characters (a terminal line's editing keys) shown as U+FFFD.
+    private static string Shown(string text, int maximum) =>
+        TextBounds.Ellipsize(string.Concat(TextBounds.Repair(text).Select(character => char.IsControl(character) ? '\uFFFD' : character)), maximum);
+
+    /// <summary>
+    /// The choices a card keeps: always the deepest, which a grant for this conversation takes, so the grant is never a wider
+    /// folder than the target's own; with it the shallowest others that fit <see cref="MaxChoices"/> and
+    /// <see cref="MaxChoicesLength"/>. None when the deepest cannot be stored.
+    /// </summary>
+    private static IReadOnlyList<string> StoredChoices(IReadOnlyList<string> choices)
+    {
+        if (choices.Count == 0 || !Storable(choices[^1])) return [];
+        var kept = new List<string>();
+        var length = choices[^1].Length;
+        foreach (var choice in choices.Take(choices.Count - 1))
+        {
+            if (kept.Count == MaxChoices - 1) break;
+            if (!Storable(choice) || length + choice.Length > MaxChoicesLength) continue;
+            kept.Add(choice);
+            length += choice.Length;
+        }
+        return [.. kept, choices[^1]];
+
+        static bool Storable(string choice) => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice);
+    }
 
     // The card's headline order: catastrophic, then protected path, then delete outside the folders.
     private static int Severity(DeviceActionKind kind) => kind switch
@@ -107,7 +135,8 @@ internal static class DeviceApprovedFolders
     internal sealed record DeviceFolders(Guid DeviceId, string? Os, string? Home, IReadOnlyList<Folder> Folders, IReadOnlyList<string> Defaults,
         long Revision);
 
-    internal static bool IsWindows(string? os) => string.Equals(os, "windows", StringComparison.OrdinalIgnoreCase);
+    // The OS as the policy reads it (DevicePathModel), so the stored list and the classification agree on it.
+    internal static bool IsWindows(string? os) => DevicePathModel.For(os).IsWindows;
 
     /// <summary>
     /// The folder as stored, or null with the reason: an absolute path for the device's OS (a drive or UNC path on Windows,
@@ -172,9 +201,8 @@ internal static class DeviceApprovedFolders
     }
 
     internal static bool Same(string? os, string first, string second) =>
-        IsWindows(os)
-            ? string.Equals(first.Replace('/', '\\'), second.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase)
-            : string.Equals(first, second, StringComparison.Ordinal);
+        IsWindows(os) ? string.Equals(first.Replace('/', '\\'), second.Replace('/', '\\'), DevicePathModel.Windows.Comparison)
+            : string.Equals(first, second, DevicePathModel.For(os).Comparison);
 
     /// <summary>The device's folders, or null when the owner has no such device.</summary>
     internal static async Task<DeviceFolders?> ReadAsync(string connectionString, Guid owner, Guid device, CancellationToken token)
@@ -407,6 +435,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
     UserNotificationBroadcaster? attention = null) : IHostedService
 {
     internal const string TimeoutSetting = "Companion:ConfirmationTimeoutSeconds";
+    internal const int MaxTimeoutSeconds = 900;
     internal const int MaxPendingPerConversation = 8;
     internal const int MaxSummaryLength = 2000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -417,8 +446,8 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
 
     /// <summary>How long a confirmation waits for the owner (tests shorten it).</summary>
     internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(configuration.GetValue<int?>(TimeoutSetting) is { } seconds
-        ? seconds is >= 30 and <= 900 ? seconds
-            : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to 900 seconds.")
+        ? seconds is >= 30 and <= MaxTimeoutSeconds ? seconds
+            : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to {MaxTimeoutSeconds} seconds.")
         : 600);
 
     /// <summary>The device call a confirmation belongs to.</summary>
@@ -460,6 +489,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         var onceOnly = decision.OnceOnly;
         var text = TextBounds.Ellipsize(TextBounds.Repair(summary.Trim() is { Length: > 0 } trimmed ? trimmed : context.ToolName), MaxSummaryLength);
         var id = Guid.NewGuid();
+        var waiter = new Waiter(context.OwnerUserId);
         // The connection is held only to record the confirmation, not while it waits for the owner.
         await using (var ownerDb = await OwnerDb.BeginAsync(ConnectionString, context.OwnerUserId, token))
         {
@@ -509,10 +539,15 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
                 notify.Parameters.AddWithValue("id", id);
                 await notify.ExecuteNonQueryAsync(token);
             }
-            await ownerDb.CommitAsync(token);
+            // Waiting before the row is visible, so an answer that comes at once finds its call.
+            waiters[id] = waiter;
+            try { await ownerDb.CommitAsync(token); }
+            catch
+            {
+                waiters.TryRemove(id, out _);
+                throw;
+            }
         }
-        var waiter = new Waiter(context.OwnerUserId);
-        waiters[id] = waiter;
         broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
         var created = new Created(id, context, text, findings, onceOnly, DateTimeOffset.UtcNow + Timeout);
         try

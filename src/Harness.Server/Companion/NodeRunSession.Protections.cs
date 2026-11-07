@@ -6,25 +6,36 @@ using System.Text.Json.Nodes;
 // command waits for the owner's confirmation. A guardrail against accidents, not a sandbox.
 internal sealed partial class NodeRunSession
 {
-    // A submitted terminal line is analysed once its newline arrives; text before it is kept up to this bound.
+    // A submitted terminal line is analysed once its newline arrives; text before it is kept up to this bound, past which the
+    // line cannot be checked and asks.
     internal const int MaxPendingTerminalLine = 4096;
 
-    /// <summary>What one call asks the policy, what its card shows, and what to remember once it may run.</summary>
-    private sealed record ProtectedAction(IReadOnlyList<DeviceActionRequest> Requests, string Summary, Action? Commit = null);
+    /// <summary>
+    /// What one call asks the policy, what its card shows, and what to remember once it may run. <paramref name="Route"/> and
+    /// <paramref name="Request"/> carry the directory, shell and destination that were classified, for dispatch to use.
+    /// </summary>
+    private sealed record ProtectedAction(IReadOnlyList<DeviceActionRequest> Requests, string Summary, Action? Commit = null,
+        NodeRoute? Route = null, NodeToolRequest? Request = null, int Unreadable = 0);
 
-    /// <summary>Null when the call may be dispatched; otherwise the refusal it ends with. Only cancellation throws.</summary>
-    private async Task<NodeToolOutcome?> ConfirmAsync(NodeTarget target, NodeRoute route, NodeToolRequest request, NodeBook book,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// Whether the call may be dispatched, and with what: <c>Held</c> is the refusal it ends with, otherwise the route and
+    /// request to dispatch, with what the policy classified fixed in them. Only cancellation throws.
+    /// </summary>
+    private async Task<(NodeToolOutcome? Held, NodeRoute Route, NodeToolRequest Request)> ConfirmAsync(NodeTarget target, NodeRoute route,
+        NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
     {
         var device = target.DeviceId!.Value;
         // The policy needs the device's OS and home; a device that left since its preflight cannot run anything either.
         if (Router.GetPresence(device) is not { } presence)
-            return NodeToolOutcome.Failed(NodeReceipts.Offline(target.Label, book.Find(device)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book)));
-        if (await ProtectedActionAsync(target, route, request, presence, cancellationToken) is not { } action) return null;
-        if (action.Requests.Count > 0)
+            return (NodeToolOutcome.Failed(NodeReceipts.Offline(target.Label, book.Find(device)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book))),
+                route, request);
+        if (await ProtectedActionAsync(target, route, request, presence, cancellationToken) is not { } action) return (null, route, request);
+        if (action.Requests.Count > 0 || action.Unreadable > 0)
         {
             var folders = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
-            var decision = DeviceActionDecision.Combine([.. action.Requests.Select(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders }))]);
+            var decision = DeviceActionDecision.Combine([
+                .. action.Requests.Select(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders })),
+                .. Enumerable.Repeat(DeviceActionPolicy.TooLongTerminalLine, action.Unreadable)]);
             if (decision.RequiresConfirmation)
             {
                 var outcome = Service.Confirmations is { } confirmations
@@ -32,11 +43,12 @@ internal sealed partial class NodeRunSession
                         request.ToolName), action.Summary, decision, cancellationToken)
                     : new DeviceConfirmationService.Outcome("unavailable");
                 if (!outcome.Approved)
-                    return NodeToolOutcome.Failed(DeviceProtectionReceipts.Refused(target.Label, outcome.Status, decision, Available(book)));
+                    return (NodeToolOutcome.Failed(DeviceProtectionReceipts.Refused(target.Label, outcome.Status, decision, Available(book))), route, request);
             }
         }
+        // Committed before the input is written: if writing fails without saying whether it arrived, the device may have it.
         action.Commit?.Invoke();
-        return null;
+        return (null, action.Route ?? route, action.Request ?? request);
     }
 
     // The requests of one call: the command of exec or a terminal's start, each line a terminal's input submits, or the
@@ -46,10 +58,10 @@ internal sealed partial class NodeRunSession
     {
         DeviceActionRequest Request(string? shell, string? command, string? directory, IReadOnlyList<string> writes) =>
             new(request.ToolName, presence.Os, shell, command, directory, writes, presence.Home, []);
-        async Task<ProtectedAction> WriteAsync(string path)
+        async Task<(string Destination, ProtectedAction Action)> WriteAsync(string path)
         {
             var destination = await DevicePathAsync(target, path, cancellationToken);
-            return new([Request(null, null, null, [destination])], $"{request.ToolName} {destination}");
+            return (destination, new([Request(null, null, null, [destination])], $"{request.ToolName} {destination}"));
         }
         switch (request.ToolName)
         {
@@ -59,8 +71,9 @@ internal sealed partial class NodeRunSession
                     var command = request.ToolName == ExecTool.Name ? request.Command : request.Interactive!.Command;
                     // A shell the device does not have is refused on dispatch, before anything runs.
                     if (command is null || ShellCommand(presence.Shells, route.Arguments.Shell, command).Shell is not { } shell) return null;
-                    var (_, directory) = await CommandDirectoryAsync(target, route.Arguments, presence, cancellationToken);
-                    return new([Request(shell.Name, command, directory.Length == 0 ? null : directory, [])], command);
+                    var (cwd, directory) = await CommandDirectoryAsync(target, route.Arguments, presence, cancellationToken);
+                    return new([Request(shell.Name, command, directory.Length == 0 ? null : directory, [])], command,
+                        Route: route with { Arguments = route.Arguments with { Shell = shell.Name, Cwd = cwd, Directory = directory } });
                 }
             case ExecInteractiveTool.Name when request.Interactive is { Action: not "close" } interactive:
                 {
@@ -69,20 +82,111 @@ internal sealed partial class NodeRunSession
                     if (input.Length == 0) return null;
                     // A line runs when its newline arrives, whichever call sent its text. The terminal's directory after a cd
                     // is unknown here, so a relative target cannot be resolved and asks.
-                    var parts = (open.PendingLine + Encoding.UTF8.GetString(input)).Split(['\r', '\n']);
-                    var lines = parts[..^1].Where(line => !string.IsNullOrWhiteSpace(line)).ToArray();
-                    var pending = parts[^1].Length > MaxPendingTerminalLine ? parts[^1][^MaxPendingTerminalLine..] : parts[^1];
-                    return new([.. lines.Select(line => Request(open.Shell, line, null, []))], string.Join("\n", lines), () => open.PendingLine = pending);
+                    var submitted = SubmitTerminalInput(open.Pending, Encoding.UTF8.GetString(input));
+                    var shells = open.Shells;
+                    var requests = new List<DeviceActionRequest>();
+                    var unreadable = 0;
+                    foreach (var line in submitted.Lines)
+                    {
+                        if (line.Overflow) unreadable++;
+                        else requests.AddRange(shells.Select(shell => Request(shell, line.Text, null, [])));
+                        // A line that starts another shell (pwsh in a cmd terminal) makes later lines that shell's too.
+                        shells = TerminalShells(shells, line.Text);
+                    }
+                    return new(requests, string.Join("\n", submitted.Lines.Select(line => line.Text)), () =>
+                    {
+                        open.Pending = submitted.Pending;
+                        open.Shells = shells;
+                    }, Unreadable: unreadable);
                 }
             case FileTools.EditName:
-                return await WriteAsync(request.EditFile!.Path);
+                {
+                    var (destination, action) = await WriteAsync(request.EditFile!.Path);
+                    return action with { Request = request with { EditFile = request.EditFile with { Path = destination } } };
+                }
             case FileTools.CreateName:
-                return await WriteAsync(request.CreateFile!.Path);
+                {
+                    var (destination, action) = await WriteAsync(request.CreateFile!.Path);
+                    return action with { Request = request with { CreateFile = request.CreateFile with { Path = destination } } };
+                }
             case NodeTools.CopyName when route.Copy is { To.IsDevice: true } copy:
-                return await WriteAsync(copy.ToPath);
+                {
+                    var (destination, action) = await WriteAsync(copy.ToPath);
+                    return action with { Route = route with { Copy = copy with { ToPath = destination } } };
+                }
             default:
                 return null;
         }
+    }
+
+    /// <summary>A terminal line not yet submitted: its text after line editing, and whether it outgrew the bound.</summary>
+    internal sealed record TerminalPending(string Text, bool Overflow)
+    {
+        internal static readonly TerminalPending Empty = new("", false);
+    }
+
+    internal sealed record TerminalLine(string Text, bool Overflow);
+
+    internal sealed record TerminalSubmission(IReadOnlyList<TerminalLine> Lines, TerminalPending Pending);
+
+    /// <summary>
+    /// The lines a terminal input submits, as the terminal's line editor (readline, PSReadLine, the console's or the tty's)
+    /// builds them: Enter (CR or LF) and Ctrl+O submit, Ctrl+C ends a line; Backspace and Delete erase a character, Ctrl+U the
+    /// line and Ctrl+W a word. Other control keys and escape sequences (arrows, history) stay in the text, which the policy then
+    /// cannot read. A line longer than <see cref="MaxPendingTerminalLine"/> keeps its start and is marked as overflowing.
+    /// </summary>
+    internal static TerminalSubmission SubmitTerminalInput(TerminalPending pending, string input)
+    {
+        var lines = new List<TerminalLine>();
+        var line = new StringBuilder(pending.Text);
+        var overflow = pending.Overflow;
+        foreach (var character in input)
+        {
+            switch (character)
+            {
+                case '\r' or '\n' or '\x0f' or '\x03':
+                    if (overflow || !string.IsNullOrWhiteSpace(line.ToString())) lines.Add(new(line.ToString(), overflow));
+                    line.Clear();
+                    overflow = false;
+                    break;
+                case '\x7f' or '\b':
+                    if (line.Length > 0) line.Length--;
+                    break;
+                case '\x15':
+                    line.Clear();
+                    break;
+                case '\x17':
+                    {
+                        var end = line.Length;
+                        while (end > 0 && char.IsWhiteSpace(line[end - 1])) end--;
+                        while (end > 0 && !char.IsWhiteSpace(line[end - 1])) end--;
+                        line.Length = end;
+                        break;
+                    }
+                default:
+                    if (line.Length < MaxPendingTerminalLine) line.Append(character);
+                    else overflow = true;
+                    break;
+            }
+        }
+        return new(lines, new(line.ToString(), overflow));
+    }
+
+    /// <summary>
+    /// The shells a terminal's lines are read with after <paramref name="text"/> ran in it: the current ones, and the shell
+    /// it starts when its first word names one (pwsh, cmd, bash, wsl …), which then reads the lines that follow.
+    /// </summary>
+    internal static IReadOnlyList<string> TerminalShells(IReadOnlyList<string> shells, string text)
+    {
+        var rest = text.TrimStart();
+        if (rest.StartsWith('&')) rest = rest[1..].TrimStart(); // PowerShell's call operator
+        var first = rest.Length > 0 && rest[0] is '"' or '\''
+            ? rest[1..] is var quoted && quoted.IndexOf(rest[0]) is var close and >= 0 ? quoted[..close] : rest[1..]
+            : rest.Split([' ', '\t'], 2)[0];
+        var name = DeviceShellAnalysis.NativeName(first, windows: true);
+        if (name == "wsl") name = "bash";
+        return DeviceShellAnalysis.Family(name).Family == DeviceShellFamily.Unreadable && name != "fish"
+               || shells.Contains(name, StringComparer.OrdinalIgnoreCase) ? shells : [.. shells, name];
     }
 }
 

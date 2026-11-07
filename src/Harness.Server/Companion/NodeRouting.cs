@@ -40,7 +40,11 @@ internal sealed record NodeTarget(Guid? DeviceId, string Label)
 }
 
 /// <summary>What the optional node arguments of a call said, split off before its own parser runs.</summary>
-internal sealed record NodeArguments(string? Node, string? Shell, string? Cwd)
+/// <param name="Directory">
+/// The directory the device protections classified a command in (with <see cref="Cwd"/> and <see cref="Shell"/> then resolved
+/// too): dispatch runs it there instead of resolving again, so what the owner approved is what runs.
+/// </param>
+internal sealed record NodeArguments(string? Node, string? Shell, string? Cwd, string? Directory = null)
 {
     internal static readonly NodeArguments None = new(null, null, null);
 }

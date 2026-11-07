@@ -431,7 +431,11 @@ internal sealed partial class DeviceShellAnalysis
     }
 
     /// <summary>cmd /c and /k run the rest of the line as a cmd command (/s strips one pair of outer quotes).</summary>
-    private void CmdCommandLine(IReadOnlyList<DeviceArg> arguments, string display, DeviceCwd cwd, int depth)
+    /// <param name="fromCmd">
+    /// The line comes from cmd itself, which passes its words on as written (quotes kept, ^ escapes applied); PowerShell, Bash
+    /// and Start-Process quote an argument that contains a space, so "C:\my dir" stays one path.
+    /// </param>
+    private void CmdCommandLine(IReadOnlyList<DeviceArg> arguments, string display, DeviceCwd cwd, int depth, bool fromCmd)
     {
         for (var index = 0; index < arguments.Count; index++)
         {
@@ -449,15 +453,67 @@ internal sealed partial class DeviceShellAnalysis
             var rest = arguments.Skip(index + 1).ToList();
             if (lower.Length > 2) rest.Insert(0, DeviceArg.Literal(option[(option.IndexOf(lower[1..2], StringComparison.OrdinalIgnoreCase) + 1)..]));
             if (rest.Count == 0) return;
-            if (rest.Any(argument => argument.Text is null))
+            // From cmd, a %VAR% the outer line left unknown stays one for the inner one.
+            if (!fromCmd && rest.Any(argument => argument.Text is null))
             {
                 Catastrophe("Runs cmd /c with a command that can't be known before it runs.", display);
                 return;
             }
-            var code = string.Join(' ', rest.Select(argument => argument.Text)).Trim();
+            var code = string.Join(' ', rest.Select(argument => fromCmd ? CmdPassedText(argument.Source)
+                : argument.Text!.AsSpan().IndexOfAny(" \t") >= 0 && !argument.Text!.Contains('"') ? "\"" + argument.Text + "\"" : argument.Text!)).Trim();
             if (code.Length >= 2 && code[0] == '"' && code[^1] == '"') code = code[1..^1];
             Nested(DeviceShellFamily.Cmd, "cmd", code, cwd.Current, depth, display);
             return;
         }
+    }
+
+    /// <summary>A cmd word as cmd passes it to a program: quotes kept, ^ escapes outside quotes applied.</summary>
+    private static string CmdPassedText(string source)
+    {
+        var text = new StringBuilder(source.Length);
+        var quoted = false;
+        for (var index = 0; index < source.Length; index++)
+        {
+            var character = source[index];
+            if (character == '"') quoted = !quoted;
+            else if (character == '^' && !quoted && index + 1 < source.Length) character = source[++index];
+            text.Append(character);
+        }
+        return text.ToString();
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"@(?:path|relpath|file|fname|ext|isdir|fsize|fdate|ftime)\b",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex ForFilesVariable();
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"0x([0-9A-Fa-f]{2})", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex ForFilesHex();
+
+    /// <summary>
+    /// forfiles runs its /c command (default cmd /c echo @file) for each file under /p (default the current folder), in that
+    /// file's folder: its @ variables name files under /p, so cmd /c del @path deletes there.
+    /// </summary>
+    private void ForFiles(IReadOnlyList<DeviceArg> arguments, string display, DeviceCwd cwd, int depth)
+    {
+        DeviceArg? folder = null;
+        DeviceArg? command = null;
+        for (var index = 0; index + 1 < arguments.Count; index++)
+        {
+            var option = arguments[index].Text?.ToLowerInvariant();
+            if (option is "/p" or "-p") folder = arguments[++index];
+            else if (option is "/c" or "-c") command = arguments[++index];
+        }
+        if (command is null) return;
+        if (command.Value.Text is not { } code)
+        {
+            Catastrophe("Runs forfiles with a command that can't be known before it runs.", display);
+            return;
+        }
+        var start = folder is { } written ? Target(written, cwd.Current) : new DeviceTarget(".", cwd.Current ?? [], false);
+        var known = start is { Glob: false, Paths: [var path] } ? path : null;
+        code = ForFilesHex().Replace(code, match => ((char)Convert.ToInt32(match.Groups[1].Value, 16)).ToString());
+        code = ForFilesVariable().Replace(code, match => known is null ? "%FORFILES_FILE%"
+            : match.Value.ToLowerInvariant() is "@path" or "@relpath" ? "\"" + Model.Combine(known, "*") + "\"" : "*");
+        Nested(DeviceShellFamily.Cmd, "cmd", code, known is null ? null : [known], depth, display);
     }
 }

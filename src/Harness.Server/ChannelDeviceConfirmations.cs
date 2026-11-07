@@ -24,7 +24,13 @@ internal static class ChannelDeviceConfirmations
         var (conversation, folders) = DeviceConfirmationFinding.Scopes(findings, onceOnly);
         var choices = new List<Choice> { new("once", "Approve once", "Run this call once", "once", null) };
         if (conversation)
-            choices.Add(new("conversation", "Approve for this conversation", "Also run later deletes in the same folders here", "conversation", null));
+        {
+            // Name the folders the grant covers, as the web card does, when they fit a description.
+            var granted = "Also run later deletes inside " + string.Join(", ", DeviceConfirmationFinding.ConversationGrant(findings)) + " here";
+            choices.Add(new("conversation", "Approve for this conversation",
+                granted.Length <= ChannelPresentationContract.MaxChoiceDescriptionCharacters ? granted : "Also run later deletes in the same folders here",
+                "conversation", null));
+        }
         var deny = new Choice("decline", "Deny", "Nothing is run", "decline", null);
         var labels = new HashSet<string>([.. choices.Select(choice => choice.Label), deny.Label], StringComparer.OrdinalIgnoreCase);
         foreach (var folder in folders)

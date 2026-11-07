@@ -51,9 +51,11 @@ internal sealed record DeviceActionDecision(IReadOnlyList<DeviceActionFinding> F
     /// <summary>Every finding, listed or not.</summary>
     internal int Count => Findings.Count + Unlisted;
 
-    /// <summary>One call's decision from several classified requests (a terminal input's lines).</summary>
+    /// <summary>One call's decision from several classified requests (a terminal input's lines, read with each of its shells).</summary>
     internal static DeviceActionDecision Combine(IReadOnlyList<DeviceActionDecision> decisions) =>
-        decisions.Count == 1 ? decisions[0] : new([.. decisions.SelectMany(decision => decision.Findings)], decisions.Sum(decision => decision.Unlisted));
+        decisions.Count == 1 ? decisions[0]
+            : new([.. decisions.SelectMany(decision => decision.Findings).DistinctBy(finding => (finding.Kind, finding.Reason))],
+                decisions.Sum(decision => decision.Unlisted));
 }
 
 internal static class DeviceActionPolicy
@@ -89,8 +91,15 @@ internal static class DeviceActionPolicy
         }
         foreach (var written in request.WritePaths)
         {
-            var path = rules.Paths.Model.Resolve(written, rules.Paths.WorkingDirectory);
-            if (path is not null) rules.Write(path, request.ToolName == "node_copy" ? "Copies a file to" : "Writes", findings);
+            var verb = request.ToolName == "node_copy" ? "Copies a file to" : "Writes";
+            if (rules.Paths.Model.Resolve(written, rules.Paths.WorkingDirectory) is { } path) rules.Write(path, verb, findings);
+            else
+            {
+                // A path this model cannot place (\\?\GLOBALROOT\…, a volume GUID) may be a protected one: it asks.
+                var text = Display(written);
+                findings.Add(new(DeviceActionKind.ProtectedPath, $"{verb} {text}, a path that can't be checked before it runs, so it may be a protected file.",
+                    [text], []));
+            }
         }
         return Bound(findings);
     }
@@ -136,6 +145,10 @@ internal static class DeviceActionPolicy
             && model.IsWithin(normalizedPath, normalizedFolder);
     }
 
+    /// <summary>A terminal line too long to keep whole, so it cannot be read before it runs (fail closed).</summary>
+    internal static readonly DeviceActionDecision TooLongTerminalLine = new([new(DeviceActionKind.Catastrophic,
+        "Submits a terminal line too long to check before it runs.", [], [])]);
+
     internal static string Display(string text) => TextBounds.BoundDiagnostic(text.ReplaceLineEndings(" ").Trim(), MaxDisplay);
 
     private static DeviceActionDecision Bound(List<DeviceActionFinding> findings)
@@ -154,10 +167,17 @@ internal static class DeviceActionPolicy
 /// Whether the standard temp variables still name the OS temp folder: false when the shell's state is unknown (no
 /// working directory, as for a terminal's later lines) or the command itself may change them.
 /// </param>
-internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false)
+/// <param name="homeVariables">
+/// Whether <c>~</c>, <c>$HOME</c>, <c>%USERPROFILE%</c> and <c>$env:USERPROFILE</c> still name the device's home: false when
+/// the command itself may change HOME or USERPROFILE (devint C3), as for the temp variables.
+/// </param>
+internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false,
+    bool homeVariables = true)
 {
     internal DevicePathModel Model { get; } = model;
-    internal string? Home { get; } = home;
+
+    /// <summary>The home that <c>~</c> and the home variables expand to; null when unknown or not trusted, so such a target asks.</summary>
+    internal string? Home { get; } = homeVariables ? home : null;
     internal string? WorkingDirectory { get; } = workingDirectory;
 
     /// <summary>
@@ -170,8 +190,8 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
     {
         if (!tempVariables) return null;
         if (Model.IsWindows)
-            return Home is { } home && (name.Equals("TEMP", StringComparison.OrdinalIgnoreCase) || name.Equals("TMP", StringComparison.OrdinalIgnoreCase))
-                ? DeviceActionPolicy.WindowsTemp(Model, home) : null;
+            return home is { } windowsHome && (name.Equals("TEMP", StringComparison.OrdinalIgnoreCase) || name.Equals("TMP", StringComparison.OrdinalIgnoreCase))
+                ? DeviceActionPolicy.WindowsTemp(Model, windowsHome) : null;
         return name switch
         {
             "TMPDIR" => Model.IsMacOs ? DeviceActionPolicy.MacOsUserTemp : DeviceActionPolicy.PosixTemp,
@@ -200,7 +220,8 @@ internal sealed class DeviceRules
         if (_home is not null && _model.IsRoot(_home)) _home = null; // a root home would make every path critical
         var directory = workingDirectory is null ? null : _model.NormalizeAbsolute(workingDirectory);
         Paths = new(_model, _home, directory,
-            tempVariables: directory is not null && command is not null && !DeviceShellAnalysis.MayChangeTempVariables(command, _model.IsWindows));
+            tempVariables: directory is not null && command is not null && !DeviceShellAnalysis.MayChangeTempVariables(command, _model.IsWindows),
+            homeVariables: command is null || !DeviceShellAnalysis.MayChangeHomeVariables(command, _model.IsWindows));
         // A folder that may not be approved (a system folder, say) never makes deletes inside it free.
         _approved = approvedFolders.Select(_model.NormalizeAbsolute).OfType<string>().Where(IsApprovable).ToArray();
     }

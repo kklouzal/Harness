@@ -210,9 +210,11 @@ internal static partial class ChannelMcpElicitations
             var connection = ownerDb.Connection;
             if (receipt.QuestionId is { } questionId)
             {
-                // Only a request's own question card carries its id; other ids are ask_user questions.
+                // Only a request's own question card carries its id; other ids are ask_user questions. A multi-user channel's
+                // notice carries it too but has no controls, so a control naming it is not an answer.
                 await using (var presented = new NpgsqlCommand("""
-                    SELECT EXISTS (SELECT 1 FROM channel_outbox WHERE source_elicitation_id=@id AND owner_user_id=@owner)
+                    SELECT EXISTS (SELECT 1 FROM channel_outbox WHERE source_elicitation_id=@id AND owner_user_id=@owner
+                        AND presentation->>'kind'='question')
                     """, connection))
                 {
                     presented.Parameters.AddWithValue("id", questionId);

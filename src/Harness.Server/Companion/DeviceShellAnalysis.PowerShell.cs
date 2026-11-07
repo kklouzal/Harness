@@ -24,8 +24,10 @@ internal sealed partial class DeviceShellAnalysis
         internal bool ScriptBlock;
         internal bool Splat;
 
-        internal bool IsParameter => Kind == PsKind.Word && Bare && Text is { Length: > 1 } text && text[0] == '-'
-            && (char.IsLetter(text[1]) || text[1] == '?');
+        // -Name:value with a run-time value (-Confirm:$false) is a parameter too; its value is unknown.
+        internal bool IsParameter => Kind == PsKind.Word && Bare && (Text is { Length: > 1 } text
+            ? text[0] == '-' && (char.IsLetter(text[1]) || text[1] == '?')
+            : AttachedParameter().IsMatch(Source));
 
         internal DeviceArg Argument => new(Text, Glob, Source);
     }
@@ -46,6 +48,9 @@ internal sealed partial class DeviceShellAnalysis
         internal string Separator { get; } = separator;
         internal readonly List<PsElement> Elements = [];
     }
+
+    [GeneratedRegex(@"^[-\u2013\u2014\u2015][A-Za-z][A-Za-z0-9_]*:", RegexOptions.CultureInvariant)]
+    private static partial Regex AttachedParameter();
 
     private static bool IsSingleQuote(char character) => character is '\'' or '\u2018' or '\u2019' or '\u201A' or '\u201B';
     private static bool IsDoubleQuote(char character) => character is '"' or '\u201C' or '\u201D' or '\u201E';
@@ -273,7 +278,8 @@ internal sealed partial class DeviceShellAnalysis
                 if (character == '`')
                 {
                     if (Peek(1) is '\r' or '\n' or '\0') break;
-                    Append(Escape(Peek(1)), true);
+                    // An escaped * or ? still reaches a -Path parameter as a wildcard: only an expansion's text is never one.
+                    Append(Escape(Peek(1)), false);
                     _pos += 2;
                     continue;
                 }
@@ -371,7 +377,7 @@ internal sealed partial class DeviceShellAnalysis
                 }
                 if (character == '`' && _pos + 1 < text.Length)
                 {
-                    append(Escape(text[_pos + 1]), true);
+                    append(Escape(text[_pos + 1]), false);
                     _pos += 2;
                     continue;
                 }
@@ -774,7 +780,7 @@ internal sealed partial class DeviceShellAnalysis
     /// </summary>
     private static (string Name, string? Attached) ParameterName(PsToken token)
     {
-        var text = token.Text!;
+        var text = token.Text ?? token.Source;
         var colon = text.IndexOf(':');
         return colon > 0 ? (text[1..colon], text[(colon + 1)..]) : (text[1..], null);
     }
@@ -1090,7 +1096,13 @@ internal sealed partial class DeviceShellAnalysis
                 }
             }
         }
-        if (program?.Text is not { } file) return;
+        if (program is null) return;
+        if (program.Text is not { } file)
+        {
+            // Like & $x: the program, and so what its arguments do, is only known when it runs.
+            Catastrophe($"Runs a command whose name is only known when it runs ({program.Source}), so it can't be checked before it runs.", display);
+            return;
+        }
         var arguments = programArguments.Count == 1 && programArguments[0].Text is { } line
             ? SplitCommandLine(line).Select(DeviceArg.Literal).ToArray()
             : programArguments.Select(token => token.Argument).ToArray();
