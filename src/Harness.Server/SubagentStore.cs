@@ -194,7 +194,7 @@ internal sealed class SubagentStore(
         // that same lock makes report observation and tool persistence indivisible.
         if (observed.Count > 0)
         {
-            // Locked first, in the wake lock order (ConversationWakeStore.LockConversationWakesAsync).
+            // Locked first, in the wake lock order (ConversationWakeStore.LockConversationRunsAndWakesAsync).
             await using var command = new NpgsqlCommand("""
                 WITH locked AS MATERIALIZED (
                     SELECT id FROM conversation_wakes WHERE id=ANY(@ids) ORDER BY wake_at, created_at, id FOR UPDATE)

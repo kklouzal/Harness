@@ -101,7 +101,7 @@ public sealed partial class SubagentStoreTests
     }
 
     // Status observation locks the reports it marks observed in the wake lock order (ConversationWakeStore
-    // .LockConversationWakesAsync, review/whole-audit-20261106/ch28.md) before marking any. The reports are made due in the
+    // .LockConversationRunsAndWakesAsync, review/whole-audit-20261106/ch28.md) before marking any. The reports are made due in the
     // order opposite to their ids and rewritten in id order, so neither a scan nor id order meets them in delivery order.
     // Before, the update locked them in its plan's order: it held the last while waiting on the middle one.
     [PostgreSqlFact]

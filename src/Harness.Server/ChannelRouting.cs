@@ -528,8 +528,8 @@ internal sealed class ChannelRouteLifecycle(
 
     // Wakes of a fenced lineage would only start fenced work, so they retire with it: removed, not marked delivered (a
     // delivery names the run that received it, and none did). After the batch's runs are cancelled, because boundary
-    // delivery, steering and status observation lock a run before its wakes; the wakes are locked in the wake lock order
-    // (ConversationWakeStore.LockConversationWakesAsync) before any is removed.
+    // delivery, steering, status observation and deletion lock a run before its wakes; the wakes are locked in the wake
+    // lock order (ConversationWakeStore.LockConversationRunsAndWakesAsync) before any is removed.
     internal const string RetireWakesSql = """
         WITH locked AS MATERIALIZED (
             SELECT wake.id FROM conversation_wakes wake
