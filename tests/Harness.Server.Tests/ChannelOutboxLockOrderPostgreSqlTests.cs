@@ -16,19 +16,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var owner = (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             cs, $"channel-lock-order-{Guid.NewGuid():N}", "Lock order"))).Id;
-        Guid agent = Guid.NewGuid(), conversation = Guid.NewGuid(), account = Guid.NewGuid(), binding = Guid.NewGuid();
+        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
         try
         {
-            await LockOrderExecuteAsync(cs, """
-                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Agent', '');
-                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Lock order');
-                INSERT INTO channel_accounts (id, state_namespace, name, type, configuration, authentication_state,
-                        authentication_display_name, enabled)
-                    VALUES (@account, @owner, 'Channel', 'cloak', '{}'::jsonb, 'authenticated', 'bot', TRUE);
-                INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name,
-                        conversation_kind, native_scope_id, native_conversation_id, enabled)
-                    VALUES (@binding, @owner, @account, @agent, @conversation, 'Channel', 'group', 'server', 'lock-order', TRUE);
-                """, ("agent", agent), ("owner", owner), ("conversation", conversation), ("account", account), ("binding", binding));
+            await InsertLockOrderRouteAsync(cs, owner, account, binding);
 
             // Replies queued over an hour ago: the claim's expiry fails them.
             await AssertLockedInIdOrderAsync(ChannelOutboxStore.ExpireSql, connectionGeneration: 0, age: TimeSpan.FromHours(2),
@@ -46,29 +37,15 @@ public sealed partial class ChannelTransportPostgreSqlTests
         {
             var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
             for (var index = ids.Length - 1; index >= 0; index--)
-                await LockOrderExecuteAsync(cs, """
-                    INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
-                            native_scope_id, native_conversation_id, native_user_id, native_message_id, content, status, binding_id,
-                            route_generation, connection_generation, conversation_id)
-                        SELECT @event, @owner, @account, 'message:' || @event, 'message', 'group', 'server', 'lock-order', 'user',
-                            @event::text, 'Hi', 'admitted', id, route_generation, @generation, @conversation
-                        FROM channel_bindings WHERE id = @binding;
+                await LockOrderExecuteAsync(cs, $"""
+                    {LockOrderEventSql}
                     INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, conversation_kind, native_scope_id,
                             native_conversation_id, content, presentation_pending, status, created_at, available_at)
                         VALUES (@id, @owner, @account, @event, 'group', 'server', 'lock-order', 'Reply', FALSE, 'queued',
                             clock_timestamp() - @age + make_interval(secs => @order), clock_timestamp() - @age + make_interval(secs => @order));
                     """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
-                    ("generation", connectionGeneration), ("conversation", conversation), ("id", ids[index]), ("age", age),
-                    ("order", (double)(ids.Length - index)));
-            var (a, b, c) = (ids[0], ids[1], ids[2]);
-
-            await using var blocker = new NpgsqlConnection(cs);
-            await blocker.OpenAsync(token);
-            await using var hold = await blocker.BeginTransactionAsync(token);
-            await LockOrderScalarAsync(blocker, $"SELECT id FROM channel_outbox WHERE id = '{b}' FOR UPDATE");
-            var blockerPid = blocker.ProcessID;
-
-            var statement = Task.Run(async () =>
+                    ("generation", connectionGeneration), ("id", ids[index]), ("age", age), ("order", (double)(ids.Length - index)));
+            await AssertWaitsInIdOrderAsync(cs, "channel_outbox", ids, "failed", async () =>
             {
                 await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
                 await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
@@ -76,40 +53,132 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
                 await command.ExecuteNonQueryAsync(token);
                 await ownerDb.CommitAsync(token);
-            }, token);
-            await using (var observer = new NpgsqlConnection(cs))
-            {
-                await observer.OpenAsync(token);
-                var deadline = DateTime.UtcNow.AddSeconds(30);
-                while ((long)(await LockOrderScalarAsync(observer,
-                    $"SELECT count(*) FROM pg_stat_activity WHERE {blockerPid} = ANY(pg_blocking_pids(pid))"))! == 0)
-                {
-                    Assert.False(statement.IsCompleted, "The statement finished without waiting for the held row.");
-                    Assert.True(DateTime.UtcNow < deadline, "The statement never waited for the held row.");
-                    await Task.Delay(20, token);
-                }
-            }
-
-            await using (var probe = new NpgsqlConnection(cs))
-            {
-                await probe.OpenAsync(token);
-                await using (var tryLater = await probe.BeginTransactionAsync(token))
-                {
-                    // Not locked yet: the waiting statement holds no row after the one it waits for.
-                    Assert.Equal(c, await LockOrderScalarAsync(probe, $"SELECT id FROM channel_outbox WHERE id = '{c}' FOR UPDATE NOWAIT"));
-                    await tryLater.RollbackAsync(token);
-                }
-                await using var tryEarlier = await probe.BeginTransactionAsync(token);
-                var earlier = await Assert.ThrowsAsync<PostgresException>(() =>
-                    LockOrderScalarAsync(probe, $"SELECT id FROM channel_outbox WHERE id = '{a}' FOR UPDATE NOWAIT"));
-                Assert.Equal(PostgresErrorCodes.LockNotAvailable, earlier.SqlState);
-            }
-
-            await hold.RollbackAsync(token);
-            await statement.WaitAsync(TimeSpan.FromSeconds(30), token);
-            foreach (var id in ids)
-                Assert.Equal("failed", await LockOrderScalarAsync(blocker, $"SELECT status FROM channel_outbox WHERE id = '{id}'"));
+            });
         }
+    }
+
+    // The same order in the voice outbox: the voice claim's recovery of playbacks whose lease ran out, and route
+    // settlement's voice updates, lock the rows they change in id order (review/whole-audit-20261106/D13-last.md). Before,
+    // the claim's recovery and settlement each changed the owner's expired playbacks in their own scan order.
+    [PostgreSqlFact]
+    public async Task VoiceOutboxRecoveryAndRouteSettlementLockTheirRowsInIdOrder()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"voice-lock-order-{Guid.NewGuid():N}", "Voice lock order");
+        var owner = (await TestDatabase.InitializeAsync(configuration)).Id;
+        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
+        try
+        {
+            await InsertLockOrderRouteAsync(cs, owner, account, binding);
+            var store = new ChannelVoiceOutboxStore(configuration);
+
+            // Playbacks whose lease ran out: the voice claim recovers them, and finds nothing to claim.
+            await AssertLockedInIdOrderAsync("playing", connectionGeneration: 0, async () =>
+                Assert.Null(await store.ClaimAsync(token, [owner])));
+            // Playbacks whose lease ran out, then queued replies of a fenced connection generation: route settlement.
+            foreach (var status in new[] { "playing", "queued" })
+                await AssertLockedInIdOrderAsync(status, connectionGeneration: 999, async () =>
+                {
+                    await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
+                    await using var command = new NpgsqlCommand(ChannelRouteLifecycle.SettleDeliverySql, ownerDb.Connection, ownerDb.Transaction);
+                    command.Parameters.AddWithValue("owner", owner);
+                    command.Parameters.AddWithValue("batch", 200);
+                    await command.ExecuteNonQueryAsync(token);
+                    await ownerDb.CommitAsync(token);
+                });
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(cs, owner);
+        }
+
+        async Task AssertLockedInIdOrderAsync(string status, long connectionGeneration, Func<Task> statement)
+        {
+            var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+            for (var index = ids.Length - 1; index >= 0; index--)
+                await LockOrderExecuteAsync(cs, $"""
+                    {LockOrderEventSql}
+                    INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, native_scope_id,
+                            native_conversation_id, content, status, attempt_count, lease_until, created_at)
+                        VALUES (@id, @owner, @account, @binding, @event, 'server', 'lock-order', 'Reply', @status,
+                            CASE WHEN @status = 'playing' THEN 1 ELSE 0 END,
+                            CASE WHEN @status = 'playing' THEN clock_timestamp() - interval '1 hour' + make_interval(secs => @order) END,
+                            clock_timestamp() - interval '2 hours' + make_interval(secs => @order));
+                    """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
+                    ("generation", connectionGeneration), ("id", ids[index]), ("status", status), ("order", (double)(ids.Length - index)));
+            await AssertWaitsInIdOrderAsync(cs, "channel_voice_outbox", ids, "skipped", statement);
+        }
+    }
+
+    // An inbound event of the binding's route at connection generation @generation: one outbox row's source (@event).
+    private const string LockOrderEventSql = """
+        INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
+                native_scope_id, native_conversation_id, native_user_id, native_message_id, content, status, binding_id,
+                route_generation, connection_generation, conversation_id)
+            SELECT @event, @owner, @account, 'message:' || @event, 'message', 'group', 'server', 'lock-order', 'user',
+                @event::text, 'Hi', 'admitted', id, route_generation, @generation, conversation_id
+            FROM channel_bindings WHERE id = @binding;
+        """;
+
+    private static Task InsertLockOrderRouteAsync(string cs, Guid owner, Guid account, Guid binding) =>
+        LockOrderExecuteAsync(cs, """
+            INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Agent', '');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Lock order');
+            INSERT INTO channel_accounts (id, state_namespace, name, type, configuration, authentication_state,
+                    authentication_display_name, enabled)
+                VALUES (@account, @owner, 'Channel', 'cloak', '{}'::jsonb, 'authenticated', 'bot', TRUE);
+            INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name,
+                    conversation_kind, native_scope_id, native_conversation_id, enabled)
+                VALUES (@binding, @owner, @account, @agent, @conversation, 'Channel', 'group', 'server', 'lock-order', TRUE);
+            """, ("agent", Guid.NewGuid()), ("owner", owner), ("conversation", Guid.NewGuid()), ("account", account),
+            ("binding", binding));
+
+    // Rows ids[0] < ids[1] < ids[2] of the table. With the middle one held elsewhere, the statement must wait on it holding
+    // the first only (the last, after it in id order, is still free), and once it is released settle all three.
+    private static async Task AssertWaitsInIdOrderAsync(string cs, string table, Guid[] ids, string settled, Func<Task> run)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var (a, b, c) = (ids[0], ids[1], ids[2]);
+        await using var blocker = new NpgsqlConnection(cs);
+        await blocker.OpenAsync(token);
+        await using var hold = await blocker.BeginTransactionAsync(token);
+        await LockOrderScalarAsync(blocker, $"SELECT id FROM {table} WHERE id = '{b}' FOR UPDATE");
+        var blockerPid = blocker.ProcessID;
+
+        var statement = Task.Run(run, token);
+        await using (var observer = new NpgsqlConnection(cs))
+        {
+            await observer.OpenAsync(token);
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while ((long)(await LockOrderScalarAsync(observer,
+                $"SELECT count(*) FROM pg_stat_activity WHERE {blockerPid} = ANY(pg_blocking_pids(pid))"))! == 0)
+            {
+                Assert.False(statement.IsCompleted, "The statement finished without waiting for the held row.");
+                Assert.True(DateTime.UtcNow < deadline, "The statement never waited for the held row.");
+                await Task.Delay(20, token);
+            }
+        }
+
+        await using (var probe = new NpgsqlConnection(cs))
+        {
+            await probe.OpenAsync(token);
+            await using (var tryLater = await probe.BeginTransactionAsync(token))
+            {
+                // Not locked yet: the waiting statement holds no row after the one it waits for.
+                Assert.Equal(c, await LockOrderScalarAsync(probe, $"SELECT id FROM {table} WHERE id = '{c}' FOR UPDATE NOWAIT"));
+                await tryLater.RollbackAsync(token);
+            }
+            await using var tryEarlier = await probe.BeginTransactionAsync(token);
+            var earlier = await Assert.ThrowsAsync<PostgresException>(() =>
+                LockOrderScalarAsync(probe, $"SELECT id FROM {table} WHERE id = '{a}' FOR UPDATE NOWAIT"));
+            Assert.Equal(PostgresErrorCodes.LockNotAvailable, earlier.SqlState);
+        }
+
+        await hold.RollbackAsync(token);
+        await statement.WaitAsync(TimeSpan.FromSeconds(30), token);
+        foreach (var id in ids)
+            Assert.Equal(settled, await LockOrderScalarAsync(blocker, $"SELECT status FROM {table} WHERE id = '{id}'"));
     }
 
     private static async Task LockOrderExecuteAsync(string cs, string sql, params (string Name, object Value)[] parameters)

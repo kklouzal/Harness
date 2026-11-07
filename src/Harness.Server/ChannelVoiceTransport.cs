@@ -501,6 +501,28 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
         await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), owner => ClaimAsync(owner, cancellationToken));
 
+    // Before each claim, in its transaction: a playback whose lease ran out is recovered. Without the first-audio marker
+    // nothing was handed to the bridge: the reply was never heard, and is not replayed this late. It follows the outbox
+    // lock order (ChannelOutboxStore.ExpireSql): every row it changes is locked in id order first, as route settlement
+    // (ChannelRouteLifecycle.SettleDeliverySql) locks the voice rows it changes, and it runs before the claim, whose
+    // candidate skips locked rows, so the claim holds no row while it waits.
+    internal const string RecoverSql = """
+        WITH locked AS MATERIALIZED (
+            SELECT id FROM channel_voice_outbox
+            WHERE owner_user_id=@owner AND status='playing' AND lease_until < clock_timestamp()
+            ORDER BY id
+            FOR UPDATE
+        )
+        UPDATE channel_voice_outbox
+        SET status=CASE WHEN first_audio_at IS NULL THEN 'skipped' ELSE 'indeterminate' END,
+            lease_until=NULL,
+            last_error=CASE WHEN first_audio_at IS NULL
+                THEN 'Harness restarted before voice playback began; the response was not played.'
+                ELSE 'Harness restarted while voice playback was in progress; playback completion is unknown.' END,
+            updated_at=clock_timestamp()
+        WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND status='playing' AND lease_until < clock_timestamp();
+        """;
+
     // A visible older queued head remains ordered even while an administrative
     // delete locks it and may roll back. Independent account heads stay eligible.
     private async Task<ChannelVoiceOutboxItem?> ClaimAsync(
@@ -508,18 +530,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         CancellationToken cancellationToken)
     {
         const string sql = """
-            WITH recovered AS (
-                -- Without the first-audio marker nothing was handed to the bridge: the reply was
-                -- never heard, and is not replayed this late.
-                UPDATE channel_voice_outbox
-                SET status=CASE WHEN first_audio_at IS NULL THEN 'skipped' ELSE 'indeterminate' END,
-                    lease_until=NULL,
-                    last_error=CASE WHEN first_audio_at IS NULL
-                        THEN 'Harness restarted before voice playback began; the response was not played.'
-                        ELSE 'Harness restarted while voice playback was in progress; playback completion is unknown.' END,
-                    updated_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND status='playing' AND lease_until < clock_timestamp()
-            ), candidate AS (
+            WITH candidate AS (
                 SELECT o.id,
                        a.type='cloak'
                          AND a.enabled AND b.enabled AND b.native_available
@@ -559,9 +570,18 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                       candidate.binding_active;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
-        command.Parameters.AddWithValue("owner", owner);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        // One round trip: the recovery, then the claim.
+        await using var batch = new NpgsqlBatch(ownerDb.Connection, ownerDb.Transaction);
+        var recover = new NpgsqlBatchCommand(RecoverSql);
+        recover.Parameters.AddWithValue("owner", owner);
+        var claim = new NpgsqlBatchCommand(sql);
+        claim.Parameters.AddWithValue("owner", owner);
+        batch.BatchCommands.Add(recover);
+        batch.BatchCommands.Add(claim);
+        await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
+        while (reader.FieldCount == 0 && await reader.NextResultAsync(cancellationToken))
+        {
+        }
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.GetInt32(3), new(reader.GetString(4), reader.GetString(5)),

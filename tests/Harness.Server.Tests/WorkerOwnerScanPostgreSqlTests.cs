@@ -121,8 +121,12 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         await using var fixture = await Scan.CreateAsync();
         var token = TestContext.Current.CancellationToken;
         var later = DateTime.UtcNow.AddHours(1);
+        var owners = new List<Guid>();
         foreach (var name in new[] { "plan-a", "plan-b" })
-            await fixture.WakeAsync(await fixture.OwnerAsync(name), later);
+        {
+            owners.Add(await fixture.OwnerAsync(name));
+            await fixture.WakeAsync(owners[^1], later);
+        }
         // One physical connection, so the reads' prepared statements are the ones this test inspects.
         var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString + ";Maximum Pool Size=1", "scan-plan", "plan");
         using var signal = new ConversationWakeSignal();
@@ -149,6 +153,19 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         // Four passes over two owners: eight executions of each, none planned for its owner.
         Assert.Equal((8L, 0L), plans.Where(plan => plan.Cron).Select(plan => (plan.Generic, plan.Custom)).Single());
         Assert.Equal((8L, 0L), plans.Where(plan => plan.Wake).Select(plan => (plan.Generic, plan.Custom)).Single());
+        await connection.CloseAsync();
+
+        // The generic plans end with the scope's transaction, failed or not: the pool's one connection then plans as
+        // before, with no owner (review/whole-audit-20261106/D13-last.md).
+        await using (var failing = await OwnerDb.GenericPlanScopeAsync(configuration.GetConnectionString("Postgres")!, owners[0], token))
+        {
+            await using var failure = new NpgsqlCommand("SELECT 1 / 0", failing.Connection);
+            await Assert.ThrowsAsync<PostgresException>(() => failure.ExecuteScalarAsync(token));
+        }
+        await connection.OpenAsync(token);
+        await using var settings = new NpgsqlCommand(
+            "SELECT current_setting('plan_cache_mode') || ',' || COALESCE(current_setting('harness.owner_user_id', TRUE), '')", connection);
+        Assert.Equal("auto,", await settings.ExecuteScalarAsync(token));
     }
 
     private sealed class Scan : IAsyncDisposable
