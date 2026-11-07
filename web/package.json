@@ -12,6 +12,7 @@
     "test:skills": "node ../scripts/test-skills-panel.mjs",
     "test:history": "node ../scripts/test-chat-history.mjs",
     "test:history-windows": "node ../scripts/test-history-windows.mjs",
+    "test:scroll-lock": "node ../scripts/test-scroll-lock.mjs",
     "test:wiki-search": "node ../scripts/test-wiki-web-search.mjs",
     "test:runtime": "node ../scripts/test-runtime-settings.mjs",
     "test:skill-settings": "node ../scripts/test-skill-mode-settings.mjs",

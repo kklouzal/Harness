@@ -1,0 +1,547 @@
+// Transcript bottom lock (useChatHistory, chatScroll.ts): a transcript follows its newest content until the reader
+// deliberately scrolls away (wheel, touch, keys, scrollbar), layout changes never let go of it, returning to the bottom
+// locks it again, and a conversation opens at its bottom. Part 1 drives the hook alone with controlled layout changes;
+// part 2 the production App in Chat mode against isolated HTTP and event-stream fixtures. Coding mode and subagent
+// transcripts are covered in test-coding-ui.mjs. No production data or providers.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { createServer } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const name = `.scroll-lock-check-${randomUUID()}.html`
+const htmlPath = root + '/web/' + name
+
+// Part 1: the hook in a fixed-height column. Every layout change a transcript sees is a prop: streamed text, a reasoning
+// block (live, then durable and collapsed), a started tool call replaced by its result row, a card, an image without
+// dimensions, rows released at the top, the composer's height and the hook's activity (a view switched away and back).
+// A layout read after each commit stands in for what the App does at any time (pointer hit tests, effects, measured
+// controls): it lets the browser clamp the scroll position, and queue that scroll event, before the next frame.
+const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"><style>
+html,body{height:100%;margin:0;overflow:hidden}#root{width:900px;height:100%;margin:auto;display:flex;flex-direction:column}
+.column{flex:1 1 0;min-height:0;display:flex;flex-direction:column}.row{height:64px;border-bottom:1px solid #8884;box-sizing:border-box}
+.durable{min-height:64px}.composer{flex:none;background:#8882}
+</style></head><body><div id="root"></div><script type="module">
+import { createElement as h } from 'react'
+import { createRoot } from 'react-dom/client'
+import { flushSync } from 'react-dom'
+import { useChatHistory } from '/src/useChatHistory.ts'
+const root = createRoot(document.getElementById('root'))
+const rowsOf = (from, to) => Array.from({ length: to - from }, (_, i) => ({ key: 'row-' + (from + i), kind: 'message' }))
+const initial = () => ({ conversation: 'c-' + Math.random(), rows: rowsOf(0, 40), partial: 120, reasoning: null, durable: [],
+  toolStart: false, card: false, image: null, composer: 120, active: true, hidden: false, hasEarlier: false })
+let props = initial(), api = null, follows = 0
+const pending = { resolve: null }
+function View(p) {
+  const history = useChatHistory(p.rows, p.conversation, p.hasEarlier, () => new Promise((resolve) => { pending.resolve = resolve }),
+    null, () => { follows++ })
+  api = history
+  const scroller = { className: 'messages', ref: history.scrollerRef, tabIndex: 0, style: p.hidden ? { display: 'none' } : undefined }
+  return h('div', { className: 'column' },
+    p.active ? h('div', scroller, h('div', { ref: history.contentRef },
+      history.hasOlder && h('div', { className: 'history-loader' }, h('button', { id: 'older', onClick: history.loadOlder }, 'Load older history')),
+      h('div', { 'data-transcript-history': '' },
+        history.rows.map((row) => h('div', { key: row.key, className: 'row', 'data-transcript-key': row.key }, row.key)),
+        p.durable.map((item) => h('div', { key: item.key, className: 'durable', 'data-transcript-key': item.key },
+          h('details', null, h('summary', null, item.label), h('div', { style: { height: '300px' } }, 'Body'))))),
+      p.reasoning && h('article', { className: 'reasoning-bubble partial-reasoning' }, h('details', { open: p.reasoning.open },
+        h('summary', null, 'Reasoning'), h('div', { style: { height: p.reasoning.height + 'px' } }, 'Thinking'))),
+      h('div', { className: 'partial', style: { height: p.partial + 'px' } }, 'Streaming response'),
+      p.toolStart && h('article', { className: 'tool-bubble tool-call-started', style: { height: '90px' } }, 'exec started'),
+      p.card && h('article', { className: 'card', style: { height: '240px' } }, 'Device confirmation'),
+      p.image && h('img', { alt: 'Generated image', src: p.image }))) : h('p', null, 'Another view'),
+    h('div', { className: 'composer', style: { height: p.composer + 'px' } }, 'Composer'))
+}
+const frames = () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+const box = () => document.querySelector('.messages')
+window.harness = {
+  frames,
+  rowsOf,
+  async mount() { props = initial(); flushSync(() => root.render(h(View, props))); await frames(); await frames() },
+  // One commit with a layout read in the same task, then two frames for the observers and scroll events.
+  async set(patch) {
+    props = { ...props, ...(typeof patch === 'function' ? patch(props) : patch) }
+    flushSync(() => root.render(h(View, props)))
+    document.body.getBoundingClientRect()
+    void document.querySelector('.messages')?.scrollHeight
+    await frames(); await frames()
+  },
+  async grow(by = 400) { await this.set((p) => ({ partial: p.partial + by })) },
+  // Streamed growth and a move up by \`by\` in one task, before any observer or scroll event.
+  async moveWhileGrowing(by) {
+    props = { ...props, partial: props.partial + 200 }
+    flushSync(() => root.render(h(View, props)))
+    box().scrollTop -= by
+    await frames(); await frames()
+  },
+  gap() { const b = box(); return b.scrollHeight - b.clientHeight - b.scrollTop },
+  top() { return box().scrollTop },
+  // The first row at or below the scroller's top and its offset there.
+  anchor() {
+    const b = box(), top = b.getBoundingClientRect().top
+    const row = [...b.querySelectorAll('[data-transcript-key]')].find((item) => item.getBoundingClientRect().bottom > top)
+    return { key: row.dataset.transcriptKey, offset: Math.round(row.getBoundingClientRect().top - top) }
+  },
+  load() { api.loadOlder() },
+  older(count) { props = { ...props, rows: [...rowsOf(-count, 0), ...props.rows], hasEarlier: false }; pending.resolve(true)
+    flushSync(() => root.render(h(View, props))) },
+  follows: () => follows,
+}
+window.ready = true
+</script></body></html>`
+
+// Part 2 fixture: two conversations of 30 runs each (one window), the first with a running turn.
+const owner = 'fixture-user', agentId = '11111111-1111-4111-8111-111111111111'
+const id = (prefix, n) => `${prefix}-0000-4000-8000-${String(n).padStart(12, '0')}`
+const at = (n, seconds) => new Date(Date.UTC(2026, 9, 1) + n * 60_000 + seconds * 1000).toISOString()
+const paragraph = 'The transcript records validated results with enough detail to compare the proposed change against its baseline.'
+const run = (conversationId, runId, n, status) => ({ id: runId, ownerUserId: owner, conversationId, status, createdAt: at(n, 0),
+  startedAt: at(n, 0), completedAt: status === 'running' ? null : at(n, 30), error: null, goalLedgerError: null, promptTokens: null,
+  completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+  providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null })
+const tool = (conversationId, runId, toolId, n, k, sequence) => ({ id: toolId, ownerUserId: owner, agentId, conversationId, runId, sequence: k,
+  runSequence: sequence, providerCallId: `call-${n}-${k}`, providerTurnId: `turn-${n}`, providerToolName: 'exec',
+  providerArgumentsJson: '{"command":"ls"}', command: 'ls', status: 'succeeded', stdout: `listing ${n}.${k}`, stderr: '', error: null, exitCode: 0,
+  requestedAt: at(n, 1 + k), startedAt: at(n, 1 + k), completedAt: at(n, 1 + k), question: null })
+function history(conversationId, prefix, runCount, { running = false } = {}) {
+  const runs = [], messages = [], tools = [], reasoning = []
+  for (let n = 1; n <= runCount; n++) {
+    const runId = id(prefix + '1', n), last = n === runCount
+    runs.push(run(conversationId, runId, n, running && last ? 'running' : 'succeeded'))
+    messages.push({ id: id(prefix + '2', 2 * n), conversationId, runId, runSequence: 0, role: 'user', content: `Question ${n}`, createdAt: at(n, 1) })
+    if (running && last) continue
+    tools.push(tool(conversationId, runId, id(prefix + '3', n), n, 1, 1))
+    messages.push({ id: id(prefix + '2', 2 * n + 1), conversationId, runId, runSequence: 2, role: 'assistant',
+      content: `Reply ${n}. ${paragraph} ${paragraph}`, createdAt: at(n, 20) })
+  }
+  return { conversationId, prefix, runs, messages, tools, reasoning }
+}
+const toolRow = ({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: stdout.length, stderrBytes: 0 })
+const snapshot = (data) => {
+  const complete = data.messages.length <= 50 && data.runs.length <= 100 && data.tools.length <= 100
+  return { conversationId: data.conversationId, agentId, messages: data.messages.slice(-50), runs: data.runs.slice(-100),
+    reasoningMessages: data.reasoning, toolExecutions: data.tools.slice(-100).map(toolRow), execJobs: [], interactiveSessions: [],
+    compactions: [], goalLedger: null, coverage: { messagesComplete: complete, reasoningComplete: true, runsComplete: complete,
+      toolsComplete: complete, compactionsComplete: true, historyComplete: complete } }
+}
+// The server's history windows over whole runs (FeatureEndpoints.HistoryWindow): the newest runs holding at most 200 items,
+// then older windows before a run; the live snapshot holds the newest 50 messages and 100 runs and tools.
+const windowItems = 200
+function historyRoute(data, tail, url) {
+  const index = new Map(data.runs.map((item, i) => [item.id, i]))
+  const from = url.searchParams.get('fromRunId'), before = url.searchParams.get('beforeRunId')
+  const inWindow = (runId) => (from === null || index.get(runId) >= index.get(from)) && (before === null || index.get(runId) < index.get(before))
+  if (tail === 'history-window') {
+    let items = 0, start = null
+    for (let i = (before === null ? data.runs.length : index.get(before)) - 1; i >= 0; i--) {
+      items += [...data.messages, ...data.tools].filter((row) => row.runId === data.runs[i].id).length
+      if (items > windowItems) break
+      start = i
+    }
+    return { json: { fromRunId: start === null || start === 0 ? null : data.runs[start].id, fromRunSequence: null } }
+  }
+  if (tail === 'messages') return { json: data.messages.filter((row) => inWindow(row.runId)) }
+  if (tail === 'runs') return { json: data.runs.filter((row) => inWindow(row.id)) }
+  if (tail === 'tool-executions') return { json: data.tools.filter((row) => inWindow(row.runId)).map(toolRow) }
+  if (tail === 'reasoning-messages') return { json: data.reasoning.filter((row) => inWindow(row.runId)).map(({ content, ...row }) => ({ ...row, contentBytes: content.length })) }
+  return null
+}
+const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
+  interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+  goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
+  goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
+  requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
+  isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
+  isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false,
+  isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+
+// Fetch-based event streams become fake sources the script drives.
+const fakeStreams = () => {
+  const sources = []
+  window.EventSource = class extends EventTarget {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+    constructor(url) {
+      super(); this.url = url; this.readyState = 1; sources.push(this)
+      // The server answers a connection with the conversation's live snapshot.
+      queueMicrotask(async () => {
+        this.onopen?.(new Event('open'))
+        const value = await window.__connected(url)
+        if (value && this.readyState === 1) this.dispatchEvent(new MessageEvent('conversation-state', { data: value }))
+      })
+    }
+    close() { this.readyState = 2 }
+  }
+  window.__streams = {
+    emit(type, value) {
+      let delivered = 0
+      for (const source of sources) if (source.readyState === 1 && source.url.includes(`/conversations/${value.conversationId}/`)) {
+        source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) })); delivered++
+      }
+      return delivered
+    },
+  }
+}
+
+const failures = [], checks = []
+let browser, server, ownsHtml = false
+const check = async (label, run) => {
+  try { await run(); checks.push(label) } catch (error) { failures.push(new Error(`${label}: ${error.message}`)) }
+}
+const locked = (gap, label) => assert.ok(Math.abs(gap) <= 1, `${label}: ${gap.toFixed(2)} px from the bottom`)
+
+try {
+  await fs.writeFile(htmlPath, html, { flag: 'wx' }); ownsHtml = true
+  server = await createServer({ root: root + '/web', configFile: root + '/web/vite.config.ts', server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  await server.listen()
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  // With scrollbars shown, so that one can be dragged.
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined,
+    ignoreDefaultArgs: ['--hide-scrollbars'] })
+
+  // Part 1, at 100 % and at a fractional device scale.
+  for (const scale of [1, 1.5]) {
+    const context = await browser.newContext({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: scale, hasTouch: true })
+    const page = await context.newPage()
+    page.setDefaultTimeout(10_000)
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.goto(`${origin}/${name}`)
+    await page.waitForFunction(() => window.ready)
+    const harness = (method, ...args) => page.evaluate(([method, args]) => window.harness[method](...args), [method, args])
+    const gap = () => harness('gap')
+    const mount = async () => { await harness('mount'); locked(await gap(), 'opened') }
+    // A function patch runs in the page on the current props.
+    const set = (patch) => typeof patch === 'function' ? page.evaluate(`window.harness.set(${patch})`) : harness('set', patch)
+    const grow = (by) => harness('grow', by)
+    const label = (text) => `${text} (scale ${scale})`
+    const followsGrowth = async (what) => { await grow(); locked(await gap(), `${what}, then more content`) }
+    const scroller = page.locator('.messages')
+    const wheel = async (deltaY) => { await scroller.hover(); await page.mouse.wheel(0, deltaY); await page.waitForTimeout(400); await harness('frames') }
+
+    await check(label('a transcript opens at its bottom and follows streamed content'), async () => {
+      await mount()
+      for (let i = 0; i < 5; i++) { await grow(37 + i * 11); locked(await gap(), `stream ${i}`) }
+    })
+    await check(label('a reasoning block opening, growing, finishing and collapsing into its durable row keeps the lock'), async () => {
+      await mount()
+      await set({ reasoning: { open: true, height: 200 } }); locked(await gap(), 'reasoning opened')
+      await set({ reasoning: { open: true, height: 640 } }); locked(await gap(), 'reasoning grew')
+      // It finishes: the live block goes and its durable row arrives collapsed, much shorter.
+      await set((p) => ({ reasoning: null, durable: [...p.durable, { key: 'reasoning-1', label: 'Reasoning' }] }))
+      locked(await gap(), 'reasoning finished')
+      await followsGrowth('reasoning finished')
+    })
+    await check(label('a tool call starting and returning keeps the lock'), async () => {
+      await mount()
+      await set({ toolStart: true }); locked(await gap(), 'tool call started')
+      await set((p) => ({ toolStart: false, partial: 40, durable: [...p.durable, { key: 'tool-1', label: 'exec' }] }))
+      locked(await gap(), 'tool call returned')
+      await followsGrowth('tool call returned')
+    })
+    await check(label('a card appearing and going keeps the lock'), async () => {
+      await mount()
+      await set({ card: true }); locked(await gap(), 'card shown')
+      await set({ card: false }); locked(await gap(), 'card gone')
+      await followsGrowth('card gone')
+    })
+    await check(label('an image loading after it mounted keeps the lock'), async () => {
+      await mount()
+      const image = 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="400" height="360"><rect width="400" height="360" fill="teal"/></svg>')
+      await set({ image })
+      await page.waitForFunction(() => document.querySelector('.messages img')?.complete)
+      await harness('frames'); await harness('frames')
+      locked(await gap(), 'image loaded')
+      await followsGrowth('image loaded')
+    })
+    await check(label('the reader collapsing and opening a durable block keeps the lock'), async () => {
+      await mount()
+      await set((p) => ({ durable: [...p.durable, { key: 'reasoning-2', label: 'Reasoning' }], partial: 40 }))
+      const summary = page.locator('[data-transcript-key="reasoning-2"] summary')
+      await summary.click(); await harness('frames'); await harness('frames')
+      locked(await gap(), 'block opened')
+      await summary.click(); await harness('frames'); await harness('frames')
+      locked(await gap(), 'block collapsed')
+      await followsGrowth('block collapsed')
+    })
+    await check(label('older rows released at the top and the composer resizing keep the lock'), async () => {
+      await mount()
+      await set((p) => ({ rows: p.rows.slice(10) })); locked(await gap(), 'rows released')
+      await set({ composer: 260 }); locked(await gap(), 'composer grew')
+      await set({ composer: 60 }); locked(await gap(), 'composer shrank')
+      await followsGrowth('composer shrank')
+    })
+    await check(label('resizing the window keeps the lock'), async () => {
+      await mount()
+      await page.setViewportSize({ width: 1100, height: 600 }); await harness('frames'); locked(await gap(), 'window shrank')
+      await page.setViewportSize({ width: 1100, height: 900 }); await harness('frames'); locked(await gap(), 'window grew')
+      await followsGrowth('window grew')
+      await page.setViewportSize({ width: 1100, height: 800 })
+    })
+    await check(label('wheel up lets go and keeps the reading position through growth; wheel down to the bottom locks again'), async () => {
+      await mount()
+      await wheel(-300)
+      const reading = await harness('anchor')
+      assert.ok(await gap() > 100, 'the wheel moved the transcript')
+      await grow(); await set({ reasoning: { open: true, height: 300 } }); await set({ reasoning: null })
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      await wheel(5000)
+      locked(await gap(), 'wheel to the bottom')
+      await followsGrowth('wheel to the bottom')
+    })
+    await check(label('returning to the bottom while content streams locks again'), async () => {
+      await mount()
+      await wheel(-400)
+      await scroller.hover()
+      for (let i = 0; i < 10; i++) { await page.mouse.wheel(0, 150); await grow(30) }
+      await page.waitForTimeout(400)
+      await followsGrowth('scrolled down while streaming')
+    })
+    await check(label('keyboard paging lets go; End locks again'), async () => {
+      await mount()
+      await scroller.focus()
+      await page.keyboard.press('PageUp'); await page.waitForTimeout(400)
+      const reading = await harness('anchor')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      await page.keyboard.press('End'); await page.waitForTimeout(400)
+      await followsGrowth('End')
+    })
+    // The headless shell scrolls for neither synthesized touch gestures nor scrollbar drags, so these press for real and
+    // move the transcript as the drag would, in the same task as streamed growth: only the input can tell them apart.
+    await check(label('a move while content streams, with no input, is the layout\'s and keeps the lock'), async () => {
+      await mount()
+      await harness('moveWhileGrowing', 300)
+      locked(await gap(), 'moved while growing')
+    })
+    await check(label('a touch drag lets go'), async () => {
+      await mount()
+      const cdp = await context.newCDPSession(page)
+      const box = await scroller.boundingBox()
+      const x = Math.round(box.x + box.width / 2), y = Math.round(box.y + 100)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + 150 }] })
+      await harness('moveWhileGrowing', 300)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await harness('frames')
+      const reading = await harness('anchor')
+      assert.ok(await gap() > 100, 'the drag moved the transcript')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      await cdp.detach()
+    })
+    await check(label('dragging the scrollbar lets go'), async () => {
+      await mount()
+      const box = await scroller.boundingBox()
+      const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
+      assert.ok(width > 0, 'the transcript shows a scrollbar')
+      await page.mouse.move(box.x + box.width - width / 2, box.y + box.height - 12)
+      await page.mouse.down()
+      await harness('moveWhileGrowing', 300)
+      await page.mouse.up()
+      await harness('frames')
+      const reading = await harness('anchor')
+      assert.ok(await gap() > 100, 'the drag moved the transcript')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+    })
+    await check(label('switching the view away and back keeps the lock, or the reading position'), async () => {
+      await mount()
+      await set({ active: false }); await set({ active: true })
+      locked(await gap(), 'back to a locked transcript')
+      await wheel(-300)
+      const reading = await harness('anchor')
+      await set({ active: false }); await set({ active: true })
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position came back')
+    })
+    await check(label('hiding the transcript and showing it again (a phone\'s rail pane) keeps the lock, or the reading position'), async () => {
+      await mount()
+      await set({ hidden: true }); await set({ hidden: false })
+      locked(await gap(), 'shown again')
+      await followsGrowth('shown again')
+      await wheel(-300)
+      const reading = await harness('anchor')
+      await set({ hidden: true }); await set({ hidden: false })
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position came back')
+    })
+    await check(label('Load older history keeps the reading position, and the transcript locks again at the bottom'), async () => {
+      await mount()
+      await set({ hasEarlier: true })
+      await wheel(-600)
+      const reading = await harness('anchor')
+      await harness('load'); await harness('frames')
+      await page.evaluate(() => window.harness.older(20)); await harness('frames'); await harness('frames')
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed through the prepend')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'and through growth below')
+      await wheel(20_000)
+      await followsGrowth('back at the bottom after loading older history')
+    })
+    await check(label('switching conversations opens the next one at its bottom'), async () => {
+      await mount()
+      await wheel(-500)
+      await set({ conversation: 'other', rows: page ? await page.evaluate(() => window.harness.rowsOf(100, 130)) : [] })
+      locked(await gap(), 'switched')
+      await followsGrowth('switched')
+    })
+    await check(label('no page errors'), () => assert.deepEqual(errors, []))
+    await context.close()
+  }
+
+  // Part 2: the production App in Chat mode.
+  {
+    const live = history('22222222-2222-4222-8222-222222222222', 'aaaaaaa', 60, { running: true })
+    const other = history('33333333-3333-4333-8333-333333333333', 'bbbbbbb', 60)
+    const short = history('55555555-5555-4555-8555-555555555555', 'ccccccc', 2)
+    const all = [[live, 'Live conversation'], [other, 'Other conversation'], [short, 'Short conversation']]
+    const conversations = all.map(([data, title]) => ({ id: data.conversationId, ownerUserId: owner, agentId, title, providerId: 'provider-a',
+      providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }))
+    const context = await browser.newContext({ viewport: { width: 1400, height: 900 } })
+    const page = await context.newPage()
+    page.setDefaultTimeout(15_000)
+    const errors = []
+    page.on('pageerror', (error) => errors.push(error.message))
+    await page.addInitScript(installFetchEventStreams)
+    await page.addInitScript(fakeStreams)
+    // Something lays the page out after each commit and before the next frame, as the reader's pointer hit tests do.
+    await page.addInitScript(() => addEventListener('DOMContentLoaded', () => new MutationObserver(() => document.body.getBoundingClientRect())
+      .observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true })))
+    await page.route('**/*', async (route) => {
+      const url = new URL(route.request().url())
+      if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
+      if (!url.pathname.startsWith('/api/')) return route.continue()
+      const p = url.pathname
+      if (p === '/api/agents') return route.fulfill({ json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] })
+      if (p === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: conversations })
+      for (const [data] of all) {
+        const prefix = `/api/conversations/${data.conversationId}/`
+        if (!p.startsWith(prefix)) continue
+        const tail = p.slice(prefix.length)
+        const response = historyRoute(data, tail, url)
+        // The history read answers after the connection's snapshot, as it usually does.
+        if (response) { await new Promise((resolve) => setTimeout(resolve, 60)); return route.fulfill(response) }
+        // The conversation's contexts answer after its history: their loading line below the transcript then goes.
+        if (tail === 'execution-scopes') { await new Promise((resolve) => setTimeout(resolve, 250)); return route.fulfill({ json: { selectionRequired: false, scopes: [] } }) }
+        if (tail === 'context-estimate') return route.fulfill({ status: 503, json: { error: 'No estimate' } })
+        return route.fulfill({ json: [] })
+      }
+      if (p === '/api/providers') return route.fulfill({ json: [{ ...provider, scope: 'instance' }] })
+      if (p === '/api/admin/providers') return route.fulfill({ json: { providers: [provider], unavailableDefaultRoles: [] } })
+      if (p === '/api/provider-plugins') return route.fulfill({ json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1,
+        capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [] }] })
+      if (p === '/api/runtime-settings') return route.fulfill({ json: settings })
+      if (p === '/api/providers/provider-a/models') return route.fulfill({ json: { providerId: 'provider-a', providerType: 'tensorfold',
+        availability: 'available', error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null,
+          contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } })
+      return route.fulfill({ json: [] })
+    })
+    await installSessionRoutes(page)
+    await page.exposeFunction('__connected', (url) => {
+      const data = all.find(([item]) => url.includes(`/conversations/${item.conversationId}/events`))?.[0]
+      return data ? JSON.stringify(snapshot(data)) : null
+    })
+    const transcript = page.locator('.messages')
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const frames = () => page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    const gap = () => transcript.evaluate((element) => element.scrollHeight - element.clientHeight - element.scrollTop)
+    const settle = async () => { await transcript.hover({ position: { x: 300, y: 200 } }); await frames(); await frames(); await page.waitForTimeout(100); await frames() }
+    const emit = async (type, value) => {
+      assert.ok(await page.evaluate(([type, value]) => window.__streams.emit(type, value), [type, value]) > 0, `${type} delivered`)
+      await settle()
+    }
+    // Opens a conversation and waits until its contexts' loading line is gone.
+    const open = async (title, last) => {
+      await rail.getByRole('button', { name: title, exact: true }).click()
+      await transcript.getByText(last).first().waitFor()
+      await page.getByText('Loading conversation contexts…').waitFor({ state: 'detached' })
+      await settle()
+    }
+    // One more finished turn in a conversation the App shows.
+    const grow = async (data) => {
+      const n = data.runs.length + 1, runId = id(data.prefix + '1', n)
+      data.runs.push(run(data.conversationId, runId, n, 'succeeded'))
+      data.messages.push({ id: id(data.prefix + '2', 2 * n), conversationId: data.conversationId, runId, runSequence: 0, role: 'user', content: `Question ${n}`, createdAt: at(n, 1) },
+        { id: id(data.prefix + '2', 2 * n + 1), conversationId: data.conversationId, runId, runSequence: 2, role: 'assistant', content: `Reply ${n}. ${paragraph}`, createdAt: at(n, 20) })
+      await emit('conversation-state', snapshot(data))
+      await transcript.getByText(`Reply ${n}.`).waitFor()
+      await settle()
+    }
+    const runId = live.runs.at(-1).id
+    const delta = (sequence, text, extra = {}) => ({ conversationId: live.conversationId, runId, sequence, text, reset: false, complete: false, ...extra })
+
+    await page.goto(origin)
+    await transcript.getByText('Question 60').first().waitFor()
+    await settle()
+    await check('the App opens a conversation at its bottom', async () => locked(await gap(), 'opened'))
+
+    await check('a live turn keeps the lock through reasoning, a tool call and its result, and the reply', async () => {
+      await emit('conversation-state', snapshot(live))
+      let sequence = 1
+      for (let i = 0; i < 6; i++) { await emit('assistant-delta', delta(sequence++, `${paragraph} `.repeat(3), { reasoning: true })); locked(await gap(), `reasoning ${i}`) }
+      // The reasoning finishes: its live block goes, and the snapshot brings its durable row (collapsed) and a tool call.
+      await emit('assistant-reset', delta(sequence++, null, { reset: true, complete: true, reasoning: true }))
+      locked(await gap(), 'reasoning finished')
+      const reasoningRow = { id: id('aaaaaaa4', 1), conversationId: live.conversationId, runId, runSequence: 1, content: `${paragraph} `.repeat(18),
+        createdAt: at(60, 2) }
+      live.reasoning.push(reasoningRow)
+      await emit('tool-call-started', { conversationId: live.conversationId, runId, sequence: 2, providerCallId: 'call-live-1', name: 'exec' })
+      locked(await gap(), 'tool call started')
+      await emit('conversation-state', snapshot(live))
+      locked(await gap(), 'durable reasoning row')
+      live.tools.push({ ...tool(live.conversationId, runId, id('aaaaaaa3', 99), 60, 1, 2), providerCallId: 'call-live-1', stdout: 'x\n'.repeat(5) })
+      await emit('conversation-state', snapshot(live))
+      locked(await gap(), 'tool call returned')
+      for (let i = 0; i < 6; i++) { await emit('assistant-delta', delta(sequence++, `${paragraph}\n\n`)); locked(await gap(), `reply ${i}`) }
+    })
+
+    await check('in the App, wheel up lets go through live growth and wheel down to the bottom locks again', async () => {
+      await transcript.hover(); await page.mouse.wheel(0, -400); await page.waitForTimeout(400)
+      const before = await transcript.evaluate((element) => element.scrollTop)
+      assert.ok(await gap() > 100)
+      await emit('assistant-delta', delta(100, `${paragraph}\n\n`.repeat(3)))
+      assert.equal(await transcript.evaluate((element) => element.scrollTop), before, 'the reading position stayed')
+      await transcript.hover(); await page.mouse.wheel(0, 20_000); await page.waitForTimeout(400)
+      await emit('assistant-delta', delta(101, `${paragraph}\n\n`.repeat(3)))
+      locked(await gap(), 'back at the bottom, then more reply')
+    })
+
+    await check('switching conversations opens each one at its bottom, also after scrolling away', async () => {
+      await open('Other conversation', 'Reply 60.')
+      locked(await gap(), 'switched to the other conversation')
+      await grow(other)
+      locked(await gap(), 'the other conversation grew')
+      await transcript.hover(); await page.mouse.wheel(0, -600); await page.waitForTimeout(400)
+      await open('Short conversation', 'Reply 2.')
+      locked(await gap(), 'switched to the short conversation')
+      await open('Live conversation', 'Question 60')
+      locked(await gap(), 'switched back to the live conversation')
+      await open('Other conversation', 'Reply 61.')
+      locked(await gap(), 'switched back to the conversation scrolled away from')
+    })
+
+    await check('leaving the Chat page and coming back keeps the lock', async () => {
+      await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+      await transcript.waitFor({ state: 'detached' })
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await transcript.getByText('Reply 61.').first().waitFor()
+      await settle()
+      locked(await gap(), 'back on the Chat page')
+    })
+    await check('no unexpected page errors (App)', () => assert.deepEqual(errors, []))
+    await context.close()
+  }
+  console.log(JSON.stringify({ checks, browser: browser.version() }, null, 2))
+} catch (error) { failures.push(error) } finally {
+  const cleanup = await Promise.allSettled([browser?.close(), server?.close(), ownsHtml ? fs.unlink(htmlPath) : undefined])
+  for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
+}
+if (failures.length) {
+  for (const failure of failures) console.error('FAIL', failure.message)
+  console.error(`${checks.length} passed, ${failures.length} failed`)
+  throw new AggregateError(failures, 'Scroll lock checks failed.')
+}

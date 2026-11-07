@@ -206,6 +206,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:views` | [`test-views.mjs`](../scripts/test-views.mjs) | Standalone views in StrictMode: wiki tree, channel bindings and their voice/multi-user options, Cron, memory index, skills, web search, language packs, rules, Help |
 | `npm run test:styles` | [`test-styles.mjs`](../scripts/test-styles.mjs) | Production CSS: token contrast, forced colors, reduced motion, narrow layouts |
 | `npm run test:history` | [`test-chat-history.mjs`](../scripts/test-chat-history.mjs) | Transcript windowing, older-history loading and scroll retention |
+| `npm run test:scroll-lock` | [`test-scroll-lock.mjs`](../scripts/test-scroll-lock.mjs) | Transcript bottom lock: kept through every layout change (streaming, reasoning, tool calls, cards, images, resizes), let go only by wheel, keys, touch or scrollbar, regained at the bottom, opened at the bottom on a switch; the hook alone and the Chat-mode App (Coding mode and subagents in `test:coding`) |
 | `npm run test:live-snapshots` | [`test-live-snapshots.mjs`](../scripts/test-live-snapshots.mjs) | Conversation SSE snapshots, reconnects and history reconciliation (below) |
 | `npm run test:editor-writes` | [`test-editor-writes.mjs`](../scripts/test-editor-writes.mjs) | Held write receipts: newer drafts survive, accepted identities and revisions, uploads |
 | `npm run test:agent-editor` | [`test-agent-editor.mjs`](../scripts/test-agent-editor.mjs) | Agents editor drafts, limits and stale receipts |

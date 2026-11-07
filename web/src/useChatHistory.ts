@@ -1,12 +1,14 @@
-import { useLayoutEffect, useMemo, useRef, useState, type UIEvent, type WheelEvent } from 'react'
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  applyChatScrollLayout, createChatScrollState, forceChatScrollToBottom,
-  layoutChatScroll, updateChatScrollFromUser,
+  applyChatScroll, beginChatScrollInput, createChatScrollState, lockChatScroll, observeChatScroll,
+  releaseChatScrollInput, scrollsUp,
 } from './chatScroll.ts'
 import { windowTranscript } from './transcriptWindow.ts'
 
 type Row = { key: string; kind: string }
-type Anchor = { key: string; contentTop: number }
+// The row at the scroller's top and its offset in the content; the row element is kept, since React keeps a keyed row's
+// node through prepends and merges, so restoring needs no query of the transcript.
+type Anchor = { key: string; row: HTMLElement; contentTop: number }
 const topThreshold = 32
 
 // Only mounted rows are inspected, using binary search rather than measuring
@@ -23,23 +25,42 @@ function captureAnchor(element: HTMLElement): Anchor | null {
   }
   const row = children[low] as HTMLElement | undefined
   const key = row?.dataset.transcriptKey
-  return key ? { key, contentTop: row.getBoundingClientRect().top - top + element.scrollTop } : null
+  return key ? { key, row, contentTop: row.getBoundingClientRect().top - top + element.scrollTop } : null
 }
 
-/** `loadEarlier` reads what precedes the loaded rows: an older summary boundary, or (resolving true) an older window of
+// Content coordinates, so only layout movement above the anchor moves the position: writing a previous viewport offset
+// would cancel the reader's own scroll in progress (an animated keyboard scroll).
+function restoreAnchor(element: HTMLElement, anchor: Anchor): Anchor {
+  const row = element.contains(anchor.row) ? anchor.row
+    : element.querySelector<HTMLElement>(`[data-transcript-key="${CSS.escape(anchor.key)}"]`)
+  if (!row) return anchor
+  const contentTop = row.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
+  const delta = contentTop - anchor.contentTop
+  if (Math.abs(delta) > 0.25) element.scrollTop += delta
+  return { key: anchor.key, row, contentTop }
+}
+
+const inTextField = (target: EventTarget | null) =>
+  target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select') !== null)
+
+/** A windowed transcript in a scroller that stays locked to its bottom (chatScroll.ts). Attach `scrollerRef` to the
+ * scrolling element and `contentRef` to its one content child; the hook observes both and the reader's input itself.
+ *
+ * `loadEarlier` reads what precedes the loaded rows: an older summary boundary, or (resolving true) an older window of
  * history rows, which is then shown at once instead of reading on to the next boundary. `onFollow` is called after a
- * commit, a resize or a scroll that leaves the view following the newest rows (at the bottom, no older section opened,
- * nothing loading): the owner may then let go of older history (historyWindow.ts releasedHistoryFloor). */
+ * commit, a resize or a scroll that leaves the view following the newest rows (locked, no older section opened, nothing
+ * loading): the owner may then let go of older history (historyWindow.ts releasedHistoryFloor). */
 export function useChatHistory<T extends Row>(
-  rows: T[], conversationKey: string, active: boolean,
+  rows: T[], conversationKey: string,
   hasEarlier: boolean, loadEarlier: (signal: AbortSignal) => Promise<boolean | void>,
   retainedKey: string | null = null, onFollow: (() => void) | null = null,
 ) {
-  const messagesRef = useRef<HTMLDivElement>(null)
+  const messagesRef = useRef<HTMLDivElement | null>(null)
   const contentRef = useRef<HTMLDivElement>(null)
   const scroll = useRef(createChatScrollState())
-  const userScrollPending = useRef(false)
-  const unreportedScroll = useRef(0)
+  // The scroller last observed, and whether it was hidden then (display: none resets its position).
+  const observed = useRef<{ element: HTMLElement | null; hidden: boolean }>({ element: null, hidden: false })
+  const inputEnd = useRef<number | null>(null)
   const anchor = useRef<Anchor | null>(null)
   const [selection, setSelection] = useState<{ key: string; start: string | null } | null>(null)
   const [request, setRequest] = useState<{ key: string; loading: boolean; error: string | null } | null>(null)
@@ -51,66 +72,132 @@ export function useChatHistory<T extends Row>(
   const loadingOlder = request?.key === conversationKey && request.loading
   const olderError = request?.key === conversationKey ? request.error : null
   const hasOlder = window.hasOlder || hasEarlier
+  // Observers and listeners outlive renders: everything they read comes from here or from refs.
   const latest = useRef({ conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined })
   useLayoutEffect(() => { latest.current = { conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined } })
   const follow = () => {
-    if (scroll.current.bottomLocked && !revealing.current && !latest.current.pinned) latest.current.onFollow?.()
+    if (scroll.current.locked && !revealing.current && !latest.current.pinned) latest.current.onFollow?.()
   }
 
-  const sync = () => {
+  const loadOlder = () => {
+    const current = latest.current
+    const element = messagesRef.current
+    if (!element || revealing.current || (!current.window.hasOlder && !current.hasEarlier)) return
+    revealing.current = true
+    anchor.current = captureAnchor(element)
+    scroll.current = { ...scroll.current, locked: false }
+    setSelection({ key: current.conversationKey, start: current.window.startKey })
+    setRequest({ key: current.conversationKey, loading: true, error: null })
+  }
+
+  const forceBottom = () => {
+    controller.current?.abort(); controller.current = null
+    revealing.current = false
+    loadedRows.current = false
+    setSelection(null); setRequest(null)
+    anchor.current = null
+    const element = messagesRef.current
+    if (element) scroll.current = applyChatScroll(lockChatScroll(scroll.current, latest.current.conversationKey, element), element)
+    else scroll.current = { ...scroll.current, locked: true }
+    // Following again; the cleared selection need not change the mounted rows, so no commit may report it.
+    latest.current.onFollow?.()
+  }
+
+  // Every scroll event, size change, commit of the mounted rows and end of an input arrives here.
+  const observe = () => {
     const element = messagesRef.current
     if (!element) return
-    const key = latest.current.conversationKey
-    if (scroll.current.conversationKey !== key) {
-      anchor.current = null
-      userScrollPending.current = false
-      unreportedScroll.current = 0
-    } else {
-      const movement = element.scrollTop - scroll.current.lastScrollTop
-      // A commit may observe a native scroll before its event. Keep its direction
-      // until onScroll handles top loading / bottom release, even after layout
-      // records the new position. Content shrinkage that clamps scrollTop is not input.
-      if (Math.abs(movement) >= 0.25 && (userScrollPending.current || !scroll.current.bottomLocked)
-        && scroll.current.lastScrollTop <= Math.max(0, element.scrollHeight - element.clientHeight))
-        unreportedScroll.current = Math.sign(movement)
-    }
-    if (userScrollPending.current && element.scrollTop < scroll.current.lastScrollTop) {
-      scroll.current = updateChatScrollFromUser(scroll.current, element)
-      anchor.current = captureAnchor(element)
-    } else if (!scroll.current.bottomLocked) {
-      const currentAnchor = anchor.current
-      const row = currentAnchor ? element.querySelector<HTMLElement>(
-        `[data-transcript-key="${CSS.escape(currentAnchor.key)}"]`,
-      ) : null
-      if (row && currentAnchor) {
-        // Native scrolling can advance between its event and this commit. Compare
-        // content coordinates so that only layout movement restores the anchor;
-        // writing the previous viewport offset would cancel animated keyboard scroll.
-        const contentTop = row.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
-        const delta = contentTop - currentAnchor.contentTop
-        if (Math.abs(delta) > 0.25) element.scrollTop += delta
-        anchor.current = { ...currentAnchor, contentTop }
+    if (element.clientHeight === 0) { observed.current.hidden = true; return }
+    const restored = observed.current.element !== element || observed.current.hidden
+    observed.current = { element, hidden: false }
+    const current = latest.current
+    const before = scroll.current
+    if (before.conversationKey !== current.conversationKey) anchor.current = null
+    const now = performance.now()
+    const decision = observeChatScroll(before, current.conversationKey, element, now, restored)
+    scroll.current = applyChatScroll(decision, element)
+    if (!scroll.current.locked) {
+      // Hold the reading position against layout above it (older rows, a block opening or closing, a release).
+      if (anchor.current) anchor.current = restoreAnchor(element, anchor.current)
+      if (decision.readerMoved || !anchor.current) anchor.current = captureAnchor(element)
+      scroll.current = { ...scroll.current, scrollTop: element.scrollTop }
+    } else anchor.current = null
+    if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
+    if (scroll.current.locked && Number.isFinite(scroll.current.intentUntil) && scroll.current.intentUntil > now)
+      // The input's end pins the bottom again unless the reader left it by then.
+      inputEnd.current = setTimeout(() => { inputEnd.current = null; listeners.current.observe() }, scroll.current.intentUntil - now + 1)
+    if (before.conversationKey === current.conversationKey) {
+      if (before.locked && !scroll.current.locked) {
+        // The reader left the newest rows: keep the ones they browse in the window.
+        if (!current.pinned) setSelection({ key: current.conversationKey, start: current.window.startKey })
+      } else if (!before.locked && scroll.current.locked && current.pinned) {
+        forceBottom()
+        return
       }
-      scroll.current = { ...scroll.current, lastScrollTop: element.scrollTop }
+      if (decision.readerMoved && element.scrollTop < before.scrollTop && element.scrollTop <= topThreshold) loadOlder()
     }
-    scroll.current = applyChatScrollLayout(layoutChatScroll(
-      scroll.current, key, element, userScrollPending.current,
-    ), element)
-    userScrollPending.current = false
     follow()
   }
-  // Synchronous layout work only when the mounted history or its identity changes
-  // (anchor restoration must precede paint). Every other size change - streamed partials,
-  // expanded details, a resized viewport - reaches sync through the observer after the
-  // browser's own layout, so unrelated parent renders never force a transcript layout.
-  useLayoutEffect(sync, [window.rows, conversationKey, active])
-  useLayoutEffect(() => {
-    if (!active || !contentRef.current || !messagesRef.current) return
-    const observer = new ResizeObserver(sync)
-    observer.observe(contentRef.current)
-    observer.observe(messagesRef.current)
-    return () => observer.disconnect()
-  }, [active])
+
+  const input = (held = false) => { scroll.current = beginChatScrollInput(scroll.current, performance.now(), held) }
+  const release = () => {
+    scroll.current = releaseChatScrollInput(scroll.current, performance.now())
+    observe()
+  }
+  const listeners = useRef({ observe, input, release, loadOlder })
+  useLayoutEffect(() => { listeners.current = { observe, input, release, loadOlder } })
+
+  // The scroller's lifetime bounds its observer and listeners; its first observation (the observer's initial report,
+  // after layout and before paint) opens it at the bottom, or back at the reader's position when it was remounted.
+  const scrollerRef = useCallback((element: HTMLDivElement | null) => {
+    messagesRef.current = element
+    if (!element) return
+    const onObserve = () => listeners.current.observe()
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY >= 0) return
+      listeners.current.input()
+      // A short transcript cannot scroll to its top: the wheel itself asks for older history there.
+      if (element.scrollTop <= topThreshold) listeners.current.loadOlder()
+    }
+    const onKey = (event: KeyboardEvent) => {
+      if (!scrollsUp(event.key, event.shiftKey) || inTextField(event.target)) return
+      if (event.target === document.body || event.target instanceof Node && element.contains(event.target)) listeners.current.input()
+    }
+    const onTouchStart = () => listeners.current.input(true)
+    const onTouchEnd = () => listeners.current.release()
+    // The scrollbar (a press on the scroller outside its content box) and middle-button autoscroll.
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.button === 1 || event.target === element && (event.offsetX >= element.clientWidth || event.offsetY >= element.clientHeight))
+        listeners.current.input()
+    }
+    const observer = new ResizeObserver(onObserve)
+    observer.observe(element)
+    if (contentRef.current) observer.observe(contentRef.current)
+    element.addEventListener('scroll', onObserve, { passive: true })
+    element.addEventListener('wheel', onWheel, { passive: true })
+    element.addEventListener('touchstart', onTouchStart, { passive: true })
+    element.addEventListener('touchend', onTouchEnd, { passive: true })
+    element.addEventListener('touchcancel', onTouchEnd, { passive: true })
+    element.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      observer.disconnect()
+      element.removeEventListener('scroll', onObserve)
+      element.removeEventListener('wheel', onWheel)
+      element.removeEventListener('touchstart', onTouchStart)
+      element.removeEventListener('touchend', onTouchEnd)
+      element.removeEventListener('touchcancel', onTouchEnd)
+      element.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKey)
+      if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
+      if (messagesRef.current === element) messagesRef.current = null
+    }
+  }, [])
+
+  // Synchronous layout work only when the mounted history or its identity changes (anchor restoration must precede
+  // paint). Every other size change - streamed partials, expanded details, a resized viewport - reaches observe through
+  // the observer after the browser's own layout, so unrelated parent renders never force a transcript layout.
+  useLayoutEffect(observe, [window.rows, conversationKey])
   useLayoutEffect(() => {
     controller.current?.abort()
     controller.current = null
@@ -120,17 +207,6 @@ export function useChatHistory<T extends Row>(
     setRequest(null)
     return () => { controller.current?.abort() }
   }, [conversationKey])
-
-  const loadOlder = () => {
-    const current = latest.current
-    const element = messagesRef.current
-    if (!element || revealing.current || (!current.window.hasOlder && !current.hasEarlier)) return
-    revealing.current = true
-    anchor.current = captureAnchor(element)
-    scroll.current = { ...scroll.current, bottomLocked: false, lastScrollTop: element.scrollTop }
-    setSelection({ key: current.conversationKey, start: current.window.startKey })
-    setRequest({ key: current.conversationKey, loading: true, error: null })
-  }
 
   // Older metadata is requested only when the next section has no known boundary.
   // Each response is bounded; abort on navigation/return to live history. A page
@@ -160,52 +236,5 @@ export function useChatHistory<T extends Row>(
     })
   })
 
-  const forceBottom = () => {
-    controller.current?.abort(); controller.current = null
-    revealing.current = false
-    loadedRows.current = false
-    setSelection(null); setRequest(null)
-    anchor.current = null; userScrollPending.current = false; unreportedScroll.current = 0
-    const element = messagesRef.current
-    if (element) scroll.current = applyChatScrollLayout(
-      forceChatScrollToBottom(scroll.current, conversationKey, element), element,
-    )
-    else scroll.current = { ...scroll.current, bottomLocked: true }
-    // Following again; the cleared selection need not change the mounted rows, so no commit may report it.
-    latest.current.onFollow?.()
-  }
-
-  const onScroll = (event: UIEvent<HTMLDivElement>) => {
-    const element = event.currentTarget
-    const movement = element.scrollTop - scroll.current.lastScrollTop
-    const movedUp = Math.abs(movement) >= 0.25 ? movement < 0 : unreportedScroll.current < 0
-    // Layout restoration also emits scroll events; those must not fetch a page
-    // or turn an explicit history expansion back into a bottom lock.
-    if (Math.abs(movement) < 0.25 && unreportedScroll.current === 0) return
-    unreportedScroll.current = 0
-    userScrollPending.current = false
-    scroll.current = updateChatScrollFromUser(scroll.current, element)
-    if (scroll.current.bottomLocked) {
-      if (selection?.key === conversationKey) forceBottom()
-      else follow()
-    } else {
-      anchor.current = captureAnchor(element)
-      if (selectedStart === undefined) setSelection({ key: conversationKey, start: window.startKey })
-      if (movedUp && element.scrollTop <= topThreshold) loadOlder()
-    }
-  }
-  const onWheel = (event: WheelEvent<HTMLDivElement>) => {
-    if (event.deltaY >= 0) return
-    userScrollPending.current = true
-    // A wheel gesture cannot leave live-follow mode when the short transcript
-    // has nowhere to scroll. loadOlder pins explicitly if history is available.
-    if (selectedStart === undefined && event.currentTarget.scrollTop > 0)
-      setSelection({ key: conversationKey, start: window.startKey })
-    if (event.currentTarget.scrollTop <= topThreshold) loadOlder()
-  }
-  return {
-    rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder,
-    messagesRef, contentRef, forceBottom, onScroll, onWheel,
-    onTouchMove: () => { userScrollPending.current = true },
-  }
+  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom }
 }
