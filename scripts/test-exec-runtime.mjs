@@ -140,8 +140,12 @@ function settled(result, status) {
   const stagedName = '0123456789abcdef0123456789abcdef.tmp';
   const stagingDirectories = [path.join(workspace, '.harness-staging'),
     path.join(workspace, 'projects', projectId, 'worktrees', '.harness-staging')];
+  // The runtime already seeded the agent root's .gitignore through the first one, and left nothing behind.
+  assert.deepEqual(await readdir(stagingDirectories[0]), []);
+  assert.match(await readFile(path.join(workspace, agent, '.gitignore'), 'utf8'), /^# Harness-managed workspace runtime directories\n/);
+  assert.deepEqual((await readdir(path.join(workspace, agent))).filter(name => /^\.harness-[0-9a-f]{32}\.tmp$/.test(name)), []);
   for (const directory of stagingDirectories) {
-    await mkdir(directory, { mode: 0o700 });
+    await mkdir(directory, { mode: 0o700, recursive: true });
     await chown(directory, 1654, 1654);
     await writeFile(path.join(directory, stagedName), 'prepared');
     await chown(path.join(directory, stagedName), 1654, 1654);

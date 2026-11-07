@@ -264,8 +264,8 @@ writers; coordinate concurrent writers instead of relying on a revision hash as 
 cross-process lock.
 
 The prepared content is written in a service-only staging directory beside the root
-(`Workspaces:RootPath/.harness-staging` for an agent workspace,
-`projects/<id>/worktrees/.harness-staging` for a worktree) and published by one atomic
+(`users/<owner>/.harness-staging` under `Workspaces:RootPath` for an agent workspace,
+`projects/<id>/worktrees/.harness-staging` in that owner's tree for a worktree) and published by one atomic
 rename. A new file is published create-only (`RENAME_NOREPLACE`); where the filesystem refuses
 that flag (an NFS share) it is published by a hard link, which fails when the name exists, and
 the staging name is then removed, so an existing file is never replaced. No sandbox policy grants those parents, so no command, language server, check or
