@@ -70,7 +70,6 @@ These apply to `file_write`, `file_edit`, `file_create`, a `node_copy` destinati
 ### Out of scope, documented as limits
 - **Desktop control:** the device's Stop Agent and the Wayland portal remain its controls.
 - **Commands that delete through other means:** programs, scripts, `mv` over a file, `rsync --delete`, package managers, `git clean`/`reset`.
-- **Keystrokes typed into an interactive terminal after its start.** Each submitted line is analysed; a pasted script is analysed per line. This is an exception to the "after its start" limit for interactive terminals: lines are checked.
 - **Reads:** reads are never gated.
 
 These limits are stated in docs and in the model's node notice. Avoiding false "workspace-only" claims stays a rule (`companion-implementation.md` line 1284).
@@ -83,10 +82,49 @@ These limits are stated in docs and in the model's node notice. Avoiding false "
 - **PowerShell and cmd:** a new conservative lexer.
   - It handles statements split on `;`, `&&`, `||`, `|` and newlines; quoting (`'…'`, `"…"` with backtick escapes); `-Path`, `-LiteralPath`, `-Recurse`, `-Force` and positional parameters; the aliases; `cmd /c` nesting; and `powershell -Command`/`pwsh -Command`.
   - Script blocks, `&` invocation of a non-literal, splatting and variables in a target fail closed for deletes (they ask).
+- **Interactive terminals** (`exec_interactive`) on a device: the starting command, and every line later submitted as input (text up to each newline), are analysed with the terminal's shell. Raw keystrokes without a newline (editor keys, arrows) are not commands and are not analysed.
 - **Path semantics follow the device's OS:**
   - Windows is case-insensitive, accepts `/` and `\`, and has drive letters, UNC paths and `~`/`$HOME`/`$env:USERPROFILE`/`%USERPROFILE%` expansions.
   - POSIX is case-sensitive, with `~` and `$HOME`.
   - `..` is normalised lexically; symlinks cannot be resolved server-side and are documented as a limit.
+
+## Interfaces (shared by the implementing work)
+
+```csharp
+// src/Harness.Server/Companion/DeviceActionPolicy.cs: pure, no I/O.
+internal sealed record DeviceActionRequest(
+    string ToolName,                  // exec, exec_interactive (start or input line), file_write, file_edit, file_create, node_copy
+    string Os,                        // "windows" | "linux" | "macos" as the device reports it
+    string? Shell,                    // resolved shell for exec/exec_interactive: bash, sh, zsh, dash, fish, pwsh, powershell, cmd
+    string? Command,                  // the command or submitted input line; null for file tools
+    string? WorkingDirectory,         // absolute device path the command runs in (route cwd or home)
+    IReadOnlyList<string> WritePaths, // absolute device paths a file tool writes (node_copy destination included)
+    string Home,                      // the device's reported home
+    IReadOnlyList<string> ApprovedFolders);
+
+internal enum DeviceActionKind { DeleteOutsideFolders, Catastrophic, ProtectedPath }
+
+internal sealed record DeviceActionFinding(
+    DeviceActionKind Kind,
+    string Reason,                        // one short sentence for the user and the model
+    IReadOnlyList<string> Targets,        // resolved device paths, or the unresolved text
+    IReadOnlyList<string> FolderChoices); // DeleteOutsideFolders only: ancestors shallowest to deepest, never a root or home itself; may be empty
+
+internal sealed record DeviceActionDecision(IReadOnlyList<DeviceActionFinding> Findings)
+{
+    internal bool RequiresConfirmation => Findings.Count > 0;
+    internal bool OnceOnly => Findings.Any(f => f.Kind is not DeviceActionKind.DeleteOutsideFolders);
+}
+
+internal static class DeviceActionPolicy
+{
+    internal static DeviceActionDecision Classify(DeviceActionRequest request);
+    internal static IReadOnlyList<string> DefaultApprovedFolders(string os, string home); // <home>/Harness + OS temp
+    internal static bool IsWithin(string os, string path, string folder);                 // device path semantics
+}
+```
+
+There is one card per call, listing every finding. It offers the `conversation` and `folder` scopes only when `OnceOnly` is false. A `conversation` grant covers later `DeleteOutsideFolders` findings in the same conversation and on the same device whose targets all lie within the granted folder (the deepest choice offered for the target).
 
 ## Data and API (schema version 4)
 - **`device_approved_folders`:** owner, device, path, created_at, created_by (`default`, `user` or `confirmation`). Private to the owner under RLS, like the other device tables. The defaults are materialised when a device first reports its home and OS, and the user can remove them.
