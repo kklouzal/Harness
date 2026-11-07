@@ -564,7 +564,9 @@ internal sealed class RunWorker(
                         (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
                          OR child.created_at < clock_timestamp()-interval '1 hour'))
                 ORDER BY r.created_at, r.id
-                FOR UPDATE OF r SKIP LOCKED
+                -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
+                -- (FOR KEY SHARE, for example a message inserted for it) does not make the claim skip it.
+                FOR NO KEY UPDATE OF r SKIP LOCKED
                 LIMIT 1
             )
             UPDATE runs AS r

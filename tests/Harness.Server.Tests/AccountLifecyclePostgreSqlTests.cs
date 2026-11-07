@@ -362,6 +362,27 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal(work.QueuedJob, await ClaimJobAsync(rig, owner));
     }
 
+    // A foreign-key check (an insert that names a queued run, such as a steering message) holds a key share on the run's
+    // row until it commits. The claim changes no key column, so that share is no reason to skip the run until a later poll.
+    [PostgreSqlFact]
+    public async Task AClaimTakesAQueuedRunThatAForeignKeyCheckIsHolding()
+    {
+        await using var rig = await StartAsync();
+        var (owner, _) = await rig.AccountAsync();
+        var work = await SeedWorkAsync(rig, owner);
+        await using var holder = new NpgsqlConnection(rig.Cs);
+        await holder.OpenAsync(Token);
+        await using var held = await holder.BeginTransactionAsync(Token);
+        await using (var share = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run FOR KEY SHARE", holder, held))
+        {
+            share.Parameters.AddWithValue("run", work.QueuedRun);
+            Assert.Equal(1, await share.ExecuteScalarAsync(Token));
+        }
+        Assert.Equal(work.QueuedRun, (await RunWorker.ClaimForOwnerAsync(rig.Cs, owner, Token, [], [], []))?.Id);
+        await held.RollbackAsync(Token);
+        Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM runs WHERE id=@id", ("id", work.QueuedRun)));
+    }
+
     // Turn admission's owner row lock is a mutex among the owner's writers, not a barrier against the key shares that the
     // owner's claims and every foreign-key insert take: it neither waits for those nor holds them up, and it still holds a
     // disable (FOR UPDATE) off until the admitted run is there to cancel.
