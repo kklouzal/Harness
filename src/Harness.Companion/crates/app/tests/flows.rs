@@ -1197,7 +1197,9 @@ async fn a57a_a_device_that_is_never_idle_still_moves_by_the_limit() {
     assert_eq!(through_new.hello.companion_url, moved);
     let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
     assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
-    let ended = through_new.call_ok("process.inspect", serde_json::json!({ "job_id": job }), None).await;
+    // The lost connection's cancellation runs on its own threads (signal, grace, report), so the new session can be acknowledged
+    // before the job has ended: wait for its end, then require it to be the cancellation.
+    let ended = job_finished(&mut through_new, &job).await;
     assert_eq!(ended["state"], "cancelled");
     assert!(ended["reason"].as_str().unwrap().contains("connection to Harness was lost"), "{ended}");
     through_new.call_ok("process.start", sh("true"), None).await;
