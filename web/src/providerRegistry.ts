@@ -34,8 +34,8 @@ export type ProviderRecord = {
 
 const providerCredentialKinds = ['none', 'basic', 'bearer', 'headers'] as const
 export type ProviderCredentialKind = typeof providerCredentialKinds[number]
-/** A shared HTTP provider's write-only credential: whether one is stored, its kind and, for basic, the username.
- * Passwords, tokens and header names or values are never returned. */
+/** A shared HTTP provider's write-only credential: whether one is stored, its kind and, for basic, the username (null
+ * when the server cannot decrypt the stored credential). Passwords, tokens and header names or values are never returned. */
 export type ProviderCredential = { configured: boolean; kind: ProviderCredentialKind; username: string | null }
 
 /** The Authentication section of the form. Secrets are write-only: the draft never holds a saved value. */
@@ -70,7 +70,7 @@ export const MAX_PROVIDER_PASSWORD = 4_096
 /** C0 and C1 control characters. */
 const CONTROL_CHARACTER = /[\u0000-\u001f\u007f-\u009f]/
 const validUsername = (value: string) => value.length >= 1 && value.length <= MAX_PROVIDER_USERNAME
-  && !CONTROL_CHARACTER.test(value) && !value.includes(':')
+  && !CONTROL_CHARACTER.test(value) && !value.includes(':') && value === value.trim()
 const transportHeaders = new Set(TRANSPORT_HEADERS)
 
 type ProviderConfigurationValue = string | number | boolean
@@ -307,7 +307,8 @@ function decodeProviderCredential(value: unknown, plugin: ProviderPluginDescript
       || value.configured !== (value.kind !== 'none') || (value.configured && !providerTakesCredential(plugin)))
     throw new Error('Provider credential is invalid.')
   const username = value.username ?? null
-  if (value.kind === 'basic' ? typeof username !== 'string' || !validUsername(username) : username !== null)
+  // A basic credential the server cannot decrypt (no key, another key) comes without its username.
+  if (value.kind === 'basic' ? username !== null && (typeof username !== 'string' || !validUsername(username)) : username !== null)
     throw new Error('Provider credential username is invalid.')
   return { configured: value.configured, kind: value.kind, username: username as string | null }
 }
@@ -535,7 +536,7 @@ function providerCredentialError(draft: ProviderCredentialDraft): string | undef
   if (draft.kind === 'basic') {
     if (draft.username.length === 0) return 'Enter the username.'
     if (!validUsername(draft.username))
-      return `The username is 1–${MAX_PROVIDER_USERNAME} characters, without control characters or a colon (:).`
+      return `The username is 1–${MAX_PROVIDER_USERNAME} characters, without control characters, a colon (:) or surrounding spaces.`
     if (draft.password.length === 0) return 'Enter the password.'
     if (draft.password.length > MAX_PROVIDER_PASSWORD || CONTROL_CHARACTER.test(draft.password))
       return `The password is 1–${MAX_PROVIDER_PASSWORD.toLocaleString('en-US')} characters, without line breaks or other control characters.`
@@ -550,7 +551,7 @@ function providerCredentialError(draft: ProviderCredentialDraft): string | undef
 }
 
 /** Harness appends /v1 to these base URLs itself; TensorFold splits its routes at /v1, so it keeps accepting it. */
-const baseUrlEndsInVersion = (type: string, url: URL) => type !== 'tensorfold' && /\/v1\/?$/.test(url.pathname)
+const baseUrlEndsInVersion = (type: string, url: URL) => type !== 'tensorfold' && /\/v1\/?$/i.test(url.pathname)
 
 export function providerModelValue(type: string, model: string): string {
   return type === 'automatic1111' ? 'last-generation' : model.trim()

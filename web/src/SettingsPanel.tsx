@@ -303,7 +303,9 @@ function ProviderCredentialFieldset({ settings }: { settings: SettingsController
     setProviderModelCatalog(null)
     setProviderDiscoveryConnectionStatus(null)
   }
-  const storedSummary = stored && (stored.kind === 'basic' ? `Configured: basic credentials for the username “${stored.username}”.`
+  const storedSummary = stored && (stored.kind === 'basic' ? (stored.username === null
+    ? 'Configured: basic credentials that cannot be read with the current credential key; replace them.'
+    : `Configured: basic credentials for the username “${stored.username}”.`)
     : stored.kind === 'bearer' ? 'Configured: a bearer token.' : 'Configured: custom headers.')
   return (
     <fieldset className="provider-wide-field provider-credential" disabled={providerMutation !== null}>
