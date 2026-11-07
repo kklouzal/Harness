@@ -27,6 +27,9 @@ async fn connected(harness: &FakeHarness) -> (Bed, FakeDesktop, std::sync::Arc<h
     let app = bed.app(harness.trust(), &fake);
     app.start();
     let session = harness.next_session().await;
+    // The fake has the session at the handshake, before the app records it as connected (which clears its last error):
+    // a test acting on the app at once would race that.
+    wait_for("Connected", || app.connection() == Connection::Connected).await;
     (bed, fake, app, session)
 }
 
