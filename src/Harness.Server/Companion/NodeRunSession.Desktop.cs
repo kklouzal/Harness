@@ -133,7 +133,8 @@ internal sealed partial class NodeRunSession
     private async Task<NodeToolOutcome> FrameOutcomeAsync(NodeTarget target, CompanionCaptureResult frame, NodeToolRequest request, JsonObject receipt, NodeBook book, bool success, CancellationToken cancellationToken)
     {
         var extension = frame.MimeType == "image/jpeg" ? ".jpg" : frame.MimeType == "image/webp" ? ".webp" : ".png";
-        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, $"frame-{(Guid.TryParse(frame.FrameId, out var frameId) ? frameId : Guid.NewGuid()):N}{extension}", request, book, cancellationToken);
+        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, frame.ArtifactId, $"frame-{(Guid.TryParse(frame.FrameId, out var frameId) ? frameId : Guid.NewGuid()):N}{extension}", request, book,
+            readBack: request.SupportsImages, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         receipt["node"] = target.Label;
         receipt["frame_id"] = frame.FrameId;
@@ -161,8 +162,9 @@ internal sealed partial class NodeRunSession
             success ? null : "The desktop action failed; see the receipt.");
     }
 
+    // readBack: whether the model is shown the file. Only then are its bytes read back, under a media lease.
     private async Task<(string? Relative, byte[]? Bytes, NodeReceipt? Failure)> SaveDeviceOutputAsync(NodeTarget target, string artifactId, string name,
-        NodeToolRequest request, NodeBook book, CancellationToken cancellationToken)
+        NodeToolRequest request, NodeBook book, bool readBack, CancellationToken cancellationToken)
     {
         var relative = MediaStorage.DeviceOutputPath(request.ExecutionId, name);
         try
@@ -183,6 +185,7 @@ internal sealed partial class NodeRunSession
                 if (!finished) parent.TryDeleteFile(parent.FileName);
             }
             await Service.Media.RecordDeviceOutputAsync(Claim, request.AgentId, request.ExecutionId, cancellationToken);
+            if (!readBack) return (relative, null, null);
             // Read back so the bytes that go to the model are the ones stored, not whatever the device
             // said they were. Above the ceiling this fails, whatever the device reported.
             if (request.MediaLeases is not { } leases) return (relative, await ReadBackAsync(relative, request.Workspace, cancellationToken), null);
@@ -354,7 +357,8 @@ internal sealed partial class NodeRunSession
             return NodeToolOutcome.Failed(new(NodeReceipts.DeviceError, CompanionProtocol.Errors.RecordingFailed, target.Label, JsonValue.Create(false), false, null, Available(book),
                 $"The recording on {target.Label} produced no usable file: {result.Reason ?? result.State}."));
         var extension = result.MimeType switch { "video/webm" => ".webm", "video/x-matroska" => ".mkv", _ => ".mp4" };
-        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, artifactId, "recording" + extension, request, book, cancellationToken);
+        var (relative, bytes, failure) = await SaveDeviceOutputAsync(target, artifactId, "recording" + extension, request, book,
+            readBack: request.SupportsVideos, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var receipt = RecordingReceipt(target, result, relative, request.SupportsVideos);
         receipt["note"] = result.State == "complete" ? null
