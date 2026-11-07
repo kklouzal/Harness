@@ -3605,17 +3605,36 @@ export async function findForumPost(
     (posts, hasMore) => posts.find((post) => post?.postId === postId) ?? (hasMore ? undefined : null))
 }
 
+// A post's starter for recovery. A malformed one (forumStarterMessage's inbound error; it has both a
+// starter ID and content) is dropped as live ingestion drops an invalid message and counts as no
+// starter, so the caller marks it seen. A starter the post's cursor already covers was judged on an
+// earlier pass and is not dropped again.
+function recoveredForumStarter(post, activeClient, cursor, dropped) {
+  try {
+    return forumStarterMessage(post, activeClient)
+  } catch (reason) {
+    if (reason?.dropReason == null) throw reason
+    const createdAt = post.createdAt instanceof Date ? post.createdAt.getTime() : NaN
+    if (!Number.isFinite(createdAt) || !historyCursorCovers(cursor, createdAt, post.starterMessageId))
+      dropped(reason, validString(post.starterMessageId) ? post.starterMessageId : null)
+    return null
+  }
+}
+
 // One recovery pass over a forum target: lists posts active since the scan floor, ingests each
 // one's starter and the history after its cursor, then compacts the target's state. Returns null
 // when isCurrent() turns false (the runtime was replaced); errors propagate and leave the floor.
 // A post with more history than maximumHistoryPages keeps the cursor it reached and continues on
 // the next pass, so a long backlog finishes over several polls instead of failing every poll.
+// A malformed starter is handed to dropped() and marked seen; its history and the other posts are
+// still recovered. Every other error (listing, history page, cursor) still fails the forum's pass.
 export async function recoverForumTarget(activeClient, target, pollStartedAt, {
-  isCurrent = () => true, alreadySeen, ingest,
+  isCurrent = () => true, alreadySeen, ingest, dropped,
   maximumHistoryPages = MAX_FORUM_HISTORY_RECOVERY_PAGES,
 } = {}) {
   if (!Number.isFinite(pollStartedAt) || typeof alreadySeen !== 'function'
-      || typeof ingest !== 'function' || typeof isCurrent !== 'function'
+      || typeof ingest !== 'function' || typeof dropped !== 'function'
+      || typeof isCurrent !== 'function'
       || !Number.isSafeInteger(maximumHistoryPages) || maximumHistoryPages < 1)
     throw new Error('Invalid Cloak forum recovery pass.')
   let recovered = 0
@@ -3634,7 +3653,7 @@ export async function recoverForumTarget(activeClient, target, pollStartedAt, {
     if (activeAt < previous.at || activeAt === previous.at && previous.seen === null) continue
     let starterObservedAt = null
     if (!target.starterIds.has(post.postId)) {
-      const starter = forumStarterMessage(post, activeClient)
+      const starter = recoveredForumStarter(post, activeClient, previous, dropped)
       const starterAt = starter?.createdAt instanceof Date
         ? starter.createdAt.getTime() : NaN
       if (starter === null || !Number.isFinite(starterAt)
@@ -6704,6 +6723,8 @@ async function start(raw) {
             isCurrent,
             alreadySeen: (messageId) => recentMessages.has(messageId),
             ingest: (message) => ingestMessage(message, true),
+            dropped: (reason, messageId) => emit({ type: 'dropped',
+              reason: reason.dropReason, eventKey: messageId === null ? null : `message:${messageId}` }),
           })
           if (pass === null) return
           const { postCount, recovered } = pass

@@ -65,7 +65,7 @@ public sealed class HttpsAutomationTests
             var final = await second;
             Assert.Equal(!disable, final.Configured);
             Assert.Equal(disable ? null : "second.example.test", final.Hostname);
-            Assert.Equal(disable ? null : "second.example.test", api.IngressHostname);
+            Assert.Equal(disable ? null : "second.example.test", api.LeafHostname);
         }
         finally
         {
@@ -153,15 +153,6 @@ public sealed class HttpsAutomationTests
         using var issuer = Json(automation.CertificateAuthorityIssuer());
         Assert.Equal("harness-local-ca", issuer.RootElement.GetProperty("spec")
             .GetProperty("ca").GetProperty("secretName").GetString());
-
-        using var ingress = Json(automation.Ingress("harness.example.test"));
-        var ingressSpec = ingress.RootElement.GetProperty("spec");
-        Assert.Equal("nginx", ingressSpec.GetProperty("ingressClassName").GetString());
-        Assert.Equal("harness.example.test", ingressSpec.GetProperty("rules")[0].GetProperty("host").GetString());
-        Assert.Equal("harness-tls", ingressSpec.GetProperty("tls")[0].GetProperty("secretName").GetString());
-        Assert.Equal("harness-web", ingressSpec.GetProperty("rules")[0].GetProperty("http")
-            .GetProperty("paths")[0].GetProperty("backend").GetProperty("service")
-            .GetProperty("name").GetString());
     }
 
     [Fact]
@@ -361,48 +352,38 @@ public sealed class HttpsAutomationTests
     private const string ReadyCertificate = """
         {"spec":{"dnsNames":["harness.example.test"]},"status":{"conditions":[{"type":"Ready","status":"True"}]}}
         """;
-    private const string MatchingIngress = """
-        {"spec":{"rules":[{"host":"harness.example.test"}],"tls":[{"hosts":["harness.example.test"],"secretName":"harness-tls"}]}}
-        """;
 
-    public static TheoryData<string, string> MalformedHttpsMetadata => new()
+    public static TheoryData<string> MalformedHttpsMetadata => new()
     {
-        { "[]", MatchingIngress },
-        { "42", MatchingIngress },
-        { "null", MatchingIngress },
-        { ReadyCertificate.Replace("\"Ready\"", "3", StringComparison.Ordinal), MatchingIngress },
-        { ReadyCertificate.Replace("\"True\"", "false", StringComparison.Ordinal), MatchingIngress },
-        { "{\"status\":{\"conditions\":{}}}", MatchingIngress },
-        { "{\"status\":{\"conditions\":[3]}}", MatchingIngress },
-        { ReadyCertificate.Replace("\"harness.example.test\"", "true", StringComparison.Ordinal), MatchingIngress },
-        { ReadyCertificate, MatchingIngress.Replace("\"host\":\"harness.example.test\"", "\"host\":3", StringComparison.Ordinal) },
-        { ReadyCertificate, MatchingIngress.Replace("\"hosts\":[\"harness.example.test\"]", "\"hosts\":[{}]", StringComparison.Ordinal) },
-        { ReadyCertificate, MatchingIngress.Replace("\"secretName\":\"harness-tls\"", "\"secretName\":[]", StringComparison.Ordinal) },
-        { ReadyCertificate.Replace("\"Ready\"", "\"\\uD800\"", StringComparison.Ordinal), MatchingIngress },
-        { ReadyCertificate.Replace("\"True\"", "\"\\uDFFF\"", StringComparison.Ordinal), MatchingIngress },
-        { ReadyCertificate.Replace("\"harness.example.test\"", "\"\\uD800\"", StringComparison.Ordinal), MatchingIngress },
-        { "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"message\":\"\\uD800\"}]}}", MatchingIngress },
-        { "{\"status\":{\"notAfter\":\"\\uD800\"}}", MatchingIngress },
-        { ReadyCertificate, MatchingIngress.Replace("\"host\":\"harness.example.test\"", "\"host\":\"\\uD800\"", StringComparison.Ordinal) },
-        { ReadyCertificate, MatchingIngress.Replace("\"hosts\":[\"harness.example.test\"]", "\"hosts\":[\"\\uD800\"]", StringComparison.Ordinal) },
-        { ReadyCertificate, MatchingIngress.Replace("\"secretName\":\"harness-tls\"", "\"secretName\":\"\\uD800\"", StringComparison.Ordinal) },
-        { GenerationCertificate("\"2\"", "2"), MatchingIngress },
-        { GenerationCertificate("-1", "2"), MatchingIngress },
-        { GenerationCertificate("1.5", "2"), MatchingIngress },
-        { GenerationCertificate("9223372036854775808", "2"), MatchingIngress },
-        { GenerationCertificate("2", "\"2\""), MatchingIngress },
-        { GenerationCertificate("2", "null"), MatchingIngress },
-        { "{\"metadata\":[],\"status\":{\"conditions\":[]}}", MatchingIngress }
+        "[]",
+        "42",
+        "null",
+        ReadyCertificate.Replace("\"Ready\"", "3", StringComparison.Ordinal),
+        ReadyCertificate.Replace("\"True\"", "false", StringComparison.Ordinal),
+        "{\"status\":{\"conditions\":{}}}",
+        "{\"status\":{\"conditions\":[3]}}",
+        ReadyCertificate.Replace("\"harness.example.test\"", "true", StringComparison.Ordinal),
+        ReadyCertificate.Replace("\"Ready\"", "\"\\uD800\"", StringComparison.Ordinal),
+        ReadyCertificate.Replace("\"True\"", "\"\\uDFFF\"", StringComparison.Ordinal),
+        ReadyCertificate.Replace("\"harness.example.test\"", "\"\\uD800\"", StringComparison.Ordinal),
+        "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"message\":\"\\uD800\"}]}}",
+        "{\"status\":{\"notAfter\":\"\\uD800\"}}",
+        GenerationCertificate("\"2\"", "2"),
+        GenerationCertificate("-1", "2"),
+        GenerationCertificate("1.5", "2"),
+        GenerationCertificate("9223372036854775808", "2"),
+        GenerationCertificate("2", "\"2\""),
+        GenerationCertificate("2", "null"),
+        "{\"metadata\":[],\"status\":{\"conditions\":[]}}"
     };
 
     [Theory]
     [MemberData(nameof(MalformedHttpsMetadata))]
-    public async Task MalformedKubernetesSuccessMetadataRemainsAnUnavailableEndpoint(
-        string certificate, string ingress)
+    public async Task MalformedKubernetesSuccessMetadataRemainsAnUnavailableEndpoint(string certificate)
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi(certificate, ingress);
+        using var handler = new MetadataKubernetesApi(certificate);
         var automation = Automation(tokenPath, handler);
         try
         {
@@ -425,7 +406,7 @@ public sealed class HttpsAutomationTests
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi("[]", MatchingIngress);
+        using var handler = new MetadataKubernetesApi("[]");
         var automation = Automation(tokenPath, handler);
         try
         {
@@ -439,7 +420,8 @@ public sealed class HttpsAutomationTests
                 }, TestContext.Current.CancellationToken);
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
             }
-            Assert.Equal(14, handler.Patches);
+            // Each attempt applies generation 1's five objects and the leaf, then fails reading the status.
+            Assert.Equal(12, handler.Patches);
         }
         finally { File.Delete(tokenPath); }
     }
@@ -452,7 +434,7 @@ public sealed class HttpsAutomationTests
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi(body, "{}", readStatus: HttpStatusCode.Forbidden);
+        using var handler = new MetadataKubernetesApi(body, readStatus: HttpStatusCode.Forbidden);
         var automation = Automation(tokenPath, handler);
         try
         {
@@ -482,7 +464,7 @@ public sealed class HttpsAutomationTests
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi(certificate, MatchingIngress);
+        using var handler = new MetadataKubernetesApi(certificate);
         var automation = Automation(tokenPath, handler);
         try
         {
@@ -504,7 +486,7 @@ public sealed class HttpsAutomationTests
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi(GenerationCertificate(generation, observedGeneration), MatchingIngress);
+        using var handler = new MetadataKubernetesApi(GenerationCertificate(generation, observedGeneration));
         var automation = Automation(tokenPath, handler);
         try
         {
@@ -520,7 +502,7 @@ public sealed class HttpsAutomationTests
     {
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
-        using var handler = new MetadataKubernetesApi(GenerationCertificate("1", "1"), MatchingIngress,
+        using var handler = new MetadataKubernetesApi(GenerationCertificate("1", "1"),
             advanceCertificateGeneration: true);
         var automation = Automation(tokenPath, handler);
         try
@@ -560,7 +542,6 @@ public sealed class HttpsAutomationTests
         "/token",
         "/ca.crt",
         "/public-ca.crt",
-        "nginx",
         "172.16.8.17"));
 
     [Fact]
@@ -573,7 +554,7 @@ public sealed class HttpsAutomationTests
         await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() => automation.DisableAsync(TestContext.Current.CancellationToken));
     }
 
-    internal static KubernetesHttpsAutomation Automation(HttpsAutomationSettings settings) => new(
+    private static KubernetesHttpsAutomation Automation(HttpsAutomationSettings settings) => new(
         settings, settings.CreateApiClient(), new MemoryHttpsAutomationState(), new CompanionTrustView(), TimeProvider.System,
         NullLogger<KubernetesHttpsAutomation>.Instance);
 
@@ -583,7 +564,7 @@ public sealed class HttpsAutomationTests
     internal static KubernetesHttpsAutomation Automation(string tokenPath, HttpMessageHandler handler, IHttpsAutomationState state, CompanionTrustView? trust = null, TimeProvider? time = null)
     {
         var settings = new HttpsAutomationSettings(true, new Uri("https://kubernetes.invalid/"), "harness",
-            tokenPath, "/ca.crt", "/public-ca.crt", "nginx", "", "172.16.8.19");
+            tokenPath, "/ca.crt", "/public-ca.crt", "", "172.16.8.19");
         return new KubernetesHttpsAutomation(
             settings,
             settings.CreateApiClient(new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri("https://kubernetes.invalid/") }),
@@ -598,14 +579,14 @@ public sealed class HttpsAutomationTests
         internal TaskCompletionSource CertificateWritten { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource ReleaseCertificate { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal bool FailNextMutation { get; set; }
-        internal string? IngressHostname
+        internal string? LeafHostname
         {
             get
             {
-                var resource = _resources.FirstOrDefault(pair => pair.Key.EndsWith("/ingresses/harness", StringComparison.Ordinal)).Value;
+                var resource = _resources.FirstOrDefault(pair => pair.Key.EndsWith("/certificates/harness-tls", StringComparison.Ordinal)).Value;
                 if (resource is null) return null;
                 using var document = JsonDocument.Parse(resource);
-                return document.RootElement.GetProperty("spec").GetProperty("rules")[0].GetProperty("host").GetString();
+                return document.RootElement.GetProperty("spec").GetProperty("dnsNames")[0].GetString();
             }
         }
 
@@ -637,12 +618,11 @@ public sealed class HttpsAutomationTests
         }
     }
 
-    private sealed class MetadataKubernetesApi(string certificate, string ingress,
+    private sealed class MetadataKubernetesApi(string certificate,
         bool advanceCertificateGeneration = false, HttpStatusCode readStatus = HttpStatusCode.OK) : HttpMessageHandler
     {
         internal int Patches { get; private set; }
         internal string Certificate { get; set; } = certificate;
-        private string _ingress = ingress;
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
@@ -652,9 +632,9 @@ public sealed class HttpsAutomationTests
                 Patches++;
                 if (advanceCertificateGeneration)
                 {
-                    var body = await request.Content!.ReadAsStringAsync(cancellationToken);
                     if (path.EndsWith("/certificates/harness-tls", StringComparison.Ordinal))
                     {
+                        var body = await request.Content!.ReadAsStringAsync(cancellationToken);
                         using var resource = JsonDocument.Parse(body);
                         Certificate = JsonSerializer.Serialize(new
                         {
@@ -663,12 +643,10 @@ public sealed class HttpsAutomationTests
                             status = new { conditions = new[] { new { type = "Ready", status = "True", observedGeneration = 1 } } }
                         });
                     }
-                    else if (path.EndsWith("/ingresses/harness", StringComparison.Ordinal)) _ingress = body;
                 }
                 return new HttpResponseMessage(HttpStatusCode.OK);
             }
-            var value = path.EndsWith("/certificates/harness-tls", StringComparison.Ordinal) ? Certificate
-                : path.EndsWith("/ingresses/harness", StringComparison.Ordinal) ? _ingress : null;
+            var value = path.EndsWith("/certificates/harness-tls", StringComparison.Ordinal) ? Certificate : null;
             return value is null ? new HttpResponseMessage(HttpStatusCode.NotFound)
                 : new HttpResponseMessage(readStatus) { Content = new StringContent(value, Encoding.UTF8, "application/json") };
         }

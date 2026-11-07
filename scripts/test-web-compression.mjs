@@ -1,7 +1,8 @@
 // Node24, repository-root cwd; requires the existing NGINX executable and OpenSSL (no install).
 // Uses only ephemeral loopback listeners and an owned temporary directory. Tests the
 // checked-in web proxy's compression contract, not a production deployment:
-// precompressed static assets, on-the-fly API JSON, and uncompressed incremental SSE.
+// precompressed static assets, on-the-fly API JSON, and uncompressed incremental SSE; and the
+// TLS listener's Strict-Transport-Security header.
 // Over HTTPS with a throwaway certificate: on port 80 every page redirects (deploy/nginx.conf).
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -157,8 +158,15 @@ try {
       });
     request.once('error', reject);
   });
+  // Strict-Transport-Security on every TLS response, pages, assets, API and errors alike: one year, and no
+  // includeSubDomains or preload, because other services may live under the same parent domain.
+  // scripts/test-web-proxy-key.mjs checks that port 80 never sends it.
+  for (const target of ['/', '/index.html', '/assets/app-fixture.js', '/api/rows', '/api/no-content', '/nginx-health',
+    '/api/companion/connect', '/missing-page'])
+    assert.equal((await get(port, target)).headers['strict-transport-security'], 'max-age=31536000', target);
   assert.equal(exited, undefined, 'NGINX exited during the test');
-  console.log('Web compression: precompressed assets, gzipped API JSON and uncompressed incremental SSE passed.');
+  console.log('Web compression: precompressed assets, gzipped API JSON and uncompressed incremental SSE passed; ' +
+    'every TLS response carries HSTS.');
 } catch (failure) { primaryFailure = failure; releaseStream(); }
 finally {
   const failures = primaryFailure ? [primaryFailure] : [];
