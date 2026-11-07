@@ -461,6 +461,9 @@ impl App {
         let welcome = established.welcome.clone();
         let channels = session::channels(&welcome.session_id);
         *self.link.lock().expect("link lock") = Some(channels.link.control.clone());
+        // Before this session shows as connected: a pass that saw it connected with the move still unacknowledged
+        // would plan the move again and end the very session that completes it.
+        self.acknowledge_address();
         {
             let mut status = self.status.lock().expect("status lock");
             status.connection = Connection::Connected;
@@ -484,10 +487,11 @@ impl App {
         let connected_at = Instant::now();
         let end = session::run(established, channels, self.dispatcher.clone(), self.shutdown.clone(), self.planned_reconnect.clone()).await;
         maintenance.abort();
-        // A request this session ended before reaching is met by its end, and must not end the next one too.
+        // A request this session ended before reaching is met by its end, and must not end the next one too. The
+        // session is gone first, so a plan still under way cannot request it again after the clear (for_session).
+        self.status.lock().expect("status lock").session_id = None;
         let _ = futures_util::FutureExt::now_or_never(self.planned_reconnect.notified());
         *self.link.lock().expect("link lock") = None;
-        self.status.lock().expect("status lock").session_id = None;
         self.gate.draining.store(false, Ordering::SeqCst);
         if connected_at.elapsed() >= Duration::from_secs(wire::RECONNECT_RESET_SECONDS as u64) {
             backoff.reset();
@@ -555,8 +559,8 @@ impl App {
         DeviceStateFrame { hostname: None, desktop: None, agent_stopped: None, update: None, trust: None, companion_url_ack: None, companion_url_error: None, server_cert: None }
     }
 
-    /// Applies what `welcome` announced (spec 8.2, 8.6, 18.1).
-    fn on_welcome(self: &Arc<Self>, welcome: &wire::WelcomeFrame) {
+    /// A session made through a moved address acknowledges it (spec 8.2 step 2): the move is done.
+    fn acknowledge_address(&self) {
         let config = self.config.get();
         if config.companion_url_ack_pending.as_deref() == Some(config.companion_url.as_str()) {
             let mut state = Self::empty_state();
@@ -565,6 +569,27 @@ impl App {
             let _ = self.config.update(|c| c.companion_url_ack_pending = None);
             self.status.lock().expect("status lock").address_move = None;
         }
+    }
+
+    /// Applies a plan's decision (a planned reconnect, or draining) to `session`, the session the plan read, only while it
+    /// is still the connected one. Checked under the status lock, which a session's start and end change: a decision
+    /// reached on one session cannot outlive it and end, or drain, the next one as it starts.
+    fn for_session(&self, session: &str, act: impl FnOnce()) {
+        let status = self.status.lock().expect("status lock");
+        if status.connection == Connection::Connected && status.session_id.as_deref() == Some(session) {
+            act();
+        }
+    }
+
+    /// The connected session's ID, or None between sessions.
+    fn connected_session(&self) -> Option<String> {
+        let status = self.status.lock().expect("status lock");
+        if status.connection == Connection::Connected { status.session_id.clone() } else { None }
+    }
+
+    /// Applies what `welcome` announced (spec 8.6, 18.1).
+    fn on_welcome(self: &Arc<Self>, welcome: &wire::WelcomeFrame) {
+        let config = self.config.get();
         if welcome.companion_url != config.companion_url {
             *self.url_retry_at.lock().expect("url lock") = 0;
             let this = self.clone();
@@ -763,35 +788,38 @@ impl App {
     /// deadline takes precedence over draining. Without a new credential a reconnect would present the
     /// same leaf again, so the session keeps it until the server ends it at expiry.
     fn plan_credential_reconnect(&self) {
-        let (not_after, serial) = {
+        let (session, not_after, serial) = {
             let status = self.status.lock().expect("status lock");
-            (status.session_leaf_not_after, status.session_serial.clone())
+            (status.session_id.clone(), status.session_leaf_not_after, status.session_serial.clone())
         };
+        let Some(session) = session else { return };
         if !self.config.get().credential.is_some_and(|c| c.serial != serial) {
             return;
         }
         let left = not_after - now();
         if left <= RECONNECT_BEFORE_EXPIRY_SECONDS || !self.is_busy() {
-            self.planned_reconnect.notify_one();
+            self.for_session(&session, || self.planned_reconnect.notify_one());
         } else if left <= DRAIN_BEFORE_EXPIRY_SECONDS {
-            self.gate.draining.store(true, Ordering::SeqCst);
+            self.for_session(&session, || self.gate.draining.store(true, Ordering::SeqCst));
         }
     }
 
     /// Saved and verified already, so this session's end cannot strand the device on the old name: only the reconnect, through
     /// which it acknowledges (spec 8.2 step 2), waits for the work running on this session.
     fn plan_address_move(&self) {
+        // The session first: a session through the new address acknowledged it before it showed as connected.
+        let Some(session) = self.connected_session() else { return };
         let config = self.config.get();
-        if self.connection() != Connection::Connected || config.companion_url_ack_pending.as_deref() != Some(config.companion_url.as_str()) {
+        if config.companion_url_ack_pending.as_deref() != Some(config.companion_url.as_str()) {
             return;
         }
         let plan = plan_address_move(self.is_busy(), now() - config.companion_url_moved_at);
         match plan {
             AddressMove::Reconnect => {
-                self.planned_reconnect.notify_one();
+                self.for_session(&session, || self.planned_reconnect.notify_one());
                 return;
             }
-            AddressMove::Drain => self.gate.draining.store(true, Ordering::SeqCst),
+            AddressMove::Drain => self.for_session(&session, || self.gate.draining.store(true, Ordering::SeqCst)),
             AddressMove::Wait => {}
         }
         let limit = format_time(config.companion_url_moved_at + ADDRESS_MOVE_LIMIT_SECONDS);
