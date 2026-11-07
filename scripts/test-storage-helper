@@ -136,7 +136,7 @@ check 'socket is 0660 root:1654' test "$(stat -c '%a %u:%g' "$control/helper.soc
 unauthenticated=$(curl -sS -o /dev/null -w '%{http_code}' --unix-socket "$control/helper.sock" http://helper/v1/health)
 check 'requests without the token are refused' test "$unauthenticated" = 401
 response=$(api GET /v1/health)
-check 'health reports protocol 1' test "$(field "$response" .protocolVersion)" = 1
+check 'health reports protocol 2' test "$(field "$response" .protocolVersion)" = 2
 response=$(api POST "/v1/owners/$owner/mounts/$(uuid)" "$(jq -cn '{settings:{kind:"nfs",server:"nas,soft",export:"/x"},credential:null}')")
 check 'invalid server is refused with its field' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
 response=$(api POST "/v1/owners/$owner/mounts/$(uuid)" "$(nfs_request / '["soft"]')")
@@ -340,6 +340,8 @@ if [[ -n ${HARNESS_TEST_STORAGE_E2E_TESTS:-} ]]; then
         e2e=$?
     fi
     grep -E '^failed|total:|succeeded:|skipped:' "$fixture/e2e.log" | sed 's/^/   /'
+    # A failure's own message and stack, since the fixture directory is removed afterwards.
+    grep -A12 -E '^failed ' "$fixture/e2e.log" | grep -vE '^failed ' | sed 's/^/     /'
     check 'the server code path creates NFS and SMB projects on the shares' \
         test "$e2e" = 0 -a "$(grep -cE 'succeeded: 2$' "$fixture/e2e.log")" = 1
 fi

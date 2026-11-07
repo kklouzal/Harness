@@ -79,7 +79,10 @@ internal static class TestWorkspaces
     internal static void Provision(string managedRoot)
     {
         Directory.CreateDirectory(Path.Combine(managedRoot, WorkspaceSettings.UsersDirectory));
-        File.WriteAllText(Path.Combine(managedRoot, WorkspaceSettings.BackingMarkerName), "");
+        // A root that provisioning already marked keeps its marker: there it is root's file, which the
+        // unprivileged end-to-end tests (scripts/test-storage-helper) cannot rewrite.
+        var marker = Path.Combine(managedRoot, WorkspaceSettings.BackingMarkerName);
+        if (!File.Exists(marker)) File.WriteAllText(marker, "");
     }
 
     /// <summary>The worktree or agent path tests compute by hand, under an owner.</summary>
