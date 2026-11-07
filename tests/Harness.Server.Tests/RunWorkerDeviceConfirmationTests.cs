@@ -154,7 +154,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("/home/me", start.GetProperty("cwd").GetString());
     }
 
-    // A line typed into a device terminal is a command too: it is analysed when its newline is sent, even across calls.
+    // A line typed into a device terminal is a command too: it is analysed when its newline is sent, even across calls. An alias
+    // the terminal's start command or an earlier line defines is read with its text where a later line uses it.
     [PostgreSqlFact]
     public async Task ALineSubmittedToADeviceTerminalIsCheckedWhenItsNewlineArrives()
     {
@@ -167,9 +168,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             TimeProvider.System, new MediaAdmission(rig.Workspaces, new TestOwnerRuntimes(), configuration, TimeProvider.System), supervisor,
             new NodeToolOptions { ReconnectGrace = TimeSpan.FromMilliseconds(50), PollInterval = TimeSpan.FromMilliseconds(5), DesktopKeepalive = TimeSpan.FromHours(1) },
             confirmations);
+        var starts = 0;
         rig.Router.OnCall = (call, _) => call.Method switch
         {
-            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult("pty-1", 1)),
+            CompanionProtocol.Methods.ProcessStart => FakeDeviceRouter.Ok(call, new CompanionStartResult($"pty-{Interlocked.Increment(ref starts)}", 1)),
             CompanionProtocol.Methods.ProcessInspect => FakeDeviceRouter.Ok(call, Terminal("running", "$ ")),
             _ => FakeDeviceRouter.Ok(call, new { })
         };
@@ -196,6 +198,24 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await confirmations.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, card.Id, "decline", null, "web", null, token);
                 results.Add(await submitted);
                 Assert.Equal(1, Stdin());
+                // Ctrl+U clears the typed keys; the alias's definition runs, and a later call's use of it asks.
+                results.Add(await Send("alias", new { action = "interact", session_id = session, input = "\u0015alias x='bash -c'\n", wait_seconds = 0 }));
+                Assert.Equal(2, Stdin());
+                async Task DeclineAsync(string id, Guid terminal, string line)
+                {
+                    var used = Send(id, new { action = "interact", session_id = terminal, input = line + "\n", wait_seconds = 0 });
+                    var aliasCard = await PendingConfirmationAsync(rig);
+                    Assert.Equal(line, aliasCard.Summary);
+                    await confirmations.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, aliasCard.Id, "decline", null, "web", null, token);
+                    Assert.Equal(NodeErrors.ConfirmationDeclined, (string)JsonNode.Parse((await used).Content)!["code"]!);
+                }
+                await DeclineAsync("use", session, "x 'rm /srv/data/old.log'");
+                Assert.Equal(2, Stdin());
+                // An alias the start command defines.
+                var started = await Send("start-2", new { action = "start", command = "alias y=xargs; bash", node = "dev-01", wait_seconds = 0 });
+                var second = (Guid)JsonNode.Parse(started.Content)!["session_id"]!;
+                await DeclineAsync("use-2", second, "echo /srv/data/old.log | y rm");
+                Assert.Equal(2, Stdin());
                 return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
             });
             await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,

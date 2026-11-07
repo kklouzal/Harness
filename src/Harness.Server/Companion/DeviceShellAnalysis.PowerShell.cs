@@ -616,7 +616,7 @@ internal sealed partial class DeviceShellAnalysis
         var statements = new PsLexer(code, paths, windowsPowerShell).Lex();
         if (statements is null)
         {
-            Mention(code, shell);
+            Unreadable(code, shell);
             return;
         }
         // Exact working directories only for one chain of single commands joined by &&.
@@ -646,7 +646,7 @@ internal sealed partial class DeviceShellAnalysis
                         cwd.Widen(); // a directory change inside a block may or may not run
                         PowerShellStatements(inner, windowsPowerShell, cwd, depth, level + 1);
                     }
-                    else Mention(nested, windowsPowerShell ? "powershell" : "pwsh");
+                    else Unreadable(nested, windowsPowerShell ? "powershell" : "pwsh");
                 }
                 foreach (var write in element.Writes) Write(Target(write.Argument, cwd.Everything));
                 PowerShellElement(element.Tokens, piped: index > 0, windowsPowerShell, cwd, depth);
@@ -693,6 +693,7 @@ internal sealed partial class DeviceShellAnalysis
     private void PowerShellCommand(string written, List<PsToken> tokens, bool piped, string display, bool windowsPowerShell, DeviceCwd cwd, int depth)
     {
         var windows = Model.IsWindows;
+        AliasUse([(written, written), .. tokens.Select(token => (token.Text, token.Source))], cwd.Current, depth, display);
         // Cmdlet and alias names are case-insensitive; a module-qualified name runs the cmdlet.
         var name = NativeName(written, windows: true);
         // An item of the Alias: drive is an alias: New-Item alias:x -Value Remove-Item is Set-Alias x Remove-Item, read as one.
@@ -739,7 +740,8 @@ internal sealed partial class DeviceShellAnalysis
         Native(windowsPowerShell ? DeviceShellFamily.WindowsPowerShell : DeviceShellFamily.PowerShell, name, arguments, display, display, cwd, depth, null);
     }
 
-    private enum PsParameter { Unknown, Path, LiteralPath, Recurse, Value, Switch, Destination, Name }
+    /// <param name="Definition">Set-Alias -Value: the command an alias runs.</param>
+    private enum PsParameter { Unknown, Path, LiteralPath, Recurse, Value, Switch, Destination, Name, Definition }
 
     private static readonly string[] CommonValueParameters =
     [

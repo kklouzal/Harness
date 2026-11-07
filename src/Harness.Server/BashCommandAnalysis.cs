@@ -118,10 +118,18 @@ internal sealed record ShellPathAccess(ShellWord Path, PathAccess Access, string
 /// <summary>Execution whose commands cannot be known before it runs.</summary>
 internal sealed record ShellOpaqueConstruct(string Construct, string Source, string Suggestion, string Origin);
 
+/// <summary>
+/// An assignment to <c>BASH_ALIASES</c>, which defines aliases: <see cref="Name"/> is the element's key
+/// (<c>BASH_ALIASES[x]=rm</c> defines alias x) and null for a whole-array assignment; <see cref="Value"/> is null for an
+/// array value; <see cref="Append"/> marks <c>+=</c>, which adds to the alias's earlier text.
+/// </summary>
+internal sealed record ShellAliasAssignment(ShellWord? Name, ShellWord? Value, bool Append, string Source);
+
 internal sealed record BashAnalysis(
     IReadOnlyList<ShellCommandInvocation> Commands,
     IReadOnlyList<ShellPathAccess> Paths,
-    IReadOnlyList<ShellOpaqueConstruct> Opaque);
+    IReadOnlyList<ShellOpaqueConstruct> Opaque,
+    IReadOnlyList<ShellAliasAssignment> AliasAssignments);
 
 internal enum ShellScriptReadStatus
 {
@@ -274,6 +282,7 @@ internal sealed partial class BashCommandAnalyzer
         internal readonly List<(string Path, ShellOpaqueConstruct Construct)> MissingPrograms = [];
         /// <summary>Alias definitions; opaque only when <see cref="ExpandAliases"/> also appears.</summary>
         internal readonly List<(string Source, string Origin)> AliasDefinitions = [];
+        internal readonly List<ShellAliasAssignment> AliasAssignments = [];
         internal bool ExpandAliases;
         /// <summary>Root-relative directories cd/pushd may have changed to, in text order.</summary>
         internal readonly List<string> DirectoryChanges = [];
@@ -283,7 +292,7 @@ internal sealed partial class BashCommandAnalyzer
         internal int Scripts;
         internal bool CommandLimitReported;
 
-        internal BashAnalysis ToAnalysis() => new(Commands.ToArray(), Paths.ToArray(), Opaque.ToArray());
+        internal BashAnalysis ToAnalysis() => new(Commands.ToArray(), Paths.ToArray(), Opaque.ToArray(), AliasAssignments.ToArray());
     }
 
     private const int MaxWrappers = 8;
@@ -355,6 +364,7 @@ internal sealed partial class BashCommandAnalyzer
                     CheckStartupVariable(scope, tree.ChildByField(node, "name") is { } assigned ? tree.Text(assigned) : null,
                         tree.Text(node), tree.ChildByField(node, "value") is { } assignedValue
                             ? EvaluateWord(tree, assignedValue) : ShellWord.FromLiteral(""));
+                    CheckAliasAssignment(scope, node);
                     break;
             }
         }
@@ -362,6 +372,21 @@ internal sealed partial class BashCommandAnalyzer
         foreach (var function in bindings.AllFunctions.Where(function => !scope.Inlined.Contains(function)).ToArray())
             foreach (var command in bindings.DeferredCommands(function))
                 ProcessCommand(scope with { Positional = null, PositionalOwner = function }, command);
+    }
+
+    // BASH_ALIASES holds the shell's aliases: assigning to it (BASH_ALIASES[x]=rm) defines an alias like `alias x=rm`.
+    private static void CheckAliasAssignment(Scope scope, int node)
+    {
+        var tree = scope.Tree;
+        if (tree.ChildByField(node, "name") is not { } name) return;
+        var element = tree.Kind(name) == "subscript";
+        if ((element ? tree.ChildByField(name, "name") : name) is not { } variable || tree.Text(variable) != "BASH_ALIASES") return;
+        var source = TextBounds.BoundDiagnostic(tree.Text(node), 200);
+        scope.State.AliasDefinitions.Add((source, scope.Origin));
+        var key = element && tree.ChildByField(name, "index") is { } index ? EvaluateWord(tree, index, scope.Resolver()) : null;
+        var value = tree.ChildByField(node, "value") is { } assigned && tree.Kind(assigned) != "array" ? EvaluateWord(tree, assigned, scope.Resolver()) : null;
+        var append = tree.Children(node).Any(child => !tree.IsNamed(child) && tree.Text(child) == "+=");
+        scope.State.AliasAssignments.Add(new(key, value, append, source));
     }
 
     // BASH_ENV (non-interactive bash) and ENV (sh, interactive bash) name a file the next shell

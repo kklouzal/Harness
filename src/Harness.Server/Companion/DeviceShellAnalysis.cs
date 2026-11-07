@@ -102,7 +102,8 @@ internal sealed class DeviceCwd
 /// Bash-family text goes through <see cref="BashCommandAnalyzer"/>; PowerShell and cmd through
 /// conservative lexers; fish and unknown shells are unreadable and are only scanned for command names.
 /// </summary>
-internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBashParser? parser)
+/// <param name="aliases">Aliases defined before this command: by earlier lines of its terminal.</param>
+internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBashParser? parser, IReadOnlyList<DeviceAlias>? aliases = null)
 {
     /// <summary>Shells nested in shells (bash -c, cmd /c, pwsh -Command, iex) deeper than this ask.</summary>
     internal const int MaxDepth = 4;
@@ -132,10 +133,11 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         // runs may differ from this one, so it is only scanned for command names.
         if (command.Any(character => char.IsControl(character) && character is not ('\t' or '\n' or '\r')))
         {
-            Mention(command, name);
+            Unreadable(command, name);
             return;
         }
         Run(family, name, command, paths.WorkingDirectory is { } directory ? [directory] : null, 0);
+        ExpandLaterAliases();
     }
 
     internal static (DeviceShellFamily Family, string Name) Family(string? shell)
@@ -166,7 +168,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                 AnalyzeCmd(code, cwd, depth);
                 break;
             default:
-                Mention(code, name);
+                Unreadable(code, name);
                 break;
         }
     }
@@ -332,7 +334,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     {
         if (parser is null)
         {
-            Mention(code, shell);
+            Unreadable(code, shell);
             return;
         }
         var analysis = new BashCommandAnalyzer(parser, null, null, null).Analyze(code);
@@ -344,16 +346,20 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                 Catastrophe($"Runs shell code that can't be checked before it runs ({opaque.Construct}).", opaque.Source);
         }
         // Text the parser cannot read is scanned for command names instead, like an unknown shell.
-        if (unparsed) Mention(code, shell);
+        if (unparsed) Unreadable(code, shell);
         var msys = Model.IsWindows;
         var changes = analysis.Commands.Where(command => command.Argv.Count > 0 && BashName(command.Argv[0], reportUnknown: false) is "cd" or "pushd" or "popd").ToArray();
         var exact = changes.Length > 0 && changes.All(command => command.Origin == "command")
             && AndChainCommands(code) is { } chain && changes.All(command => chain.Contains(command.Source));
         var cwd = new DeviceCwd(start, exact);
+        BashAliasAssignments(code, analysis, cwd, depth);
         var findStarts = new Dictionary<string, IReadOnlyList<DeviceArg>>(StringComparer.Ordinal);
         foreach (var invocation in analysis.Commands)
         {
-            if (invocation.Argv.Count == 0 || BashName(invocation.Argv[0], reportUnknown: true, invocation.Display) is not { } name) continue;
+            if (invocation.Argv.Count == 0) continue;
+            AliasUse([.. invocation.Argv.Select(word => (word.Literal, ReferenceEquals(word, ShellWord.RuntimeArgument) ? RuntimeInput : word.Source))],
+                cwd.Current, depth, invocation.Display);
+            if (BashName(invocation.Argv[0], reportUnknown: true, invocation.Display) is not { } name) continue;
             var arguments = invocation.Argv.Skip(1).Select(BashArgument).ToArray();
             if (name is "cd" or "pushd" or "popd") BashDirectoryChange(name, arguments, cwd, msys);
             else Native(DeviceShellFamily.Bash, name, arguments, invocation.Display, invocation.Source, cwd, depth, findStarts);
@@ -845,28 +851,17 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                     break;
                 }
             case "alias" when family == DeviceShellFamily.Bash:
-                // An alias runs its text, followed by the words of each later use, wherever its name is used later, where the
-                // text is not seen: it is read where it is defined. A literal text is analysed as code, and any text asks when
-                // it mentions a recognised command, which a later use's words could complete (alias x=rm).
-                foreach (var argument in arguments)
-                {
-                    var definition = argument.Text ?? argument.Source;
-                    if (definition.StartsWith('-') || definition.IndexOf('=') is not (> 0 and var equals)) continue;
-                    var text = definition[(equals + 1)..];
-                    if (argument.Text is not null) Nested(DeviceShellFamily.Bash, "bash", text, cwd.Current, depth, display);
-                    Mention(text, "bash alias");
-                }
+                BashAliasDefinition(arguments, display, cwd, depth);
                 break;
             case "set-alias" or "sal" or "new-alias" or "nal" when family is DeviceShellFamily.PowerShell or DeviceShellFamily.WindowsPowerShell:
                 // The same for a PowerShell alias, which names one command: later uses of the alias are that command.
                 if (arguments.Where(argument => argument.Text is null).Select(argument => argument.Source).FirstOrDefault() is { } computed)
                     Catastrophe($"Defines an alias of a command that is only known when it runs ({computed}), so its later uses can't be checked before they run.", display);
                 Mention(string.Join(' ', arguments.Select(argument => argument.Text ?? "")), "PowerShell alias");
+                PowerShellAliasDefinition(family, arguments, display);
                 break;
             case "doskey" when windows:
-                // A console macro (doskey NAME=TEXT) runs its text wherever its name starts a later line.
-                if (string.Join(' ', arguments.Select(argument => argument.Text ?? argument.Source)) is var macro && macro.IndexOf('=') is > 0 and var start)
-                    Mention(macro[(start + 1)..], "doskey macro");
+                DoskeyDefinition(arguments, display);
                 break;
             case "fish":
                 for (var index = 0; index + 1 < arguments.Count; index++)
@@ -1127,6 +1122,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             Catastrophe($"Runs PowerShell code built when the command runs ({creation.Value.TrimEnd('(', ' ')}), which can't be checked before it runs.", display);
         if (deletes is not null && Admit())
             Deletes.Add(new(new(display, [], false), FolderItself: false, (shell, deletes)));
+        MentionAliases(tokens, display);
     }
 
     /// <summary>PowerShell's -EncodedCommand and its abbreviations (-e, -ec, -enc, …), with - or / as the prefix.</summary>

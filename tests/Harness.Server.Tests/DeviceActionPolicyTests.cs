@@ -1052,7 +1052,57 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", "Set-Item alias:ll Get-ChildItem", "")]
     [InlineData("windows", "cmd", @"doskey x=rmdir /s /q C:\Users\ann\Documents", "delete")]
     [InlineData("windows", "cmd", "doskey ls=dir $*", "")]
+    // BASH_ALIASES assignments define aliases; a change of it that can't be read asks (review/whole-audit-20261106/aliasrun.md).
+    [InlineData("linux", "bash", "BASH_ALIASES[x]=rm", "delete")]
+    [InlineData("linux", "bash", "BASH_ALIASES[x]='rm -rf ~/Documents'", "delete")]
+    [InlineData("linux", "bash", "BASH_ALIASES=([x]=ls)", "catastrophic")]
+    [InlineData("linux", "bash", "BASH_ALIASES[$n]=ls", "catastrophic")]
+    [InlineData("linux", "bash", "BASH_ALIASES[ll]='ls -la'", "")]
+    [InlineData("linux", "bash", "echo \"${BASH_ALIASES[ll]}\"", "")]
+    // Macros loaded from a file, and aliases in text that can't be read, can't be followed to their uses.
+    [InlineData("windows", "cmd", "doskey /macrofile=macros.txt", "catastrophic")]
+    [InlineData("linux", "fish", "alias x='bash -c'", "catastrophic")]
+    // A definition alone runs freely: its uses are read with its text (AliasesAreReadWhereTheyAreUsed).
+    [InlineData("linux", "bash", "alias x='bash -c'", "")]
+    [InlineData("linux", "bash", "alias x=xargs y=env z=cp", "")]
+    [InlineData("windows", "pwsh", "Set-Alias x cmd", "")]
+    [InlineData("windows", "cmd", "doskey x=cmd /c $*", "")]
     public void AliasesAreReadWhereTheyAreDefined(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
+
+    [Theory]
+    // A use of an alias runs its text: it is read with the text in its place, so an alias of a command runner, a wrapper or a
+    // write command asks where its use deletes, writes a protected file or runs a catastrophic command
+    // (review/whole-audit-20261106/aliasrun.md; before, these ran freely).
+    [InlineData("linux", "bash", "alias x='bash -c'; x 'rm -rf ~/Documents'", "delete")]
+    [InlineData("linux", "zsh", "alias x='sh -c'\nx reboot", "catastrophic")]
+    [InlineData("linux", "bash", "alias x=xargs\necho ~/Documents | x rm -rf", "delete")]
+    [InlineData("linux", "bash", "alias x=env; x rm -rf ~/Documents", "delete")]
+    [InlineData("linux", "bash", "alias x=nohup; x rm ~/Documents/a.txt", "delete")]
+    [InlineData("linux", "bash", "alias x='find ~/Documents'; x -delete", "delete")]
+    [InlineData("linux", "bash", "alias x=cp; x evil ~/.bashrc", "protected")]
+    [InlineData("linux", "bash", "alias x=tee; echo evil | x -a ~/.profile", "protected")]
+    [InlineData("linux", "bash", "BASH_ALIASES[x]='bash -c'; x 'rm -rf ~/Documents'", "delete")]
+    [InlineData("linux", "zsh", "alias -g X='| xargs bash -c'\nfind ~/Documents X", "catastrophic")]
+    [InlineData("linux", "zsh", "alias -s txt=cp\n~/notes.txt ~/.bashrc", "protected")]
+    // An alias whose text is only known when it runs asks where it is used.
+    [InlineData("linux", "bash", "alias x=\"$c\"; x ~/Documents", "catastrophic")]
+    [InlineData("windows", "pwsh", @"Set-Alias x cmd; x /c del C:\Users\ann\Documents\a.txt", "delete")]
+    [InlineData("windows", "pwsh", "New-Alias -Name x -Value Copy-Item\nx evil.txt C:\\Users\\ann\\.ssh\\authorized_keys", "protected")]
+    [InlineData("windows", "pwsh", @"New-Item alias:x -Value cmd; x /c rd /s /q C:\Users\ann\Documents", "delete")]
+    // PowerShell finds a command when it runs, so a use in a function defined before the alias reads it too.
+    [InlineData("windows", "pwsh", @"function f { x -c 'Remove-Item C:\Users\ann\Documents -Recurse' }; Set-Alias x pwsh; f", "delete")]
+    [InlineData("windows", "cmd", "doskey x=cmd /c $*\nx del C:\\Users\\ann\\Documents\\a.txt", "delete")]
+    [InlineData("windows", "cmd", "doskey x=powershell -c $*\nx Remove-Item C:\\Users\\ann\\Documents -Recurse", "delete")]
+    // Benign aliases and harmless uses stay free; an alias's own name in its text is not expanded again.
+    [InlineData("linux", "bash", "alias ll='ls -la'; ll ~/Documents", "")]
+    [InlineData("linux", "bash", "alias gs='git status'\ngs", "")]
+    [InlineData("linux", "bash", "alias ls='ls -F'\nls ~", "")]
+    [InlineData("linux", "bash", "alias x='bash -c'; x 'ls ~/Documents'", "")]
+    [InlineData("linux", "bash", "alias x=cp; x a.txt ~/Harness/b.txt", "")]
+    [InlineData("windows", "pwsh", @"Set-Alias np notepad; np C:\Users\ann\notes.txt", "")]
+    [InlineData("windows", "cmd", "doskey ls=dir $*\nls C:\\Users\\ann", "")]
+    public void AliasesAreReadWhereTheyAreUsed(string os, string shell, string command, string expected) =>
         Expect(expected, Exec(os, shell, command), command);
 
     [Fact]
