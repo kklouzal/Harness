@@ -221,6 +221,10 @@ async function handle(server, route, labels) {
     return empty()
   }
   if (pathname.endsWith('/sessions/revoke')) return reply({ revoked: 2 })
+  if (/^\/api\/admin\/accounts\/[^/]+$/.test(pathname) && method === 'DELETE') {
+    server.managed = server.managed.map((row) => pathname.endsWith(`/${row.id}`) ? { ...row, state: 'deleting' } : row)
+    return empty(202)
+  }
   if (pathname.endsWith('/disable') || pathname.endsWith('/reactivate')) {
     server.managed = server.managed.map((row) => ({ ...row, state: pathname.endsWith('/disable') ? 'disabled' : 'active' }))
     return empty()
@@ -569,6 +573,20 @@ try {
     await mail.getByRole('button', { name: 'Save mail settings' }).click()
     await mail.getByText('Mail settings saved.').waitFor()
     assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
+  })
+
+  await check('Delete account states that it cannot be undone as visible text, not only in the tooltip, and deletes through its route', async () => {
+    const row = first.locator('.accounts-row', { hasText: 'carol' })
+    const note = row.getByText('Delete account removes everything this account owns, for good.', { exact: true })
+    await note.waitFor()
+    const deletes = () => server.log.filter((entry) => entry.method === 'DELETE' && entry.pathname === '/api/admin/accounts/dddddddd-0000-4000-8000-000000000001').length
+    await row.getByRole('button', { name: 'Delete carol' }).click()
+    await row.getByRole('button', { name: 'Confirm delete' }).click()
+    assert.equal(await waitFor(deletes), 1)
+    // A deleting account offers no second deletion, so the note goes with the button.
+    await note.waitFor({ state: 'detached' })
+    assert.equal(await row.getByRole('button', { name: 'Delete carol' }).count(), 0)
+    server.managed = server.managed.map((item) => ({ ...item, state: 'active' }))
   })
 
   await check('a deletion whose account row is gone stays listed by its ID with what it waits for, offers no action, and leaves once settled', async () => {

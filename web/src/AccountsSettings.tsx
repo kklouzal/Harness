@@ -192,6 +192,8 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
       {accountSettling(account) && <p className="muted" role="status">
         {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement?.blocker ? `: waiting (${account.settlement.blocker})` : '…'}
       </p>}
+      {/* Visible, not only in the Confirm tooltip, which touch devices never show: this one cannot be undone. */}
+      {account.state !== 'deleting' && <p className="muted">Delete account removes everything this account owns, for good.</p>}
       <div className="form-actions">
         {account.state === 'pending' && <>
           <button disabled={busy} onClick={() => void act(async () => { onInvitation(decodeIssuedInvitation(await request<unknown>(accountPaths.account(account.id, 'invitation'), { method: 'POST' }))) }, 'A new link could not be issued.')} type="button">Issue a new link</button>
