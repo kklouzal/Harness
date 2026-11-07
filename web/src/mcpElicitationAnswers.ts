@@ -233,13 +233,3 @@ export function mcpUrlPresentation(value: string): McpUrlPresentation | null {
     userInfo: credentials.length > 0,
   }
 }
-
-/** "4 min 05 s left", "35 s left" or "Expired", from the request's server-side expiry. */
-export function mcpRemainingText(expiresAt: string, now: number): string {
-  const seconds = Math.floor((Date.parse(expiresAt) - now) / 1_000)
-  if (!(seconds > 0)) return 'Expired'
-  if (seconds < 60) return `${seconds} s left`
-  const minutes = Math.floor(seconds / 60)
-  if (minutes < 60) return `${minutes} min ${String(seconds % 60).padStart(2, '0')} s left`
-  return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min left`
-}

@@ -24,6 +24,7 @@
     "test:live-snapshots": "node ../scripts/test-live-snapshots.mjs",
     "test:coding": "node ../scripts/test-coding-ui.mjs",
     "test:mcp": "node ../scripts/test-mcp-ui.mjs",
+    "test:device-confirmations": "node ../scripts/test-device-confirmations.mjs",
     "test:authority": "node ../scripts/test-app-authority.mjs",
     "test:companion": "node tests/companion-ui.mjs",
     "test:account-session": "node tests/account-session-ui.mjs"

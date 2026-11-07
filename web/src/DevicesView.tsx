@@ -1,5 +1,5 @@
 // Spec 3.1: registered companions, adding a computer, and removing one.
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import {
@@ -36,6 +36,14 @@ import {
   type DeviceSupport,
   type PendingSetup,
 } from './devices.ts'
+import {
+  approvedFolderOriginLabels,
+  approvedFoldersPath,
+  checkApprovedFolder,
+  folderExample,
+  readApprovedFolders,
+  type DeviceApprovedFolders,
+} from './deviceProtections.ts'
 import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -159,7 +167,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
           <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />
         </>}
         {pane.kind === 'device' && (shownDevice
-          ? <DeviceDetails device={shownDevice} now={now} remove={(id) => void remove(id)} removing={removing} support={support} />
+          ? <DeviceDetails device={shownDevice} now={now} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />
           : list && <WorkspaceEmptyState description="It was removed. Choose another from the list." title="Device not found" />)}
         {pane.kind === 'add' && <AddDevice
           now={now}
@@ -230,12 +238,13 @@ function DeviceTable({ devices, loaded, now, support, openDevice, remove, removi
   </table>
 }
 
-function DeviceDetails({ device, now, support, remove, removing }: {
+function DeviceDetails({ device, now, support, remove, removing, request }: {
   device: CompanionDevice
   now: number
   support: DeviceSupport | null
   remove: (id: string) => void
   removing: string | null
+  request: typeof api
 }) {
   const name = deviceDisplayName(device)
   const status = deviceStatus(device, support)
@@ -254,6 +263,7 @@ function DeviceDetails({ device, now, support, remove, removing }: {
         <div><dt>Capabilities</dt><dd>{device.capabilities.length > 0 ? device.capabilities.join(', ') : 'Reported while online'}</dd></div>
       </dl>
     </section>
+    {device.state === 'active' && <ApprovedFolders device={device} key={device.id} request={request} />}
     <section aria-labelledby="device-diagnostics-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader description="Renewal, trust and address evidence this device has reported." title="Diagnostics" titleId="device-diagnostics-title" />
       <dl className="https-certificate-details">
@@ -271,6 +281,113 @@ function DeviceDetails({ device, now, support, remove, removing }: {
       <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${name}`} disabled={removing !== null} label={`Remove ${name}`} message={removalMessage(name)} onConfirm={() => remove(device.id)}>Remove registration</ConfirmButton>
     </section>
   </>
+}
+
+/** Devices → device → Approved folders (docs/design/device-protections.md): deletes inside them run without asking. */
+function ApprovedFolders({ device, request }: { device: CompanionDevice; request: typeof api }) {
+  const id = useId()
+  const [state, setState] = useState<DeviceApprovedFolders | null>(null)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [draft, setDraft] = useState('')
+  const [fieldError, setFieldError] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const lifetime = useRef<AbortController | null>(null)
+  const field = useRef<HTMLInputElement>(null)
+  const name = deviceDisplayName(device)
+
+  const load = useCallback(async () => {
+    const signal = lifetime.current?.signal
+    setLoadError(null)
+    try {
+      const loaded = readApprovedFolders(await request<unknown>(approvedFoldersPath(device.id), signal ? { signal } : {}), device.id)
+      if (!signal?.aborted) setState(loaded)
+    } catch (failure) {
+      if (!signal?.aborted) setLoadError(failureText(failure, 'The approved folders could not be read.'))
+    }
+  }, [device.id, request])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    lifetime.current = controller
+    void load()
+    return () => controller.abort()
+  }, [load])
+
+  /** Saves the whole list (PUT replaces it); the answer is the list as stored. */
+  async function save(next: string[], done: string): Promise<boolean> {
+    const signal = lifetime.current?.signal
+    setSaving(true); setSaveError(null); setNotice(null)
+    try {
+      const saved = readApprovedFolders(await request<unknown>(approvedFoldersPath(device.id),
+        { ...jsonRequest({ folders: next }, 'PUT'), ...(signal ? { signal } : {}) }), device.id)
+      if (signal?.aborted) return false
+      setState(saved)
+      setNotice(done)
+      return true
+    } catch (failure) {
+      if (!signal?.aborted) setSaveError(failureText(failure, 'The approved folders were not saved.'))
+      return false
+    } finally {
+      if (!signal?.aborted) setSaving(false)
+    }
+  }
+
+  async function add(event: FormEvent) {
+    event.preventDefault()
+    if (!state || saving) return
+    const paths = state.folders.map(folder => folder.path)
+    const check = paths.length >= state.maxFolders
+      ? { ok: false as const, error: `${name} already has ${state.maxFolders} approved folders; remove one first.` }
+      : checkApprovedFolder(state.os, state.home, draft, paths)
+    if (!check.ok) { setFieldError(check.error); field.current?.focus(); return }
+    setFieldError(null)
+    if (await save([...paths, check.path], `Added ${check.path}.`)) setDraft('')
+  }
+
+  async function remove(path: string) {
+    if (!state || saving) return
+    // The button goes with its row: focus stays in the section.
+    if (await save(state.folders.map(folder => folder.path).filter(item => item !== path), `Removed ${path}.`)) field.current?.focus()
+  }
+
+  const os = state?.os ?? null
+  const helpId = `${id}-help`, errorId = `${id}-error`
+  return <section aria-busy={saving} aria-labelledby="device-folders-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader description="Deletes inside these folders run without asking." title="Approved folders" titleId="device-folders-title" />
+    <p className="muted">Defaults: the <code>Harness</code> folder in the companion user’s home and the temp folders{state && state.defaults.length > 0
+      ? <> ({state.defaults.map((path, index) => <span key={path}>{index > 0 && ', '}<code>{path}</code></span>)})</> : ''}.</p>
+    <p className="muted">Deletes outside them ask you first, as do writes to system or protected files (shell profiles, SSH keys) and commands
+      that could break the system. Unattended runs are refused instead. A guardrail against accidents, not a sandbox.</p>
+    {loadError && <div className="error" role="alert"><span>{loadError}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {saveError && <p className="error" role="alert">{saveError}</p>}
+    {notice && <p className="workspace-success" role="status">{notice}</p>}
+    {state === null
+      ? !loadError && <p className="muted" role="status">Loading approved folders…</p>
+      : state.folders.length === 0
+        ? <p className="muted">No approved folders: every delete on {name} asks first.</p>
+        : <ul aria-label={`Approved folders on ${name}`} className="approved-folders">
+          {state.folders.map(folder => <li key={folder.path}>
+            <span><code>{folder.path}</code><small className="muted">{approvedFolderOriginLabels[folder.createdBy]}</small></span>
+            <button aria-label={`Remove ${folder.path}`} className="secondary-button" disabled={saving}
+              onClick={() => void remove(folder.path)} type="button">Remove</button>
+          </li>)}
+        </ul>}
+    {state !== null && <form className="approved-folder-form" noValidate onSubmit={(event) => void add(event)}>
+      <label htmlFor={`${id}-path`}>Add a folder</label>
+      <div className="approved-folder-row">
+        <input aria-describedby={fieldError ? `${errorId} ${helpId}` : helpId} aria-invalid={fieldError ? true : undefined} autoCapitalize="none"
+          autoComplete="off" disabled={os === null} id={`${id}-path`} onChange={(event) => { setDraft(event.target.value); setFieldError(null) }}
+          placeholder={os ? folderExample(os) : undefined} ref={field} spellCheck={false} value={draft} />
+        <button disabled={saving || os === null} type="submit">{saving ? 'Saving…' : 'Add folder'}</button>
+      </div>
+      {fieldError && <span className="field-error" id={errorId}>{fieldError}</span>}
+      <small id={helpId}>{os
+        ? `A full path on this ${platformLabel(os)} device, such as ${folderExample(os)}.`
+        : 'Available once the device has connected and reported its operating system.'}</small>
+    </form>}
+  </section>
 }
 
 function RootFingerprints({ support }: { support: DeviceSupport }) {
@@ -325,7 +442,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
     <section aria-labelledby="device-consequences-title" className={`${workspaceClasses.surface} devices-notice`}>
       <WorkspaceSurfaceHeader title="What adding a computer means" titleId="device-consequences-title" />
       <ul className="devices-consequences">
-        <li><strong>Your Harness account can run commands on it,</strong> as the user who installs the companion. There is no per-agent or per-device permission, so anyone signed in as you has that power.</li>
+        <li><strong>Your Harness account can run commands on it,</strong> as the user who installs the companion. There is no per-agent or per-device permission, so anyone signed in as you has that power. Deletes outside its approved folders, writes to system files and commands that could break it ask you first; that is a guardrail against accidents, not a sandbox.</li>
         <li><strong>A command running on it can reach Harness.</strong> From that computer it can reach Harness over the LAN, and it runs with your account’s tools and your other devices. Treat a prompt injection on one device as reaching all of them.</li>
         <li><strong>Its screen contents leave it.</strong> Screenshots and recordings go to the conversation’s model provider, which can be a cloud service, and are stored on Harness.</li>
         <li><strong>It will trust the Harness root for every HTTPS site.</strong> Anyone able to read that root’s key could impersonate any site to this computer.</li>

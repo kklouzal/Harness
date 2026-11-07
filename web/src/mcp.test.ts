@@ -66,11 +66,11 @@ import {
   mcpElicitationDraft,
   mcpElicitationErrorField,
   mcpFieldLooksSecret,
-  mcpRemainingText,
   mcpUrlPresentation,
   readMcpElicitationAnswer,
   validateMcpElicitation,
 } from './mcpElicitationAnswers.ts'
+import { remainingText } from './answerDeadline.ts'
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const stamp = '2026-10-26T09:00:00Z'
@@ -960,11 +960,11 @@ test('a url is shown with its host emphasized and its risks named', () => {
 
 test('the remaining time counts down to the expiry', () => {
   const expires = '2026-10-26T09:10:00Z', at = (seconds: number) => Date.parse(expires) - seconds * 1_000
-  assert.equal(mcpRemainingText(expires, at(35)), '35 s left')
-  assert.equal(mcpRemainingText(expires, at(245)), '4 min 05 s left')
-  assert.equal(mcpRemainingText(expires, at(3_900)), '1 h 05 min left')
-  assert.equal(mcpRemainingText(expires, at(0)), 'Expired')
-  assert.equal(mcpRemainingText(expires, at(-5)), 'Expired')
+  assert.equal(remainingText(expires, at(35)), '35 s left')
+  assert.equal(remainingText(expires, at(245)), '4 min 05 s left')
+  assert.equal(remainingText(expires, at(3_900)), '1 h 05 min left')
+  assert.equal(remainingText(expires, at(0)), 'Expired')
+  assert.equal(remainingText(expires, at(-5)), 'Expired')
 })
 
 // ---- M2: tool progress ----
