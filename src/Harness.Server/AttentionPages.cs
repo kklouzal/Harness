@@ -18,7 +18,17 @@ internal sealed record AttentionPage(
     string? PreviousCursor,
     string? NextCursor,
     AttentionAgent? Agent,
-    AttentionSelected? Selected);
+    AttentionSelected? Selected,
+    AttentionDeviceConfirmations DeviceConfirmations);
+
+/// <summary>
+/// The owner's device calls waiting for a confirmation (DeviceConfirmationService): the exact pending total and the
+/// conversations holding them, oldest first, at most <see cref="AttentionPages.PageSize"/>.
+/// </summary>
+internal sealed record AttentionDeviceConfirmations(long TotalCount, IReadOnlyList<AttentionDeviceConfirmationConversation> Conversations);
+
+internal sealed record AttentionDeviceConfirmationConversation(Guid ConversationId, Guid AgentId, string ConversationTitle, string AgentName,
+    int Count, DateTime CreatedAt, DateTime ExpiresAt);
 
 // A position in the canonical (created_at, tool_execution_id) order, not a capability: every
 // read stays owner-scoped. A deleted row's position remains a valid position.
@@ -117,7 +127,25 @@ internal static class AttentionPages
             batch.BatchCommands.Add(selected);
         }
 
+        // Pending device confirmations: few by construction (eight per conversation at most), listed by conversation.
+        batch.BatchCommands.Add(Command($"""
+            SELECT count(*) FROM device_action_confirmations
+            WHERE owner_user_id=@owner AND status='pending' AND expires_at > clock_timestamp()
+            """, owner));
+        batch.BatchCommands.Add(Command($"""
+            SELECT d.conversation_id, c.agent_id, c.title, a.name, count(*)::integer, min(d.created_at), min(d.expires_at)
+            FROM device_action_confirmations d
+            JOIN conversations c ON c.id=d.conversation_id AND c.owner_user_id=d.owner_user_id
+            JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            WHERE d.owner_user_id=@owner AND d.status='pending' AND d.expires_at > clock_timestamp()
+            GROUP BY d.conversation_id, c.agent_id, c.title, a.name
+            ORDER BY min(d.created_at), d.conversation_id
+            LIMIT {PageSize}
+            """, owner));
+
         long total;
+        long confirmationTotal;
+        var confirmations = new List<AttentionDeviceConfirmationConversation>();
         var rows = new List<PendingUserQuestion>(PageSize + 1);
         var agentConversations = new List<Guid>();
         PendingUserQuestion? selectedQuestion = null;
@@ -138,6 +166,14 @@ internal static class AttentionPages
                 await reader.NextResultAsync(cancellationToken);
                 if (await reader.ReadAsync(cancellationToken)) selectedQuestion = ReadQuestion(reader);
             }
+            await reader.NextResultAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("The device confirmation count returned no row.");
+            confirmationTotal = reader.GetInt64(0);
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                confirmations.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetInt32(4),
+                    reader.GetDateTime(5), reader.GetDateTime(6)));
         }
 
         var more = rows.Count > PageSize;
@@ -159,7 +195,8 @@ internal static class AttentionPages
         await transaction.CommitAsync(cancellationToken);
         return new(Protocol, total, rows, previous, next,
             agentId is { } requestedAgent ? new(requestedAgent, agentConversations) : null,
-            conversationId is { } requested ? new(requested, selectedQuestion) : null);
+            conversationId is { } requested ? new(requested, selectedQuestion) : null,
+            new(confirmationTotal, confirmations));
 
         NpgsqlBatchCommand Command(string sql, Guid ownerUserId)
         {

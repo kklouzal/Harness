@@ -871,6 +871,7 @@ internal static class ConversationEvents
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -907,6 +908,7 @@ internal static class ConversationEvents
             Coding: coding,
             Subagents: subagents,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
+            DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             Coverage: coverage);
     }
@@ -967,6 +969,9 @@ internal static class ConversationEvents
         // Pending MCP requests for the owner's input (McpElicitationService); omitted when none is pending.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         IReadOnlyList<McpElicitationService.View>? McpElicitations,
+        // Pending device calls waiting for the owner's confirmation (DeviceConfirmationService); omitted when none is pending.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        IReadOnlyList<DeviceConfirmationService.View>? DeviceConfirmations,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

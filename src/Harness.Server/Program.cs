@@ -241,7 +241,9 @@ builder.Services.AddHostedService<ChannelVoiceOutboxWorker>();
 builder.Services.AddHostedService<ChannelVoiceActivityWorker>();
 builder.Services.AddHostedService<ChannelVoiceIngressWorker>();
 builder.Services.AddSingleton<IChannelPlugin, CloakChannelAdapter>();
-builder.Services.AddSingleton<IMcpElicitationObserver, ChannelMcpElicitationPresenter>();
+builder.Services.AddSingleton<ChannelMcpElicitationPresenter>();
+builder.Services.AddSingleton<IMcpElicitationObserver>(sp => sp.GetRequiredService<ChannelMcpElicitationPresenter>());
+builder.Services.AddSingleton<IDeviceConfirmationObserver>(sp => sp.GetRequiredService<ChannelMcpElicitationPresenter>());
 builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
@@ -289,6 +291,7 @@ builder.Services.AddSingleton<MediaMemoryGate>(_ => new MediaMemoryGate());
 builder.Services.AddSingleton<MediaAdmission>();
 builder.Services.AddSingleton<DeviceJobSupervisor>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceJobSupervisor>());
+builder.Services.AddSingleton<DeviceConfirmationService>();
 builder.Services.AddSingleton<NodeToolService>();
 // SSH hosts (docs/design/ssh-implementation.md).
 builder.Services.AddSingleton(sp => new SshStore(ConfigurationValue.Required(
@@ -324,9 +327,10 @@ builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
 builder.Services.AddSingleton<ToolCallPolicyChain>();
 builder.Services.AddSingleton<SubagentStore>();
-// Before the run worker: MCP elicitations a previous process left pending are closed before any run
-// can create new ones (hosted services start in registration order).
+// Before the run worker: MCP elicitations and device confirmations a previous process left pending are
+// closed before any run can create new ones (hosted services start in registration order).
 builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceConfirmationService>());
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<RunCancellationListener>();
 builder.Services.AddHostedService<SubagentWorker>();
@@ -715,6 +719,7 @@ app.MapUserNotifications();
 app.MapHttpsAutomation();
 app.MapCompanion();
 app.MapCompanionOwner();
+app.MapDeviceProtections();
 app.MapSshEndpoints();
 app.MapNodes();
 app.MapLanguagePacks();

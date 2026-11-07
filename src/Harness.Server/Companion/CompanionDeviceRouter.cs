@@ -396,7 +396,7 @@ internal sealed class CompanionDeviceRouter(
         (int)hello.Trust.Generation, ToInt(hello.Trust.SuccessorRootInstalled), ToInt(hello.Trust.SuccessorCredentialInUse), hello.Trust.Error,
         hello.ServerCert.Serial, CompanionFrames.ParseTime(hello.ServerCert.NotAfter), hello.CompanionUrl.Length == 0 ? null : hello.CompanionUrl,
         hello.Update.State, hello.Update.Version, hello.Update.Error, hello.AgentStopped,
-        CompanionFrames.CapabilitySummary(hello.Capabilities, hello.Desktop, hello.Shells, hello.Home), generation);
+        CompanionFrames.CapabilitySummary(hello.Capabilities, hello.Desktop, hello.Shells, hello.Home), generation, hello.Home);
 
     internal static int? ToInt(long? value) => value is { } number ? checked((int)number) : null;
 

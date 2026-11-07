@@ -82,7 +82,8 @@ internal sealed class NodeToolService(
     TimeProvider time,
     MediaAdmission media,
     DeviceJobSupervisor? jobs = null,
-    NodeToolOptions? options = null)
+    NodeToolOptions? options = null,
+    DeviceConfirmationService? confirmations = null)
 {
     internal ICompanionDeviceRouter Router { get; } = router;
     internal DeviceCallRunner Calls { get; } = new(router, journal, time);
@@ -91,6 +92,8 @@ internal sealed class NodeToolService(
     internal NodeToolOptions Options { get; } = options ?? new();
     internal DeviceJobSupervisor? Jobs { get; } = jobs;
     internal MediaAdmission Media { get; } = media;
+    /// <summary>Asks the owner before a call the device protections hold back; without it such a call is refused.</summary>
+    internal DeviceConfirmationService? Confirmations { get; } = confirmations;
     internal string ConnectionString { get; } = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
 
@@ -232,9 +235,20 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
     {
         // Only an open terminal's route was not resolved from a book.
         var book = route.Book ?? await Service.Books.ReadAsync(claim.OwnerUserId, cancellationToken);
-        if (route.Copy is { } copy) return await CopyAsync(copy, book, request, cancellationToken);
+        if (route.Copy is { } copy)
+        {
+            // A copy onto a device is a write there: its destination is checked, with that device's state, before any transfer.
+            if (copy.To.IsDevice)
+            {
+                if (Preflight(copy.To, book, "artifact") is { } offline) return NodeToolOutcome.Failed(offline);
+                if (await ConfirmAsync(copy.To, route, request, book, cancellationToken) is { } held) return held;
+            }
+            return await CopyAsync(copy, book, request, cancellationToken);
+        }
         var target = route.Target ?? throw new InvalidOperationException("A device tool has no resolved device.");
         if (Preflight(target, book, CapabilityFor(request.ToolName)) is { } refused) return NodeToolOutcome.Failed(refused);
+        // The device protections decide after routing and the policy chain, before anything is journaled or sent.
+        if (await ConfirmAsync(target, route, request, book, cancellationToken) is { } confirmation) return confirmation;
         try
         {
             return await DispatchAsync(target, route, request, book, cancellationToken);
@@ -400,11 +414,16 @@ internal sealed partial class NodeRunSession(NodeToolService service, RunWorker.
         var lines = new List<NodeFrames.NodeLine>();
         if (claim.NodeScope != NodeScopes.Fixed)
             lines.Add(new(NodeTarget.HarnessName, true, false, false, null, [], false, null));
-        foreach (var device in claim.NodeScope == NodeScopes.Fixed ? (defaultEntry is { Removed: false } ? [defaultEntry] : []) : book.Active)
+        NodeBookEntry[] devices = claim.NodeScope == NodeScopes.Fixed ? (defaultEntry is { Removed: false } ? [defaultEntry] : []) : [.. book.Active];
+        IReadOnlyDictionary<Guid, IReadOnlyList<string>> folders;
+        await using (var scope = await OwnerDb.ScopeAsync(Service.ConnectionString, claim.OwnerUserId, cancellationToken))
+            folders = await DeviceApprovedFolders.ForDevicesAsync(scope.Connection, claim.OwnerUserId, [.. devices.Select(device => device.Id)], cancellationToken);
+        foreach (var device in devices)
         {
             var presence = Router.GetPresence(device.Id);
             lines.Add(new(device.Label, presence is not null, presence?.AgentStopped ?? false, device.Updating, presence?.Os,
-                presence?.Shells.Select(shell => shell.Name).ToArray() ?? [], presence?.Desktop.Ready ?? false, device.LastSeenAt));
+                presence?.Shells.Select(shell => shell.Name).ToArray() ?? [], presence?.Desktop.Ready ?? false, device.LastSeenAt,
+                folders.GetValueOrDefault(device.Id) ?? []));
         }
         return NodeFrames.Content(true, claim.DefaultNodeId is null ? null : defaultEntry?.Label ?? claim.DefaultNodeId.Value.ToString("D"),
             defaultEntry is { Removed: true } || claim.DefaultNodeId is not null && defaultEntry is null, claim.NodeScope, lines, modelSeesImages, modelSeesVideo);

@@ -24,6 +24,11 @@ internal static class NodeErrors
     internal const string MediaUnusableAfterCompression = "media_unusable_after_compression";
     internal const string MediaOverCeiling = "media_over_ceiling";
     internal const string MediaBusy = "media_busy";
+    // Device protections (docs/design/device-protections.md): a call that needed the user's confirmation and did not get it.
+    internal const string ConfirmationDeclined = "confirmation_declined";
+    internal const string ConfirmationExpired = "confirmation_expired";
+    internal const string ConfirmationUnavailable = "confirmation_unavailable";
+    internal const string ConfirmationLimit = "confirmation_limit";
 }
 
 /// <summary>A tool call's resolved target: Harness when <see cref="DeviceId"/> is null.</summary>
@@ -144,7 +149,8 @@ internal sealed record NodeReceipt(
     DateTimeOffset? LastSeen,
     IReadOnlyList<string> AvailableNodes,
     string Error,
-    JsonObject? Partial = null)
+    JsonObject? Partial = null,
+    JsonObject? Confirmation = null)
 {
     internal const int MaximumErrorLength = 1_000;
 
@@ -162,6 +168,7 @@ internal sealed record NodeReceipt(
         payload["available_nodes"] = new JsonArray(AvailableNodes.Select(node => (JsonNode)JsonValue.Create(node)).ToArray());
         payload["error"] = TextBounds.BoundDiagnostic(Error, MaximumErrorLength);
         if (Partial is not null) payload["partial"] = Partial.DeepClone();
+        if (Confirmation is not null) payload["confirmation"] = Confirmation.DeepClone();
         return payload.ToJsonString(ModelInputJson.Options);
     }
 }
