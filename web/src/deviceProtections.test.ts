@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import {
+  approvedFoldersBody,
+  approvedFoldersFailure,
   approvedFoldersPath,
   checkApprovedFolder,
   defaultFolderChoice,
@@ -17,6 +20,7 @@ import {
 } from './deviceProtections.ts'
 import { isConversationState } from './appState.ts'
 import { createMcpLiveStore } from './mcpLiveActivity.ts'
+import { decodeAttentionPage } from './notifications.ts'
 
 const id = (n: number) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const finding = (overrides: Partial<DeviceActionFinding> = {}): DeviceActionFinding => ({
@@ -129,10 +133,13 @@ test('device cards sit beside their shown tool call in the live store, apart fro
 
 test('approved folders decode the device’s list with its OS, home and defaults', () => {
   assert.equal(approvedFoldersPath(id(4)), `/api/devices/${id(4)}/approved-folders`)
-  const body = { deviceId: id(4), os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'], maxFolders: 64,
+  const body = { deviceId: id(4), os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'], maxFolders: 64, revision: 3,
     folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: '2026-11-07T10:00:00Z' }] }
   assert.deepEqual(readApprovedFolders(body, id(4)), { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp'], maxFolders: 64,
-    folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: '2026-11-07T10:00:00Z' }] })
+    revision: 3, folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: '2026-11-07T10:00:00Z' }] })
+  assert.equal(readApprovedFolders({ ...body, revision: 0 }, id(4)).revision, 0, 'a list never written')
+  for (const revision of [undefined, -1, 1.5, '3', 2 ** 53])
+    assert.throws(() => readApprovedFolders({ ...body, revision }, id(4)), /could not be read/, `revision ${String(revision)}`)
   assert.equal(readApprovedFolders({ ...body, os: null, home: null, defaults: [] }, id(4)).os, null)
   // The server's path semantics: Windows in any case, every other OS POSIX.
   assert.equal(readApprovedFolders({ ...body, os: 'Windows' }, id(4)).os, 'windows')
@@ -143,6 +150,47 @@ test('approved folders decode the device’s list with its OS, home and defaults
   assert.throws(() => readApprovedFolders({ ...body, maxFolders: undefined }, id(4)))
   assert.throws(() => readApprovedFolders({ ...body, folders: [{ path: '/x', createdBy: 'admin', createdAt: '2026-11-07T10:00:00Z' }] }, id(4)))
   assert.throws(() => readApprovedFolders({ ...body, defaults: undefined }, id(4)))
+})
+
+test('a folder save names the revision it was read at; a conflict reloads and a refused folder is named', () => {
+  assert.deepEqual(approvedFoldersBody({ revision: 7 }, ['/home/me/a']), { expectedRevision: 7, folders: ['/home/me/a'] })
+  const sent = ['/home/me/Harness', '/etc/x', '/home/me/new']
+  assert.deepEqual(approvedFoldersFailure(409, 'revision_conflict', { error: 'Changed.', code: 'revision_conflict' }, sent, null), { stale: true })
+  assert.deepEqual(approvedFoldersFailure(400, null, { error: 'This folder cannot be approved.', field: 'folders[2]' }, sent, '/home/me/new'),
+    { stale: false, message: 'This folder cannot be approved.', atAddedFolder: true })
+  assert.deepEqual(approvedFoldersFailure(400, null, { error: 'This folder cannot be approved.', field: 'folders[1]' }, sent, '/home/me/new'),
+    { stale: false, message: '/etc/x: This folder cannot be approved.', atAddedFolder: false }, 'a listed folder the server now refuses')
+  assert.deepEqual(approvedFoldersFailure(400, null, { error: 'At most 64.', field: 'folders' }, sent, null),
+    { stale: false, message: 'At most 64.', atAddedFolder: false })
+  assert.equal(approvedFoldersFailure(409, 'device_os_unknown', { error: 'Connect it once.', code: 'device_os_unknown' }, sent, null), null)
+  assert.equal(approvedFoldersFailure(500, null, null, sent, null), null)
+})
+
+// The shapes the server sends, as RunWorkerPostgreSqlTests.TheWireShapesAreTheFixtureTheWebDecodes checks them against the real
+// code: the decoders read every field and know no other, so a field the server renames, adds or drops fails one side.
+const wire = JSON.parse(readFileSync(new URL('../../tests/fixtures/device-protections-wire.json', import.meta.url), 'utf8')) as
+  Record<'pendingCard' | 'approvedFolders' | 'attentionDeviceConfirmations', Record<string, unknown>>
+
+test('the server’s pending card decodes field for field', () => {
+  const [decoded] = readDeviceConfirmations([wire.pendingCard])
+  assert.deepEqual(decoded, wire.pendingCard)
+  assert.equal(isConversationState({ conversationId: id(5), agentId: id(6), messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
+    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, deviceConfirmations: [wire.pendingCard] }, id(5)), true)
+})
+
+test('the server’s approved-folders view decodes field for field', () => {
+  const view = wire.approvedFolders
+  assert.deepEqual(Object.keys(view).sort(), ['defaults', 'deviceId', 'folders', 'home', 'maxFolders', 'os', 'revision'])
+  const decoded = readApprovedFolders(view, view.deviceId as string)
+  assert.deepEqual(decoded, Object.fromEntries(Object.entries(view).filter(([key]) => key !== 'deviceId')))
+  assert.deepEqual(approvedFoldersBody(decoded, decoded.folders.map(folder => folder.path)),
+    { expectedRevision: view.revision, folders: (view.folders as { path: string }[]).map(folder => folder.path) })
+})
+
+test('the server’s attention device confirmations decode field for field', () => {
+  const page = { protocol: 'attention-pages-v1', totalCount: 0, pendingQuestions: [], previousCursor: null, nextCursor: null, agent: null,
+    selected: null, deviceConfirmations: wire.attentionDeviceConfirmations }
+  assert.deepEqual(decodeAttentionPage(page, { cursor: null, agentId: null, conversationId: null })?.deviceConfirmations, wire.attentionDeviceConfirmations)
 })
 
 const ok = (os: DevicePathOs, input: string, existing: string[] = [], home: string | null = null) => {

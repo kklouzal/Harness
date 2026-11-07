@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { sessionTransport } from './sessionTransport.ts'
 import test, { type TestContext } from 'node:test'
 import {
+  attentionSummary,
   decodePushConfiguration,
   isHarnessNotification,
   attentionPagePath,
@@ -30,6 +31,11 @@ const cursor = `a1767225600123456.${'0'.repeat(31)}1`
 const page = {
   protocol: 'attention-pages-v1', totalCount: 51, pendingQuestions: [pending],
   previousCursor: null, nextCursor: cursor, agent: null, selected: null,
+  deviceConfirmations: { totalCount: 0, conversations: [] },
+}
+const approval = {
+  conversationId: 'conversation-b', agentId: 'agent-a', conversationTitle: 'Clean up', agentName: 'Builder', count: 2,
+  createdAt: '2026-09-04T12:00:00Z', expiresAt: '2026-09-04T12:10:00Z',
 }
 const unscoped = { cursor: null, agentId: null, conversationId: null }
 
@@ -50,6 +56,34 @@ test('attention pages reject an older shape, more than one page and inconsistent
   assert.equal(decodeAttentionPage({ ...page, totalCount: 2 ** 53 }, unscoped), null)
   assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [pending, { ...pending, executionId: 'other' }] }, unscoped), null)
   assert.equal(decodeAttentionPage({ ...page, nextCursor: 'a1.0' }, unscoped), null)
+})
+
+test('attention pages carry the device confirmations waiting, exactly', () => {
+  const withApprovals = { ...page, deviceConfirmations: { totalCount: 3, conversations: [approval] } }
+  assert.deepEqual(decodeAttentionPage(withApprovals, unscoped)?.deviceConfirmations, { totalCount: 3, conversations: [approval] })
+  const refused = (deviceConfirmations: unknown, why: string) =>
+    assert.equal(decodeAttentionPage({ ...page, deviceConfirmations }, unscoped), null, why)
+  refused(undefined, 'an older server without the section')
+  refused(null, 'null')
+  refused({ totalCount: 1, conversations: [approval] }, 'more listed than the total')
+  refused({ totalCount: 4, conversations: [approval, approval] }, 'a conversation twice')
+  refused({ totalCount: -1, conversations: [] }, 'a negative total')
+  refused({ totalCount: 9, conversations: [{ ...approval, count: 9 }] }, 'more than eight in one conversation')
+  refused({ totalCount: 2, conversations: [{ ...approval, count: 0 }] }, 'an empty conversation')
+  refused({ totalCount: 2, conversations: [{ ...approval, expiresAt: 'soon' }] }, 'an unreadable expiry')
+  refused({ totalCount: 2, conversations: [{ ...approval, conversationTitle: '' }] }, 'no title')
+  refused({ totalCount: 60, conversations: Array.from({ length: 51 }, (_, index) => ({ ...approval, count: 1, conversationId: `c-${index}` })) },
+    'more than one page')
+})
+
+test('the badge counts questions and device approvals together and names each', () => {
+  assert.deepEqual(attentionSummary(null), { count: 0, label: '' })
+  assert.deepEqual(attentionSummary({ totalCount: 1, deviceConfirmations: { totalCount: 0, conversations: [] } }),
+    { count: 1, label: '1 conversation needs input' })
+  assert.deepEqual(attentionSummary({ totalCount: 0, deviceConfirmations: { totalCount: 1, conversations: [approval] } }),
+    { count: 1, label: '1 device action needs approval' })
+  assert.deepEqual(attentionSummary({ totalCount: 2, deviceConfirmations: { totalCount: 3, conversations: [approval] } }),
+    { count: 5, label: '2 conversations need input, 3 device actions need approval' })
 })
 
 test('attention pages answer exactly the requested agent and selected conversation', () => {

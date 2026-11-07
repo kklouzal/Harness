@@ -14,7 +14,8 @@ type ShellHeaderProps = {
   activeView: WorkspaceViewId
   /** What this account's role may open; a role's views never appear in another's navigation. */
   views: readonly WorkspaceViewId[]
-  pendingQuestionCount: number
+  /** What needs the owner: questions waiting for an answer and device calls waiting for an approval (attentionSummary). */
+  attention: { count: number, label: string }
   apiStatus: Health
   databaseStatus: Health
   providerStatus: ProviderStatus | null
@@ -37,7 +38,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, views, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
+  activeView, views, attention, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
   refreshProviderStatus,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
@@ -57,7 +58,6 @@ export const ShellHeader = memo(function ShellHeader({
     document.addEventListener('pointerdown', closeOutside)
     return () => document.removeEventListener('pointerdown', closeOutside)
   }, [menuOpen])
-  const pendingLabel = `${pendingQuestionCount} ${pendingQuestionCount === 1 ? 'conversation needs' : 'conversations need'} input`
   return (
     <header className="topbar" ref={header} onKeyDown={(event) => {
       if (event.key !== 'Escape' || !menuOpen) return
@@ -73,7 +73,7 @@ export const ShellHeader = memo(function ShellHeader({
       <button
         aria-controls="primary-navigation"
         aria-expanded={menuOpen}
-        aria-label={`Navigation: ${workspaceViews[activeView].label}${pendingQuestionCount > 0 ? `, ${pendingLabel}` : ''}`}
+        aria-label={`Navigation: ${workspaceViews[activeView].label}${attention.count > 0 ? `, ${attention.label}` : ''}`}
         className="nav-menu-toggle"
         onClick={() => setMenuOpen((open) => !open)}
         ref={menuToggle}
@@ -81,7 +81,7 @@ export const ShellHeader = memo(function ShellHeader({
       >
         <Icon name={workspaceViewIcons[activeView]} />
         <span>{workspaceViews[activeView].label}</span>
-        {pendingQuestionCount > 0 && <span aria-hidden="true" className="nav-attention-count">{pendingQuestionCount}</span>}
+        {attention.count > 0 && <span aria-hidden="true" className="nav-attention-count">{attention.count}</span>}
         <Icon className="nav-menu-chevron" name="chevronDown" />
       </button>
       <nav
@@ -102,8 +102,8 @@ export const ShellHeader = memo(function ShellHeader({
           >
             <Icon name={workspaceViewIcons[viewId]} />
             <span className="nav-label">{workspaceViews[viewId].label}</span>
-            {viewId === 'chat' && pendingQuestionCount > 0 &&
-              <span className="nav-attention-count" aria-label={pendingLabel}>{pendingQuestionCount}</span>}
+            {viewId === 'chat' && attention.count > 0 &&
+              <span className="nav-attention-count" aria-label={attention.label}>{attention.count}</span>}
           </button>
         ))}
       </nav>

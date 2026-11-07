@@ -65,6 +65,11 @@ export const ConversationRail = memo(function ConversationRail({
   // Badges come from the selected agent's pending set, never from page membership.
   const pendingConversations = useMemo(() => new Set(
     page?.agent?.agentId === selectedAgent?.id ? page?.agent?.pendingConversationIds : []), [page, selectedAgent?.id])
+  // Device calls waiting for an approval, by conversation (the page lists every conversation holding one, up to 50).
+  const approvals = page?.deviceConfirmations.conversations ?? []
+  const approvalConversations = useMemo(() => new Set((page?.deviceConfirmations.conversations ?? [])
+    .filter((item) => item.agentId === selectedAgent?.id).map((item) => item.conversationId)), [page, selectedAgent?.id])
+  const approvalTotal = page?.deviceConfirmations.totalCount ?? 0
   const totalCount = page?.totalCount ?? 0
   return (
     <WorkspaceRail labelledBy="conversations-title">
@@ -75,6 +80,26 @@ export const ConversationRail = memo(function ConversationRail({
       />
       {modeSwitch}
       <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
+      {approvalTotal > 0 && <>
+        <p className="context-label">Needs approval ({approvalTotal})</p>
+        <div aria-label="Conversations with device actions waiting for approval" className={workspaceClasses.list}>
+          {approvals.map((item) => (
+            <button
+              aria-current={item.conversationId === selectedConversationId ? 'true' : undefined}
+              className={`${workspaceClasses.row} conversation-needs-input`}
+              key={item.conversationId}
+              onClick={() => openChannelConversation(item.agentId, item.conversationId)}
+              type="button"
+            >
+              <span className="agent-list-copy">
+                <strong>{item.conversationTitle}</strong>
+                <small>{item.agentName}</small>
+              </span>
+              <span className="needs-input-label">{item.count === 1 ? 'Needs approval' : `${item.count} approvals`}</span>
+            </button>
+          ))}
+        </div>
+      </>}
       {(totalCount > 0 || attention.cursor !== null) && page && <>
         <p className="context-label">Needs input ({totalCount})</p>
         {attention.stale && <p className="muted" role="status">
@@ -122,7 +147,8 @@ export const ConversationRail = memo(function ConversationRail({
             {conversations.map((conversation) => (
               <button
                 aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
-                className={`${workspaceClasses.row}${pendingConversations.has(conversation.id) ? ' conversation-needs-input' : ''}`}
+                className={`${workspaceClasses.row}${pendingConversations.has(conversation.id) || approvalConversations.has(conversation.id)
+                  ? ' conversation-needs-input' : ''}`}
                 key={conversation.id}
                 onClick={() => selectConversation(conversation.id)}
                 type="button"
@@ -130,6 +156,8 @@ export const ConversationRail = memo(function ConversationRail({
                 <strong>{conversation.title}</strong>
                 {pendingConversations.has(conversation.id) &&
                   <span className="needs-input-label">Needs input</span>}
+                {approvalConversations.has(conversation.id) &&
+                  <span className="needs-input-label">Needs approval</span>}
               </button>
             ))}
           </div>
