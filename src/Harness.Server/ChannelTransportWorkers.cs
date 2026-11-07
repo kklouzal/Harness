@@ -251,11 +251,14 @@ internal sealed class ChannelInboxStore(
         return null;
     }
 
+    // Prepared, as the outbox's poll statements are: an idle pass claims for every channel owner every two seconds, and
+    // planning the claim (1.3 ms) costs about twenty times running it.
     private async Task<ChannelInboundReceipt?> ClaimAsync(Guid owner, CancellationToken cancellationToken, string sql = ClaimSql)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", owner);
+        await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(
@@ -1546,6 +1549,9 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
+    // The idle pass runs these and the claim each second for every channel owner, and planning each (1.5-6 ms) costs more
+    // than running it (0.1-0.5 ms), so they run prepared: after five executions on a pooled connection PostgreSQL keeps
+    // their generic plan (review/whole-audit-20261106/last.md).
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
     private readonly OwnerRotation _rotation = new();
@@ -1597,6 +1603,7 @@ internal sealed class ChannelOutboxStore(
             await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
             await using var command = new NpgsqlCommand(_projectResponsesSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
+            await command.PrepareAsync(cancellationToken);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             due |= await reader.ReadAsync(cancellationToken)
                 && (reader.GetBoolean(0) || reader.GetBoolean(1));
@@ -1623,6 +1630,7 @@ internal sealed class ChannelOutboxStore(
             await using var command = new NpgsqlCommand(_presentationSelectSql, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);
             command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
+            await command.PrepareAsync(cancellationToken);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
                 source = new(
@@ -2266,6 +2274,7 @@ internal sealed class ChannelOutboxStore(
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("maximum_age", MaximumReplyAge);
         command.Parameters.AddWithValue("stale_error", StaleReplyError);
+        await command.PrepareAsync(cancellationToken);
         Guid id;
         Guid accountId;
         string channelType;

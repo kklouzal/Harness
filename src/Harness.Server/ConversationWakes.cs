@@ -972,24 +972,28 @@ internal sealed class ConversationWakeStore(
         return new(due, OwnerSchedule.DelayUntil(earliest, utcNow, maximumDelay));
     }
 
+    // Every idle pass reads it for each owner with an undelivered wake, and planning it (about 2.3 ms) costs more than
+    // running it (0.1-2.4 ms for 0-500 wakes), so it runs prepared, on its generic plan.
+    private static readonly string NextWakeSql = $$"""
+        SELECT MIN(wake.wake_at)
+        FROM conversation_wakes wake
+        INNER JOIN conversations conversation
+            ON conversation.id=wake.conversation_id
+           AND conversation.owner_user_id=wake.owner_user_id
+        INNER JOIN providers provider
+            ON provider.id=conversation.provider_id
+           AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
+        WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL AND provider.enabled
+          AND {{AutonomousWakeSql}}
+          AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}};
+        """;
+
     private async Task<DateTime?> ReadNextWakeAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand($$"""
-            SELECT MIN(wake.wake_at)
-            FROM conversation_wakes wake
-            INNER JOIN conversations conversation
-                ON conversation.id=wake.conversation_id
-               AND conversation.owner_user_id=wake.owner_user_id
-            INNER JOIN providers provider
-                ON provider.id=conversation.provider_id
-               AND (provider.owner_user_id IS NULL OR provider.owner_user_id=conversation.owner_user_id)
-            WHERE wake.owner_user_id=@owner AND wake.delivered_at IS NULL AND provider.enabled
-              AND {{AutonomousWakeSql}}
-              AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}};
-            """, connection);
+        await using var ownerDb = await OwnerDb.GenericPlanScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(NextWakeSql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.PrepareAsync(cancellationToken);
         return await command.ExecuteScalarAsync(cancellationToken) is DateTime next ? next : null;
     }
 

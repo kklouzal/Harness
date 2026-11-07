@@ -898,51 +898,55 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
         return new(due, OwnerSchedule.DelayUntil(earliest, utcNow, maximumDelay));
     }
 
+    // Each owner's next due time and pending flag. Every idle pass reads it for every active owner, and planning it (about
+    // 14 ms) costs more than running it (0.5-6 ms for 0-500 jobs), so it runs prepared, on its generic plan.
+    private static readonly string OwnerScheduleSql = $$"""
+        SELECT (SELECT MIN(wake_at)
+        FROM (
+            SELECT j.next_run_at AS wake_at
+            FROM cron_jobs j
+            INNER JOIN conversations c
+                ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
+            INNER JOIN providers p
+                ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
+            WHERE j.owner_user_id=@owner AND ((p.enabled AND j.one_shot_run_id IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM conversation_wakes wake
+                       WHERE wake.conversation_id=j.conversation_id
+                         AND wake.owner_user_id=j.owner_user_id
+                         AND wake.delivered_at IS NULL
+                         AND wake.wake_at <= @now
+                         AND {{ConversationWakeStore.AutonomousWakeSql}})
+                   -- Held exactly as ProcessOneAsync holds it; reporting the held
+                   -- occurrence as due would make the scheduler loop without waiting.
+                   AND NOT {{CodingStore.PendingRewindSql("j.conversation_id")}})
+               OR (NOT j.one_shot AND EXISTS (
+                SELECT 1
+                FROM cron_job_runs cr
+                INNER JOIN runs r ON r.id=cr.run_id
+                WHERE cr.cron_job_id=j.id
+                  AND r.status IN ('queued','running'))))
+            UNION ALL
+            SELECT r.started_at
+                + make_interval(secs => j.max_run_duration_seconds) AS wake_at
+            FROM cron_jobs j
+            INNER JOIN cron_job_runs cr ON cr.cron_job_id=j.id
+            INNER JOIN runs r ON r.id=cr.run_id
+            WHERE j.owner_user_id=@owner AND r.status='running' AND r.started_at IS NOT NULL
+              AND cr.timed_out_at IS NULL
+        ) wake_times),
+        EXISTS (SELECT 1 FROM cron_jobs j
+            WHERE j.owner_user_id=@owner AND j.pending_due_at IS NOT NULL AND j.one_shot_run_id IS NULL);
+        """;
+
     private async Task<(DateTime? Next, bool Pending)> ReadOwnerScheduleAsync(Guid ownerUserId, DateTime utcNow, CancellationToken cancellationToken)
     {
-        var sql = $$"""
-            SELECT (SELECT MIN(wake_at)
-            FROM (
-                SELECT j.next_run_at AS wake_at
-                FROM cron_jobs j
-                INNER JOIN conversations c
-                    ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
-                INNER JOIN providers p
-                    ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
-                WHERE j.owner_user_id=@owner AND ((p.enabled AND j.one_shot_run_id IS NULL
-                       AND NOT EXISTS (
-                           SELECT 1 FROM conversation_wakes wake
-                           WHERE wake.conversation_id=j.conversation_id
-                             AND wake.owner_user_id=j.owner_user_id
-                             AND wake.delivered_at IS NULL
-                             AND wake.wake_at <= @now
-                             AND {{ConversationWakeStore.AutonomousWakeSql}})
-                       -- Held exactly as ProcessOneAsync holds it; reporting the held
-                       -- occurrence as due would make the scheduler loop without waiting.
-                       AND NOT {{CodingStore.PendingRewindSql("j.conversation_id")}})
-                   OR (NOT j.one_shot AND EXISTS (
-                    SELECT 1
-                    FROM cron_job_runs cr
-                    INNER JOIN runs r ON r.id=cr.run_id
-                    WHERE cr.cron_job_id=j.id
-                      AND r.status IN ('queued','running'))))
-                UNION ALL
-                SELECT r.started_at
-                    + make_interval(secs => j.max_run_duration_seconds) AS wake_at
-                FROM cron_jobs j
-                INNER JOIN cron_job_runs cr ON cr.cron_job_id=j.id
-                INNER JOIN runs r ON r.id=cr.run_id
-                WHERE j.owner_user_id=@owner AND r.status='running' AND r.started_at IS NOT NULL
-                  AND cr.timed_out_at IS NULL
-            ) wake_times),
-            EXISTS (SELECT 1 FROM cron_jobs j
-                WHERE j.owner_user_id=@owner AND j.pending_due_at IS NOT NULL AND j.one_shot_run_id IS NULL);
-            """;
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
+        await using var ownerDb = await OwnerDb.GenericPlanScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(OwnerScheduleSql, connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
+        await command.PrepareAsync(cancellationToken);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         return (reader.IsDBNull(0) ? null : reader.GetDateTime(0), reader.GetBoolean(1));
