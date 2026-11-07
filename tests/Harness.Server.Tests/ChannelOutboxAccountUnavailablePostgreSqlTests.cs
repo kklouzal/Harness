@@ -1,0 +1,137 @@
+using System.Collections;
+using System.Reflection;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class ChannelTransportPostgreSqlTests
+{
+    // A Cloak account that is not connected (a bridge restart, a Cloak outage, a network loss) is an outage, not a failed
+    // attempt. The reply waits, without using any of its eight attempts however long the outage lasts, and later replies
+    // to its address wait behind it. The account's reconnection makes it claimable at once; closing its route ends the wait.
+    [PostgreSqlFact]
+    public async Task AReplyForADisconnectedAccountWaitsInOrderWithoutAnAttemptUntilItReconnects()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-unavailable-{Guid.NewGuid():N}", "Disconnected account"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var host = factory.Services.GetRequiredService<CloakRuntimeHost>();
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            foreach (var (message, reply) in new[] { ("offline-first", "first reply"), ("offline-second", "second reply") })
+            {
+                await inbox.ReceiveAsync(account, Envelope(message, "allowed", message), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.True(await inbox.FinishWithResponseAsync(receipt, "ignored", "test_reply", reply, CancellationToken.None));
+            }
+
+            // Ten refusals, more than the eight attempts a retryable failure has. The host has no runtime for the account.
+            Guid? firstId = null;
+            for (var refusal = 1; refusal <= 10; refusal++)
+            {
+                var item = Require(await outbox.ClaimAsync(CancellationToken.None));
+                firstId ??= item.Id;
+                Assert.Equal(firstId, item.Id);
+                Assert.Equal("first reply", item.Delivery.Content);
+                Assert.Equal(1, item.AttemptNumber);
+                var refused = await host.SendAsync(accountId, item.Delivery, CancellationToken.None);
+                await outbox.CompleteAsync(item, refused, CancellationToken.None);
+                Assert.Equal("queued", await ScalarAsync<string>(connectionString,
+                    "SELECT status FROM channel_outbox WHERE id=@id", item.Id));
+                Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                    "SELECT attempt_count FROM channel_outbox WHERE id=@id", item.Id));
+                Assert.Equal(ChannelSendOutcome.AccountUnavailable, refused.Outcome);
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_delivery_attempts WHERE outbox_id=@id", item.Id));
+                Assert.Equal(ChannelOutboxStore.AccountUnavailableError, await ScalarAsync<string>(connectionString,
+                    "SELECT last_error FROM channel_outbox WHERE id=@id", item.Id));
+                Assert.True(await ScalarAsync<bool>(connectionString, """
+                    SELECT available_at > clock_timestamp() + interval '20 seconds' AND lease_until IS NULL
+                    FROM channel_outbox WHERE id=@id
+                    """, item.Id));
+                // Nothing is claimable: the first reply waits for its delay, and the second, though due, waits behind it.
+                Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+                if (refusal < 10)
+                    await ExecuteAsync(connectionString,
+                        "UPDATE channel_outbox SET available_at=clock_timestamp() WHERE id=@id", item.Id);
+            }
+
+            // The account connects again: the waiting reply is claimable at once, still first and still on attempt 1.
+            using (new InertCloakRuntime(host, account))
+                await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+            var released = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(firstId, released.Id);
+            Assert.Equal(1, released.AttemptNumber);
+            await outbox.CompleteAsync(released, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-first"), CancellationToken.None);
+            Assert.Equal("sent", await ScalarAsync<string>(connectionString,
+                "SELECT outcome FROM channel_delivery_attempts WHERE outbox_id=@id AND attempt_number=1", released.Id));
+
+            // The second reply waits the same way. Disabling the account closes its route: route maintenance fails the
+            // reply unsent, and a later reconnection does not bring it back.
+            var second = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("second reply", second.Delivery.Content);
+            Assert.Equal(1, second.AttemptNumber);
+            await outbox.CompleteAsync(second, await host.SendAsync(accountId, second.Delivery, CancellationToken.None),
+                CancellationToken.None);
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT attempt_count FROM channel_outbox WHERE id=@id", second.Id));
+            await ExecuteAsync(connectionString, "UPDATE channel_accounts SET enabled=FALSE WHERE id=@id", accountId);
+            await factory.Services.GetRequiredService<ChannelRouteLifecycle>().SettleOwnerAsync(owner.Id, CancellationToken.None);
+            await outbox.ReleaseAccountAsync(accountId, CancellationToken.None);
+            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("failed", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", second.Id));
+            Assert.Equal("The channel route closed before this reply was sent; it was not sent.", await ScalarAsync<string>(connectionString,
+                "SELECT last_error FROM channel_outbox WHERE id=@id", second.Id));
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM channel_delivery_attempts WHERE outbox_id=@id", second.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    // The bridge's own event path, as its reader delivers events. No process is launched.
+    private static Task RaiseCloakEventAsync(CloakRuntimeHost host, ChannelAccountContext account, string json)
+    {
+        var handler = Assert.IsAssignableFrom<MethodInfo>(typeof(CloakRuntimeHost).GetMethod(
+            "HandleEventAsync", BindingFlags.Instance | BindingFlags.NonPublic));
+        using var document = JsonDocument.Parse(json);
+        return Assert.IsAssignableFrom<Task>(handler.Invoke(host, [account, 1L, document.RootElement.Clone()]));
+    }
+
+    // An inert runtime record (revision 1, no process, not ready) for the account, so the host accepts its events. It is
+    // removed before the factory is disposed. The host must not be asked to send while it is registered.
+    private sealed class InertCloakRuntime : IDisposable
+    {
+        private readonly IDictionary _running;
+        private readonly Guid _account;
+
+        internal InertCloakRuntime(CloakRuntimeHost host, ChannelAccountContext account)
+        {
+            var type = typeof(CloakRuntimeHost);
+            var field = Assert.IsAssignableFrom<FieldInfo>(type.GetField("_running", BindingFlags.Instance | BindingFlags.NonPublic));
+            _running = Assert.IsAssignableFrom<IDictionary>(field.GetValue(host));
+            var record = Assert.IsAssignableFrom<Type>(type.GetNestedType("RunningAccount", BindingFlags.NonPublic));
+            var value = Activator.CreateInstance(record, BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                binder: null, args: [account.Id, 1L, null, account, false, false], culture: null);
+            Assert.NotNull(value);
+            _account = account.Id;
+            _running.Add(_account, value);
+        }
+
+        public void Dispose() => _running.Remove(_account);
+    }
+}

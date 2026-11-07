@@ -703,8 +703,22 @@ internal sealed class CloakRuntimeHost(
     {
         var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         return process is null
-            ? new(ChannelSendOutcome.Retryable, "Cloak account is not connected.")
+            ? new(ChannelSendOutcome.AccountUnavailable, "Cloak account is not connected.")
             : await process.SendAsync(delivery, cancellationToken);
+    }
+
+    // Sends refused while the account was not connected are deferred without an attempt (AccountUnavailable). Once it is
+    // ready again they need not wait out their delay. A storage failure here loses nothing: they are claimed after it.
+    private async Task ReleaseDeferredDeliveriesAsync(Guid accountId)
+    {
+        try { await outbox.ReleaseAccountAsync(accountId, CancellationToken.None); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Cloak account {AccountId} is connected, but its deferred deliveries could not be released; they are retried after their delay",
+                    accountId);
+        }
     }
 
     internal async Task SetTypingAsync(
@@ -1281,6 +1295,9 @@ internal sealed class CloakRuntimeHost(
                 // Retain any prior failure count until the bridge emits ready.
                 // Process creation alone does not prove that login, presence
                 // publication, and the rest of startup have succeeded.
+                // A ready event handled before registration found no runtime to mark ready; release here instead.
+                if (registered && Volatile.Read(ref readyObserved) == 1)
+                    await ReleaseDeferredDeliveriesAsync(account.Context.Id);
             }
             finally
             {
@@ -1356,11 +1373,15 @@ internal sealed class CloakRuntimeHost(
             case "ready":
                 {
                     var identity = CloakBridgeLauncher.ReadIdentity(value);
+                    var registered = false;
                     await _gate.WaitAsync();
                     try
                     {
                         if (_running.TryGetValue(account.Id, out var running))
+                        {
                             _running[account.Id] = running with { Ready = true };
+                            registered = true;
+                        }
                         _retries.Remove(account.Id);
                         _transportErrors.Remove(account.Id);
                         await WriteStatusAsync(account, "ready", identity.BotId,
@@ -1372,6 +1393,8 @@ internal sealed class CloakRuntimeHost(
                         logger.LogInformation(
                             "Cloak account {AccountId} connected as bot {BotId}",
                             account.Id, identity.BotId);
+                    // Before registration, registration releases them once it marks the runtime ready.
+                    if (registered) await ReleaseDeferredDeliveriesAsync(account.Id);
                     break;
                 }
             case "permissions":
@@ -1768,11 +1791,15 @@ internal sealed class CloakRuntimeHost(
                     else if (status == "ready")
                     {
                         string? warning;
+                        var registered = false;
                         await _gate.WaitAsync();
                         try
                         {
                             if (_running.TryGetValue(account.Id, out var running))
+                            {
                                 _running[account.Id] = running with { Ready = true };
+                                registered = true;
+                            }
                             _transportErrors.Remove(account.Id);
                             warning = RuntimeWarningLocked(account.Id);
                             await WriteStatusAsync(account, "ready", null, null, warning,
@@ -1782,6 +1809,7 @@ internal sealed class CloakRuntimeHost(
                         if (logger.IsEnabled(LogLevel.Information))
                             logger.LogInformation(
                                 "Cloak account {AccountId} reconnected", account.Id);
+                        if (registered) await ReleaseDeferredDeliveriesAsync(account.Id);
                     }
                     break;
                 }

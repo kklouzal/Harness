@@ -715,6 +715,10 @@ internal enum ChannelSendOutcome
     // Not dispatched because a shared server resource (the media budget) is busy: back-pressure, not a failed attempt.
     // The outbox queues the delivery again without counting an attempt.
     Deferred,
+    // Not dispatched because the account is not connected (its bridge is reconnecting, restarting or stopped): an outage,
+    // not a failed attempt. The outbox keeps the delivery queued, in order, without counting an attempt, until the account
+    // reconnects or the delivery's route is closed.
+    AccountUnavailable,
     Indeterminate,
     Rejected,
     Failed,
