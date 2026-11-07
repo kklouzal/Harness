@@ -2,7 +2,7 @@
 use base64::Engine;
 use harness_companion_trust::cert::Cert;
 use harness_companion_trust::ledger::{InstanceEntry, Ledger, RootEntry};
-use harness_companion_trust::store::MachineStore;
+use harness_companion_trust::store::{MachineStore, Removal};
 use harness_companion_trust::{MachinePaths, apply, now_unix, spool, validate};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair, SanType};
 use std::collections::HashMap;
@@ -85,9 +85,12 @@ fn ledger_with(roots: Vec<RootEntry>, generation: i64) -> Ledger {
     ledger
 }
 
+/// The machine store, with marks as the Windows store keeps them: what `add` put there is "installed",
+/// what `adopt` marked is "adopted", and anything else (`with`, or `certs` directly) has none.
 #[derive(Default)]
 struct MemStore {
     certs: HashMap<Vec<u8>, String>,
+    marks: HashMap<Vec<u8>, &'static str>,
     commits: usize,
     policy: Vec<Vec<u8>>,
 }
@@ -107,11 +110,30 @@ impl MachineStore for MemStore {
         Ok(self.certs.contains_key(der))
     }
     fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String> {
-        self.certs.insert(der.to_vec(), fingerprint.to_string());
+        // A certificate already there keeps what it had, as CERT_STORE_ADD_NEW leaves it.
+        if self.certs.insert(der.to_vec(), fingerprint.to_string()).is_none() {
+            self.marks.insert(der.to_vec(), "installed");
+        }
         Ok(format!("mem:{fingerprint}"))
     }
-    fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<(), String> {
+    fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<Removal, String> {
+        if !self.certs.contains_key(der) {
+            return Ok(Removal::Absent);
+        }
+        if !self.marks.contains_key(der) {
+            return Ok(Removal::Unmarked);
+        }
         self.certs.remove(der);
+        self.marks.remove(der);
+        Ok(Removal::Removed)
+    }
+    fn predates_marking(&self) -> Result<bool, String> {
+        Ok(!self.certs.keys().any(|der| self.marks.contains_key(der)))
+    }
+    fn adopt(&mut self, der: &[u8]) -> Result<(), String> {
+        if self.certs.contains_key(der) {
+            self.marks.entry(der.to_vec()).or_insert("adopted");
+        }
         Ok(())
     }
     fn commit(&mut self, roots: &[Vec<u8>]) -> Result<(Vec<String>, Vec<String>), String> {
@@ -533,8 +555,9 @@ fn a26_trust_remove_removes_exact_owned_entries_and_keeps_predated_ones() {
     let mut store = MemStore::with(&[predated.der()]);
     let request = apply::TrustApply { instance_id: INSTANCE, roots_der: &[predated.der(), owned.der()], generation: 2 };
     apply::trust_apply(&paths, &mut store, &request, now_unix()).unwrap();
-    let removed = apply::trust_remove(&paths, &mut store).unwrap();
-    assert_eq!(removed, vec![owned.fingerprint()]);
+    let report = apply::trust_remove(&paths, &mut store).unwrap();
+    assert_eq!(report.removed, vec![owned.fingerprint()]);
+    assert!(report.kept.is_empty());
     assert!(store.certs.contains_key(&predated.der()), "predated root retained");
     assert!(!store.certs.contains_key(&owned.der()));
     assert_eq!(store.policy, vec![predated.der()]);
@@ -566,9 +589,133 @@ fn a25_linux_store_preserves_foreign_policy_and_reports_conflicts() {
     // A ledger entry cannot point removal at a file outside the owned pattern.
     assert!(store.remove(&r1.der(), &r1.fingerprint(), foreign.to_str().unwrap()).is_err());
     assert!(foreign.exists());
-    store.remove(&r1.der(), &r1.fingerprint(), &entry).unwrap();
+    assert_eq!(store.remove(&r1.der(), &r1.fingerprint(), &entry).unwrap(), Removal::Removed);
     assert!(!Path::new(&entry).exists());
+    assert_eq!(store.remove(&r1.der(), &r1.fingerprint(), &entry).unwrap(), Removal::Absent);
     let (owned, _) = store.commit(&[]).unwrap();
     assert!(owned.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The file name is the Linux mark: removal takes only the file `add` wrote for that certificate, so a
+// ledger entry cannot point it at another root's file.
+#[cfg(unix)]
+#[test]
+fn the_linux_store_removes_only_the_file_it_wrote_for_that_certificate() {
+    use harness_companion_trust::store::SystemStore;
+    let dir = tempdir("linuxmark");
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &dir.join("policies"));
+    store.add(&r1.der(), &r1.fingerprint()).unwrap();
+    let other = store.add(&r2.der(), &r2.fingerprint()).unwrap();
+    assert!(store.remove(&r1.der(), &r1.fingerprint(), &other).is_err(), "an entry naming another root's file was accepted");
+    assert!(Path::new(&other).exists(), "another root's file was removed");
+    assert!(!store.predates_marking().unwrap(), "every Linux release wrote its mark");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A ledger entry claiming `ca` as owned, under an instance of its own, beside a second root so the
+/// expiry rule (never an instance's last root) applies: what a forged ledger lists.
+fn forge_owned_entry(paths: &MachinePaths, ca: &Ca, not_after: i64, beside: &Ca) {
+    let mut ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    let mut claimed = entry(ca, 1, true);
+    claimed.not_after = not_after;
+    ledger.instances.push(InstanceEntry { instance_id: "forged".into(), generation: 1, roots: vec![claimed, entry(beside, 1, false)] });
+    ledger.save(&paths.ledger).unwrap();
+}
+
+// Removal needs the helper's mark as well as the ledger: a root the ledger lists as owned whose
+// certificate carries no mark stays in the store, once marks exist on this machine (ID-17).
+#[test]
+fn run_never_removes_a_listed_root_without_the_helpers_mark() {
+    let dir = tempdir("unmarkedrun");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let victim = root("Victim");
+    let mut store = MemStore::with(&[victim.der()]);
+    apply::trust_apply(&paths, &mut store, &apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der()], generation: 1 }, now_unix()).unwrap();
+    forge_owned_entry(&paths, &victim, 1, &r1);
+    let report = apply::run(&paths, &mut store, now_unix()).unwrap();
+    assert!(store.certs.contains_key(&victim.der()), "an unmarked root the ledger listed was removed");
+    assert!(!store.marks.contains_key(&victim.der()), "an unmarked root was adopted once marks existed");
+    assert_eq!(report.kept, vec![victim.fingerprint()]);
+    assert!(report.removed.is_empty());
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    assert!(ledger.instance("forged").unwrap().roots.iter().all(|r| r.fingerprint_sha256 != victim.fingerprint()), "the expired entry leaves the ledger");
+    assert!(store.certs.contains_key(&r1.der()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trust_remove_keeps_a_listed_root_without_the_helpers_mark() {
+    let dir = tempdir("unmarkedremove");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let victim = root("Victim");
+    let mut store = MemStore::with(&[victim.der()]);
+    apply::trust_apply(&paths, &mut store, &apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der()], generation: 1 }, now_unix()).unwrap();
+    forge_owned_entry(&paths, &victim, 4_102_444_800, &r1);
+    let report = apply::trust_remove(&paths, &mut store).unwrap();
+    assert!(store.certs.contains_key(&victim.der()), "an unmarked root the ledger listed was removed");
+    assert!(!store.certs.contains_key(&r1.der()), "the marked root stayed");
+    assert_eq!(report.removed, vec![r1.fingerprint()]);
+    assert_eq!(report.kept, vec![victim.fingerprint()]);
+    // The entry stays as one this product does not own, so nothing tries it again.
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    let kept = ledger.instance("forged").unwrap().roots.iter().find(|r| r.fingerprint_sha256 == victim.fingerprint()).unwrap();
+    assert!(!kept.owned);
+    assert!(ledger.instance(INSTANCE).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// An earlier release installed roots without marks. The first marking step adopts exactly the owned,
+// installed roots its ledger lists, before it adds a mark of its own, so a rotation still retires the
+// old root; nothing it did not own and nothing pending is adopted.
+#[test]
+fn an_upgrade_adopts_the_roots_an_earlier_release_installed_so_rotation_still_removes_them() {
+    let dir = tempdir("adopt");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let r2 = root("Root 2");
+    let predated = root("Predated");
+    let half = root("Half added");
+    let mut ledger = ledger_with(vec![entry(&r1, 1, true), entry(&predated, 1, false)], 1);
+    ledger.instances.push(InstanceEntry { instance_id: "other".into(), generation: 1, roots: vec![pending(&half, 1)] });
+    ledger.save(&paths.ledger).unwrap();
+    let mut store = MemStore::with(&[r1.der(), predated.der(), half.der()]);
+    let retire_r1 = retirement(&r2, &r1.fingerprint(), false);
+    std::fs::write(paths.spool.join("doc.json"), doc(vec![(r2.pem(), cross(&r2, &r1, urn(2), true))], vec![retire_r1])).unwrap();
+    let report = apply::run(&paths, &mut store, now_unix()).unwrap();
+    assert_eq!(report.added, vec![r2.fingerprint()]);
+    assert_eq!(report.removed, vec![r1.fingerprint()], "the earlier release's root was stranded");
+    assert!(report.kept.is_empty());
+    assert!(!store.certs.contains_key(&r1.der()));
+    assert_eq!(store.marks.get(&r2.der()), Some(&"installed"));
+    assert!(!store.marks.contains_key(&predated.der()) && !store.marks.contains_key(&half.der()));
+    // And the root it added goes on uninstall, as before; the predated one stays.
+    let report = apply::trust_remove(&paths, &mut store).unwrap();
+    assert_eq!(report.removed, vec![r2.fingerprint()]);
+    assert!(store.certs.contains_key(&predated.der()));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The same machine when the first marking step is setup's `trust-apply` (an upgrade), or uninstall.
+#[test]
+fn an_earlier_releases_roots_are_adopted_by_trust_apply_and_trust_remove_alike() {
+    let r1 = root("Root 1");
+    for upgrade in [true, false] {
+        let dir = tempdir(if upgrade { "adoptapply" } else { "adoptremove" });
+        let paths = temp_paths(&dir);
+        ledger_with(vec![entry(&r1, 1, true)], 1).save(&paths.ledger).unwrap();
+        let mut store = MemStore::with(&[r1.der()]);
+        if upgrade {
+            apply::trust_apply(&paths, &mut store, &apply::TrustApply { instance_id: INSTANCE, roots_der: &[r1.der()], generation: 1 }, now_unix()).unwrap();
+            assert_eq!(store.marks.get(&r1.der()), Some(&"adopted"));
+        }
+        let report = apply::trust_remove(&paths, &mut store).unwrap();
+        assert_eq!(report.removed, vec![r1.fingerprint()], "upgrade {upgrade}");
+        assert!(store.certs.is_empty(), "upgrade {upgrade}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,11 +1,34 @@
 //! The machine trust store behind one interface (spec 2.3). Adding a platform adds an implementation.
+//!
+//! **Marks.** Every root this helper adds carries a mark that only machine rights can set, and removal
+//! takes a root out of the store only when it carries one: a ledger entry alone can never remove a
+//! certificate this helper did not install. On Windows the mark is a private property of the
+//! certificate in LocalMachine ROOT; on Linux it is the file name, `harness-companion-<sha256>.crt` in
+//! root's CA directory, which every release wrote. Windows roots an earlier release installed carry no
+//! mark: [`MachineStore::predates_marking`] and [`MachineStore::adopt`] let the first marking helper
+//! give them one (`apply::adopt_earlier_roots`), so they stay removable through the ledger as before.
+
+/// What removing one ledger entry did to the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    /// Not in the store: someone else removed it already.
+    Absent,
+    /// In the store without this helper's mark, so this helper did not install it, and it stays.
+    Unmarked,
+}
 
 pub trait MachineStore {
     fn contains(&self, der: &[u8]) -> Result<bool, String>;
-    /// Adds one exact certificate; returns the entry name recorded for removal.
+    /// Adds one exact certificate with this helper's mark; returns the entry name recorded for removal.
     fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String>;
-    /// Removes the exact entry recorded earlier.
-    fn remove(&mut self, der: &[u8], fingerprint: &str, entry: &str) -> Result<(), String>;
+    /// Removes the exact entry recorded earlier, only when it carries this helper's mark.
+    fn remove(&mut self, der: &[u8], fingerprint: &str, entry: &str) -> Result<Removal, String>;
+    /// Whether roots an earlier release installed may still lack the mark: on Windows, while no
+    /// certificate in the store carries one; never on Linux.
+    fn predates_marking(&self) -> Result<bool, String>;
+    /// Marks `der`, when it is in the store unmarked, as a root an earlier release installed.
+    fn adopt(&mut self, der: &[u8]) -> Result<(), String>;
     /// Makes queued changes effective and sets machine-wide browser policy to exactly `roots`.
     /// Returns (policy files owned, foreign files that also set the policy).
     fn commit(&mut self, roots: &[Vec<u8>]) -> Result<(Vec<String>, Vec<String>), String>;
@@ -81,6 +104,12 @@ mod linux {
             Self { ca_dir: ca_dir.into(), bundle: bundle.into(), policy_dir: policy_dir.into(), update_tool: None, dirty: false, removed: false }
         }
 
+        /// The file name is the mark: only machine rights write in this directory, and only this helper
+        /// writes these names.
+        fn entry_path(&self, der: &[u8]) -> PathBuf {
+            self.ca_dir.join(format!("harness-companion-{}.crt", &crate::sha256_hex(der)[..32]))
+        }
+
         fn run_update_tool(&self) -> Result<(), String> {
             let Some(tool) = &self.update_tool else { return Ok(()) };
             // Absolute path, clean environment, no shell of our own (spec 10.3).
@@ -126,9 +155,9 @@ mod linux {
             Ok(false)
         }
 
-        fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String> {
+        fn add(&mut self, der: &[u8], _fingerprint: &str) -> Result<String, String> {
             std::fs::create_dir_all(&self.ca_dir).map_err(|e| format!("{}: {e}", self.ca_dir.display()))?;
-            let path = self.ca_dir.join(format!("harness-companion-{}.crt", &fingerprint[..32.min(fingerprint.len())]));
+            let path = self.entry_path(der);
             let b64 = base64::engine::general_purpose::STANDARD.encode(der);
             let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
             for line in b64.as_bytes().chunks(64) {
@@ -141,20 +170,29 @@ mod linux {
             Ok(path.display().to_string())
         }
 
-        fn remove(&mut self, _der: &[u8], _fingerprint: &str, entry: &str) -> Result<(), String> {
-            let path = Path::new(entry);
-            // Only an exact file of ours under the CA directory; a ledger value cannot point elsewhere.
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if path.parent() != Some(self.ca_dir.as_path()) || !name.starts_with("harness-companion-") {
+        fn remove(&mut self, der: &[u8], _fingerprint: &str, entry: &str) -> Result<Removal, String> {
+            // Only the exact file `add` writes for this certificate: a ledger value cannot point elsewhere,
+            // nor at another root's file.
+            let path = self.entry_path(der);
+            if Path::new(entry) != path {
                 return Err(format!("refusing to remove unowned entry {entry}"));
             }
-            match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            let removal = match std::fs::remove_file(&path) {
+                Ok(()) => Removal::Removed,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Removal::Absent,
                 Err(e) => return Err(format!("{entry}: {e}")),
-            }
+            };
             self.dirty = true;
             self.removed = true;
+            Ok(removal)
+        }
+
+        /// Every release named its files so, in root's own directory: no root here predates the mark.
+        fn predates_marking(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn adopt(&mut self, _der: &[u8]) -> Result<(), String> {
             Ok(())
         }
 
@@ -187,13 +225,24 @@ mod linux {
 mod windows {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CRYPT_E_EXISTS, CRYPT_E_NOT_FOUND, ERROR_NO_MORE_FILES};
     use windows_sys::Win32::Security::Cryptography::{
-        CERT_FIND_EXISTING, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE, CertAddEncodedCertificateToStore,
-        CertCloseStore, CertCreateCertificateContext, CertDeleteCertificateFromStore, CertFindCertificateInStore, CertFreeCertificateContext,
-        CertOpenStore, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+        CERT_CONTEXT, CERT_FIND_EXISTING, CERT_FIRST_USER_PROP_ID, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
+        CRYPT_INTEGER_BLOB, CertAddCertificateContextToStore, CertCloseStore, CertCreateCertificateContext, CertDeleteCertificateFromStore, CertEnumCertificatesInStore,
+        CertFindCertificateInStore, CertFreeCertificateContext, CertGetCertificateContextProperty, CertOpenStore, CertSetCertificateContextProperty, HCERTSTORE,
+        PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
     };
 
     const ENCODING: u32 = X509_ASN_ENCODING | PKCS_7_ASN_ENCODING;
+
+    /// This helper's mark: a private extended property (the user-defined range) that only this helper
+    /// sets. Properties of a LocalMachine ROOT certificate are stored with it, under the machine's
+    /// registry, which only SYSTEM and Administrators may change.
+    const MARK_PROPERTY: u32 = CERT_FIRST_USER_PROP_ID + 0x4843;
+    /// The certificate was added by this helper.
+    const MARK_INSTALLED: &[u8] = b"Harness Companion trust helper: installed";
+    /// An earlier release's helper added it, before marks existed (`apply::adopt_earlier_roots`).
+    const MARK_ADOPTED: &[u8] = b"Harness Companion trust helper: installed by an earlier release";
 
     /// Local Machine → Trusted Root Certification Authorities (spec 11.2). Edge and Chrome read it,
     /// so no per-browser policy exists on Windows.
@@ -216,17 +265,12 @@ mod windows {
             Ok(StoreHandle(handle))
         }
 
-        fn find(&self, store: &StoreHandle, der: &[u8]) -> Result<Option<*const windows_sys::Win32::Security::Cryptography::CERT_CONTEXT>, String> {
-            // SAFETY: `der` is valid for the call; the created context is freed before returning.
-            let wanted = unsafe { CertCreateCertificateContext(ENCODING, der.as_ptr(), der.len() as u32) };
-            if wanted.is_null() {
-                return Err(format!("certificate: {}", std::io::Error::last_os_error()));
-            }
+        /// The store's copy of exactly this certificate.
+        fn find(&self, store: &StoreHandle, der: &[u8]) -> Result<Option<Context>, String> {
+            let wanted = Context::create(der)?;
             // SAFETY: the store and the context are valid; CERT_FIND_EXISTING compares exact certificates.
-            let found = unsafe { CertFindCertificateInStore(store.0, ENCODING, 0, CERT_FIND_EXISTING, wanted.cast(), std::ptr::null()) };
-            // SAFETY: `wanted` came from CertCreateCertificateContext and is not used afterwards.
-            unsafe { CertFreeCertificateContext(wanted) };
-            Ok(if found.is_null() { None } else { Some(found) })
+            let found = unsafe { CertFindCertificateInStore(store.0, ENCODING, 0, CERT_FIND_EXISTING, wanted.0.cast(), std::ptr::null()) };
+            Ok((!found.is_null()).then_some(Context(found)))
         }
     }
 
@@ -244,46 +288,229 @@ mod windows {
         }
     }
 
+    /// One certificate context, freed once.
+    struct Context(*const CERT_CONTEXT);
+
+    impl Context {
+        /// A context of `der` in memory, in no store.
+        fn create(der: &[u8]) -> Result<Self, String> {
+            // SAFETY: `der` is valid for the call; the context is freed on drop.
+            let context = unsafe { CertCreateCertificateContext(ENCODING, der.as_ptr(), der.len() as u32) };
+            if context.is_null() {
+                return Err(format!("certificate: {}", std::io::Error::last_os_error()));
+            }
+            Ok(Self(context))
+        }
+
+        fn set_mark(&self, value: &[u8]) -> Result<(), String> {
+            let blob = CRYPT_INTEGER_BLOB { cbData: value.len() as u32, pbData: value.as_ptr().cast_mut() };
+            // SAFETY: the context is valid and the blob points at `value` for the call, which copies it.
+            // The property persists with a store's certificate.
+            if unsafe { CertSetCertificateContextProperty(self.0, MARK_PROPERTY, 0, (&raw const blob).cast()) } == 0 {
+                return Err(format!("mark the certificate: {}", std::io::Error::last_os_error()));
+            }
+            Ok(())
+        }
+
+        /// The mark's value, or `None` when the certificate has no such property.
+        fn mark(&self) -> Option<Vec<u8>> {
+            let mut value = [0u8; 128];
+            let mut length = value.len() as u32;
+            // SAFETY: the context is valid, and `length` tells the call how much of `value` it may write.
+            // A larger value fails (ERROR_MORE_DATA): it is not one this helper wrote.
+            let found = unsafe { CertGetCertificateContextProperty(self.0, MARK_PROPERTY, value.as_mut_ptr().cast(), &mut length) } != 0;
+            found.then(|| value[..length as usize].to_vec())
+        }
+
+        /// Whether this helper, or an earlier release's (adopted), installed the certificate.
+        fn is_marked(&self) -> bool {
+            matches!(self.mark().as_deref(), Some(MARK_INSTALLED | MARK_ADOPTED))
+        }
+    }
+
+    impl Drop for Context {
+        fn drop(&mut self) {
+            // SAFETY: the context came from a Cert* call that returns an owned context, and is freed once.
+            unsafe { CertFreeCertificateContext(self.0) };
+        }
+    }
+
     impl MachineStore for SystemStore {
         fn contains(&self, der: &[u8]) -> Result<bool, String> {
             let store = self.open(true)?;
-            Ok(match self.find(&store, der)? {
-                Some(context) => {
-                    // SAFETY: the context came from CertFindCertificateInStore.
-                    unsafe { CertFreeCertificateContext(context) };
-                    true
-                }
-                None => false,
-            })
+            Ok(self.find(&store, der)?.is_some())
         }
 
         fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String> {
             let store = self.open(false)?;
-            // SAFETY: the store is open and `der` is valid for the call.
-            let ok = unsafe { CertAddEncodedCertificateToStore(store.0, ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_NEW, std::ptr::null_mut()) };
-            if ok == 0 {
+            // Marked before it is added: the store copies the context with its properties, so the
+            // certificate is never there unmarked, even after a crash.
+            let context = Context::create(der)?;
+            context.set_mark(MARK_INSTALLED)?;
+            // SAFETY: the store and the context are valid; no store context is returned.
+            if unsafe { CertAddCertificateContextToStore(store.0, context.0, CERT_STORE_ADD_NEW, std::ptr::null_mut()) } == 0 {
                 let error = std::io::Error::last_os_error();
-                // CRYPT_E_EXISTS: already present, which is the wanted state.
-                if error.raw_os_error() != Some(0x80092005u32 as i32) {
+                // Already present, which is the wanted state. Something else added it since this helper
+                // looked, so it keeps no mark of this helper's.
+                if error.raw_os_error() != Some(CRYPT_E_EXISTS) {
                     return Err(format!("add to machine root store: {error}"));
                 }
             }
             Ok(format!("LocalMachine\\ROOT\\{fingerprint}"))
         }
 
-        fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<(), String> {
+        fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<Removal, String> {
             let store = self.open(false)?;
-            if let Some(context) = self.find(&store, der)? {
-                // SAFETY: CertDeleteCertificateFromStore consumes the context, even on failure.
-                if unsafe { CertDeleteCertificateFromStore(context) } == 0 {
-                    return Err(format!("remove from machine root store: {}", std::io::Error::last_os_error()));
-                }
+            let Some(context) = self.find(&store, der)? else { return Ok(Removal::Absent) };
+            if !context.is_marked() {
+                return Ok(Removal::Unmarked);
             }
-            Ok(())
+            let raw = context.0;
+            std::mem::forget(context);
+            // SAFETY: CertDeleteCertificateFromStore consumes the context, even on failure.
+            if unsafe { CertDeleteCertificateFromStore(raw) } == 0 {
+                return Err(format!("remove from machine root store: {}", std::io::Error::last_os_error()));
+            }
+            Ok(Removal::Removed)
+        }
+
+        fn predates_marking(&self) -> Result<bool, String> {
+            let store = self.open(true)?;
+            let mut previous: *const CERT_CONTEXT = std::ptr::null();
+            loop {
+                // SAFETY: the store is open; the call frees `previous`, which is not used again.
+                let next = unsafe { CertEnumCertificatesInStore(store.0, previous) };
+                if next.is_null() {
+                    let error = std::io::Error::last_os_error();
+                    // The end of the store. Any other failure must not read as "no mark here", which
+                    // would let the next step adopt what the ledger lists.
+                    return match error.raw_os_error() {
+                        Some(code) if code == CRYPT_E_NOT_FOUND || code == ERROR_NO_MORE_FILES as i32 => Ok(true),
+                        _ => Err(format!("read machine root store: {error}")),
+                    };
+                }
+                let context = Context(next);
+                if context.is_marked() {
+                    return Ok(false);
+                }
+                previous = context.0;
+                std::mem::forget(context);
+            }
+        }
+
+        fn adopt(&mut self, der: &[u8]) -> Result<(), String> {
+            let store = self.open(false)?;
+            match self.find(&store, der)? {
+                Some(context) if !context.is_marked() => context.set_mark(MARK_ADOPTED),
+                _ => Ok(()),
+            }
         }
 
         fn commit(&mut self, _roots: &[Vec<u8>]) -> Result<(Vec<String>, Vec<String>), String> {
             Ok((Vec::new(), Vec::new()))
+        }
+    }
+
+    /// These change LocalMachine ROOT, so they run only when asked for, elevated, on a test machine:
+    /// `--ignored --test-threads=1`. Each removes its certificates again, whatever the outcome.
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::Security::Cryptography::CertAddEncodedCertificateToStore;
+
+        fn throwaway(name: &str) -> Vec<u8> {
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = rcgen::CertificateParams::default();
+            let mut dn = rcgen::DistinguishedName::new();
+            dn.push(rcgen::DnType::CommonName, format!("Harness trust helper test: {name} {}", crate::now_unix()));
+            params.distinguished_name = dn;
+            params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            params.self_signed(&key).unwrap().der().to_vec()
+        }
+
+        /// Removes the certificates from the store when dropped, marked or not.
+        struct Cleanup(Vec<Vec<u8>>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let store = SystemStore::new();
+                let handle = store.open(false).unwrap();
+                for der in &self.0 {
+                    if let Ok(Some(context)) = store.find(&handle, der) {
+                        let raw = context.0;
+                        std::mem::forget(context);
+                        // SAFETY: the call consumes the context.
+                        unsafe { CertDeleteCertificateFromStore(raw) };
+                    }
+                }
+            }
+        }
+
+        /// What another program does: adds the certificate with no properties.
+        fn add_unmarked(der: &[u8]) {
+            let store = SystemStore::new().open(false).unwrap();
+            // SAFETY: the store is open and `der` is valid for the call.
+            assert_ne!(unsafe { CertAddEncodedCertificateToStore(store.0, ENCODING, der.as_ptr(), der.len() as u32, CERT_STORE_ADD_NEW, std::ptr::null_mut()) }, 0);
+        }
+
+        /// The mark as a separate open of the store reads it back.
+        fn mark_in_store(der: &[u8]) -> Option<Vec<u8>> {
+            let store = SystemStore::new();
+            let handle = store.open(true).unwrap();
+            store.find(&handle, der).unwrap().and_then(|context| context.mark())
+        }
+
+        #[test]
+        #[ignore = "changes LocalMachine ROOT: run elevated on a test machine"]
+        fn the_machine_store_marks_what_it_adds_and_removes_only_marked_roots() {
+            let mine = throwaway("mine");
+            let foreign = throwaway("foreign");
+            let other_mark = throwaway("other mark");
+            let _cleanup = Cleanup(vec![mine.clone(), foreign.clone(), other_mark.clone()]);
+            let mut store = SystemStore::new();
+
+            store.add(&mine, &crate::sha256_hex(&mine)).unwrap();
+            assert_eq!(mark_in_store(&mine).as_deref(), Some(MARK_INSTALLED), "added without the mark");
+            assert!(!store.predates_marking().unwrap());
+
+            // Another program's root, and one carrying another value under the same property.
+            add_unmarked(&foreign);
+            add_unmarked(&other_mark);
+            {
+                let handle = store.open(false).unwrap();
+                store.find(&handle, &other_mark).unwrap().unwrap().set_mark(b"another program").unwrap();
+            }
+            assert_eq!(store.remove(&foreign, "", "").unwrap(), Removal::Unmarked);
+            assert_eq!(store.remove(&other_mark, "", "").unwrap(), Removal::Unmarked);
+            assert!(store.contains(&foreign).unwrap() && store.contains(&other_mark).unwrap(), "an unmarked root was removed");
+            // Adding what is already there leaves it as it was.
+            store.add(&foreign, &crate::sha256_hex(&foreign)).unwrap();
+            assert_eq!(mark_in_store(&foreign), None);
+
+            assert_eq!(store.remove(&mine, "", "").unwrap(), Removal::Removed);
+            assert!(!store.contains(&mine).unwrap());
+            assert_eq!(store.remove(&mine, "", "").unwrap(), Removal::Absent);
+
+            // An earlier release's root, adopted: removable through the ledger again; another mark is kept.
+            store.adopt(&foreign).unwrap();
+            store.adopt(&other_mark).unwrap();
+            assert_eq!(mark_in_store(&foreign).as_deref(), Some(MARK_ADOPTED));
+            assert_eq!(mark_in_store(&other_mark).as_deref(), Some(&b"another program"[..]));
+            assert_eq!(store.remove(&foreign, "", "").unwrap(), Removal::Removed);
+            assert!(!store.contains(&foreign).unwrap());
+        }
+
+        // Run alone on a machine where this helper has marked nothing yet.
+        #[test]
+        #[ignore = "changes LocalMachine ROOT: run elevated on a test machine"]
+        fn a_store_without_marks_predates_marking_until_one_is_set() {
+            let earlier = throwaway("earlier release");
+            let _cleanup = Cleanup(vec![earlier.clone()]);
+            let mut store = SystemStore::new();
+            assert!(store.predates_marking().unwrap(), "this machine already holds a mark");
+            add_unmarked(&earlier);
+            assert!(store.predates_marking().unwrap());
+            store.adopt(&earlier).unwrap();
+            assert!(!store.predates_marking().unwrap());
         }
     }
 }
