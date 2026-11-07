@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  compareRunOrder, historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow,
-  HISTORY_WINDOW_ITEMS,
+  compareRunOrder, historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease, readHistoryWindowStart,
+  releasedHistoryFloor, withinHistoryWindow, HISTORY_RELEASE_ITEMS, HISTORY_WINDOW_ITEMS,
 } from './historyWindow.ts'
 
 const run = (id: string, createdAt: string, status = 'succeeded') => ({ id, createdAt, status })
@@ -89,4 +89,51 @@ test('a snapshot applied before any read sets the window its rows fill', () => {
   // Without coverage, or without a run to start at, the snapshot cannot say.
   assert.equal(historyFloorOfSnapshot(rows), undefined)
   assert.equal(historyFloorOfSnapshot({ ...rows, runs: [], coverage: { ...complete, messagesComplete: false } }), undefined)
+})
+
+// Held rows of `count` runs r1..rN with `perRun` messages each (as messages; tool rows count the same).
+function heldRuns(count: number, perRun: number, firstRun = 1) {
+  const runs = Array.from({ length: count }, (_, index) => run(`r${firstRun + index}`, `2026-01-01T00:${String(firstRun + index).padStart(2, '0')}:00Z`))
+  const messages = runs.flatMap((row) => Array.from({ length: perRun }, () => ({ runId: row.id as string | null })))
+  return { runs, messages, toolExecutions: [] as { runId: string }[] }
+}
+
+test('a view releases older windows only once it holds more than two windows, down to the newest window by whole runs', () => {
+  assert.equal(HISTORY_RELEASE_ITEMS, 2 * HISTORY_WINDOW_ITEMS)
+  // 40 runs of 10 items = 400: not yet.
+  assert.equal(releasedHistoryFloor(null, heldRuns(40, 10)), undefined)
+  // 41 runs: the newest 20 runs are 200 items, a 21st would exceed the window, so it starts at r22.
+  assert.deepEqual(releasedHistoryFloor(null, heldRuns(41, 10)), { runId: 'r22', createdAt: '2026-01-01T00:22:00Z' })
+  // From a concrete floor the same; runs before the floor (an old running one) are not in the window.
+  const rows = heldRuns(41, 10, 5)
+  rows.runs.unshift(run('r1', '2026-01-01T00:01:00Z', 'running'))
+  assert.deepEqual(releasedHistoryFloor({ runId: 'r5', createdAt: '2026-01-01T00:05:00Z' }, rows), { runId: 'r26', createdAt: '2026-01-01T00:26:00Z' })
+  // Tool rows count as messages do; messages without a run count toward the trigger only.
+  const tools = heldRuns(41, 5)
+  tools.toolExecutions = tools.runs.flatMap((row) => Array.from({ length: 5 }, () => ({ runId: row.id })))
+  assert.equal(releasedHistoryFloor(null, tools)?.runId, 'r22')
+})
+
+test('a release never passes a run it must keep, never splits a run, and needs a window', () => {
+  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r10']))?.runId, 'r10')
+  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r30']))?.runId, 'r22')
+  assert.equal(releasedHistoryFloor(null, heldRuns(41, 10), new Set(['r1'])), undefined)
+  // One run larger than the window is never split: with nothing before it there is nothing to release.
+  assert.equal(releasedHistoryFloor(null, heldRuns(1, 500)), undefined)
+  const single = heldRuns(3, 1)
+  single.messages.push(...Array.from({ length: 500 }, () => ({ runId: 'r3' as string | null })))
+  assert.equal(releasedHistoryFloor(null, single)?.runId, 'r3')
+  // Before any read has set the window there is none to release from.
+  assert.equal(releasedHistoryFloor(undefined, heldRuns(41, 10)), undefined)
+})
+
+test('a release keeps what a read of the new window returns, and rows of runs it did not hold', () => {
+  const runs = [run('r1', '2026-01-01T00:00:01Z'), run('r2', '2026-01-01T00:00:02Z', 'running'), run('r3', '2026-01-01T00:00:03Z')]
+  const keep = historyRelease({ runId: 'r3', createdAt: '2026-01-01T00:00:03Z' }, runs)
+  const message = (runId: string | null, createdAt = '2026-01-01T00:00:09Z') => ({ runId, createdAt })
+  assert.deepEqual([message('r1'), message('r2'), message('r3'), message('r9'), message(null, '2026-01-01T00:00:02.999Z'),
+    message(null, '2026-01-01T00:00:03Z')].map(keep.message), [false, false, true, true, false, true])
+  assert.deepEqual(['r1', 'r2', 'r3', 'r9'].map((runId) => keep.ofRun({ runId })), [false, false, true, true])
+  // An older queued or running run stays listed, as the window's runs read lists it; its rows do not.
+  assert.deepEqual(runs.map(keep.run), [false, true, true])
 })

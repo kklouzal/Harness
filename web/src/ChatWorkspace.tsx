@@ -18,7 +18,10 @@ import {
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
-import { historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, readHistoryWindowStart, withinHistoryWindow, type HistoryFloor, type HistoryList } from './historyWindow.ts'
+import {
+  historyFloorAfterRead, historyFloorOfSnapshot, historyListPath, historyRelease, readHistoryWindowStart, releasedHistoryFloor, withinHistoryWindow,
+  type HistoryFloor, type HistoryList,
+} from './historyWindow.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
@@ -828,6 +831,24 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return transcriptRows.find((row) => row.kind === 'tool-group'
       && row.tools.some((tool) => tool.id === latestQuestionExecutionId))?.key ?? null
   }, [latestQuestionExecutionId, terminalMessageIds, transcriptRows])
+  // While the reader follows the newest rows, older windows are let go again (historyWindow.ts), so a repair reads about
+  // one window however long the conversation stays open. An unanswered question's run stays, with the answer in its card.
+  const releaseCheckedRef = useRef<{ held: typeof conversationRowsRef.current; floor: HistoryFloor | undefined } | null>(null)
+  const releaseOlderHistory = () => {
+    const held = conversationRowsRef.current
+    if (releaseCheckedRef.current?.held === held && releaseCheckedRef.current.floor === historyFloorRef.current) return
+    releaseCheckedRef.current = { held, floor: historyFloorRef.current }
+    const questionRun = held.toolExecutions.find((tool) => tool.id === latestQuestionExecutionId)?.runId
+    const floor = releasedHistoryFloor(historyFloorRef.current, held, new Set(questionRun ? [questionRun] : []))
+    if (!floor) return
+    const keep = historyRelease(floor, held.runs)
+    historyFloorRef.current = floor
+    setHasOlderHistory(true)
+    setMessages((current) => current.filter(keep.message))
+    setReasoningMessages((current) => current.filter(keep.ofRun))
+    setRuns((current) => current.filter(keep.run))
+    setToolExecutions((current) => current.filter(keep.ofRun))
+  }
   const chatHistory = useChatHistory(
     transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`, active && shownSubagent === null,
     hasEarlierCompactions || hasOlderHistory,
@@ -858,6 +879,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return false
     },
     retainedQuestionRowKey,
+    releaseOlderHistory,
   )
   const shownMcpElicitations = mcpElicitations !== null && mcpElicitations.conversationId === selectedConversationId && shownSubagent === null
     ? mcpElicitations.value : EMPTY_MCP_ELICITATIONS
