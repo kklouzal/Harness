@@ -251,6 +251,51 @@ public sealed class FileTemporaryCleanupTests
         finally { Directory.Delete(parent, recursive: true); }
     }
 
+    // node_copy replaces a destination only while it is still the file it hashed against expected_sha256: a workspace writer
+    // that writes it in place (same length), replaces it or removes it during the copy gets a file_changed conflict and keeps
+    // what it did. Before, the publication renamed the copy over that write.
+    [Theory]
+    [InlineData("rewritten")]
+    [InlineData("replaced")]
+    [InlineData("removed")]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task NodeCopyReplacementKeepsAWriteMadeDuringTheCopy(string write)
+    {
+        var (parent, workspace, stagingPath) = NewFixture("harness-node-copy-race");
+        var directory = Path.Combine(workspace, "inbox");
+        var target = Path.Combine(directory, "copy.txt");
+        var local = Path.Combine(parent, "payload");
+        await File.WriteAllTextAsync(local, "copied bytes");
+        Directory.CreateDirectory(directory);
+        await File.WriteAllTextAsync(target, "before");
+        var expected = Convert.ToHexString(SHA256.HashData("before"u8)).ToLowerInvariant();
+        try
+        {
+            var conflict = await NodeRunSession.PublishToWorkspaceAsync(local, "inbox/copy.txt", expected, workspace,
+                CancellationToken.None, beforePublish: async () =>
+                {
+                    switch (write)
+                    {
+                        case "rewritten":
+                            await using (var stream = new FileStream(target, FileMode.Open, FileAccess.Write))
+                                await stream.WriteAsync("racer!"u8.ToArray());
+                            break;
+                        case "replaced":
+                            await File.WriteAllTextAsync(target + ".new", "racer!");
+                            File.Move(target + ".new", target, overwrite: true);
+                            break;
+                        default: File.Delete(target); break;
+                    }
+                });
+            Assert.Contains("changed on Harness while it was being copied", conflict, StringComparison.Ordinal);
+            if (write == "removed") Assert.False(File.Exists(target));
+            else Assert.Equal("racer!", await File.ReadAllTextAsync(target));
+            Assert.Equal(write == "removed" ? Array.Empty<string>() : new[] { "copy.txt" }, Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
+        }
+        finally { Directory.Delete(parent, recursive: true); }
+    }
+
     // The .gitignore seed of an agent workspace is prepared in the publication staging too: the only name that ever
     // appears in the workspace is .gitignore itself (inotify sees every create and rename there, in order).
     [Fact]
