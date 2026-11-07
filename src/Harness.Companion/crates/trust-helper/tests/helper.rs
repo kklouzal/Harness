@@ -116,7 +116,7 @@ impl MachineStore for MemStore {
         }
         Ok(format!("mem:{fingerprint}"))
     }
-    fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<Removal, String> {
+    fn remove(&mut self, der: &[u8], _entry: &str) -> Result<Removal, String> {
         if !self.certs.contains_key(der) {
             return Ok(Removal::Absent);
         }
@@ -587,11 +587,11 @@ fn a25_linux_store_preserves_foreign_policy_and_reports_conflicts() {
     let written: serde_json::Value = serde_json::from_slice(&std::fs::read(&owned[0]).unwrap()).unwrap();
     assert_eq!(written["CACertificates"][0], base64::engine::general_purpose::STANDARD.encode(r1.der()));
     // A ledger entry cannot point removal at a file outside the owned pattern.
-    assert!(store.remove(&r1.der(), &r1.fingerprint(), foreign.to_str().unwrap()).is_err());
+    assert!(store.remove(&r1.der(), foreign.to_str().unwrap()).is_err());
     assert!(foreign.exists());
-    assert_eq!(store.remove(&r1.der(), &r1.fingerprint(), &entry).unwrap(), Removal::Removed);
+    assert_eq!(store.remove(&r1.der(), &entry).unwrap(), Removal::Removed);
     assert!(!Path::new(&entry).exists());
-    assert_eq!(store.remove(&r1.der(), &r1.fingerprint(), &entry).unwrap(), Removal::Absent);
+    assert_eq!(store.remove(&r1.der(), &entry).unwrap(), Removal::Absent);
     let (owned, _) = store.commit(&[]).unwrap();
     assert!(owned.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
@@ -609,9 +609,13 @@ fn the_linux_store_removes_only_the_file_it_wrote_for_that_certificate() {
     let mut store = SystemStore::at(&dir.join("ca"), &dir.join("bundle.crt"), &dir.join("policies"));
     store.add(&r1.der(), &r1.fingerprint()).unwrap();
     let other = store.add(&r2.der(), &r2.fingerprint()).unwrap();
-    assert!(store.remove(&r1.der(), &r1.fingerprint(), &other).is_err(), "an entry naming another root's file was accepted");
+    assert!(store.remove(&r1.der(), &other).is_err(), "an entry naming another root's file was accepted");
     assert!(Path::new(&other).exists(), "another root's file was removed");
     assert!(!store.predates_marking().unwrap(), "every Linux release wrote its mark");
+    // The entry every release since the first recorded: the CA directory joined with this name, made
+    // from the root's fingerprint. A ledger an earlier release wrote still removes its own roots.
+    let earlier = dir.join("ca").join(format!("harness-companion-{}.crt", &r1.fingerprint()[..32]));
+    assert_eq!(store.remove(&r1.der(), &earlier.display().to_string()).unwrap(), Removal::Removed, "an earlier release's entry was refused");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -666,6 +670,30 @@ fn trust_remove_keeps_a_listed_root_without_the_helpers_mark() {
     let kept = ledger.instance("forged").unwrap().roots.iter().find(|r| r.fingerprint_sha256 == victim.fingerprint()).unwrap();
     assert!(!kept.owned);
     assert!(ledger.instance(INSTANCE).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// An earlier release that crashed after adding a root but before recording it finished leaves a pending
+// entry for a certificate in the store without a mark. Uninstall keeps that root like any unmarked one,
+// and the entry it leaves is an ordinary not-owned one. Still pending, it would read as a root not yet
+// installed: setup would ask for elevation again to finish what is already there.
+#[test]
+fn trust_remove_leaves_an_unmarked_half_finished_root_as_not_owned_and_finished() {
+    let dir = tempdir("unmarkedpending");
+    let paths = temp_paths(&dir);
+    let r1 = root("Root 1");
+    let half = root("Half added");
+    ledger_with(vec![entry(&r1, 1, true), pending(&half, 2)], 2).save(&paths.ledger).unwrap();
+    let mut store = MemStore::with(&[half.der()]);
+    store.add(&r1.der(), &r1.fingerprint()).unwrap();
+    let report = apply::trust_remove(&paths, &mut store).unwrap();
+    assert_eq!(report.removed, vec![r1.fingerprint()]);
+    assert_eq!(report.kept, vec![half.fingerprint()]);
+    assert!(store.certs.contains_key(&half.der()), "an unmarked root was removed");
+    let ledger = Ledger::load(&paths.ledger).unwrap().unwrap();
+    let kept = ledger.instance(INSTANCE).unwrap().roots.iter().find(|r| r.fingerprint_sha256 == half.fingerprint()).unwrap();
+    assert!(!kept.owned);
+    assert!(!kept.pending, "the kept root is still recorded as in flight");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

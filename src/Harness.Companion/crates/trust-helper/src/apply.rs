@@ -173,7 +173,7 @@ fn remove_root(ledger: &mut Ledger, store: &mut dyn MachineStore, instance: &str
     let entry = ledger.instance_mut(instance).ok_or("instance vanished from the ledger")?;
     if let Some(position) = entry.roots.iter().position(|r| r.fingerprint_sha256 == fingerprint) {
         let root = &entry.roots[position];
-        let kept = root.owned && store.remove(&root.der()?, fingerprint, &root.store_entry)? == Removal::Unmarked;
+        let kept = root.owned && store.remove(&root.der()?, &root.store_entry)? == Removal::Unmarked;
         entry.roots.remove(position);
         (if kept { &mut report.kept } else { &mut report.removed }).push(fingerprint.to_string());
     }
@@ -289,14 +289,16 @@ pub fn trust_remove(paths: &MachinePaths, store: &mut dyn MachineStore) -> Resul
             if !root.owned {
                 return true;
             }
-            match root.der().and_then(|der| store.remove(&der, &root.fingerprint_sha256, &root.store_entry)) {
+            match root.der().and_then(|der| store.remove(&der, &root.store_entry)) {
                 Ok(Removal::Removed | Removal::Absent) => {
                     removed.push(root.fingerprint_sha256.clone());
                     false
                 }
                 Ok(Removal::Unmarked) => {
+                    // In the store, so no longer in flight either: an entry like a predated root's.
                     kept.push(root.fingerprint_sha256.clone());
                     root.owned = false;
+                    root.pending = false;
                     true
                 }
                 Err(reason) => {
