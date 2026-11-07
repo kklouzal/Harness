@@ -384,21 +384,28 @@ internal sealed class ConversationWakeStore(
     // The wake lock order: delivery order (wake_at, created_at, id), which never changes for a row. A statement that may
     // wait on several wakes locks them in it before changing any: turn admission and boundary delivery take their batch
     // in it, route settlement (ChannelRouteLifecycle.RetireWakesSql) and subagent status observation lock theirs in it,
-    // and a deletion locks the wakes it cascades to here. A run is locked before its wakes.
-    private const string LockConversationWakesSql = """
-        SELECT 1 FROM conversation_wakes
-        WHERE owner_user_id=@owner AND (conversation_id=ANY(@conversations) OR conversation_id IN (
+    // and a deletion locks the wakes it cascades to here. A run is locked before its wakes, so a deletion first locks the
+    // runs it cascades to, in route settlement's order (created_at, id): settlement's cancellation keeps the lock on a run
+    // that finished while its UPDATE waited (the recheck fails, the row stays locked) and then locks fenced wakes, which
+    // may be the deleted conversation's.
+    private const string DeletedConversationsSql = """
+        (conversation_id=ANY(@conversations) OR conversation_id IN (
             SELECT child_conversation_id FROM subagent_tasks
             WHERE owner_user_id=@owner AND parent_conversation_id=ANY(@conversations)))
+        """;
+    private const string LockConversationRunsAndWakesSql = $"""
+        SELECT 1 FROM runs WHERE owner_user_id=@owner AND {DeletedConversationsSql}
+        ORDER BY created_at, id FOR UPDATE;
+        SELECT 1 FROM conversation_wakes WHERE owner_user_id=@owner AND {DeletedConversationsSql}
         ORDER BY wake_at, created_at, id FOR UPDATE;
         """;
 
-    /// <summary>Before deleting <paramref name="conversations"/> in this transaction: locks every wake the deletion
-    /// cascades to (its subagents' conversations' too), in the wake lock order.</summary>
-    internal static async Task LockConversationWakesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
-        Guid[] conversations, CancellationToken cancellationToken)
+    /// <summary>Before deleting <paramref name="conversations"/> in this transaction: locks every run and then every wake
+    /// the deletion cascades to (its subagents' conversations' too), in the run and wake lock orders.</summary>
+    internal static async Task LockConversationRunsAndWakesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid[] conversations, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand(LockConversationWakesSql, connection, transaction);
+        await using var command = new NpgsqlCommand(LockConversationRunsAndWakesSql, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversations", conversations);
         await command.ExecuteNonQueryAsync(cancellationToken);
