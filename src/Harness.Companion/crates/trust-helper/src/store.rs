@@ -23,7 +23,7 @@ pub trait MachineStore {
     /// Adds one exact certificate with this helper's mark; returns the entry name recorded for removal.
     fn add(&mut self, der: &[u8], fingerprint: &str) -> Result<String, String>;
     /// Removes the exact entry recorded earlier, only when it carries this helper's mark.
-    fn remove(&mut self, der: &[u8], fingerprint: &str, entry: &str) -> Result<Removal, String>;
+    fn remove(&mut self, der: &[u8], entry: &str) -> Result<Removal, String>;
     /// Whether roots an earlier release installed may still lack the mark: on Windows, while no
     /// certificate in the store carries one; never on Linux.
     fn predates_marking(&self) -> Result<bool, String>;
@@ -170,7 +170,7 @@ mod linux {
             Ok(path.display().to_string())
         }
 
-        fn remove(&mut self, der: &[u8], _fingerprint: &str, entry: &str) -> Result<Removal, String> {
+        fn remove(&mut self, der: &[u8], entry: &str) -> Result<Removal, String> {
             // Only the exact file `add` writes for this certificate: a ledger value cannot point elsewhere,
             // nor at another root's file.
             let path = self.entry_path(der);
@@ -225,7 +225,7 @@ mod linux {
 mod windows {
     use super::*;
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::{CRYPT_E_EXISTS, CRYPT_E_NOT_FOUND, ERROR_NO_MORE_FILES};
+    use windows_sys::Win32::Foundation::{CRYPT_E_EXISTS, CRYPT_E_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_FILES};
     use windows_sys::Win32::Security::Cryptography::{
         CERT_CONTEXT, CERT_FIND_EXISTING, CERT_FIRST_USER_PROP_ID, CERT_STORE_ADD_NEW, CERT_STORE_PROV_SYSTEM_W, CERT_STORE_READONLY_FLAG, CERT_SYSTEM_STORE_LOCAL_MACHINE,
         CRYPT_INTEGER_BLOB, CertAddCertificateContextToStore, CertCloseStore, CertCreateCertificateContext, CertDeleteCertificateFromStore, CertEnumCertificatesInStore,
@@ -243,6 +243,17 @@ mod windows {
     const MARK_INSTALLED: &[u8] = b"Harness Companion trust helper: installed";
     /// An earlier release's helper added it, before marks existed (`apply::adopt_earlier_roots`).
     const MARK_ADOPTED: &[u8] = b"Harness Companion trust helper: installed by an earlier release";
+
+    /// What a certificate holds under the mark property.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Mark {
+        /// No value: nothing has set the property.
+        None,
+        Installed,
+        Adopted,
+        /// Another program's value under the same property ID: never ours, never overwritten.
+        Other,
+    }
 
     /// Local Machine → Trusted Root Certification Authorities (spec 11.2). Edge and Chrome read it,
     /// so no per-browser policy exists on Windows.
@@ -312,19 +323,33 @@ mod windows {
             Ok(())
         }
 
-        /// The mark's value, or `None` when the certificate has no such property.
-        fn mark(&self) -> Option<Vec<u8>> {
+        /// What the certificate holds under the mark property. Only an absent property reads as
+        /// `Mark::None`: a value too long to be ours is another program's, and any other failure is an
+        /// error, so neither lets adoption write over a value or read a marked store as unmarked.
+        fn mark(&self) -> Result<Mark, String> {
+            // Room for either value of this helper's.
             let mut value = [0u8; 128];
             let mut length = value.len() as u32;
             // SAFETY: the context is valid, and `length` tells the call how much of `value` it may write.
-            // A larger value fails (ERROR_MORE_DATA): it is not one this helper wrote.
-            let found = unsafe { CertGetCertificateContextProperty(self.0, MARK_PROPERTY, value.as_mut_ptr().cast(), &mut length) } != 0;
-            found.then(|| value[..length as usize].to_vec())
+            if unsafe { CertGetCertificateContextProperty(self.0, MARK_PROPERTY, value.as_mut_ptr().cast(), &mut length) } != 0 {
+                return Ok(match &value[..length as usize] {
+                    MARK_INSTALLED => Mark::Installed,
+                    MARK_ADOPTED => Mark::Adopted,
+                    _ => Mark::Other,
+                });
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(code) if code == CRYPT_E_NOT_FOUND => Ok(Mark::None),
+                // Longer than the buffer, so longer than any value this helper writes.
+                Some(code) if code == ERROR_MORE_DATA as i32 => Ok(Mark::Other),
+                _ => Err(format!("read the certificate's mark: {error}")),
+            }
         }
 
         /// Whether this helper, or an earlier release's (adopted), installed the certificate.
-        fn is_marked(&self) -> bool {
-            matches!(self.mark().as_deref(), Some(MARK_INSTALLED | MARK_ADOPTED))
+        fn is_marked(&self) -> Result<bool, String> {
+            Ok(matches!(self.mark()?, Mark::Installed | Mark::Adopted))
         }
     }
 
@@ -359,10 +384,10 @@ mod windows {
             Ok(format!("LocalMachine\\ROOT\\{fingerprint}"))
         }
 
-        fn remove(&mut self, der: &[u8], _fingerprint: &str, _entry: &str) -> Result<Removal, String> {
+        fn remove(&mut self, der: &[u8], _entry: &str) -> Result<Removal, String> {
             let store = self.open(false)?;
             let Some(context) = self.find(&store, der)? else { return Ok(Removal::Absent) };
-            if !context.is_marked() {
+            if !context.is_marked()? {
                 return Ok(Removal::Unmarked);
             }
             let raw = context.0;
@@ -390,7 +415,8 @@ mod windows {
                     };
                 }
                 let context = Context(next);
-                if context.is_marked() {
+                // An error ends the enumeration and frees `next` with the context.
+                if context.is_marked()? {
                     return Ok(false);
                 }
                 previous = context.0;
@@ -400,11 +426,12 @@ mod windows {
 
         fn adopt(&mut self, der: &[u8]) -> Result<(), String> {
             let store = self.open(false)?;
-            match self.find(&store, der)? {
-                // Never over another program's value under the same property.
-                Some(context) if context.mark().is_none() => context.set_mark(MARK_ADOPTED),
-                _ => Ok(()),
+            let Some(context) = self.find(&store, der)? else { return Ok(()) };
+            // Never over another program's value under the same property.
+            if context.mark()? == Mark::None {
+                context.set_mark(MARK_ADOPTED)?;
             }
+            Ok(())
         }
 
         fn commit(&mut self, _roots: &[Vec<u8>]) -> Result<(Vec<String>, Vec<String>), String> {
@@ -454,10 +481,23 @@ mod windows {
         }
 
         /// The mark as a separate open of the store reads it back.
-        fn mark_in_store(der: &[u8]) -> Option<Vec<u8>> {
+        fn mark_in_store(der: &[u8]) -> Mark {
             let store = SystemStore::new();
             let handle = store.open(true).unwrap();
-            store.find(&handle, der).unwrap().and_then(|context| context.mark())
+            store.find(&handle, der).unwrap().expect("not in the store").mark().unwrap()
+        }
+
+        /// The exact value under the mark property, of any length, as a separate open of the store reads it.
+        fn value_in_store(der: &[u8]) -> Vec<u8> {
+            let store = SystemStore::new();
+            let handle = store.open(true).unwrap();
+            let context = store.find(&handle, der).unwrap().expect("not in the store");
+            let mut value = vec![0u8; 4096];
+            let mut length = value.len() as u32;
+            // SAFETY: the context is valid, and `length` tells the call how much of `value` it may write.
+            assert_ne!(unsafe { CertGetCertificateContextProperty(context.0, MARK_PROPERTY, value.as_mut_ptr().cast(), &mut length) }, 0, "no value");
+            value.truncate(length as usize);
+            value
         }
 
         #[test]
@@ -466,37 +506,46 @@ mod windows {
             let mine = throwaway("mine");
             let foreign = throwaway("foreign");
             let other_mark = throwaway("other mark");
-            let _cleanup = Cleanup(vec![mine.clone(), foreign.clone(), other_mark.clone()]);
+            let long_mark = throwaway("long other mark");
+            let _cleanup = Cleanup(vec![mine.clone(), foreign.clone(), other_mark.clone(), long_mark.clone()]);
             let mut store = SystemStore::new();
 
             store.add(&mine, &crate::sha256_hex(&mine)).unwrap();
-            assert_eq!(mark_in_store(&mine).as_deref(), Some(MARK_INSTALLED), "added without the mark");
+            assert_eq!(mark_in_store(&mine), Mark::Installed, "added without the mark");
             assert!(!store.predates_marking().unwrap());
 
-            // Another program's root, and one carrying another value under the same property.
+            // Another program's root, and two carrying another value under the same property: a short
+            // one, and one longer than any value of this helper's.
+            let long_value = [b'x'; 200];
             add_unmarked(&foreign);
             add_unmarked(&other_mark);
+            add_unmarked(&long_mark);
             {
                 let handle = store.open(false).unwrap();
                 store.find(&handle, &other_mark).unwrap().unwrap().set_mark(b"another program").unwrap();
+                store.find(&handle, &long_mark).unwrap().unwrap().set_mark(&long_value).unwrap();
             }
-            assert_eq!(store.remove(&foreign, "", "").unwrap(), Removal::Unmarked);
-            assert_eq!(store.remove(&other_mark, "", "").unwrap(), Removal::Unmarked);
-            assert!(store.contains(&foreign).unwrap() && store.contains(&other_mark).unwrap(), "an unmarked root was removed");
+            assert_eq!(mark_in_store(&long_mark), Mark::Other);
+            for root in [&foreign, &other_mark, &long_mark] {
+                assert_eq!(store.remove(root, "").unwrap(), Removal::Unmarked);
+                assert!(store.contains(root).unwrap(), "an unmarked root was removed");
+            }
             // Adding what is already there leaves it as it was.
             store.add(&foreign, &crate::sha256_hex(&foreign)).unwrap();
-            assert_eq!(mark_in_store(&foreign), None);
+            assert_eq!(mark_in_store(&foreign), Mark::None);
 
-            assert_eq!(store.remove(&mine, "", "").unwrap(), Removal::Removed);
+            assert_eq!(store.remove(&mine, "").unwrap(), Removal::Removed);
             assert!(!store.contains(&mine).unwrap());
-            assert_eq!(store.remove(&mine, "", "").unwrap(), Removal::Absent);
+            assert_eq!(store.remove(&mine, "").unwrap(), Removal::Absent);
 
             // An earlier release's root, adopted: removable through the ledger again; another mark is kept.
-            store.adopt(&foreign).unwrap();
-            store.adopt(&other_mark).unwrap();
-            assert_eq!(mark_in_store(&foreign).as_deref(), Some(MARK_ADOPTED));
-            assert_eq!(mark_in_store(&other_mark).as_deref(), Some(&b"another program"[..]));
-            assert_eq!(store.remove(&foreign, "", "").unwrap(), Removal::Removed);
+            for root in [&foreign, &other_mark, &long_mark] {
+                store.adopt(root).unwrap();
+            }
+            assert_eq!(mark_in_store(&foreign), Mark::Adopted);
+            assert_eq!(value_in_store(&other_mark), b"another program");
+            assert_eq!(value_in_store(&long_mark), long_value, "adoption wrote over another program's long value");
+            assert_eq!(store.remove(&foreign, "").unwrap(), Removal::Removed);
             assert!(!store.contains(&foreign).unwrap());
         }
 
