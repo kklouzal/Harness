@@ -128,6 +128,13 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             Catastrophe("The command is too long to check before it runs.", command);
             return;
         }
+        // Control characters a line editor acts on (arrows, history, tab completion) or a shell takes literally: the text that
+        // runs may differ from this one, so it is only scanned for command names.
+        if (command.Any(character => char.IsControl(character) && character is not ('\t' or '\n' or '\r')))
+        {
+            Mention(command, name);
+            return;
+        }
         Run(family, name, command, paths.WorkingDirectory is { } directory ? [directory] : null, 0);
     }
 
@@ -230,41 +237,57 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             // empty one (rm "$TMPDIR" with it unset) names nothing.
             var targets = alternatives.Where(value => value.Text is not "" || value.Glob >= 0).Prepend(argument with { Alternatives = null })
                 .Select(value => Target(value, directories, msys)).ToArray();
-            var anyGlob = targets.Any(target => target.Glob);
+            var alternativeGlob = targets.Any(target => target.Glob);
             return targets.Any(target => target.Paths.Count == 0)
-                ? new(argument.Source, [], anyGlob)
-                : new(argument.Source, [.. targets.SelectMany(target => target.Paths).Distinct(StringComparer.Ordinal)], anyGlob);
+                ? new(argument.Source, [], alternativeGlob)
+                : new(argument.Source, [.. targets.SelectMany(target => target.Paths).Distinct(StringComparer.Ordinal)], alternativeGlob);
         }
         if (argument.Text is not { } text)
             return new(argument.FromInput ? "the paths it receives on its input" : argument.Source, [], false);
-        var glob = argument.Glob >= 0;
-        var written = glob ? GlobBase(text, argument.Glob) : text;
+        var written = text;
         if (msys)
         {
-            if (MsysPath(written) is not { } mapped) return new(argument.Source, [], glob);
+            if (MsysPath(written) is not { } mapped) return new(argument.Source, [], argument.Glob >= 0);
             written = mapped;
         }
+        List<string> resolved = [];
         if (written.Length == 0)
-            return directories is null ? new(argument.Source, [], glob) : new(argument.Source, directories.ToArray(), glob);
-        if (Model.Resolve(written, null) is { } absolute) return new(argument.Source, [absolute], glob);
-        if (directories is null) return new(argument.Source, [], glob);
-        var resolved = new List<string>();
-        foreach (var directory in directories)
         {
-            if (Model.Resolve(written, directory) is not { } path) return new(argument.Source, [], glob);
-            if (!resolved.Contains(path, StringComparer.Ordinal)) resolved.Add(path);
+            if (directories is null) return new(argument.Source, [], argument.Glob >= 0);
+            resolved.AddRange(directories);
         }
-        return new(argument.Source, resolved, glob);
+        else if (Model.Resolve(written, null) is { } absolute) resolved.Add(absolute);
+        else if (directories is null) return new(argument.Source, [], argument.Glob >= 0);
+        else
+            foreach (var directory in directories)
+            {
+                if (Model.Resolve(written, directory) is not { } path) return new(argument.Source, [], argument.Glob >= 0);
+                if (!resolved.Contains(path, StringComparer.Ordinal)) resolved.Add(path);
+            }
+        if (argument.Glob < 0) return new(argument.Source, resolved, false);
+        // A wildcard expands in the folder above its component, after .. is applied: ~/Harness/*/../../x is ~/x, not files in ~/Harness.
+        var folders = new List<string>();
+        var anyGlob = false;
+        foreach (var path in resolved)
+        {
+            if (GlobFolder(path) is not var (folder, glob)) return new(argument.Source, [], true);
+            anyGlob |= glob;
+            if (!folders.Contains(folder, StringComparer.Ordinal)) folders.Add(folder);
+        }
+        return new(argument.Source, folders, anyGlob);
     }
 
-    /// <summary>The text before the separator that precedes the first wildcard: the folder the wildcard expands in.</summary>
-    private string GlobBase(string text, int glob)
+    /// <summary>
+    /// The folder a wildcard in a normalised path expands in: the path up to its first component with a wildcard character,
+    /// or the path itself when a later <c>..</c> removed every such component; null for a wildcard in the root (a share name).
+    /// </summary>
+    private (string Folder, bool Glob)? GlobFolder(string path)
     {
-        var separator = Model.IsWindows ? text.LastIndexOfAny(['/', '\\'], Math.Max(0, glob - 1)) : text.LastIndexOf('/', Math.Max(0, glob - 1));
-        if (glob == 0) separator = -1;
-        if (separator >= 0) return text[..(separator + 1)];
-        if (Model.IsWindows && text.Length >= 2 && char.IsAsciiLetter(text[0]) && text[1] == ':' && glob >= 2) return text[..2];
-        return "";
+        var root = Model.Root(path);
+        if (root.AsSpan().IndexOfAny("*?[") >= 0) return null;
+        var components = Model.ComponentsOf(path);
+        var index = Array.FindIndex(components, component => component.AsSpan().IndexOfAny("*?[") >= 0);
+        return index < 0 ? (path, false) : (Model.Combine(root, components[..index]), true);
     }
 
     /// <summary>
@@ -416,6 +439,13 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex WindowsTempName();
 
+    // The home variables: HOME (exact; Bash on Windows reads it too) and, on Windows, USERPROFILE in any case.
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])HOME(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex PosixHomeName();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:HOME|(?i:USERPROFILE))(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex WindowsHomeName();
+
     // What follows a name that assigns it: =, +=, := (${NAME:=x}) and the other compound forms, but not ==.
     [GeneratedRegex(@"^\s*(?:[-+*/%:?]|\?\?)?=(?!=)", RegexOptions.CultureInvariant)]
     private static partial Regex AssignmentAfterName();
@@ -425,9 +455,20 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     /// TMPDIR, TEMP or TMP as a word is not a plain read ($NAME, ${NAME…}, $env:NAME, ${env:NAME} or %NAME%), or
     /// is followed by an assignment. Their values are then not trusted to be the OS temp folder.
     /// </summary>
-    internal static bool MayChangeTempVariables(string command, bool windows)
+    internal static bool MayChangeTempVariables(string command, bool windows) =>
+        MayChange(command, windows ? WindowsTempName() : PosixTempName());
+
+    /// <summary>
+    /// Whether a command may set or change HOME or USERPROFILE (an assignment, export, read, <c>$env:USERPROFILE =</c>,
+    /// <c>set USERPROFILE=</c>, …): the same test as <see cref="MayChangeTempVariables"/>. <c>~</c> and the home variables are then
+    /// not trusted to be the device's home.
+    /// </summary>
+    internal static bool MayChangeHomeVariables(string command, bool windows) =>
+        MayChange(command, windows ? WindowsHomeName() : PosixHomeName());
+
+    private static bool MayChange(string command, Regex names)
     {
-        foreach (Match match in (windows ? WindowsTempName() : PosixTempName()).Matches(command))
+        foreach (Match match in names.Matches(command))
         {
             var before = command.AsSpan(0, match.Index);
             var end = match.Index + match.Length;
@@ -439,7 +480,13 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         return false;
     }
 
-    /// <summary>A Bash word after quote removal, with <c>~</c> and <c>$HOME</c> expanded to the device's home.</summary>
+    /// <summary>Brace lists a word may expand to before they make it unresolved.</summary>
+    private const int MaxBraceAlternatives = 32;
+
+    /// <summary>
+    /// A Bash word after quote removal, with brace lists expanded (each value an alternative) and <c>~</c> and <c>$HOME</c>
+    /// expanded to the device's home.
+    /// </summary>
     private DeviceArg BashArgument(ShellWord word)
     {
         if (ReferenceEquals(word, ShellWord.RuntimeArgument)) return new(null, -1, word.Source, FromInput: true);
@@ -450,37 +497,114 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             value = resolved[0];
         }
         if (value.UnknownWordCount) return new(null, -1, word.Source);
-        var parts = value.Parts.ToList();
-        if (parts.Count > 0 && parts[0].Dynamic && BashHomeReference().IsMatch(value.Source))
+        // Bash expands {a,b} before every other expansion, so ~/Harness/{a,../../x} also names ~/x.
+        if (BraceAlternatives([.. value.Parts]) is not { } words) return new(null, -1, word.Source);
+        var values = words.Select(parts => BashValue(parts, value.Source, word.Source)).ToArray();
+        if (values.Length == 1) return values[0];
+        if (values.Any(argument => argument.Text is null)) return new(null, -1, word.Source);
+        IReadOnlyList<DeviceArg> others = [.. values[0].Alternatives ?? [], .. values.Skip(1).SelectMany(argument =>
+            (IEnumerable<DeviceArg>)[argument with { Alternatives = null }, .. argument.Alternatives ?? []])];
+        return values[0] with { Alternatives = others };
+    }
+
+    /// <summary>
+    /// Bash brace expansion of unquoted <c>{a,b}</c> lists, nested or not, over a word's parts; null past
+    /// <see cref="MaxBraceAlternatives"/> values. Sequences (<c>{1..3}</c>) are run-time parts already.
+    /// </summary>
+    private static List<List<ShellWordPart>>? BraceAlternatives(List<ShellWordPart> parts)
+    {
+        var braces = parts.Where(part => !part.Quoted && !part.Dynamic).Sum(part => part.Text.Count(character => character == '{'));
+        if (braces == 0) return [parts];
+        if (braces > MaxBraceAlternatives) return null; // bounds the work and the recursion below
+        var atoms = new List<ShellWordPart>();
+        foreach (var part in parts)
         {
-            if (paths.Home is null) return new(null, -1, word.Source);
+            if (part.Dynamic) atoms.Add(part);
+            else atoms.AddRange(part.Text.Select(character => new ShellWordPart(character.ToString(), part.Quoted, false)));
+        }
+        if (Expand(atoms) is not { } expanded) return null;
+        return [.. expanded.Select(Merge)];
+
+        static List<List<ShellWordPart>>? Expand(List<ShellWordPart> atoms)
+        {
+            for (var open = 0; open < atoms.Count; open++)
+            {
+                if (!IsUnquoted(atoms[open], '{')) continue;
+                var depth = 0;
+                var commas = new List<int>();
+                var close = -1;
+                for (var index = open; index < atoms.Count && close < 0; index++)
+                {
+                    if (IsUnquoted(atoms[index], '{')) depth++;
+                    else if (IsUnquoted(atoms[index], '}') && --depth == 0) close = index;
+                    else if (depth == 1 && IsUnquoted(atoms[index], ',')) commas.Add(index);
+                }
+                if (close < 0 || commas.Count == 0) continue; // a literal brace
+                var result = new List<List<ShellWordPart>>();
+                var bounds = commas.Prepend(open).Append(close).ToArray();
+                for (var option = 0; option + 1 < bounds.Length; option++)
+                {
+                    var middle = atoms[(bounds[option] + 1)..bounds[option + 1]];
+                    if (Expand([.. middle, .. atoms[(close + 1)..]]) is not { } tails) return null;
+                    foreach (var tail in tails)
+                    {
+                        if (result.Count >= MaxBraceAlternatives) return null;
+                        result.Add([.. atoms[..open], .. tail]);
+                    }
+                }
+                return result;
+            }
+            return [atoms];
+        }
+
+        static bool IsUnquoted(ShellWordPart atom, char character) => !atom.Quoted && !atom.Dynamic && atom.Text.Length == 1 && atom.Text[0] == character;
+
+        static List<ShellWordPart> Merge(List<ShellWordPart> atoms)
+        {
+            var merged = new List<ShellWordPart>();
+            foreach (var atom in atoms)
+            {
+                if (!atom.Dynamic && merged.Count > 0 && merged[^1] is { Dynamic: false } last && last.Quoted == atom.Quoted)
+                    merged[^1] = last with { Text = last.Text + atom.Text };
+                else merged.Add(atom);
+            }
+            return merged;
+        }
+    }
+
+    /// <summary>One brace value of a Bash word, with <c>~</c>, <c>$HOME</c> and the temp variables expanded.</summary>
+    private DeviceArg BashValue(List<ShellWordPart> parts, string valueSource, string source)
+    {
+        if (parts.Count > 0 && parts[0].Dynamic && BashHomeReference().IsMatch(valueSource))
+        {
+            if (paths.Home is null) return new(null, -1, source);
             parts[0] = new(paths.Home, true, false);
         }
         // A temp variable that starts the word is the OS temp folder, or, as it may be unset, nothing (or its written
         // fallback): each value is checked, so "$TMPDIR"/* also reads as /* when it is unset. Not on Windows, where Bash
         // names its own temp folder.
         string? unset = null;
-        if (parts.Count > 0 && parts[0].Dynamic && !Model.IsWindows && BashTempReference().Match(value.Source) is { Success: true } temp
+        if (parts.Count > 0 && parts[0].Dynamic && !Model.IsWindows && BashTempReference().Match(valueSource) is { Success: true } temp
             && paths.TempFolder(temp.Groups["name"].Value) is { } folder)
         {
             parts[0] = new(folder, true, false);
             unset = temp.Groups["fallback"].Success ? temp.Groups["fallback"].Value : "";
         }
-        if (parts.Any(part => part.Dynamic)) return new(null, -1, word.Source);
+        if (parts.Any(part => part.Dynamic)) return new(null, -1, source);
         if (parts.Count > 0 && !parts[0].Quoted && parts[0].Text.StartsWith('~'))
         {
             var first = parts[0].Text;
             var end = first.IndexOf('/');
             // ~user, ~+ and ~- name other directories; only a bare ~ is the device's home.
-            if ((end < 0 ? first.Length : end) != 1 || paths.Home is null) return new(null, -1, word.Source);
+            if ((end < 0 ? first.Length : end) != 1 || paths.Home is null) return new(null, -1, source);
             parts[0] = new(first[1..], false, false);
             parts.Insert(0, new(paths.Home, true, false));
         }
         var (text, glob) = Joined(parts);
-        if (unset is null) return new(text, glob, word.Source);
+        if (unset is null) return new(text, glob, source);
         parts[0] = new(unset, true, false);
         var (other, otherGlob) = Joined(parts);
-        return other == text ? new(text, glob, word.Source) : new(text, glob, word.Source, Alternatives: [new(other, otherGlob, word.Source)]);
+        return other == text ? new(text, glob, source) : new(text, glob, source, Alternatives: [new(other, otherGlob, source)]);
 
         static (string Text, int Glob) Joined(List<ShellWordPart> parts)
         {
@@ -505,8 +629,9 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         var operands = arguments.SkipWhile(argument => argument.Text is { Length: > 1 } text && text[0] == '-').ToArray();
         if (operands.Length == 0)
         {
-            if (name == "cd" && paths.Home is { } home) cwd.Change(_ => home);
-            else cwd.Widen();
+            if (name != "cd") cwd.Widen();
+            else if (paths.Home is { } home) cwd.Change(_ => home);
+            else cwd.Lose(); // a home the command may have changed
             return;
         }
         // A directory that may be one of several (a temp variable that may be unset) is not followed.
@@ -617,7 +742,10 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
                 PowerShellCommandLine(name == "powershell", arguments, display, cwd, depth);
                 break;
             case "cmd" when windows:
-                CmdCommandLine(arguments, display, cwd, depth);
+                CmdCommandLine(arguments, display, cwd, depth, fromCmd: family == DeviceShellFamily.Cmd);
+                break;
+            case "forfiles" when windows:
+                ForFiles(arguments, display, cwd, depth);
                 break;
             case "bash" or "sh" or "zsh" or "dash" when family != DeviceShellFamily.Bash:
                 {
@@ -696,15 +824,23 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     private void PosixPermissions(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
     {
-        var options = arguments.TakeWhile(argument => argument.Text is { Length: > 1 } text && text[0] == '-' && text != "--").ToArray();
+        // GNU chmod and chown also read options after their operands (chmod 755 -R /etc); only -- ends them.
+        var ended = false;
+        var options = new List<DeviceArg>();
+        var words = new List<DeviceArg>();
+        foreach (var argument in arguments)
+        {
+            if (!ended && argument.Text == "--") ended = true;
+            else if (!ended && argument.Text is { Length: > 1 } text && text[0] == '-') options.Add(argument);
+            else words.Add(argument);
+        }
         var recursive = options.Any(argument => argument.Text is "--recursive"
             || argument.Text is { } text && !text.StartsWith("--", StringComparison.Ordinal) && text.Contains('R'));
         if (!recursive) return;
         // chmod -R -w PATH: a mode written as an option leaves every operand a path; so does --reference.
         var modeAsOption = options.Any(argument => argument.Text!.StartsWith("--reference", StringComparison.Ordinal)
             || name == "chmod" && ChmodOptionMode().IsMatch(argument.Text!));
-        var operands = arguments.Where(argument => !(argument.Text is { Length: > 1 } text && text[0] == '-')).Skip(modeAsOption ? 0 : 1);
-        foreach (var operand in operands) PermissionChange(Target(operand, cwd.Current, msys));
+        foreach (var operand in words.Skip(modeAsOption ? 0 : 1)) PermissionChange(Target(operand, cwd.Current, msys));
     }
 
     [GeneratedRegex(@"^-[rwxXst]+$", RegexOptions.CultureInvariant)]
@@ -712,7 +848,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
 
     // ---- Unreadable shells (fish, unknown) and text a parser cannot read ----
 
-    [GeneratedRegex(@"[^\s'""`;|&(){}\[\]<>,$]+", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"[^\s\p{Cc}'""`;|&(){}\[\]<>,$]+", RegexOptions.CultureInvariant)]
     private static partial Regex MentionToken();
 
     [GeneratedRegex(@"\[\s*(?:(?:System\s*\.\s*)?IO\s*\.\s*)?(?<type>File|Directory)\s*\]\s*::\s*Delete\s*\(", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]

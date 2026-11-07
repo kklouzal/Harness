@@ -13,6 +13,12 @@ internal sealed record DeviceConfirmationFinding(string Kind, string Reason, IRe
     internal const int MaxReasonLength = 300;
     internal const int MaxChoices = 8;
 
+    /// <summary>
+    /// The characters a finding's choices may take together. With the reason and targets, a finding is then at most 2,524
+    /// characters of at most 3 UTF-8 bytes (control characters are shown as U+FFFD), so eight fit the column's 65,536 bytes.
+    /// </summary>
+    internal const int MaxChoicesLength = DeviceApprovedFolders.MaxPathLength;
+
     internal static string KindName(DeviceActionKind kind) => kind switch
     {
         DeviceActionKind.DeleteOutsideFolders => "delete_outside_folders",
@@ -40,12 +46,34 @@ internal sealed record DeviceConfirmationFinding(string Kind, string Reason, IRe
     }
 
     private static DeviceConfirmationFinding Stored(DeviceActionFinding finding) => new(KindName(finding.Kind),
-        TextBounds.Ellipsize(TextBounds.Repair(finding.Reason), MaxReasonLength),
-        [.. finding.Targets.Take(MaxTargets).Select(target => TextBounds.Ellipsize(TextBounds.Repair(target), MaxTargetLength))],
-        finding.Kind == DeviceActionKind.DeleteOutsideFolders
-            ? [.. finding.FolderChoices.Where(choice => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice))
-                .Take(MaxChoices)]
-            : []);
+        Shown(finding.Reason, MaxReasonLength), [.. finding.Targets.Take(MaxTargets).Select(target => Shown(target, MaxTargetLength))],
+        finding.Kind == DeviceActionKind.DeleteOutsideFolders ? StoredChoices(finding.FolderChoices) : []);
+
+    // Text for the card: bounded, and with control characters (a terminal line's editing keys) shown as U+FFFD.
+    private static string Shown(string text, int maximum) =>
+        TextBounds.Ellipsize(string.Concat(TextBounds.Repair(text).Select(character => char.IsControl(character) ? '\uFFFD' : character)), maximum);
+
+    /// <summary>
+    /// The choices a card keeps: always the deepest, which a grant for this conversation takes, so the grant is never a wider
+    /// folder than the target's own; with it the shallowest others that fit <see cref="MaxChoices"/> and
+    /// <see cref="MaxChoicesLength"/>. None when the deepest cannot be stored.
+    /// </summary>
+    private static IReadOnlyList<string> StoredChoices(IReadOnlyList<string> choices)
+    {
+        if (choices.Count == 0 || !Storable(choices[^1])) return [];
+        var kept = new List<string>();
+        var length = choices[^1].Length;
+        foreach (var choice in choices.Take(choices.Count - 1))
+        {
+            if (kept.Count == MaxChoices - 1) break;
+            if (!Storable(choice) || length + choice.Length > MaxChoicesLength) continue;
+            kept.Add(choice);
+            length += choice.Length;
+        }
+        return [.. kept, choices[^1]];
+
+        static bool Storable(string choice) => choice.Length <= DeviceApprovedFolders.MaxPathLength && TextBounds.IsPersistable(choice);
+    }
 
     // The card's headline order: catastrophic, then protected path, then delete outside the folders.
     private static int Severity(DeviceActionKind kind) => kind switch
@@ -460,6 +488,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
         var onceOnly = decision.OnceOnly;
         var text = TextBounds.Ellipsize(TextBounds.Repair(summary.Trim() is { Length: > 0 } trimmed ? trimmed : context.ToolName), MaxSummaryLength);
         var id = Guid.NewGuid();
+        var waiter = new Waiter(context.OwnerUserId);
         // The connection is held only to record the confirmation, not while it waits for the owner.
         await using (var ownerDb = await OwnerDb.BeginAsync(ConnectionString, context.OwnerUserId, token))
         {
@@ -509,10 +538,15 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
                 notify.Parameters.AddWithValue("id", id);
                 await notify.ExecuteNonQueryAsync(token);
             }
-            await ownerDb.CommitAsync(token);
+            // Waiting before the row is visible, so an answer that comes at once finds its call.
+            waiters[id] = waiter;
+            try { await ownerDb.CommitAsync(token); }
+            catch
+            {
+                waiters.TryRemove(id, out _);
+                throw;
+            }
         }
-        var waiter = new Waiter(context.OwnerUserId);
-        waiters[id] = waiter;
         broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
         var created = new Created(id, context, text, findings, onceOnly, DateTimeOffset.UtcNow + Timeout);
         try

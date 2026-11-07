@@ -75,9 +75,10 @@ public sealed class DeviceConfirmationTests
     [Fact]
     public void WhatACardStoresIsBoundedAndAProtectedPathOffersNoFolder()
     {
+        // A choice too long to store is left out; the deepest is always kept, since a conversation grant takes it.
         var many = Enumerable.Range(0, 20).Select(index => new DeviceActionFinding(DeviceActionKind.DeleteOutsideFolders, new string('r', 900),
             [.. Enumerable.Range(0, 9).Select(target => "/srv/" + new string('t', 700))],
-            [.. Enumerable.Range(0, 12).Select(choice => "/srv/c" + choice), "/" + new string('x', DeviceApprovedFolders.MaxPathLength)])).ToArray();
+            ["/" + new string('x', DeviceApprovedFolders.MaxPathLength), .. Enumerable.Range(0, 12).Select(choice => "/srv/c" + choice)])).ToArray();
         var stored = DeviceConfirmationFinding.From(new(many[..DeviceConfirmationFinding.MaxFindings]));
         Assert.Equal(DeviceConfirmationFinding.MaxFindings, stored.Count);
         Assert.All(stored, finding =>
@@ -86,10 +87,98 @@ public sealed class DeviceConfirmationTests
             Assert.Equal(DeviceConfirmationFinding.MaxTargets, finding.Targets.Count);
             Assert.All(finding.Targets, target => Assert.True(target.Length <= DeviceConfirmationFinding.MaxTargetLength));
             Assert.Equal(DeviceConfirmationFinding.MaxChoices, finding.FolderChoices.Count);
+            Assert.Equal("/srv/c11", finding.FolderChoices[^1]);
         });
         Assert.True(System.Text.Json.JsonSerializer.Serialize(stored).Length < 65_536);
         var written = DeviceConfirmationFinding.From(new([new(DeviceActionKind.ProtectedPath, "Writes ~/.bashrc.", ["/home/me/.bashrc"], ["/home/me"])]));
         Assert.Equal(("protected_path", 0), (written[0].Kind, written[0].FolderChoices.Count));
+    }
+
+    // D13 review: a terminal line is read as the terminal's line editor builds it.
+    [Fact]
+    public void TerminalInputIsSplitAndEditedAsTheLineEditorDoes()
+    {
+        static IReadOnlyList<string> Lines(string input, NodeRunSession.TerminalPending? pending = null) =>
+            [.. NodeRunSession.SubmitTerminalInput(pending ?? NodeRunSession.TerminalPending.Empty, input).Lines.Select(line => line.Text)];
+        Assert.Equal(["ls", "rm -rf ~/Documents"], Lines("ls\r\nrm -rf ~/Documents\n"));
+        // Backspace and Delete erase; Ctrl+U erases the line and Ctrl+W a word.
+        Assert.Equal(["rm -rf ~/Documents"], Lines("rm -rf ~/Harness/x" + new string('\u007f', 9) + "Documents\n"));
+        Assert.Equal(["rm -rf ~/Documents"], Lines("rm -rf ~/Harness/xx\b\b\b\b\b\b\b\b\b\bDocuments\r"));
+        Assert.Equal(["rm -rf ~/Documents"], Lines("ls ~/Harness\u0015rm -rf ~/Documents\n"));
+        Assert.Equal(["rm -rf ~/Documents"], Lines("rm -rf ~/Harness/x \u0017~/Documents\n"));
+        // Ctrl+C ends a line and Ctrl+O submits one; other control keys stay for the policy, which cannot read them.
+        Assert.Equal(["ls ~/Harness/", "rm -rf ~/Documents"], Lines("ls ~/Harness/\u0003rm -rf ~/Documents\n"));
+        Assert.Equal(["rm -rf ~/Documents"], Lines("rm -rf ~/Documents\u000f"));
+        Assert.Equal(["\u001b[A"], Lines("\u001b[A\n"));
+        // Text without a newline waits, edited, for the next call.
+        var first = NodeRunSession.SubmitTerminalInput(NodeRunSession.TerminalPending.Empty, "rm -rf ~/Harness/x\u007f");
+        Assert.Empty(first.Lines);
+        Assert.Equal(["rm -rf ~/Harness/Documents"], Lines("Documents\n", first.Pending));
+    }
+
+    [Fact]
+    public void AnOverlongTerminalLineKeepsItsStartAndCannotBeRead()
+    {
+        var submitted = NodeRunSession.SubmitTerminalInput(NodeRunSession.TerminalPending.Empty,
+            "rm -rf ~/Documents" + new string(' ', NodeRunSession.MaxPendingTerminalLine));
+        Assert.Empty(submitted.Lines);
+        Assert.True(submitted.Pending.Overflow);
+        Assert.StartsWith("rm -rf ~/Documents", submitted.Pending.Text);
+        // Its newline submits it as overflowing, even when only blanks were cut off.
+        var line = Assert.Single(NodeRunSession.SubmitTerminalInput(submitted.Pending, "\n").Lines);
+        Assert.True(line.Overflow);
+        Assert.True(DeviceActionPolicy.TooLongTerminalLine is { RequiresConfirmation: true, OnceOnly: true });
+    }
+
+    [Fact]
+    public void ALineThatStartsAnotherShellMakesLaterLinesThatShells()
+    {
+        Assert.Equal(["cmd", "powershell"], NodeRunSession.TerminalShells(["cmd"], "powershell -NoLogo"));
+        Assert.Equal(["pwsh", "cmd"], NodeRunSession.TerminalShells(["pwsh"], "& 'C:\\Windows\\System32\\cmd.exe' /k"));
+        Assert.Equal(["cmd", "bash"], NodeRunSession.TerminalShells(["cmd"], "wsl"));
+        Assert.Equal(["bash", "fish"], NodeRunSession.TerminalShells(["bash"], "fish"));
+        Assert.Equal(["bash"], NodeRunSession.TerminalShells(["bash"], "bash -l"));
+        Assert.Equal(["bash"], NodeRunSession.TerminalShells(["bash"], "python3"));
+        // Read with every shell the terminal may be running, a PowerShell delete in a cmd terminal asks.
+        var decision = DeviceActionDecision.Combine([.. new[] { "cmd", "powershell" }.Select(shell => DeviceActionPolicy.Classify(new("exec_interactive",
+            "windows", shell, @"Remove-Item C:\Users\ann\Documents -Recurse", null, [], @"C:\Users\ann",
+            DeviceActionPolicy.DefaultApprovedFolders("windows", @"C:\Users\ann")), BashParserTests.Native))]);
+        Assert.Equal(DeviceActionKind.DeleteOutsideFolders, Assert.Single(decision.Findings).Kind);
+    }
+
+    [Fact]
+    public void AConversationGrantIsTheTargetsDeepestChoiceEvenPastTheCardsBound()
+    {
+        var choices = Enumerable.Range(1, 11).Select(depth => "/" + string.Join('/', Enumerable.Range(1, depth).Select(level => "d" + level))).ToArray();
+        var stored = Assert.Single(DeviceConfirmationFinding.From(new([new(DeviceActionKind.DeleteOutsideFolders, "Deletes x.", [choices[^1] + "/f"], choices)])));
+        Assert.Equal(DeviceConfirmationFinding.MaxChoices, stored.FolderChoices.Count);
+        Assert.Equal(choices[^1], stored.FolderChoices[^1]);
+        Assert.Equal([choices[^1]], DeviceConfirmationFinding.ConversationGrant([stored]));
+        // A deepest choice too long to store leaves none, so neither scope is offered for it.
+        var unstorable = DeviceConfirmationFinding.From(new([new(DeviceActionKind.DeleteOutsideFolders, "Deletes x.", ["x"],
+            ["/srv", "/srv/" + new string('y', DeviceApprovedFolders.MaxPathLength)])]));
+        Assert.Empty(unstorable[0].FolderChoices);
+        var (conversation, folders) = DeviceConfirmationFinding.Scopes(unstorable, onceOnly: false);
+        Assert.False(conversation);
+        Assert.Empty(folders);
+    }
+
+    [Fact]
+    public void WhatACardStoresFitsItsColumnForAnyText()
+    {
+        // Long non-ASCII paths and control characters: the jsonb text form stays within the 65,536-byte CHECK.
+        var wide = new string('\u6587', 2000);
+        var findings = Enumerable.Range(0, 8).Select(index => new DeviceActionFinding(DeviceActionKind.DeleteOutsideFolders, wide + "\u0007",
+            [.. Enumerable.Range(0, 4).Select(_ => wide + "\u001b")],
+            [.. Enumerable.Range(1, 8).Select(depth => "/" + string.Join('/', Enumerable.Range(0, depth).Select(_ => new string('\u6587', 120))))]));
+        var stored = DeviceConfirmationFinding.From(new([.. findings]));
+        var text = System.Text.Json.JsonSerializer.Serialize(stored, new System.Text.Json.JsonSerializerOptions
+        {
+            Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(text) <= 65_536, $"{System.Text.Encoding.UTF8.GetByteCount(text)} bytes");
+        Assert.DoesNotContain(stored.SelectMany(finding => finding.Targets.Append(finding.Reason)), shown => shown.Any(char.IsControl));
+        Assert.All(stored, finding => Assert.True(finding.FolderChoices.Sum(choice => choice.Length) <= DeviceConfirmationFinding.MaxChoicesLength));
     }
 
     [Fact]

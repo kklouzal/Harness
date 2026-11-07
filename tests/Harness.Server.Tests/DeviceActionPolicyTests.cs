@@ -734,6 +734,94 @@ public sealed class DeviceActionPolicyTests
     [InlineData("echo x > /private/etc/hosts", "protected")]
     public void MacOsPaths(string command, string expected) => Expect(expected, Exec("macos", "zsh", command), command);
 
+    // D13 review (2026-11-07): forms that slipped past a listed delete or catastrophic item, and cheap false prompts.
+    [Theory]
+    // Bash expands brace lists before tilde and globs, so each value is a target.
+    [InlineData("linux", "bash", "rm -rf ~/Harness/{a,../../x}", "delete")]
+    [InlineData("linux", "bash", "rm -rf ~/Harness/{a,{b,../x}}", "delete")]
+    [InlineData("linux", "bash", "rm -rf {~/Harness/a,~/Documents}", "delete")]
+    [InlineData("linux", "bash", "rm -rf ~/Harness/{a,..}", "catastrophic")]
+    // A wildcard expands in the folder above it after .. is applied, in every shell.
+    [InlineData("linux", "bash", "rm -rf ~/Harness/*/../../Documents", "delete")]
+    [InlineData("linux", "bash", "rm -rf /tmp/*/../../etc", "catastrophic")]
+    [InlineData("windows", "pwsh", @"Remove-Item -Path ""C:\Users\ann\Harness\*\..\..\Documents"" -Recurse", "delete")]
+    [InlineData("windows", "pwsh", @"Remove-Item 'C:\Users\ann\Harness\[a]\..\..\Documents'", "delete")]
+    [InlineData("windows", "cmd", @"del C:\Users\ann\Harness\*\..\..\Documents\x", "delete")]
+    // GNU chmod and chown read options after their operands.
+    [InlineData("linux", "bash", "chmod 777 -R /etc", "catastrophic")]
+    [InlineData("linux", "bash", "chown ann -R /usr", "catastrophic")]
+    // Start-Process of a program only known at run time is unreadable, like & $x.
+    [InlineData("windows", "pwsh", @"Start-Process $exe -ArgumentList '/c rd /s /q C:\Users\ann\Documents'", "catastrophic")]
+    [InlineData("windows", "pwsh", @"Start-Process $env:ComSpec -ArgumentList '/c rd /s /q C:\x'", "catastrophic")]
+    // An escaped wildcard still reaches Remove-Item -Path as one.
+    [InlineData("windows", "pwsh", @"Remove-Item C:\Users\ann\`* -Recurse", "catastrophic")]
+    // forfiles runs its /c command for each file under /p.
+    [InlineData("windows", "cmd", @"forfiles /p C:\Users\ann\Documents /s /m *.log /d -30 /c ""cmd /c del @path""", "delete")]
+    [InlineData("windows", "pwsh", @"forfiles /p C:\x /c ""cmd /c rd /s /q @path""", "delete")]
+    [InlineData("windows", "cmd", @"forfiles /c ""cmd /c del 0x22@file0x22""", "catastrophic")]
+    [InlineData("windows", "cmd", @"forfiles /p %SOMEWHERE% /c ""cmd /c del @path""", "delete")]
+    // This computer's administrative shares are its drives; a name of only dots and spaces cannot be placed.
+    [InlineData("windows", "pwsh", @"Remove-Item \\localhost\C$\Windows -Recurse", "catastrophic")]
+    [InlineData("windows", "cmd", @"rd /s /q \\127.0.0.1\c$\Users\ann\Documents", "delete")]
+    [InlineData("windows", "pwsh", @"Remove-Item ""C:\Users\ann\Harness\.. \x""", "delete")]
+    [InlineData("windows", "pwsh", @"Remove-Item \\?\C:\Windows -Recurse", "catastrophic")]
+    // Text with editing keys or other control characters is not what runs, so it is only scanned for names.
+    [InlineData("linux", "bash", "rm -rf ~/Harness/x\u007f\u007f\u007f\u007f\u007f\u007f\u007f\u007f\u007f\u007fDocuments", "delete")]
+    [InlineData("windows", "pwsh", "Remove-Item C:\\Users\\ann\\Harness\\x\u001b[D\u001b[DDocuments", "delete")]
+    public void ReviewedBypassesAsk(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
+
+    [Theory]
+    [InlineData("linux", "bash", "rm -rf ~/Harness/{build,dist}")]
+    [InlineData("linux", "bash", "rm -rf ~/Harness/\"{a,../x}\"")]
+    [InlineData("linux", "bash", "chmod 755 -R ~/Harness/x")]
+    [InlineData("windows", "pwsh", @"Remove-Item C:\Users\ann\Harness\x -Recurse -Force -Confirm:$false")]
+    [InlineData("windows", "pwsh", @"Remove-Item -WhatIf:$dry ~\Harness\x")]
+    [InlineData("windows", "pwsh", @"cmd /c rd /s /q ""C:\Users\ann\Harness\my dir""")]
+    [InlineData("windows", "pwsh", @"Start-Process cmd -ArgumentList '/c rd /s /q ""C:\Users\ann\Harness\a b""'")]
+    [InlineData("windows", "cmd", @"cmd /c ""rd /s /q ""C:\Users\ann\Harness\a b""""")]
+    [InlineData("windows", "cmd", "cmd /c echo %PATH%")]
+    [InlineData("windows", "cmd", @"forfiles /p C:\Users\ann\Harness\logs /c ""cmd /c del @path""")]
+    [InlineData("windows", "cmd", @"forfiles /p C:\x /c ""cmd /c echo @file""")]
+    public void ReviewedFalsePromptsRunFreely(string os, string shell, string command) => Expect("", Exec(os, shell, command), command);
+
+    // devint C3: a command that may change HOME or USERPROFILE makes ~ and the home variables unknown, as for temp variables.
+    [Theory]
+    [InlineData("linux", "bash", "export HOME=/srv/data; rm -rf ~/Harness", "delete")]
+    [InlineData("linux", "bash", "HOME=/srv/data; cd; rm -rf x", "delete")]
+    [InlineData("linux", "bash", "read HOME; rm -rf \"$HOME/Harness\"", "delete")]
+    [InlineData("windows", "pwsh", @"$env:USERPROFILE = 'D:\x'; Remove-Item $env:USERPROFILE\Harness\a", "delete")]
+    [InlineData("windows", "pwsh", @"[Environment]::SetEnvironmentVariable('USERPROFILE', 'D:\x'); Remove-Item ~\Harness\a", "delete")]
+    [InlineData("windows", "cmd", @"set USERPROFILE=D:\x&& del %USERPROFILE%\Harness\x", "delete")]
+    [InlineData("windows", "bash", "export HOME=/d/x; rm -rf ~/Harness/a", "delete")]
+    // Plain reads keep them.
+    [InlineData("linux", "bash", "echo $HOME; rm -rf ~/Harness/a \"${HOME}/Harness/b\"", "")]
+    [InlineData("windows", "pwsh", @"Remove-Item $env:USERPROFILE\Harness\a, $HOME\Harness\b", "")]
+    [InlineData("windows", "cmd", @"del %USERPROFILE%\Harness\x", "")]
+    // Deleting the home itself stays catastrophic whatever the variables say.
+    [InlineData("linux", "bash", "export HOME=/tmp; rm -rf /home/ann", "catastrophic")]
+    public void HomeVariablesAreNotTrustedWhenTheCommandMayChangeThem(string os, string shell, string command, string expected) =>
+        Expect(expected, Exec(os, shell, command), command);
+
+    [Fact]
+    public void ManyBraceValuesMakeATargetUnknown()
+    {
+        var finding = Assert.Single(Exec("linux", "bash", "rm -rf ~/Harness/{a,b,c,d,e,f}{1,2,3,4,5,6}").Findings);
+        Assert.Equal(DeviceActionKind.DeleteOutsideFolders, finding.Kind);
+        Assert.Empty(finding.FolderChoices);
+        Expect("", Exec("linux", "bash", "rm -rf ~/Harness/{a,b,c,d}{1,2,3,4}"), "sixteen values");
+        Expect("delete", Exec("linux", "bash", "rm -rf ~/Harness/" + string.Concat(Enumerable.Repeat("{a,", 40)) + new string('}', 40)),
+            "deeply nested");
+    }
+
+    [Theory]
+    [InlineData("windows", @"\\?\GLOBALROOT\Device\HarddiskVolume3\Windows\x.dll")]
+    [InlineData("windows", @"\\?\Volume{0a1b2c3d-0000-0000-0000-100000000000}\x")]
+    [InlineData("windows", @"\\localhost\C$\Windows\System32\x.dll")]
+    [InlineData("linux", "relative/.bashrc")]
+    public void FileToolWritesThatCannotBePlacedAsk(string os, string path) =>
+        Expect("protected", Files(os, "file_create", path), path);
+
     // ---- File tools ----
 
     [Theory]

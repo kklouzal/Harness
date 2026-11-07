@@ -10,10 +10,12 @@ internal sealed partial class NodeRunSession
 {
     internal const long MaxDeviceJobSeconds = CompanionProtocol.JobRuntimeMaxMs / 1000;
 
-    private sealed record InteractiveDeviceSession(Guid Id, NodeTarget Target, string JobId, string Shell)
+    /// <param name="LineShells">The shells its submitted lines are read with: its own, and any its command or a line started.</param>
+    private sealed record InteractiveDeviceSession(Guid Id, NodeTarget Target, string JobId, IReadOnlyList<string> LineShells)
     {
         // Input after the last newline sent, which the next newline submits as a line (device protections).
-        internal string PendingLine = "";
+        internal TerminalPending Pending = TerminalPending.Empty;
+        internal IReadOnlyList<string> Shells = LineShells;
         internal long Offset;
         internal int Rows = ExecInteractiveTool.DefaultRows;
         internal int Columns = ExecInteractiveTool.DefaultColumns;
@@ -67,6 +69,7 @@ internal sealed partial class NodeRunSession
     private async Task<(string? Cwd, string Directory)> CommandDirectoryAsync(NodeTarget target, NodeArguments arguments, CompanionDevicePresence presence,
         CancellationToken cancellationToken)
     {
+        if (arguments.Directory is { } classified) return (arguments.Cwd, classified);
         var cwd = arguments.Cwd is { } requested ? await DevicePathAsync(target, requested, cancellationToken) : null;
         return (cwd, cwd ?? await WorkingDirectoryAsync(target, cancellationToken) ?? presence.Home);
     }
@@ -274,7 +277,7 @@ internal sealed partial class NodeRunSession
                 "exec_interactive", book, cancellationToken);
             if (refused is not null) return NodeToolOutcome.Failed(refused);
             if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
-            var session = new InteractiveDeviceSession(row, target, job!.JobId, shell!) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
+            var session = new InteractiveDeviceSession(row, target, job!.JobId, TerminalShells([shell!], interactive.Command!)) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
             _terminals[session.Id] = session;
             return await ReadTerminalAsync(session, interactive.WaitSeconds, book, cancellationToken);
         }

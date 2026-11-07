@@ -41,7 +41,7 @@ internal sealed class DevicePathModel
     internal string? NormalizeAbsolute(string path)
     {
         if (string.IsNullOrEmpty(path) || path.Contains('\0')) return null;
-        return IsWindows ? NormalizeWindows(path) : path.StartsWith('/') ? Join("/", Components(path, 0, [])) : null;
+        return IsWindows ? NormalizeWindows(path) : path.StartsWith('/') ? Join("/", Components(path, 0, [])!) : null;
     }
 
     /// <summary>
@@ -132,17 +132,24 @@ internal sealed class DevicePathModel
         {
             var parts = text[2..].Split('\\');
             if (parts.Length < 2 || parts[0].Length == 0 || parts[1].Length == 0 || parts[0] is "." or "?") return null;
-            return Join(@"\\" + parts[0] + "\\" + parts[1], Components(string.Join('\\', parts.Skip(2)), 0, []));
+            var rest = string.Join('\\', parts.Skip(2));
+            // This computer's administrative share of a drive (\\localhost\C$\Windows) is that drive.
+            if (parts[0].ToLowerInvariant() is "localhost" or "127.0.0.1" or "::1" or "0:0:0:0:0:0:0:1"
+                && parts[1].Length == 2 && char.IsAsciiLetter(parts[1][0]) && parts[1][1] == '$')
+                return Components(rest, 0, []) is { } local ? Join(char.ToUpperInvariant(parts[1][0]) + @":\", local) : null;
+            return Components(rest, 0, []) is { } shared ? Join(@"\\" + parts[0] + "\\" + parts[1], shared) : null;
         }
         if (text.Length >= 3 && char.IsAsciiLetter(text[0]) && text[1] == ':' && text[2] == '\\')
-            return Join(char.ToUpperInvariant(text[0]) + @":\", Components(text, 3, []));
+            return Components(text, 3, []) is { } components ? Join(char.ToUpperInvariant(text[0]) + @":\", components) : null;
         return null;
     }
 
-    private List<string> Components(string text, int start, List<string> components)
+    // Null when a Windows name is only dots and spaces other than . and ..: Win32 may read ".. " as .. or as a name, so its place is unknown.
+    private List<string>? Components(string text, int start, List<string> components)
     {
         foreach (var raw in text[start..].Split(IsWindows ? '\\' : '/'))
         {
+            if (IsWindows && raw.Length > 0 && raw is not ("." or "..") && raw.All(character => character is '.' or ' ')) return null;
             // Win32 drops trailing dots and spaces from each name, so C:\Windows. is C:\Windows.
             var part = IsWindows && raw is not ("." or "..") ? raw.TrimEnd('.', ' ') : raw;
             if (part is "" or ".") continue;
