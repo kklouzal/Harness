@@ -50,8 +50,8 @@ roleRef:
 # Pins what can run here to the two fixed templates, told apart by the role label: an owner Pod, and a
 # Claude sign-in Pod that is that Pod's native container alone. Kubernetes RBAC cannot filter Pod creation by
 # content, so this is what stops a compromised server from mounting another owner's tree or a wider host path.
-# Any change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two; only staging runs allowed and
-# rejected specifications through a real API server (AC46).
+# Any change to OwnerPodTemplate.cs needs one here. OwnerRuntimeBoundaryTests compares the two, and scripts/test-admission-policy
+# runs the real templates and rejected variants through a local API server; staging does the same on the cluster (AC46).
 # The two image tags below are the release tag, rewritten with every other harness-*:<tag> by the release
 # procedure, and must equal Execution__ExecutionImage and Execution__NativeImage in server.yaml. The node
 # must equal Execution__Node there and the storage PVs' affinity.

@@ -116,6 +116,8 @@ stack refuses to start without it.
 
 `scripts/test-companion-proxy.mjs` needs a local Docker engine and OpenSSL. It runs the checked-in companion proxy configuration, key script and certificate watcher in the pinned `nginx:1.31.8-alpine` image, read-only and unprivileged like the Deployment, and the web configuration's TLS listener beside it. It verifies rejected handshakes before a certificate exists, optional client verification, replaced identity headers, a real WebSocket exchanging frames across `nginx -s reload`, a certificate renewal and a bad bundle, and the cross-certificate in the served chain. Missing Docker is a failed prerequisite.
 
+`scripts/test-admission-policy` checks the owner-Pod admission policy in `deploy/kubernetes/execution.yaml` before a release applies it (it is `failurePolicy: Fail`, so a mistake stops every owner Pod). It needs Docker, kubectl, jq, OpenSSL and the .NET SDK, and starts disposable etcd, kube-apiserver and kube-controller-manager containers (default v1.36.6, `HARNESS_ADMISSION_KUBERNETES_VERSION`). The policy must type-check with no warnings, the server's real owner and sign-in templates (written by the opt-in `OwnerRuntimeBoundaryTests.WritesPodTemplatesForTheAdmissionCheck`, with the images and node the policy pins) must be admitted, and a fixed list of variants must be denied. Run it after any change to the policy or to `OwnerPodTemplate`.
+
 The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's

@@ -201,6 +201,23 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(configuration));
     }
 
+    // Not a check by itself: scripts/test-admission-policy runs it to get the server's real owner and sign-in templates,
+    // with the images and paths deploy/kubernetes/execution.yaml pins, and submits them to a local API server.
+    [Fact]
+    public void WritesPodTemplatesForTheAdmissionCheck()
+    {
+        var directory = Environment.GetEnvironmentVariable("HARNESS_ADMISSION_TEMPLATES");
+        Assert.SkipWhen(string.IsNullOrEmpty(directory), "Set HARNESS_ADMISSION_TEMPLATES (scripts/test-admission-policy).");
+        var settings = new OwnerRuntimeSettings("harness-execution", Environment.GetEnvironmentVariable("HARNESS_ADMISSION_NODE")!,
+            Environment.GetEnvironmentVariable("HARNESS_ADMISSION_EXEC_IMAGE")!, Environment.GetEnvironmentVariable("HARNESS_ADMISSION_NATIVE_IMAGE")!,
+            "/srv/harness/workspaces", "/srv/harness/native", "/run/hc", "/srv/harness/tools", "/var/lib/harness/workspaces", "/var/lib/harness/native", "/run/hc",
+            6, TimeSpan.FromMinutes(10), TimeSpan.FromMinutes(2), TimeSpan.FromMinutes(1));
+        var (owner, generation, signIn) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        Directory.CreateDirectory(directory!);
+        File.WriteAllText(Path.Combine(directory!, "owner-pod.json"), JsonSerializer.Serialize(OwnerPodTemplate.Build(settings, owner, generation)));
+        File.WriteAllText(Path.Combine(directory!, "signin-pod.json"), JsonSerializer.Serialize(OwnerPodTemplate.BuildSignIn(settings, owner, signIn)));
+    }
+
     // Spec 14: the fixed template, with the admission policy that pins it.
     [Fact]
     public void ThePodTemplateIsWhatTheAdmissionPolicyPins()
