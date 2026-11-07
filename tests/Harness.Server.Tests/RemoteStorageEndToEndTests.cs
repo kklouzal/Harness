@@ -136,9 +136,9 @@ public sealed class RemoteStorageEndToEndTests
         Assert.False(Directory.Exists(Path.Combine(settings.ManagedRootPath, ".harness-retirements", id.ToString("D"))));
     }
 
-    // Create-only publication into a worktree on the share: from the staging directory beside the worktrees (attachments,
-    // file_create) and from a temporary name in the directory itself. A Linux NFS client refuses RENAME_NOREPLACE (EINVAL),
-    // so on NFS this is the hard-link path; neither may replace an existing file.
+    // Create-only publication into a worktree on the share, from the staging directory beside the worktrees (attachments,
+    // file_create, node_copy). A Linux NFS client refuses RENAME_NOREPLACE (EINVAL), so on NFS this is the hard-link path;
+    // none may replace an existing file.
     private static async Task PublishesNewFilesOnTheShareAsync(string serverWorktree, CancellationToken token)
     {
         var directory = Path.Combine(serverWorktree, "published");
@@ -153,15 +153,22 @@ public sealed class RemoteStorageEndToEndTests
         Assert.Equal(("success", "created"), (created.Outcome, created.Operation));
         Assert.Equal("from file_create", await File.ReadAllTextAsync(Path.Combine(directory, "tool.txt"), token));
 
-        using (var parent = WorkspaceFileSystem.OpenParent(serverWorktree, "published/new.txt", createParents: false))
+        var local = Path.Combine(Path.GetTempPath(), $"harness-e2e-node-copy-{Guid.NewGuid():N}");
+        await File.WriteAllTextAsync(local, "from node_copy", token);
+        try
         {
-            await using (var stream = parent.CreateNewFile("prepared.tmp")) await stream.WriteAsync("second"u8.ToArray(), token);
-            Assert.Contains("(errno 17)", Assert.ThrowsAny<IOException>(() => parent.Publish("prepared.tmp", "new.txt", overwrite: false)).Message,
+            Assert.Null(await NodeRunSession.PublishToWorkspaceAsync(local, "published/copied.txt", null, serverWorktree, token));
+            // A name that appears after node_copy's check is refused at the publication itself.
+            Assert.Contains("appeared on Harness", await NodeRunSession.PublishToWorkspaceAsync(local, "published/raced.txt", null,
+                serverWorktree, token, beforePublish: () => File.WriteAllTextAsync(Path.Combine(directory, "raced.txt"), "racer", token)),
                 StringComparison.Ordinal);
-            parent.Publish("prepared.tmp", "in-place.txt", overwrite: false);
         }
+        finally { File.Delete(local); }
+        Assert.Equal("from node_copy", await File.ReadAllTextAsync(Path.Combine(directory, "copied.txt"), token));
+        Assert.Equal("racer", await File.ReadAllTextAsync(Path.Combine(directory, "raced.txt"), token));
         Assert.Equal("first", await File.ReadAllTextAsync(Path.Combine(directory, "new.txt"), token));
-        Assert.Equal(["in-place.txt", "new.txt", "tool.txt"], Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).Order());
+        Assert.Equal(["copied.txt", "new.txt", "raced.txt", "tool.txt"],
+            Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).Order());
         Assert.Empty(Directory.EnumerateFileSystemEntries(
             Path.Combine(Path.GetDirectoryName(serverWorktree)!, WorkspaceFileSystem.PublicationStagingDirectoryName)));
     }

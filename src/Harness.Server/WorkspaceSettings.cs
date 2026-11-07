@@ -100,7 +100,7 @@ internal sealed record OwnerWorkspace(string RootPath)
         afterDirectoryOpened?.Invoke(".tools/bin");
         MakeWorkspaceToolLinksPortable(path, toolsBin);
         workspace.EnsureNewFile(".gitignore",
-            "# Harness-managed workspace runtime directories\n/.harness/\n/.tools/\n/.home/\n/.tmp/\n/.playwright*/\n"u8);
+            "# Harness-managed workspace runtime directories\n/.harness/\n/.tools/\n/.home/\n/.tmp/\n/.playwright*/\n"u8, path);
         return path;
     }
 

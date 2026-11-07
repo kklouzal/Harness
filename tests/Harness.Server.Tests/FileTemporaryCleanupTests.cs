@@ -143,8 +143,8 @@ public sealed class FileTemporaryCleanupTests
     }
 
     // A filesystem that refuses rename flags (a Linux NFS client answers RENAME_NOREPLACE with EINVAL): a new file is
-    // still published without ever replacing an existing name, from the staging directory and from a temporary name in
-    // the destination's own directory, and no temporary name is left behind.
+    // still published from the staging directory without ever replacing an existing name (attachments, node_copy, the
+    // .gitignore seed), and no temporary name is left behind.
     [Fact]
     [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     public async Task CreateOnlyPublicationNeverReplacesWhereRenameFlagsAreRefused()
@@ -164,31 +164,126 @@ public sealed class FileTemporaryCleanupTests
             Assert.Equal("first", await File.ReadAllTextAsync(target));
             Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
 
-            using var directory = WorkspaceFileSystem.OpenParent(workspace, "nested/new.txt", createParents: false);
-            await using (var stream = directory.CreateNewFile("prepared.tmp")) await stream.WriteAsync("second"u8.ToArray());
-            var inPlace = Assert.ThrowsAny<IOException>(() => directory.Publish("prepared.tmp", "new.txt", overwrite: false));
-            Assert.Contains("(errno 17)", inPlace.Message, StringComparison.Ordinal);
+            var local = Path.Combine(parent, "payload");
+            await File.WriteAllTextAsync(local, "second");
+            Assert.Null(await NodeRunSession.PublishToWorkspaceAsync(local, "nested/copied.txt", null, workspace, CancellationToken.None));
+            Assert.Equal("second", await File.ReadAllTextAsync(Path.Combine(workspace, "nested", "copied.txt")));
+            // A name that appears after node_copy's check is refused at the publication itself, never replaced.
+            Assert.Contains("already exists", await NodeRunSession.PublishToWorkspaceAsync(local, "nested/new.txt", null, workspace,
+                CancellationToken.None), StringComparison.Ordinal);
+            var raced = await NodeRunSession.PublishToWorkspaceAsync(local, "nested/raced.txt", null, workspace, CancellationToken.None,
+                beforePublish: () => File.WriteAllTextAsync(Path.Combine(workspace, "nested", "raced.txt"), "racer"));
+            Assert.Contains("appeared on Harness", raced, StringComparison.Ordinal);
+            Assert.Equal("racer", await File.ReadAllTextAsync(Path.Combine(workspace, "nested", "raced.txt")));
             Assert.Equal("first", await File.ReadAllTextAsync(target));
-            directory.Publish("prepared.tmp", "other.txt", overwrite: false);
-            Assert.Equal("second", await File.ReadAllTextAsync(Path.Combine(workspace, "nested", "other.txt")));
-            Assert.Equal(["new.txt", "other.txt"],
+            Assert.Equal(["copied.txt", "new.txt", "raced.txt"],
                 Directory.EnumerateFileSystemEntries(Path.Combine(workspace, "nested")).Select(Path.GetFileName).Order());
 
             var agent = Guid.NewGuid();
+            var agentPath = Path.Combine(workspace, agent.ToString("D"));
             using (var agentWorkspace = WorkspaceFileSystem.OpenAgentWorkspace(workspace, agent))
             {
-                agentWorkspace.EnsureNewFile(".gitignore", "/.tmp/\n"u8);
-                agentWorkspace.EnsureNewFile(".gitignore", "replaced\n"u8);
+                agentWorkspace.EnsureNewFile(".gitignore", "/.tmp/\n"u8, agentPath);
+                agentWorkspace.EnsureNewFile(".gitignore", "replaced\n"u8, agentPath);
             }
-            var agentPath = Path.Combine(workspace, agent.ToString("D"));
             Assert.Equal([".gitignore"], Directory.EnumerateFileSystemEntries(agentPath).Select(Path.GetFileName));
             Assert.Equal("/.tmp/\n", await File.ReadAllTextAsync(Path.Combine(agentPath, ".gitignore")));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(Path.Combine(workspace, WorkspaceFileSystem.PublicationStagingDirectoryName)));
         }
         finally
         {
             WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false;
             Directory.Delete(parent, recursive: true);
         }
+    }
+
+    // node_copy publishes what it copied and reports: a workspace writer (any sandboxed command) that replaces every
+    // name it can see in the destination directory just before publication cannot change the published bytes, because
+    // the copy is prepared in the publication staging beside the root, not in that directory.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task NodeCopyPublishesTheCopiedBytesWhateverAWorkspaceWriterDoes(bool replace)
+    {
+        var (parent, workspace, stagingPath) = NewFixture("harness-node-copy");
+        var directory = Path.Combine(workspace, "inbox");
+        var target = Path.Combine(directory, "copy.txt");
+        var local = Path.Combine(parent, "payload");
+        var copied = "bytes the receipt reports"u8.ToArray();
+        await File.WriteAllBytesAsync(local, copied);
+        string? expected = null;
+        if (replace)
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(target, "before");
+            File.SetUnixFileMode(target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            expected = Convert.ToHexString(SHA256.HashData("before"u8)).ToLowerInvariant();
+        }
+        var substituted = new List<string>();
+        var staged = false;
+        try
+        {
+            var conflict = await NodeRunSession.PublishToWorkspaceAsync(local, "inbox/copy.txt", expected, workspace,
+                CancellationToken.None, beforePublish: async () =>
+                {
+                    foreach (var file in Directory.EnumerateFiles(directory).Where(file => file != target).ToArray())
+                    {
+                        // Same length, different regular inode and bytes.
+                        File.Delete(file);
+                        await File.WriteAllBytesAsync(file, Enumerable.Repeat((byte)'!', copied.Length).ToArray());
+                        substituted.Add(Path.GetFileName(file));
+                    }
+                    staged = Directory.Exists(stagingPath) && Directory.EnumerateFiles(stagingPath)
+                        .Any(file => File.ReadAllBytes(file).AsSpan().SequenceEqual(copied));
+                });
+            Assert.Null(conflict);
+            Assert.Equal(copied, await File.ReadAllBytesAsync(target));
+            Assert.Empty(substituted);
+            Assert.True(staged, "The copy was not prepared in the publication staging.");
+            Assert.Equal(["copy.txt"], Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
+            if (replace)
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                    File.GetUnixFileMode(target) & (UnixFileMode)0x1ff);
+        }
+        finally { Directory.Delete(parent, recursive: true); }
+    }
+
+    // The .gitignore seed of an agent workspace is prepared in the publication staging too: the only name that ever
+    // appears in the workspace is .gitignore itself (inotify sees every create and rename there, in order).
+    [Fact]
+    public async Task GitIgnoreSeedNeverStagesInTheWorkspace()
+    {
+        // The owner root is the fixture's workspace, so the agent workspace's staging sibling is beneath it.
+        var (parent, workspace, _) = NewFixture("harness-seed");
+        var stagingPath = Path.Combine(workspace, WorkspaceFileSystem.PublicationStagingDirectoryName);
+        var agent = Guid.NewGuid();
+        var agentPath = Path.Combine(workspace, agent.ToString("D"));
+        Directory.CreateDirectory(agentPath);
+        try
+        {
+            var names = new System.Collections.Concurrent.ConcurrentQueue<string>();
+            var sentinel = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var watcher = new FileSystemWatcher(agentPath) { NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName };
+            watcher.Created += (_, change) =>
+            {
+                names.Enqueue(change.Name!);
+                if (change.Name == "sentinel") sentinel.TrySetResult();
+            };
+            watcher.Renamed += (_, change) => { names.Enqueue(change.OldName!); names.Enqueue(change.Name!); };
+            watcher.Deleted += (_, change) => names.Enqueue(change.Name!);
+            watcher.EnableRaisingEvents = true;
+            using (var agentWorkspace = WorkspaceFileSystem.OpenAgentWorkspace(workspace, agent))
+                agentWorkspace.EnsureNewFile(".gitignore", "/.tmp/\n"u8, agentPath);
+            await File.WriteAllTextAsync(Path.Combine(agentPath, "sentinel"), "");
+            await sentinel.Task.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
+            Assert.Equal([".gitignore", "sentinel"], names);
+            Assert.Equal("/.tmp/\n", await File.ReadAllTextAsync(Path.Combine(agentPath, ".gitignore")));
+            Assert.Empty(Directory.EnumerateFileSystemEntries(stagingPath));
+        }
+        finally { Directory.Delete(parent, recursive: true); }
     }
 
     [Theory]

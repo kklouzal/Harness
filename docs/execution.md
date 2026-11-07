@@ -271,7 +271,7 @@ that flag (an NFS share) it is published by a hard link, which fails when the na
 the staging name is then removed, so an existing file is never replaced. No sandbox policy grants those parents, so no command, language server, check or
 browser can see or replace the staged file: a successful result's sha256 is the content
 that was published. This also covers attachment and media files Harness writes into a
-root. The staging directory is on the root's own mount in the supported layouts (the
+root, files `node_copy` brings to Harness, and the `.gitignore` seeded in a new agent workspace. The staging directory is on the root's own mount in the supported layouts (the
 whole workspace volume, a project share mounted at `projects/<id>`); a root that is
 itself a separate mount point is not supported, and publication into it fails with
 `write_failed` naming the layout instead of falling back to a name inside the root.

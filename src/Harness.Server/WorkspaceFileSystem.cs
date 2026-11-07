@@ -242,6 +242,10 @@ internal static class WorkspaceFileSystem
     internal static bool IsMissingPath(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorNotFound or ErrorNotDirectory };
 
+    // A create-only publication refused because the name exists (EEXIST).
+    internal static bool IsAlreadyExists(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorAlreadyExists };
+
     // A symlink final or intermediate component refused by RESOLVE_NO_SYMLINKS.
     internal static bool IsSymbolicLinkRefusal(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorSymlinkLoop };
@@ -385,26 +389,27 @@ internal static class WorkspaceFileSystem
         }
     }
 
-    private static void EnsureNewFile(DirectoryHandle parent, string fileName, ReadOnlySpan<byte> content)
+    private static void EnsureNewFile(DirectoryHandle parent, string fileName, ReadOnlySpan<byte> content, string workspace)
     {
-        var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+        using var staging = OpenPublicationStaging(workspace);
+        var temporaryName = NewStagingName();
         var published = false;
         try
         {
-            using (var stream = parent.CreateNewFile(temporaryName))
+            using (var stream = staging.CreateNewFile(temporaryName))
             {
                 stream.Write(content);
                 stream.Flush();
             }
-            try { parent.Publish(temporaryName, fileName, overwrite: false); published = true; }
+            try { parent.PublishFrom(staging, temporaryName, fileName, overwrite: false); published = true; }
             catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorAlreadyExists) { }
         }
         catch (Exception operationFailure)
         {
-            CleanupTemporaryFile(parent, temporaryName, operationFailure);
+            CleanupTemporaryFile(staging, temporaryName, operationFailure);
             throw;
         }
-        CleanupTemporaryFile(parent, temporaryName, published: published);
+        CleanupTemporaryFile(staging, temporaryName, published: published);
     }
 
     internal static void CleanupTemporaryFile(DirectoryHandle directory, string temporaryName,
@@ -693,7 +698,7 @@ internal static class WorkspaceFileSystem
                 using (var source = OpenFileForRead(name))
                 using (var copy = CreateNewFile(temporaryName))
                     source.CopyTo(copy);
-                Publish(temporaryName, name, overwrite: true);
+                Replace(temporaryName, name);
             }
             catch
             {
@@ -720,7 +725,7 @@ internal static class WorkspaceFileSystem
                 if (SymlinkAt(relativeTarget, _handle, temporaryName) != 0)
                     throw NativeIOException("Could not create workspace symbolic link");
                 created = true;
-                Publish(temporaryName, name, overwrite: true);
+                Replace(temporaryName, name);
             }
             catch (Exception failure)
             {
@@ -731,11 +736,13 @@ internal static class WorkspaceFileSystem
             // a new entry that another writer may subsequently create there.
         }
 
-        internal void EnsureNewFile(string name, ReadOnlySpan<byte> content)
+        // Seeds a file in the root of workspace, which this handle must be, unless the name exists. Prepared in the
+        // workspace's publication staging, so no workspace writer can substitute other bytes before the publication.
+        internal void EnsureNewFile(string name, ReadOnlySpan<byte> content, string workspace)
         {
             ValidateEntryName(name);
             if (EntryExists(name, preventMountTraversal: false)) return;
-            WorkspaceFileSystem.EnsureNewFile(this, name, content);
+            WorkspaceFileSystem.EnsureNewFile(this, name, content, workspace);
         }
 
         internal FileStream OpenFileForRead() =>
@@ -805,11 +812,15 @@ internal static class WorkspaceFileSystem
         }
 
         // Atomically publishes a file prepared in the publication staging directory as this
-        // handle's FileName: replacement (overwrite) or create-only (CreateOnlyRename).
-        internal void PublishFrom(DirectoryHandle staging, string stagingName, bool overwrite)
+        // handle's FileName (or another entry of this directory): replacement (overwrite) or
+        // create-only (CreateOnlyRename).
+        internal void PublishFrom(DirectoryHandle staging, string stagingName, bool overwrite) =>
+            PublishFrom(staging, stagingName, FileName, overwrite);
+
+        internal void PublishFrom(DirectoryHandle staging, string stagingName, string destinationName, bool overwrite)
         {
-            var error = overwrite ? Rename(staging._handle, stagingName, _handle, FileName, 0)
-                : CreateOnlyRename(staging._handle, stagingName, _handle, FileName);
+            var error = overwrite ? Rename(staging._handle, stagingName, _handle, destinationName, 0)
+                : CreateOnlyRename(staging._handle, stagingName, _handle, destinationName);
             if (error == 0) return;
             if (error == ErrorCrossDevice) throw new WorkspaceIOException(CrossMountPublicationMessage, error);
             throw NativeIOException("Could not atomically publish workspace file", error);
@@ -844,10 +855,14 @@ internal static class WorkspaceFileSystem
             name.Length == 36 && name.EndsWith(".tmp", StringComparison.Ordinal)
             && name.AsSpan(0, 32).IndexOfAnyExcept("0123456789abcdef") < 0;
 
-        internal void Publish(string temporaryName, string destinationName, bool overwrite)
+        // Atomically replaces an entry from a temporary name in this same directory. Whoever could substitute the
+        // temporary could rename the same thing onto the destination directly, so this is only for entries whose
+        // content nothing reports or relies on beyond that: tool links, link breaking in plan-writable directories,
+        // and the repository exclude, which no sandbox reaches. A file whose bytes a result reports, or that must
+        // never replace another writer's file, is prepared in the publication staging and published with PublishFrom.
+        internal void Replace(string temporaryName, string destinationName)
         {
-            var error = overwrite ? Rename(_handle, temporaryName, _handle, destinationName, 0)
-                : CreateOnlyRename(_handle, temporaryName, _handle, destinationName);
+            var error = Rename(_handle, temporaryName, _handle, destinationName, 0);
             if (error != 0) throw NativeIOException("Could not atomically publish workspace file", error);
         }
 
@@ -1052,8 +1067,8 @@ internal static class WorkspaceFileSystem
     // filesystem (for a share, the server) refuses with EEXIST when the name exists, then the unlink of the source
     // name. Either way an existing destination is never replaced, and a filesystem without hard links refuses the
     // publication rather than replacing. Until the unlink, the source name is a second link to the published file:
-    // in the publication staging nothing else can reach it (and a crash there is swept with the abandoned staging
-    // files); an in-directory temporary name was reachable by that directory's writers before the rename as well.
+    // the source is always in the publication staging, where nothing else can reach it (and a crash there is swept
+    // with the abandoned staging files).
     private static int CreateOnlyRename(SafeFileHandle fromDirectory, string fromName, SafeFileHandle toDirectory,
         string toName)
     {
