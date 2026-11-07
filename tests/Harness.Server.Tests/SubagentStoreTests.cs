@@ -100,6 +100,34 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // Status observation locks the reports it marks observed in the wake lock order (ConversationWakeStore
+    // .LockConversationWakesAsync, review/whole-audit-20261106/ch28.md) before marking any. The reports are made due in the
+    // order opposite to their ids and rewritten in id order, so neither a scan nor id order meets them in delivery order.
+    // Before, the update locked them in its plan's order: it held the last while waiting on the middle one.
+    [PostgreSqlFact]
+    public async Task StatusObservationLocksReportsInTheWakeLockOrder()
+    {
+        await WithStore(async f =>
+        {
+            for (var index = 0; index < 3; index++)
+            {
+                var child = await f.Create();
+                await f.Finish(child, "succeeded", $"Report {index}.");
+                await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
+            }
+            await f.Store.ReconcileAsync(f.Token);
+            await f.Store.ReconcileAsync(f.Token);
+            var ids = (Guid[])(await f.Scalar("SELECT array_agg(id ORDER BY id) FROM conversation_wakes WHERE owner_user_id=@owner AND kind='subagent'"))!;
+            Assert.Equal(3, ids.Length);
+            for (var index = 0; index < ids.Length; index++)
+                await f.Execute("UPDATE conversation_wakes SET wake_at=created_at - make_interval(hours => @hours) WHERE id=@id",
+                    ("id", ids[index]), ("hours", index + 1));
+            var tool = await f.Tool(f.Parent);
+            await LockOrderAssertions.WaitsInLockOrderAsync(f.ConnectionString, "conversation_wakes", [ids[2], ids[1], ids[0]], "observed",
+                () => f.Store.StatusAsync(f.Parent, tool, null, f.Token), column: "delivery_kind");
+        });
+    }
+
     [PostgreSqlFact]
     public async Task CancellationSignalsWorkerButWaitsForCleanupBeforePublishingFailure()
     {
