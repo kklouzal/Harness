@@ -121,7 +121,11 @@ internal sealed class ProviderCredential
 
     internal byte[] Serialize() => JsonSerializer.SerializeToUtf8Bytes(new
     {
-        kind = Kind, username = Username, password = Password, token = Token, headers = Headers
+        kind = Kind,
+        username = Username,
+        password = Password,
+        token = Token,
+        headers = Headers
     });
 
     internal static ProviderCredential Deserialize(string kind, byte[] plaintext)

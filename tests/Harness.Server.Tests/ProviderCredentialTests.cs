@@ -228,13 +228,13 @@ public sealed class ProviderCredentialTests
     {
         var stub = new Stub(request => request.RequestUri!.Host != "provider.test" ? new HttpResponseMessage(HttpStatusCode.OK)
             : request.RequestUri.AbsolutePath switch
-        {
-            "/v1/models" => Redirect(HttpStatusCode.TemporaryRedirect, "/api/v1/models"),
-            "/v1/tokenize" => Redirect(HttpStatusCode.Found, "/api/v1/tokenize"),
-            "/bare" => Redirect(HttpStatusCode.MovedPermanently, "http://elsewhere.test/bare"),
-            "/secure" => Redirect(HttpStatusCode.Found, "http://provider.test:8000/insecure"),
-            _ => new HttpResponseMessage(HttpStatusCode.OK)
-        });
+            {
+                "/v1/models" => Redirect(HttpStatusCode.TemporaryRedirect, "/api/v1/models"),
+                "/v1/tokenize" => Redirect(HttpStatusCode.Found, "/api/v1/tokenize"),
+                "/bare" => Redirect(HttpStatusCode.MovedPermanently, "http://elsewhere.test/bare"),
+                "/secure" => Redirect(HttpStatusCode.Found, "http://provider.test:8000/insecure"),
+                _ => new HttpResponseMessage(HttpStatusCode.OK)
+            });
         var id = Guid.NewGuid();
         await using var services = Pipeline(stub, new() { [id] = new(Credential(ProviderCredentialKinds.Bearer), ProviderHttp.Origin(Base)) });
         using var client = services.GetRequiredService<IHttpClientFactory>().CreateClient(OpenAiChatTransport.HttpClientName);
