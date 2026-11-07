@@ -813,6 +813,31 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void TheWebProxySendsHstsOnlyOverTls()
+    {
+        // scripts/test-web-compression.mjs and test-web-proxy-key.mjs check the served headers; this pins the
+        // configuration they exercise. A year, no includeSubDomains or preload (other services share the parent
+        // domain), and an empty value on plain HTTP, which add_header does not send.
+        var config = Deploy("nginx.conf");
+        var map = Regex.Match(config, @"map \$scheme \$harness_hsts \{(?<body>[^}]*)\}");
+        Assert.True(map.Success, "nginx.conf must derive the HSTS value from $scheme");
+        var entries = map.Groups["body"].Value.Split('\n').Select(line => line.Trim())
+            .Where(line => line.Length > 0 && !line.StartsWith('#')).ToArray();
+        Assert.Equal(["https \"max-age=31536000\";", "default \"\";"], entries);
+        var headers = Deploy("nginx-security-headers.conf").Split('\n')
+            .Where(line => line.Contains("Strict-Transport-Security", StringComparison.Ordinal) && !line.TrimStart().StartsWith('#'));
+        Assert.Equal("add_header Strict-Transport-Security $harness_hsts always;", Assert.Single(headers).Trim());
+        Assert.DoesNotContain("Strict-Transport-Security", Deploy("nginx-companion.conf"), StringComparison.Ordinal);
+        // Every location that sets its own headers re-includes the snippet, so none of them drops HSTS.
+        foreach (Match location in Regex.Matches(config, @"location [^{]*\{(?<body>(?:[^{}]|\{[^{}]*\})*)\}"))
+        {
+            var body = location.Groups["body"].Value;
+            if (body.Contains("add_header", StringComparison.Ordinal))
+                Assert.Contains("include /etc/nginx/snippets/harness-security-headers.conf;", body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
     public void TheCompanionProxyConfigurationMatchesTheContract()
     {
         var config = Deploy("nginx-companion.conf");

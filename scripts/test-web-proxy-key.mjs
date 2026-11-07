@@ -63,7 +63,7 @@ let reservation;
 const deadline = AbortSignal.timeout(60_000);
 
 // A raw request, so duplicate and underscore header spellings reach NGINX unchanged.
-async function raw(port, target, headerLines) {
+async function rawResponse(port, target, headerLines) {
   const socket = net.connect(port, '127.0.0.1');
   await once(socket, 'connect', { signal: deadline });
   // Not end(): NGINX treats a half-closed client as an aborted request.
@@ -72,7 +72,11 @@ async function raw(port, target, headerLines) {
   const chunks = [];
   for await (const chunk of socket) chunks.push(chunk);
   const text = Buffer.concat(chunks).toString('latin1');
-  return Number(text.match(/^HTTP\/1\.1 (\d{3})/)?.[1]);
+  return { status: Number(text.match(/^HTTP\/1\.1 (\d{3})/)?.[1]), head: text.slice(0, text.indexOf('\r\n\r\n')) };
+}
+
+async function raw(port, target, headerLines) {
+  return (await rawResponse(port, target, headerLines)).status;
 }
 
 try {
@@ -199,9 +203,17 @@ try {
   const before = seen.length;
   assert.equal(await raw(port, '/index.html', []), 308);
   assert.equal(seen.length, before, 'a non-API path reached the upstream');
+  // Strict-Transport-Security is never sent over plain HTTP (RFC 6797 section 7.2), on any kind of response.
+  // scripts/test-web-compression.mjs checks that the TLS listener sends it.
+  for (const target of ['/', '/index.html', '/assets/x.js', '/api/settings', '/nginx-health', '/api/companion/connect']) {
+    const { status, head } = await rawResponse(port, target, []);
+    assert.ok(status > 0, target);
+    assert.match(head, /\r\nX-Content-Type-Options: nosniff/i, `${target}: the security headers apply on port 80`);
+    assert.doesNotMatch(head, /strict-transport-security/i, `${target}: HSTS sent over plain HTTP`);
+  }
   assert.equal(exited, undefined, 'NGINX exited during the test');
   console.log(`Web proxy key: ${cases.length} client header variants each reached the upstream as exactly the configured key; ` +
-    'invalid keys and a missing rendered file fail closed; the companion family is 404 in every spelling.');
+    'invalid keys and a missing rendered file fail closed; the companion family is 404 in every spelling; no HSTS on port 80.');
 } catch (failure) { primaryFailure = failure; }
 finally {
   const failures = primaryFailure ? [primaryFailure] : [];

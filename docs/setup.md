@@ -137,7 +137,7 @@ Have the operator align any externally managed proxy in front of it with this bo
 
 `Accounts:PublicOrigin` and the managed browser hostname name one origin. `DELETE /api/https` refuses (`public_origin_required`) while that hostname is the only browser HTTPS origin, and `PUT /api/https` refuses a hostname the configured origin does not name (`public_origin_mismatch`): to rename, change the setting and restart, then set the hostname, and sign in again at the new origin.
 
-Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Browser push requires the appropriate trustworthy origin and separate permission.
+Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Every response on the TLS listener carries `Strict-Transport-Security: max-age=31536000` (one year, without `includeSubDomains` or `preload`, because other services may share the parent domain); plain HTTP never carries it. A browser that has seen it goes to HTTPS for that hostname by itself and offers no click-through past a certificate error, so trust the CA before opening the page; the CA download on port 80 stays reachable by address. Browser push requires the appropriate trustworthy origin and separate permission.
 
 ## Implementation reference
 
