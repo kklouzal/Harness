@@ -692,22 +692,30 @@ internal sealed class GoalLedgerObserver(
                 origins = item.Origins.Where(span => span.Start < item.Offset + item.Content.EnumerateRunes().Count()
                     && span.End > item.Offset).ToArray()
             }) : null,
-            events = events.Select(item => new
-            {
-                evidenceRef = item.Id.ToString(),
-                role = item.Role,
-                content = item.Content,
-                origins = item.Origins.Where(span => span.Start < item.Offset + item.Content.EnumerateRunes().Count()
-                    && span.End > item.Offset).ToArray(),
-                createdAt = item.CreatedAt,
-                part = item.TotalCharacters > 0 ? new
-                {
-                    eventId = item.Id,
-                    offset = item.Offset,
-                    totalCharacters = item.TotalCharacters
-                } : null
-            })
+            events = events.Select(EventPayload)
         }, PayloadOptions);
+
+    // One element of the payload's events array, which is its last property. The payload is compact JSON, so its UTF-8
+    // size with events e1..en is the size with none plus each element's own size plus the n-1 commas between them
+    // (EventPayloadBytes); GoalLedgerStore sizes evidence windows that way instead of reserializing the whole view.
+    private static object EventPayload(GoalLedgerObservedEvent item) => new
+    {
+        evidenceRef = item.Id.ToString(),
+        role = item.Role,
+        content = item.Content,
+        origins = item.Origins.Where(span => span.Start < item.Offset + item.Content.EnumerateRunes().Count()
+            && span.End > item.Offset).ToArray(),
+        createdAt = item.CreatedAt,
+        part = item.TotalCharacters > 0 ? new
+        {
+            eventId = item.Id,
+            offset = item.Offset,
+            totalCharacters = item.TotalCharacters
+        } : null
+    };
+
+    internal static int EventPayloadBytes(GoalLedgerObservedEvent item) =>
+        JsonSerializer.SerializeToUtf8Bytes(EventPayload(item), PayloadOptions).Length;
 
     private static void ValidateUsage(HarnessTextUsage? usage)
     {

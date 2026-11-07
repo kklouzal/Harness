@@ -22,6 +22,91 @@ public sealed class GoalLedgerTokenBudgetTests
         Assert.Equal(808, GoalLedgerObserver.CompletionAllowance(10_000, 1000, 8192));
     }
 
+    // Oracle: the evidence window sized by serializing the whole payload for every candidate, as the observer will send it.
+    private static List<GoalLedgerObservedEvent> FullPayloadSelection(IReadOnlyList<GoalLedgerObservedEvent> candidates,
+        GoalLedger? previous, int budget, PersistentGoalState? state, IReadOnlyList<GoalLedgerObservedEvent>? context)
+    {
+        var selected = new List<GoalLedgerObservedEvent>();
+        int Size() => GoalLedgerTokenBudget.MaximumInstructionBytes + System.Text.Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
+            + System.Text.Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, selected, false, state, context));
+        foreach (var candidate in candidates.Take(GoalLedgerStore.MaxObservedEvents))
+        {
+            selected.Add(candidate);
+            if (Size() <= budget)
+            {
+                if (candidate.Offset + candidate.Content.EnumerateRunes().Count() < candidate.TotalCharacters) break;
+                continue;
+            }
+            selected.RemoveAt(selected.Count - 1);
+            if (selected.Count > 0) break;
+            var runes = candidate.Content.EnumerateRunes().ToArray();
+            for (var count = runes.Length - 1; count > 0; count--)
+            {
+                selected.Add(candidate with { Content = string.Concat(runes.Take(count).Select(rune => rune.ToString())) });
+                if (Size() <= budget) return selected;
+                selected.Clear();
+            }
+            return selected;
+        }
+        return selected;
+    }
+
+    [Fact]
+    public void EvidenceWindowEqualsFullPayloadSizingAtEveryBoundary()
+    {
+        var select = typeof(GoalLedgerStore).GetMethod("Select",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!;
+        var random = new Random(5);
+        string Text(int length) => string.Concat(Enumerable.Range(0, length).Select(_ =>
+            new[] { "a", "D", " ", "\"", "\\", "<", "/", ">", "\n", "\t", "\u0001", "é", "漢", "😀", "'", "&", "+" }[random.Next(17)]));
+        var start = new DateTime(2026, 11, 7, 0, 0, 0, DateTimeKind.Utc);
+        GoalLedgerObservedEvent Event(int index, int length)
+        {
+            var content = Text(length);
+            var runes = content.EnumerateRunes().Count();
+            return new(Guid.NewGuid(), index % 3 == 0 ? "tool" : "assistant", content, start.AddSeconds(index))
+            {
+                Kind = index % 3 == 0 ? 1 : 0,
+                Offset = index % 4 == 1 ? 3 : 0,
+                // Whole events, events that continue an earlier fragment, and an unfragmented legacy shape.
+                TotalCharacters = index % 4 == 1 ? runes + 3 : index % 4 == 2 ? 0 : runes,
+                Origins = index % 2 == 0 ? [new(0, 2, "steering"), new(runes + 10, runes + 20, "outside")] : []
+            };
+        }
+        var details = Enumerable.Range(0, 12).Select(index => new PersistentGoalDetail(Guid.NewGuid(), index + 2,
+            index == 0 ? "constraint" : "progress", Text(300), null, false, 1)).ToArray();
+        var state = new PersistentGoalState(1, 14, null, "Continue \"work\" 😀",
+            [new(Guid.NewGuid(), 1, null, "Complete authorized work", "active", 1, details, [])]);
+        var previous = new GoalLedger("Earlier focus", [new("Outcome é", "active", [new("progress", Text(200))])]);
+        var context = new[] { Event(100, 400), Event(101, 50) };
+        foreach (var (ledger, persistent, contextEvidence) in new (GoalLedger?, PersistentGoalState?, GoalLedgerObservedEvent[]?)[]
+            { (null, state, null), (null, state, context), (previous, null, null), (null, null, null) })
+        {
+            var candidates = Enumerable.Range(0, 140).Select(index => Event(index, random.Next(1, 900)))
+                .Select(item => item.TotalCharacters > 0 && item.Offset + item.Content.EnumerateRunes().Count() < item.TotalCharacters
+                    ? item with { Offset = 0, TotalCharacters = item.Content.EnumerateRunes().Count() } : item).ToArray();
+            var fixedBytes = GoalLedgerTokenBudget.MaximumInstructionBytes + System.Text.Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt);
+            var empty = fixedBytes + System.Text.Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(ledger, [], false, persistent, contextEvidence));
+            var budgets = new List<int> { empty + 1, empty + 40, empty + 400, GoalLedgerSettings.MaxObserverInputBytes };
+            foreach (var count in new[] { 1, 2, 7, 64, 128 })
+            {
+                var exact = fixedBytes + System.Text.Encoding.UTF8.GetByteCount(
+                    GoalLedgerObserver.CreatePayload(ledger, candidates[..count], false, persistent, contextEvidence));
+                if (exact < GoalLedgerSettings.MaxObserverInputBytes) budgets.AddRange([exact, exact - 1, exact + 1]);
+            }
+            foreach (var budget in budgets)
+            {
+                var expected = FullPayloadSelection(candidates, ledger, budget, persistent, contextEvidence);
+                List<GoalLedgerObservedEvent> actual;
+                try { actual = (List<GoalLedgerObservedEvent>)select.Invoke(null, [candidates, ledger, budget, persistent, contextEvidence])!; }
+                catch (System.Reflection.TargetInvocationException exception) when (exception.InnerException is GoalLedgerUnavailableException)
+                { actual = []; }
+                Assert.Equal(expected.Select(item => (item.Id, item.Content)), actual.Select(item => (item.Id, item.Content)));
+            }
+            Assert.Contains(budgets, budget => FullPayloadSelection(candidates, ledger, budget, persistent, contextEvidence).Count == 128);
+        }
+    }
+
     [Theory]
     [InlineData(16384, 20480)]
     [InlineData(100, 125)]
