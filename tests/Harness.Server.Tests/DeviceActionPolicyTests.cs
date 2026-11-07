@@ -931,6 +931,18 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", @"}(Get-Item C:\x).Delete()", "delete")]
     // .NET expands no ~: this is <cwd>\~\Harness\x, outside the approved folders.
     [InlineData("windows", "pwsh", @"[IO.File]::Delete('~\Harness\x')", "delete")]
+    // The Windows system-folder variables name the system folders, like the app-data variables.
+    [InlineData("windows", "cmd", @"copy evil.dll %windir%\System32\evil.dll", "protected")]
+    [InlineData("windows", "pwsh", @"Set-Content $env:SystemRoot\System32\drivers\etc\hosts x", "protected")]
+    [InlineData("windows", "pwsh", @"Copy-Item tool.exe ""$env:ProgramFiles\Tool\tool.exe""", "protected")]
+    [InlineData("windows", "cmd", @"echo x > ""%ProgramFiles(x86)%\App\x.txt""", "protected")]
+    [InlineData("windows", "cmd", "rd /s /q %windir%", "catastrophic")]
+    [InlineData("windows", "pwsh", "Remove-Item $env:ProgramFiles -Recurse -Force", "catastrophic")]
+    // systemd and logind forms of the power commands.
+    [InlineData("linux", "bash", "systemctl isolate reboot.target", "catastrophic")]
+    [InlineData("linux", "bash", "systemctl start poweroff.target", "catastrophic")]
+    [InlineData("linux", "bash", "sudo -n loginctl reboot", "catastrophic")]
+    [InlineData("linux", "bash", "loginctl poweroff", "catastrophic")]
     public void ListedItemEquivalentsAsk(string os, string shell, string command, string expected) =>
         Expect(expected, Exec(os, shell, command), command);
 
@@ -977,6 +989,13 @@ public sealed class DeviceActionPolicyTests
     [InlineData("windows", "pwsh", @"(New-Object IO.FileInfo 'C:\Users\ann\Harness\x').Delete()")]
     [InlineData("windows", "pwsh", @"(Get-Item C:\Users\ann\Harness\x).LastWriteTime")]
     [InlineData("windows", "pwsh", @"[IO.File]::Delete('C:\Users\ann\Harness\x')")]
+    [InlineData("windows", "pwsh", @"Get-ChildItem $env:windir\Logs")]
+    [InlineData("windows", "cmd", @"""%ProgramFiles%\Git\bin\git.exe"" status")]
+    [InlineData("windows", "pwsh", @"& ""$env:ProgramFiles\nodejs\node.exe"" --version")]
+    [InlineData("linux", "bash", "systemctl start nginx")]
+    [InlineData("linux", "bash", "systemctl isolate graphical.target")]
+    [InlineData("linux", "bash", "loginctl list-sessions")]
+    [InlineData("linux", "bash", "loginctl lock-session")]
     public void ListedItemLookAlikesRunFreely(string os, string shell, string command) => Expect("", Exec(os, shell, command), command);
 
     [Theory]

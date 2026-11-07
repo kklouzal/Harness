@@ -172,7 +172,8 @@ internal static class DeviceActionPolicy
 /// the command itself may change HOME or USERPROFILE (devint C3), as for the temp variables.
 /// </param>
 /// <param name="appDataVariables">
-/// Whether the Windows APPDATA, LOCALAPPDATA and PROGRAMDATA variables still name their usual folders: the temp variables' rule.
+/// Whether the Windows app-data and system-folder variables (APPDATA, LOCALAPPDATA, PROGRAMDATA, WINDIR, SYSTEMROOT,
+/// PROGRAMFILES, PROGRAMW6432, PROGRAMFILES(X86)) still name their usual folders: the temp variables' rule.
 /// </param>
 internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false,
     bool homeVariables = true, bool appDataVariables = false)
@@ -206,7 +207,8 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
     /// <summary>
     /// The folder a Windows folder variable names (<c>%NAME%</c>, <c>$env:NAME</c>), or null: the temp variables, and
     /// APPDATA, LOCALAPPDATA and PROGRAMDATA as <c>&lt;home&gt;\AppData\Roaming</c>, <c>&lt;home&gt;\AppData\Local</c> and
-    /// <c>C:\ProgramData</c>, so a write to <c>%APPDATA%\…\Startup</c> is seen as one.
+    /// <c>C:\ProgramData</c>, so a write to <c>%APPDATA%\…\Startup</c> is seen as one, and WINDIR, SYSTEMROOT, PROGRAMFILES,
+    /// PROGRAMW6432 and PROGRAMFILES(X86) as the system folders.
     /// </summary>
     internal string? WindowsFolder(string name)
     {
@@ -218,6 +220,11 @@ internal sealed class DevicePathContext(DevicePathModel model, string? home, str
             "APPDATA" when home is not null => Model.Combine(home, "AppData", "Roaming"),
             "LOCALAPPDATA" when home is not null => Model.Combine(home, "AppData", "Local"),
             "PROGRAMDATA" => @"C:\ProgramData",
+            // The system folders: C: is assumed, which only matters for a write's kind, because any drive's Windows and
+            // Program Files folders are system folders by name.
+            "WINDIR" or "SYSTEMROOT" => @"C:\Windows",
+            "PROGRAMFILES" or "PROGRAMW6432" => @"C:\Program Files",
+            "PROGRAMFILES(X86)" => @"C:\Program Files (x86)",
             _ => null,
         };
     }

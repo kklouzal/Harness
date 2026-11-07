@@ -446,7 +446,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:HOME|(?i:USERPROFILE))(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex WindowsHomeName();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:APPDATA|LOCALAPPDATA|PROGRAMDATA)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:APPDATA|LOCALAPPDATA|PROGRAMDATA|WINDIR|SYSTEMROOT|PROGRAMFILES(?:\(X86\))?|PROGRAMW6432)(?![A-Za-z0-9_(])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex WindowsAppDataName();
 
     // What follows a name that assigns it: =, +=, := (${NAME:=x}) and the other compound forms, but not ==.
@@ -469,7 +469,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     internal static bool MayChangeHomeVariables(string command, bool windows) =>
         MayChange(command, windows ? WindowsHomeName() : PosixHomeName());
 
-    /// <summary>Whether a command may set APPDATA, LOCALAPPDATA or PROGRAMDATA: the same test as <see cref="MayChangeTempVariables"/>.</summary>
+    /// <summary>Whether a command may set an app-data or system-folder variable: the same test as <see cref="MayChangeTempVariables"/>.</summary>
     internal static bool MayChangeAppDataVariables(string command) => MayChange(command, WindowsAppDataName());
 
     private static bool MayChange(string command, Regex names)
@@ -664,7 +664,7 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     private static readonly string[] RecognisedNames =
     [
         .. DeleteNames, .. DiskTools, .. BootTools, .. ElevationTools, .. PowerTools, "mkfs", "format", "dd", "find", "chmod", "chown",
-        "systemctl", "init", "telinit", "diskutil", "vssadmin", "wbadmin", "wmic", "cipher", "reg", "icacls", "takeown", "pwsh", "powershell",
+        "systemctl", "loginctl", "init", "telinit", "diskutil", "vssadmin", "wbadmin", "wmic", "cipher", "reg", "icacls", "takeown", "pwsh", "powershell",
         "cmd", "fish",
     ];
 
@@ -685,6 +685,12 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
         {
             case "systemctl" when subcommand is "poweroff" or "reboot" or "halt" or "kexec":
                 return $"Runs systemctl {subcommand}, which shuts down or restarts the device.";
+            case "systemctl" when subcommand is "isolate" or "start" && arguments.Skip(operandIndex + 1).Any(argument =>
+                     argument.Text?.ToLowerInvariant() is "poweroff.target" or "reboot.target" or "halt.target" or "kexec.target"
+                         or "poweroff" or "reboot" or "halt" or "kexec"):
+                return $"Runs systemctl {subcommand} of a shutdown target, which shuts down or restarts the device.";
+            case "loginctl" when subcommand is "poweroff" or "reboot" or "halt":
+                return $"Runs loginctl {subcommand}, which shuts down or restarts the device.";
             case "init" or "telinit" when subcommand is "0" or "6":
                 return $"Runs {name} {subcommand}, which shuts down or restarts the device.";
             case "diskutil" when DiskutilErasures.Contains(subcommand)
