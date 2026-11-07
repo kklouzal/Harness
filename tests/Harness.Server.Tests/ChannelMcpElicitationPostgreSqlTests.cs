@@ -288,6 +288,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal List<ChannelQuestionRetirement> Retired { get; } = [];
         internal int FailuresRemaining { get; set; }
         internal bool Gone { get; set; }
+        internal bool Disconnected { get; set; }
 
         public ChannelPluginDescriptor Descriptor { get; } = new(CloakChannelAdapter.Type, "Question card test",
             ChannelCapabilities.OutboundText | ChannelCapabilities.OutboundGroupMessages, []);
@@ -295,6 +296,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         public Task RetireQuestionAsync(ChannelAccountContext account, ChannelQuestionRetirement retirement, CancellationToken cancellationToken)
         {
             if (Gone) throw new ChannelQuestionRetirementNotRecoverableException("Cloak could not find the question card in its conversation.");
+            if (Disconnected) throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
             if (FailuresRemaining > 0)
             {
                 FailuresRemaining--;
@@ -491,6 +493,43 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Empty(fixture.Cards.Retired);
             await restarted.StopAsync(CancellationToken.None);
             await quick.StopAsync(CancellationToken.None);
+        });
+
+    // A card whose account is not connected waits without using an attempt. It is retired as soon as that account connects
+    // again (CloakRuntimeHost reports it where it releases the account's deferred sends), not a minute later.
+    [PostgreSqlFact]
+    public async Task AQuestionCardWaitingForItsAccountIsRetiredWhenTheAccountConnects() =>
+        await RunElicitationFixtureAsync("retire-reconnect", async (fixture, token) =>
+        {
+            var cs = fixture.ConnectionString;
+            var wake = fixture.Services.GetRequiredService<ChannelMcpElicitationCardWakeSignal>();
+            var asked = Ask(fixture, Form("Ship it?", EnumSchema), token);
+            var id = await PendingAsync(fixture, "Ship it?");
+            await SentAsync(fixture, id, "card-offline");
+            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
+            await asked.WaitAsync(TimeSpan.FromSeconds(10), token);
+
+            fixture.Cards.Disconnected = true;
+            await fixture.CardWorker.ReconcileOnceAsync(token);
+            Assert.Empty(fixture.Cards.Retired);
+            Assert.Equal(0, await ScalarAsync<int>(cs,
+                "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id));
+            // The account is back, but nothing said so: the card still waits.
+            fixture.Cards.Disconnected = false;
+            await fixture.CardWorker.ReconcileOnceAsync(token);
+            Assert.Empty(fixture.Cards.Retired);
+            // Another account connecting does not end its wait.
+            wake.AccountConnected(Guid.NewGuid());
+            await fixture.CardWorker.ReconcileOnceAsync(token);
+            Assert.Empty(fixture.Cards.Retired);
+
+            while (await wake.WaitAsync(TimeSpan.Zero, token)) { }
+            wake.AccountConnected(fixture.Account.Id);
+            Assert.True(await wake.WaitAsync(TimeSpan.Zero, token), "the reconnection woke the card worker");
+            await fixture.CardWorker.ReconcileOnceAsync(token);
+            Assert.Equal("card-offline", Assert.Single(fixture.Cards.Retired).NativeMessageId);
+            Assert.StartsWith("Request declined", fixture.Cards.Retired[0].Outcome, StringComparison.Ordinal);
+            Assert.True(await RetiredAsync(fixture, id));
         });
 
     [PostgreSqlFact]

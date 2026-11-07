@@ -137,6 +137,76 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
+    // A transport may stop reading a stored file part-way: its bridge stops while it stages the file (the read is cancelled),
+    // or the copy fails. A cancelled read reports the cancellation, never a storage failure, so Cloak's send stays Retryable
+    // (nothing dispatched) instead of escaping as an exception the outbox records as Indeterminate. Disposing the stream
+    // after a partial read releases its owner scope and the transaction it reads in.
+    [PostgreSqlFact]
+    public async Task AStoredFileReadStoppedPartWayReleasesItsScopeAndACancellationStaysACancellation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-file-cancel-{Guid.NewGuid():N}", "Cancelled file read"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                System.Text.Json.JsonSerializer.SerializeToElement(new { }));
+            await inbox.ReceiveAsync(account, Envelope("cancel-file", "allowed", "make a file"), CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+            var runId = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+            await CompleteRunAsync(connectionString, runId, owner.Id, conversation.Id, "one file");
+            var messageId = await ScalarAsync<Guid>(connectionString,
+                "SELECT id FROM messages WHERE run_id=@id AND role='assistant'", runId);
+            var bytes = new byte[8 * 1024 * 1024];
+            Random.Shared.NextBytes(bytes);
+            await InsertMessageAttachmentAsync(connectionString, owner.Id, conversation.AgentId, conversation.Id, messageId,
+                bytes, fileName: "large.bin");
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            Assert.True(await outbox.PrepareNextPresentationAsync(owner.Id, CancellationToken.None));
+            var item = Require(await outbox.ClaimAsync(CancellationToken.None));
+            var file = Assert.Single(item.Delivery.Attachments!);
+
+            var buffer = new byte[64 * 1024];
+            var partial = await file.OpenReadAsync(CancellationToken.None);
+            Assert.True(await partial.ReadAsync(buffer, CancellationToken.None) > 0);
+            await partial.DisposeAsync();
+            // Nothing of the read lingers: its session is idle (back in the pool), neither still sending nor in a transaction.
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString, """
+                SELECT count(*) FROM pg_stat_activity
+                WHERE state<>'idle' AND query LIKE 'SELECT content FROM message_attachments%'
+                  AND pid<>pg_backend_pid() AND @id::uuid IS NOT NULL
+                """, item.Id));
+
+            using (var stop = new CancellationTokenSource())
+            {
+                var stream = await file.OpenReadAsync(stop.Token);
+                Assert.True(await stream.ReadAsync(buffer, stop.Token) > 0);
+                await stop.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                {
+                    while (await stream.ReadAsync(buffer, stop.Token) > 0) { }
+                });
+                await stream.DisposeAsync();
+            }
+            // The file reads whole again.
+            Assert.Equal(bytes, await ReadAllAsync(file));
+            await outbox.CompleteAsync(item, new(ChannelSendOutcome.Retryable, "stopped"), CancellationToken.None);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<byte[]> ReadAllAsync(ChannelAttachmentUpload file)
     {
         await using var stream = await file.OpenReadAsync(CancellationToken.None);
