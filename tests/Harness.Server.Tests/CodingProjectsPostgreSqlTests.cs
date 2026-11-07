@@ -258,6 +258,84 @@ public sealed class CodingProjectsPostgreSqlTests
         }
     }
 
+    // Every coding route answers another owner's project, conversation or terminal as absent and changes nothing (A-F11).
+    [PostgreSqlFact]
+    public async Task EveryCodingRouteTreatsAnotherOwnersProjectAndConversationAsAbsent()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-cross-owner");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        using var before = await harness.Client.GetAsync($"/api/projects/{project}", Token);
+        var shown = await before.Content.ReadAsStringAsync(Token);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(harness.ConnectionString,
+            $"coding-cross-other-{Guid.NewGuid():N}", "Other owner"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(harness.ConnectionString, other, harness.Root, services =>
+            {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new ManagedGitRuntime(TestWorkspaces.Create(harness.Root))));
+            });
+            using var client = factory.CreateClient();
+            // Terminals answer only after recovery, as CodingTerminalsPostgreSqlTests sets it up.
+            var readiness = factory.Services.GetRequiredService<ServerRecoveryReadiness>();
+            readiness.MarkRunsRecovered();
+            readiness.MarkJobsRecovered();
+            await factory.Services.GetRequiredService<CodingTerminalService>().RecoverAsync(Token);
+            var unknown = Guid.NewGuid();
+            (HttpMethod Method, string Path, object? Body)[] requests =
+            [
+                (HttpMethod.Get, $"/api/projects/{project}", null),
+                (HttpMethod.Put, $"/api/projects/{project}", new { revision = 1, name = "Taken" }),
+                (HttpMethod.Put, $"/api/projects/{project}/default-branch", new { revision = 1, name = "trunk" }),
+                (HttpMethod.Get, $"/api/projects/{project}/conversations", null),
+                (HttpMethod.Post, $"/api/projects/{project}/conversations", new { title = "Mine now", agentId = agent }),
+                (HttpMethod.Get, $"/api/projects/{project}/files", null),
+                (HttpMethod.Get, $"/api/projects/{project}/file?path=README.md", null),
+                (HttpMethod.Get, $"/api/projects/{project}/storage", null),
+                (HttpMethod.Get, $"/api/conversations/{conversation}/coding", null),
+                (HttpMethod.Put, $"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }),
+                (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints", null),
+                (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints/{unknown}/diff", null),
+                (HttpMethod.Get, $"/api/conversations/{conversation}/diff", null),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/rewind", new { checkpointId = unknown, scope = "files" }),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/rewind/redo", new { }),
+                (HttpMethod.Get, $"/api/conversations/{conversation}/project-diagnostics", null),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/project-diagnostics/analyze", new { }),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/terminals", new { }),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/terminals/{unknown}/input", new { data = Convert.ToBase64String("ls\n"u8.ToArray()) }),
+                (HttpMethod.Post, $"/api/conversations/{conversation}/terminals/{unknown}/resize", new { columns = 80, rows = 24 }),
+                (HttpMethod.Delete, $"/api/conversations/{conversation}/terminals/{unknown}", null),
+                (HttpMethod.Delete, $"/api/projects/{project}", null),
+            ];
+            foreach (var (method, path, body) in requests)
+            {
+                using var request = new HttpRequestMessage(method, path) { Content = body is null ? null : JsonContent.Create(body) };
+                using var response = await client.SendAsync(request, Token);
+                var text = await response.Content.ReadAsStringAsync(Token);
+                Assert.True(response.StatusCode == HttpStatusCode.NotFound, $"{method} {path}: {(int)response.StatusCode} {text}");
+                Assert.DoesNotContain("Fix the parser", text, StringComparison.Ordinal);
+            }
+            using var listing = await client.GetAsync("/api/projects", Token);
+            Assert.Empty((await Json(listing)).EnumerateArray());
+            // The terminal list is the caller's own live terminals for that id (in memory), so it is empty, not absent.
+            using var terminals = await client.GetAsync($"/api/conversations/{conversation}/terminals", Token);
+            Assert.Equal(HttpStatusCode.OK, terminals.StatusCode);
+            Assert.Empty((await Json(terminals)).EnumerateArray());
+            // The owner's project is exactly as it was.
+            using var after = await harness.Client.GetAsync($"/api/projects/{project}", Token);
+            Assert.Equal(HttpStatusCode.OK, after.StatusCode);
+            Assert.Equal(shown, await after.Content.ReadAsStringAsync(Token));
+            using var conversations = await harness.Client.GetAsync($"/api/projects/{project}/conversations", Token);
+            Assert.Single((await Json(conversations)).EnumerateArray());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(harness.ConnectionString, other.Id);
+        }
+    }
+
     // AC36, spec 13.2: the rail and the branch view are re-read constantly, so a stopped environment is not started for them.
     [PostgreSqlFact]
     public async Task TheProjectRailAndBranchViewNeverStartAStoppedEnvironment()
