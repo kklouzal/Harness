@@ -569,6 +569,9 @@ mod platform {
         let attributes_ptr = attributes.as_ref().map_or(std::ptr::null(), |a| a as *const SECURITY_ATTRIBUTES);
         // SAFETY: `name` is NUL-terminated and the attributes and their descriptor outlive the call.
         // Backup semantics is what opens a directory; it grants nothing without an enabled privilege.
+        // With Back up or Restore files enabled (present but disabled for SYSTEM and a UAC-elevated
+        // setup) it also skips the permission and sharing checks. Nothing here relies on either: each
+        // entry is judged through its handle, and writers exclude each other with the ledger lock.
         let handle = unsafe {
             CreateFileW(
                 name.as_ptr(),
@@ -987,6 +990,60 @@ mod windows_tests {
         icacls(path, &["/setowner", user.trim()]);
     }
 
+    /// Runs `f` on this thread with Back up and Restore files disabled, as SYSTEM's scheduled run and a
+    /// UAC-elevated setup hold them. With either enabled, as in an elevated SSH session, an open with
+    /// backup semantics skips the sharing check, so a holder could not be seen. The thread impersonates
+    /// a copy of this process's token, so tests on other threads keep theirs.
+    fn with_backup_and_restore_disabled(f: impl FnOnce()) {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS, GetLastError, HANDLE, LUID};
+        use windows_sys::Win32::Security::{
+            AdjustTokenPrivileges, DuplicateTokenEx, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, RevertToSelf, SE_BACKUP_NAME, SE_RESTORE_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+            TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenImpersonation,
+        };
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetThreadToken};
+
+        struct Revert;
+        impl Drop for Revert {
+            fn drop(&mut self) {
+                // SAFETY: ends this thread's impersonation; takes no arguments.
+                if unsafe { RevertToSelf() } == 0 && !std::thread::panicking() {
+                    panic!("RevertToSelf: {}", std::io::Error::last_os_error());
+                }
+            }
+        }
+
+        let mut process = std::ptr::null_mut();
+        // SAFETY: the pseudo handle needs no closing, and `process` receives a handle owned below.
+        assert!(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &mut process) } != 0, "OpenProcessToken: {}", std::io::Error::last_os_error());
+        // SAFETY: a valid token handle this function owns from here.
+        let process = unsafe { OwnedHandle::from_raw_handle(process as _) };
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: the source handle is valid and `copy` receives a handle owned below.
+        let duplicated = unsafe {
+            DuplicateTokenEx(process.as_raw_handle() as HANDLE, TOKEN_ADJUST_PRIVILEGES | TOKEN_IMPERSONATE | TOKEN_QUERY, std::ptr::null(), SecurityImpersonation, TokenImpersonation, &mut copy)
+        };
+        assert!(duplicated != 0, "DuplicateTokenEx: {}", std::io::Error::last_os_error());
+        // SAFETY: a valid token handle this function owns from here.
+        let copy = unsafe { OwnedHandle::from_raw_handle(copy as _) };
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            // SAFETY: `name` is a NUL-terminated constant and `luid` a valid out pointer.
+            assert!(unsafe { LookupPrivilegeValueW(std::ptr::null(), name, &mut luid) } != 0, "LookupPrivilegeValueW: {}", std::io::Error::last_os_error());
+            let state = TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [LUID_AND_ATTRIBUTES { Luid: luid, Attributes: 0 }] };
+            // SAFETY: the token is valid and holds TOKEN_ADJUST_PRIVILEGES; no previous state is requested.
+            let adjusted = unsafe { AdjustTokenPrivileges(copy.as_raw_handle() as HANDLE, 0, &state, 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+            // Not all assigned: the token lacks it, so it is not enabled either.
+            // SAFETY: reads this thread's last error, set by the call above.
+            let status = unsafe { GetLastError() };
+            assert!(adjusted != 0 && (status == ERROR_SUCCESS || status == ERROR_NOT_ALL_ASSIGNED), "AdjustTokenPrivileges: {}", std::io::Error::from_raw_os_error(status as i32));
+        }
+        // SAFETY: a null thread pointer means this thread; the token is a valid impersonation token.
+        assert!(unsafe { SetThreadToken(std::ptr::null(), copy.as_raw_handle() as HANDLE) } != 0, "SetThreadToken: {}", std::io::Error::last_os_error());
+        let _revert = Revert;
+        f();
+    }
+
     fn icacls(path: &Path, args: &[&str]) {
         let status = Command::new("icacls").arg(path).args(args).output().unwrap();
         assert!(status.status.success(), "icacls {args:?}: {}", String::from_utf8_lossy(&status.stdout));
@@ -1204,17 +1261,17 @@ mod windows_tests {
         let ledger = data.join("trust-ledger.json");
         Ledger::empty().save(&ledger).unwrap();
         let held = "another program has the trust ledger (";
-        {
-            let _reader = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&ledger).unwrap();
-            let error = Ledger::empty().save(&ledger).unwrap_err();
-            assert!(error.contains(held) && error.contains("trust-ledger.json") && error.contains("run setup again"), "{error}");
-            assert!(Ledger::load(&ledger).unwrap().is_some(), "a reader that shares reading still lets the ledger be read");
-        }
-        {
+        with_backup_and_restore_disabled(|| {
+            {
+                let _reader = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(&ledger).unwrap();
+                let error = Ledger::empty().save(&ledger).unwrap_err();
+                assert!(error.contains(held) && error.contains("trust-ledger.json") && error.contains("run setup again"), "{error}");
+                assert!(Ledger::load(&ledger).unwrap().is_some(), "a reader that shares reading still lets the ledger be read");
+            }
             let _exclusive = std::fs::OpenOptions::new().read(true).share_mode(0).open(&ledger).unwrap();
             let error = Ledger::load(&ledger).unwrap_err();
             assert!(error.contains(held), "{error}");
-        }
+        });
         Ledger::empty().save(&ledger).unwrap();
         assert!(Ledger::load(&ledger).unwrap().is_some());
         let _ = std::fs::remove_dir_all(&dir);
