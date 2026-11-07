@@ -27,7 +27,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: proxy
-          image: harness-web:6524cc4e7f4d
+          image: harness-web:cdde405e6729
           imagePullPolicy: IfNotPresent
           args:
             - nginx
