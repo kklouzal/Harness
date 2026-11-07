@@ -614,6 +614,67 @@ try {
     await view.page.close()
   })
 
+  // A snapshot whose tool list stops inside a provider turn (its byte budget was spent) and shows no later turn start in
+  // that run: the window starts at a turn boundary all the same, never at the oldest call it holds.
+  const toolsFrom = (snapshot, runId, runSequence) => (data) => {
+    const window = snapshot(data)
+    const first = window.toolExecutions.findIndex((row) => row.runId === runId(data) && row.runSequence === runSequence)
+    assert.ok(first > 0)
+    return { ...window, toolExecutions: window.toolExecutions.slice(first) }
+  }
+  await check('a subagent snapshot holding the tail of an older run\'s last turn starts the window at the next run', async () => {
+    // Run 40 stopped after its three tool calls, without a reply; the snapshot's calls start at its second.
+    const stopped = (childId, prefix, runs) => {
+      const data = history(childId, prefix, runs, { failed: [40] })
+      data.messages = data.messages.filter((row) => row.content !== 'Reply 40')
+      return data
+    }
+    const view = await child('mmmmmmm', 60, toolsFrom(liveWindow, (data) => data.runs[39].id, 2), stopped)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Reply 60').waitFor()
+    await view.idle()
+    const opened = historyReads(view.state, view.childId)
+    for (const list of lists)
+      assert.deepEqual(opened.filter((read) => read.tail === list).map(({ from }) => from), [view.childData.runs[40].id], list)
+    for (const list of lists) assert.deepEqual(windowOf(sequenceReads(view.state, view.childId), list), [[null, null]], list)
+    assert.equal(await shownIn('Question 41').count(), 1)
+    assert.equal(await view.region.getByText('Old failure 40').count(), 0, 'no part of run 40 is held')
+    // Load older reads the runs before 41, run 40 whole.
+    const start = view.state.reads.length
+    await loadOlderIn(view.region).click()
+    await shownIn('Question 40').waitFor()
+    await view.idle()
+    const older = historyReads(view.state, view.childId, start).filter((read) => read.tail === 'messages')
+    assert.deepEqual(older.map(({ before }) => before), [view.childData.runs[40].id])
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
+  await check('a subagent snapshot holding only the tail of the newest turn of one long run holds that run from its start, then releases to its newest window', async () => {
+    // The snapshot's one call is the second of turn 233, the newest; its replies reach back to turn 184.
+    const view = await child('nnnnnnn', 233, toolsFrom(liveWindow, (data) => data.runs[0].id, stepSequence(233) + 2), longRun)
+    const shownIn = (text) => view.region.getByText(text, { exact: true })
+    await shownIn('Step 233').waitFor()
+    await view.idle()
+    // The run's turn start before that call is not in the snapshot: the read covers the run from its start, as
+    // history-window does when it cannot see a turn start, and the view, following the newest rows, keeps its newest
+    // window: from turn 168, as the App opens the same run.
+    const opened = sequenceReads(view.state, view.childId)
+    assert.equal(opened.filter((read) => read.tail === 'history-window').length, 0)
+    for (const list of lists) assert.deepEqual(windowOf(opened, list), [[null, null]], list)
+    await shownIn('Step 167').waitFor({ state: 'detached' })
+    assert.equal(await shownIn('Step 168').count(), 1)
+    const start = view.state.reads.length
+    await view.emit('conversation-history-invalidated', { conversationId: view.childId })
+    await view.idle()
+    for (const list of lists)
+      assert.deepEqual(windowOf(sequenceReads(view.state, view.childId, start), list), [[String(stepSequence(168)), null]], list)
+    await loadOlderIn(view.region).click()
+    await shownIn('Step 167').waitFor()
+    assert.deepEqual(view.state.errors, [])
+    await view.page.close()
+  })
+
   await check('a subagent following one growing run releases its older turns: a repair reads from inside the run', async () => {
     const view = await child('lllllll', 20, completeWindow, longRun)
     const shownIn = (text) => view.region.getByText(text, { exact: true })

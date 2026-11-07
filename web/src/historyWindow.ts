@@ -89,10 +89,11 @@ type SnapshotWindow = RunRows & {
 
 /** The window a live snapshot sets when it is applied before any read has set one (the first read failed, or a view that
  * reads only for a partial snapshot): the whole history when the snapshot lists all its rows, else from the newest
- * position at which each partial list still holds every row (its oldest listed row; for runs, its oldest run's start),
- * moved on to the next provider turn that starts inside that run so that no turn is held in part. What the snapshot puts
- * in that window is its newest rows, and every later read of the window covers them. Undefined when the snapshot cannot
- * say. */
+ * position at which each partial list still holds every row (its oldest listed row; for runs, its oldest run's start).
+ * A position inside a run is moved to a provider-turn start (historyCutLinked), so that no turn is held in part: the next
+ * turn that starts in that run, else the start of the next run the snapshot lists, else (the newest run) back to the
+ * run's start, as history-window starts a window whose turn start it cannot see. Every later read of the window covers
+ * the snapshot's rows in it. Undefined when the snapshot cannot say. */
 export function historyFloorOfSnapshot(snapshot: SnapshotWindow): HistoryFloor | undefined {
   const coverage = snapshot.coverage
   if (coverage === undefined) return undefined
@@ -110,28 +111,33 @@ export function historyFloorOfSnapshot(snapshot: SnapshotWindow): HistoryFloor |
     const run = row.runId === null ? undefined : runs.get(row.runId)
     return run === undefined ? undefined : { run, runSequence: row.runSequence }
   }))
-  const starts = [
-    coverage.messagesComplete ? undefined : oldestOf(snapshot.messages),
-    coverage.reasoningComplete ? undefined : oldestOf(snapshot.reasoningMessages),
-    coverage.toolsComplete ? undefined : oldestOf(snapshot.toolExecutions),
-    coverage.runsComplete ? undefined : oldest(snapshot.runs.map((run) => ({ run, runSequence: null }))),
+  // Each partial list of a run's rows holds every row from its oldest one on; one that holds no row it can place holds
+  // none of them.
+  const rowStarts = [
+    coverage.messagesComplete ? null : oldestOf(snapshot.messages),
+    coverage.reasoningComplete ? null : oldestOf(snapshot.reasoningMessages),
+    coverage.toolsComplete ? null : oldestOf(snapshot.toolExecutions),
   ]
+  const starts = [...rowStarts, coverage.runsComplete ? undefined : oldest(snapshot.runs.map((run) => ({ run, runSequence: null })))]
   let floor: Position | undefined
-  for (const start of starts) if (start !== undefined && (floor === undefined || compare(start, floor) > 0)) floor = start
+  for (const start of starts) if (start && (floor === undefined || compare(start, floor) > 0)) floor = start
   if (floor === undefined) return undefined
-  let runSequence = floor.runSequence
-  if (runSequence !== null) {
-    // The first turn that starts after the floor's own row, judged by the row before it, which the snapshot holds.
-    const rows = cutRowsOfRun(snapshot, floor.run.id).sort((left, right) => left.runSequence - right.runSequence || cutRank(left) - cutRank(right))
+  const run = floor.run, at = (start: RunKey, runSequence: number | null) => ({ runId: start.id, createdAt: start.createdAt, runSequence })
+  if (floor.runSequence === null) return at(run, null)
+  if (rowStarts.every((start) => start !== undefined)) {
+    // The first turn that starts after the floor's own row, judged by the row before it: the snapshot holds every row of
+    // the run from the floor on.
+    const rows = cutRowsOfRun(snapshot, run.id).sort((left, right) => left.runSequence - right.runSequence || cutRank(left) - cutRank(right))
     for (let index = 1; index < rows.length; index += 1) {
       const row = rows[index]!, previous = rows[index - 1]!
-      if (row.runSequence > runSequence && row.runSequence !== previous.runSequence && !historyCutLinked(previous, row)) {
-        runSequence = row.runSequence
-        break
-      }
+      if (row.runSequence > floor.runSequence && row.runSequence !== previous.runSequence && !historyCutLinked(previous, row))
+        return at(run, row.runSequence)
     }
   }
-  return { runId: floor.run.id, createdAt: floor.run.createdAt, runSequence }
+  // No turn start can be seen after the floor's row: the next run starts one, else the window holds the run's turns whole.
+  let next: RunKey | undefined
+  for (const later of snapshot.runs) if (compareRunOrder(later, run) > 0 && (next === undefined || compareRunOrder(later, next) < 0)) next = later
+  return next === undefined ? at(run, null) : at(next, null)
 }
 
 /** Messages and tool rows a view following the newest history holds before it releases all but the newest window. */

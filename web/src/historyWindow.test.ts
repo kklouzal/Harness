@@ -109,14 +109,15 @@ test('a snapshot applied before any read sets the window its rows fill', () => {
   const floor = (runId: string, createdAt: string, runSequence: number | null) => ({ runId, createdAt, runSequence })
   // All rows listed (compactions are paged on their own): the whole history.
   assert.equal(historyFloorOfSnapshot({ ...rows, coverage: complete }), null)
-  // A partial list holds every row from its oldest listed row on; the window starts where all partial lists do.
+  // A partial list holds every row from its oldest listed row on; the window starts where all partial lists do (r3 at 4),
+  // moved to a turn start: none follows in r3, so the next run's.
   assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, messagesComplete: false } }),
-    floor('r3', '2026-01-01T00:00:03Z', 4))
-  // A row of a run the snapshot does not list cannot be placed.
+    floor('r4', '2026-01-01T00:00:04Z', null))
+  // A row of a run the snapshot does not list cannot be placed: the oldest tool row is r2's at 1.
   assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, toolsComplete: false } }),
-    floor('r2', '2026-01-01T00:00:02Z', 1))
+    floor('r3', '2026-01-01T00:00:03Z', null))
   assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, toolsComplete: false, reasoningComplete: false,
-    messagesComplete: false } }), floor('r3', '2026-01-01T00:00:03Z', 4))
+    messagesComplete: false } }), floor('r4', '2026-01-01T00:00:04Z', null))
   assert.deepEqual(historyFloorOfSnapshot({ ...rows, coverage: { ...complete, runsComplete: false } }),
     floor('r1', '2026-01-01T00:00:01Z', null))
   // Without coverage, or without a run to start at, the snapshot cannot say.
@@ -139,9 +140,22 @@ test('a snapshot applied before any read sets the window its rows fill', () => {
   // missing from the snapshot: the window starts at the next turn, at 16.
   assert.deepEqual(historyFloorOfSnapshot({ ...longRows, messages: longRows.messages.slice(-2), coverage: partial }),
     floor('r4', '2026-01-01T00:00:04Z', 16))
-  // Without a later turn start the window starts at the oldest row all partial lists hold.
-  assert.deepEqual(historyFloorOfSnapshot({ ...longRows, messages: [], toolExecutions: longRows.toolExecutions.slice(-2), coverage: partial }),
-    floor('r4', '2026-01-01T00:00:04Z', 17))
+  // Without a later turn start in the run the floor's row (the call at 18) is inside the turn of the reply at 16, whose
+  // call at 17 the snapshot does not hold: the newest run is held from its start, as history-window starts a window whose
+  // turn start it cannot see.
+  assert.deepEqual(historyFloorOfSnapshot({ ...longRows, messages: longRows.messages.slice(-1),
+    toolExecutions: longRows.toolExecutions.slice(-1), coverage: partial }), floor('r4', '2026-01-01T00:00:04Z', null))
+  // An older run is held from the start of the next run the snapshot lists.
+  const later = { messages: [message('r5', 0), message('r5', 1)], tools: [tool('r5', 2)], run: run('r5', '2026-01-01T00:00:05Z') }
+  const twoRuns = { ...longRows, runs: [later.run, runs[2]!, runs[3]!], messages: [...longRows.messages.slice(-1), ...later.messages],
+    toolExecutions: [...longRows.toolExecutions.slice(-1), ...later.tools] }
+  assert.deepEqual(historyFloorOfSnapshot({ ...twoRuns, coverage: partial }), floor('r5', '2026-01-01T00:00:05Z', null))
+  // A partial list that holds no row holds none of the run's rows, so no turn start can be judged in it: the calls at 17
+  // and 18 are not a turn start after the calls at 14 and 15, since the reply at 16 may be missing.
+  const blind = { ...longRows, messages: [], toolExecutions: longRows.toolExecutions.slice(-4) }
+  assert.deepEqual(historyFloorOfSnapshot({ ...blind, coverage: partial }), floor('r4', '2026-01-01T00:00:04Z', null))
+  assert.deepEqual(historyFloorOfSnapshot({ ...blind, runs: twoRuns.runs, toolExecutions: [...blind.toolExecutions, ...later.tools],
+    coverage: partial }), floor('r5', '2026-01-01T00:00:05Z', null))
 })
 
 // Held rows of `count` runs r1..rN with `perRun` messages each (as messages; tool rows count the same).
