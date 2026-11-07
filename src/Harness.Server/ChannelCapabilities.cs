@@ -198,6 +198,10 @@ internal sealed record ChannelAttachmentReference(
     long? ByteLength,
     ChannelNativeAddress Address);
 
+// OpenReadAsync reads the file from Core's storage when it is called, not before: a transport opens only the files it
+// sends, once it has reserved the memory to send them, and disposes each stream when done. A file Core can no longer
+// read (a storage failure, or the message was deleted since the claim) throws a retryable
+// ChannelAttachmentUnavailableException: nothing has been sent, and the next claim reads the delivery again.
 internal sealed record ChannelAttachmentUpload(
     string FileName,
     string Kind,
@@ -708,6 +712,9 @@ internal sealed record ChannelDelivery(
 internal enum ChannelSendOutcome
 {
     Retryable,
+    // Not dispatched because a shared server resource (the media budget) is busy: back-pressure, not a failed attempt.
+    // The outbox queues the delivery again without counting an attempt.
+    Deferred,
     Indeterminate,
     Rejected,
     Failed,

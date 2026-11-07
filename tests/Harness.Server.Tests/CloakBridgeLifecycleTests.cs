@@ -329,7 +329,8 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
 
     // The bridge holds a send's files in memory until the send completes, beside a download on its own queue, so the
     // send's included bytes count against the server's one media budget from before dispatch to its outcome. A send that
-    // cannot get its turn is not dispatched and stays retryable.
+    // cannot get its turn is not dispatched and is deferred (back-pressure, no attempt used). Core reads only the files
+    // Cloak sends, and only once the lease is held; a file over Cloak's limits is never read.
     [Fact]
     public async Task AttachmentSendsHoldTheirBytesInTheServerMediaBudgetUntilTheirOutcome()
     {
@@ -354,15 +355,22 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var heldWhenRead = new List<long>();
             ChannelDelivery Delivery(int bytes) => new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "attached",
-                Attachments: [new("file.bin", "file", "application/octet-stream", bytes,
-                    _ => Task.FromResult<Stream>(new MemoryStream(new byte[bytes], writable: false)))]);
+                Attachments: [new("file.bin", "file", "application/octet-stream", bytes, _ =>
+                    {
+                        heldWhenRead.Add(memory.HeldBytes);
+                        return Task.FromResult<Stream>(new MemoryStream(new byte[bytes], writable: false));
+                    }),
+                    new("large.bin", "file", "application/octet-stream", CloakOutboundAttachmentLimits.MaxFileBytes + 1,
+                        _ => throw new InvalidOperationException("A file over Cloak's limits was read."))]);
 
             using (var download = await memory.AcquireAsync(95, TimeSpan.Zero, deadline.Token))
             {
                 Assert.NotNull(download);
                 var refused = await bridge.SendAsync(Delivery(10), deadline.Token);
-                Assert.Equal(ChannelSendOutcome.Retryable, refused.Outcome);
+                Assert.Equal(ChannelSendOutcome.Deferred, refused.Outcome);
+                Assert.Empty(heldWhenRead);
                 Assert.False(dispatched.Reader.TryRead(out _));
                 Assert.Empty(Directory.EnumerateFiles(root, "*.outbound"));
                 Assert.Equal(95, memory.HeldBytes);
@@ -372,6 +380,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
             var send = bridge.SendAsync(delivery, deadline.Token);
             Assert.Equal(delivery.Id, await dispatched.Reader.ReadAsync(deadline.Token));
             Assert.Equal(10, memory.HeldBytes);
+            Assert.Equal([10L], heldWhenRead);
             await bridge.SetForumTargetsAsync([], deadline.Token);
             Assert.Equal(ChannelSendOutcome.Sent, (await send).Outcome);
             Assert.Equal(0, memory.HeldBytes);
@@ -382,6 +391,49 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
             await bridge.SetForumTargetsAsync([], deadline.Token);
             Assert.Equal(0, memory.HeldBytes);
             Assert.Equal(ChannelSendOutcome.Sent, (await text.WaitAsync(deadline.Token)).Outcome);
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    // Core reads a send's files from its storage only when the send stages them. A file it can no longer read (a storage
+    // failure, or a message deleted since the claim) sent nothing: the send is retryable, not failed, and the next claim
+    // reads the delivery again.
+    [Fact]
+    public async Task ASendWhoseStoredFileCannotBeReadIsNotDispatchedAndStaysRetryable()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-unreadable-file-").FullName;
+        var dispatched = System.Threading.Channels.Channel.CreateUnbounded<Guid>();
+        const string script = """
+            const readline=require('node:readline');const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop')process.exit(0);
+              if(c.type==='send')emit({type:'test_dispatched',deliveryId:c.deliveryId});
+            });
+            """;
+        var memory = new MediaMemoryGate(budgetBytes: 100);
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "test_dispatched") dispatched.Writer.TryWrite(value.GetProperty("deliveryId").GetGuid());
+            return Task.CompletedTask;
+        }, memory);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var result = await bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "attached",
+                Attachments: [new("kept.bin", "file", "application/octet-stream", 4,
+                        _ => Task.FromResult<Stream>(new MemoryStream(new byte[4], writable: false))),
+                    new("gone.bin", "file", "application/octet-stream", 4,
+                        _ => throw new ChannelAttachmentUnavailableException("The attached file 'gone.bin' is no longer stored.", retryable: true))]),
+                deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Retryable, result.Outcome);
+            Assert.Equal("The attached file 'gone.bin' is no longer stored.", result.Error);
+            Assert.False(dispatched.Reader.TryRead(out _));
+            Assert.Empty(Directory.EnumerateFiles(root, "*.outbound"));
+            Assert.Equal(0, memory.HeldBytes);
         }
         finally
         {
