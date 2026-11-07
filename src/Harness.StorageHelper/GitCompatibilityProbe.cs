@@ -12,6 +12,7 @@ internal sealed record GitCompatibilityObservations(
     bool FileMode,
     bool CaseSensitive,
     bool HardLinks,
+    bool NoReplaceRename,
     string? CleanupFailure);
 
 /// <summary>
@@ -23,13 +24,14 @@ internal sealed record GitCompatibilityObservations(
 /// The share's server is the User's, and the child sees every owner's tree: a link or referral it answers for any name would
 /// resolve here, as uid 1654, in the helper's mount namespace. So nothing is done by path. Every file is opened with openat2
 /// beneath the probe directory's descriptor, on its own mount and following no link, and every other call names one entry of
-/// that directory, which the kernel never follows (mkdirat, renameat, symlinkat, readlinkat, linkat, unlinkat, fstatat with
+/// that directory, which the kernel never follows (mkdirat, renameat, renameat2, symlinkat, readlinkat, linkat, unlinkat, fstatat with
 /// AT_SYMLINK_NOFOLLOW). No git runs here.
 /// </summary>
 internal static class GitCompatibilityProbe
 {
     internal const string DirectoryPrefix = ".harness-storage-probe-";
-    private const string Index = "index", Lock = "index.lock", Link = "link", ModeFile = "mode", Case = "CaseProbe", HardLink = "index.link";
+    private const string Index = "index", Lock = "index.lock", Link = "link", ModeFile = "mode", Case = "CaseProbe", HardLink = "index.link",
+        Staged = "staged", Published = "published";
     private const uint PrivateDirectory = 0x1c0; // 0700
     private const uint PlainFile = 0x1a4; // 0644
     private const uint ExecutableFile = 0x1ed; // 0755
@@ -55,13 +57,14 @@ internal static class GitCompatibilityProbe
             directory?.Dispose();
             root?.Dispose();
             return new($"The workspace user (uid {RemoteStorageValidation.WorkspaceUid}) cannot create a directory on the share: {failure.Message}",
-                false, false, false, false, false, false, null);
+                false, false, false, false, false, false, false, null);
         }
 
         using (root!)
         using (directory!)
         {
-            bool exclusive = false, rename = false, symlinks = false, mode = false, caseSensitive = false, hardLinks = false;
+            bool exclusive = false, rename = false, symlinks = false, mode = false, caseSensitive = false, hardLinks = false,
+                noReplace = false;
             string? setupFailure = null;
             try
             {
@@ -92,6 +95,11 @@ internal static class GitCompatibilityProbe
 
                 hardLinks = Native.TryLinkAt(directory, Index, HardLink)
                             && Native.TryGetMetadataAt(directory, Index) is { LinkCount: 2 };
+
+                // Harness creates every new file without replacing one of the same name (WorkspaceFileSystem.CreateOnlyRename):
+                // a RENAME_NOREPLACE rename, or where the filesystem refuses the flag (an NFS client) a hard link.
+                Create(directory, Staged, ""u8);
+                noReplace = Native.TryRenameNoReplaceAt(directory, Staged, Published);
             }
             catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
             {
@@ -102,11 +110,11 @@ internal static class GitCompatibilityProbe
             string? cleanupFailure = null;
             try
             {
-                foreach (var entry in new[] { Index, Lock, Link, ModeFile, Case, HardLink }) Native.TryRemoveFileAt(directory, entry);
+                foreach (var entry in new[] { Index, Lock, Link, ModeFile, Case, HardLink, Staged, Published }) Native.TryRemoveFileAt(directory, entry);
                 Native.RemoveDirectoryAt(root, name);
             }
             catch (IOException failure) { cleanupFailure = $"The probe directory {name} could not be removed: {failure.Message}"; }
-            return new(setupFailure, exclusive, rename, symlinks, mode, caseSensitive, hardLinks, cleanupFailure);
+            return new(setupFailure, exclusive, rename, symlinks, mode, caseSensitive, hardLinks, noReplace, cleanupFailure);
         }
     }
 
@@ -135,7 +143,9 @@ internal static class GitCompatibilityProbe
                 ? "The share does not honour exclusive create (O_EXCL), which git's lock files (index.lock, ref locks) rely on; concurrent git operations could corrupt the repository."
                 : !observed.AtomicRename
                     ? "Renaming a file over an existing one did not replace it atomically; git commits every lock file that way."
-                    : null);
+                    : !observed.NoReplaceRename && !observed.HardLinks
+                        ? "The share supports neither renaming without replacing (RENAME_NOREPLACE, which the Linux NFS client lacks) nor hard links, so Harness cannot create a file there without the risk of replacing one another writer just created: every new file (file_create, attachments, node_copy, the worktree's .gitignore) would fail."
+                        : null);
         if (refusal is not null)
             return new(false, refusal, observed.Symlinks, observed.FileMode, observed.CaseSensitive, observed.HardLinks,
                 observed.ExclusiveCreate, observed.AtomicRename, new Dictionary<string, string>(), notes);

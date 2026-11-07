@@ -371,7 +371,9 @@ keep long-lived handles into a remote tree.
   with `EEXIST` when the name exists) and the staging name is removed; a retired attachment copy
   is captured by a plain rename into its quarantine after that entry is observed absent, which
   holds because no sandbox writes the quarantine and only the capture's owner creates the entry.
-  A share without hard links refuses new-file publication instead of replacing.
+  A share without hard links would refuse every new-file publication instead of replacing, so
+  the compatibility probe tries both (a `RENAME_NOREPLACE` rename and a hard link in its probe
+  directory) and refuses a share that supports neither when the project is created.
 - SMB: `mfsymlinks` stores symbolic links as small files the client interprets; the fixed
   `file_mode` makes every file executable to the workspace user and chmod is ignored, so git uses
   `core.filemode=false`; Samba and Windows shares are case-insensitive by default

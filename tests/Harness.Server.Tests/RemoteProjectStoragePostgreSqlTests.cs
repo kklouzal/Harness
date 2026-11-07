@@ -369,7 +369,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         await using var harness = await StartAsync("remote-refuse");
         var agent = await CreateAgentAsync(harness.Client);
 
-        harness.Helper.Report = global::Harness.StorageHelper.GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, null));
+        harness.Helper.Report = global::Harness.StorageHelper.GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, true, null));
         using (var refused = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("No locks", agent), Token))
         {
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
