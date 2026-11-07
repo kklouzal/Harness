@@ -2178,7 +2178,8 @@ internal sealed class ChannelOutboxStore(
     // uncertain. Outbox lock order: a statement that may wait on several channel_outbox rows first locks every row it
     // changes in id order (locked), as route settlement (ChannelRouteLifecycle.SettleDeliverySql) and an account's
     // release do; a statement that locks one row, or skips locked rows (the claim's candidate), waits on no second
-    // row. So two of them cannot each hold a row the other waits for (review/whole-audit-20261106/last.md).
+    // row. So two of them cannot each hold a row the other waits for (review/whole-audit-20261106/last.md). The voice
+    // outbox follows the same order (ChannelVoiceOutboxStore.RecoverSql, review/whole-audit-20261106/D13-last.md).
     internal const string ExpireSql = """
         WITH locked AS MATERIALIZED (
             SELECT id FROM channel_outbox
