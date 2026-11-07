@@ -186,8 +186,6 @@ internal static partial class CodingSchema
             CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
         );
         CREATE INDEX IF NOT EXISTS coding_maintenance_due_idx ON coding_maintenance(due_at);
-        -- Schema 4: written, never read.
-        ALTER TABLE coding_maintenance DROP COLUMN IF EXISTS attempts, DROP COLUMN IF EXISTS last_started_at;
 
         CREATE TABLE IF NOT EXISTS coding_diagnostics (
             id uuid PRIMARY KEY,

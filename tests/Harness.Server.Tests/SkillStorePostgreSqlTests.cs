@@ -387,6 +387,67 @@ public sealed class SkillStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // A privacy withdrawal cancels the active runs of every scope the skill reached in the order every multi-run cancellation
+    // locks runs (created_at, id: route settlement, account cancellation; review/whole-audit-20261106/D13-ch28.md residual
+    // R1), so two of them over common runs wait instead of deadlocking. The runs' ids are in the reverse of their creation
+    // order, so an id-order withdrawal holds the newest run while it waits for the middle one.
+    [PostgreSqlFact]
+    public async Task PrivacyWithdrawalCancelsRunsInTheirCreationOrder()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"skill-privacy-order-{Guid.NewGuid():N}", "Privacy order"));
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var message = Guid.NewGuid();
+        const string evidence = "zebra privacy evidence";
+        // Ids descend as creation time ascends.
+        Guid[] runs = [.. new[] { 3, 2, 1 }.Select(order => Guid.Parse($"{order}0000000-0000-4000-8000-{Guid.NewGuid():N}"[..36]))];
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs); await connection.OpenAsync(ct);
+            async Task Execute(string sql, params (string Name, object Value)[] values)
+            {
+                await using var command = new NpgsqlCommand(sql, connection);
+                foreach (var value in values) command.Parameters.AddWithValue(value.Name, value.Value);
+                await command.ExecuteNonQueryAsync(ct);
+            }
+            var source = Guid.NewGuid();
+            await Execute("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'privacy','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@source,@owner,@agent,'Source');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(@message,@owner,@source,'user',@content);
+                """, ("agent", agent), ("owner", owner.Id), ("source", source), ("message", message), ("content", evidence));
+            var store = new SkillStore(cs); await store.SetModeAsync(owner.Id, SkillMode.Active, ct);
+            StoredSkill skill;
+            await using (var tx = await connection.BeginTransactionAsync(ct))
+            {
+                skill = Assert.IsType<StoredSkill>(await store.PublishAsync(connection, tx, owner.Id, agent, SkillContractTests.Example,
+                    [new SkillSourceProof("message", message, SkillContract.HashContent(evidence))], false, ct));
+                await tx.CommitAsync(ct);
+            }
+            // Each run in its own conversation (one active run each), its scope given the skill.
+            for (var index = 0; index < runs.Length; index++)
+                await Execute("""
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Delivered');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,created_at)
+                        VALUES(@run,@owner,@conversation,'running',clock_timestamp(),clock_timestamp()-make_interval(mins=>3-@index));
+                    INSERT INTO skill_context_deliveries(scope_id,window_key,skill_id,revision,anchor_message_id,run_id,status)
+                        SELECT execution_scope_id,'privacy',@skill,@revision,@message,id,'accepted' FROM runs WHERE id=@run;
+                    """, ("conversation", Guid.NewGuid()), ("owner", owner.Id), ("agent", agent), ("run", runs[index]), ("index", index),
+                    ("skill", skill.Id), ("revision", skill.Revision), ("message", message));
+
+            await LockOrderAssertions.WaitsInLockOrderAsync(cs, "runs", runs, "cancelled", async () =>
+            {
+                await using var withdrawal = new NpgsqlConnection(cs);
+                await withdrawal.OpenAsync(ct);
+                await using var command = new NpgsqlCommand(
+                    "UPDATE skills SET active_revision=NULL,status='retired',retirement_reason='privacy' WHERE id=@id", withdrawal);
+                command.Parameters.AddWithValue("id", skill.Id);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync(ct));
+            });
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private sealed class FixedSkillClock(DateTimeOffset now) : TimeProvider
     { public override DateTimeOffset GetUtcNow() => now; }
 

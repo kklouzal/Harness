@@ -159,12 +159,14 @@ internal sealed class DeviceJobSupervisor(
     // One pass over every account, because a job outlives its account's state: it is followed until it settles.
     // The account's durable state also decides its device fence here, within this pass's interval, so a change
     // this process was never told about, or that came before it started, still takes effect (spec 15.4).
+    // Only accounts with a running device job are read in their own transaction (harness_owners_with_device_jobs).
     internal async Task ScanAsync(CancellationToken token)
     {
-        foreach (var (owner, active) in await ReadAccountsAsync(token))
+        foreach (var (owner, active, running) in await ReadAccountsAsync(token))
         {
             if (active) router.UnfenceOwner(owner);
             else router.FenceOwner(owner, closeSessions: true);
+            if (!running) continue;
             foreach (var job in await ReadRunningAsync(owner, token))
             {
                 if (_following.TryAdd(job.Id, Task.CompletedTask))
@@ -182,13 +184,17 @@ internal sealed class DeviceJobSupervisor(
         }
     }
 
-    private async Task<IReadOnlyList<(Guid Owner, bool Active)>> ReadAccountsAsync(CancellationToken token)
+    private async Task<IReadOnlyList<(Guid Owner, bool Active, bool Running)>> ReadAccountsAsync(CancellationToken token)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, token);
-        await using var command = new NpgsqlCommand($"SELECT id, state = '{AccountStates.Active}' FROM users ORDER BY id", connection);
-        var accounts = new List<(Guid, bool)>();
+        await using var command = new NpgsqlCommand($"""
+            SELECT account.id, account.state = '{AccountStates.Active}', running.id IS NOT NULL
+            FROM users account LEFT JOIN harness_owners_with_device_jobs() AS running(id) ON running.id = account.id
+            ORDER BY account.id
+            """, connection);
+        var accounts = new List<(Guid, bool, bool)>();
         await using var reader = await command.ExecuteReaderAsync(token);
-        while (await reader.ReadAsync(token)) accounts.Add((reader.GetGuid(0), reader.GetBoolean(1)));
+        while (await reader.ReadAsync(token)) accounts.Add((reader.GetGuid(0), reader.GetBoolean(1), reader.GetBoolean(2)));
         return accounts;
     }
 

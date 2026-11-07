@@ -295,8 +295,6 @@ internal static class ManagedAttachmentRetirements
             ALTER TABLE managed_attachment_retirements DROP CONSTRAINT __harness_retirement_path_old;
         END $retirement_path$;
         -- Retention visits one owner at a time (StorageGovernance), so both of its indexes lead with the owner.
-        DROP INDEX IF EXISTS managed_attachment_retirements_due_idx;
-        DROP INDEX IF EXISTS managed_attachment_retirements_completed_idx;
         CREATE INDEX IF NOT EXISTS managed_attachment_retirements_owner_due_idx
             ON managed_attachment_retirements(owner_user_id,available_at,created_at,attachment_id)
             WHERE completed_at IS NULL AND automatic_attempts<8 AND (last_error_code IS NULL OR last_error_code NOT IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed'));

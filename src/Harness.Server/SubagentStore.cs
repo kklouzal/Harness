@@ -507,14 +507,14 @@ internal sealed class SubagentStore(
     internal async Task<bool> ReconcileAsync(CancellationToken token)
     {
         var active = false;
-        foreach (var ownerUserId in await AccountDirectory.AllOwnersAsync(connectionString, token))
+        foreach (var ownerUserId in await AccountDirectory.OwnersWithSubagentWorkAsync(connectionString, token))
             active |= await ReconcileOwnerAsync(ownerUserId, token);
         return active;
     }
 
     private async Task<bool> ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
     {
-        // One batch: an owner with nothing outstanding costs this one round trip each poll.
+        // One batch: a listed owner whose work finished since the list was read costs this one round trip.
         int routed;
         bool outstanding;
         bool unrouted;

@@ -195,9 +195,11 @@ internal sealed class SkillStore
                 OR NEW.retirement_reason NOT IN ('source_corrected','privacy')) THEN RETURN NEW; END IF;
             -- Match RunCancellationPersistence: terminalize active runs and tools,
             -- reset continuation, and suppress autonomous wakes in the same commit.
+            -- In the order every multi-run cancellation locks runs (created_at, id: route settlement, account
+            -- cancellation), so two of them over common runs wait instead of deadlocking.
             FOR affected_run IN
                 SELECT r.id FROM runs r WHERE r.owner_user_id=OLD.owner_user_id AND r.status IN ('queued','running')
-                  AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.id)) ORDER BY r.id
+                  AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.id)) ORDER BY r.created_at,r.id
             LOOP
                 WITH cancelled AS (
                     UPDATE runs SET status='cancelled',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),error=NULL

@@ -100,7 +100,10 @@ internal sealed class GoalLedgerPendingWorker(
         rotationWrapped = false;
         observerDisabled = !await observer.EnabledAsync(token);
         if (observerDisabled) return false;
-        foreach (var owner in ownerRotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
+        var owners = await AccountDirectory.OwnersWithGoalEvidenceAsync(connectionString, token);
+        // An owner with no observable evidence has nothing before its cursor either.
+        foreach (var idle in afterScopes.Keys.Except(owners).ToArray()) afterScopes.Remove(idle);
+        foreach (var owner in ownerRotation.Order(owners))
         {
             var after = afterScopes.GetValueOrDefault(owner);
             var (work, blocked) = await ReadPendingAsync(connectionString, owner, after, token);
@@ -152,9 +155,10 @@ internal sealed class GoalLedgerPendingWorker(
     }
 
     // Alias scope (execution_scopes) and ledger (goal_ledgers): evidence an observation may take up, except that its
-    // conversation may still have an active run.
-    private static readonly string ObservableSql = $"""
-        scope.owner_user_id=@owner AND scope.kind<>'legacy_unknown'
+    // conversation may still have an active run. Without the owner it also lists the owners a pass visits
+    // (harness_owners_with_goal_evidence, SystemProjections).
+    internal static readonly string ObservableEvidenceSql = $"""
+        scope.kind<>'legacy_unknown'
             AND NOT EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=scope.conversation_id)
             AND ledger.dirty_generation>ledger.observed_generation
             AND ledger.failed_generation<ledger.dirty_generation
@@ -163,6 +167,7 @@ internal sealed class GoalLedgerPendingWorker(
                     AND j.owner_user_id=scope.owner_user_id
                     AND {CronJobStore.FinishedOneShotSql})
         """;
+    private static readonly string ObservableSql = "scope.owner_user_id=@owner AND " + ObservableEvidenceSql;
     private const string ActiveRunSql = "EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=scope.conversation_id AND r.status IN ('queued','running'))";
 
     /// <summary>

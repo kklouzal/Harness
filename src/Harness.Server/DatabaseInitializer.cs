@@ -278,15 +278,6 @@ internal sealed class DatabaseInitializer(
                     OR (origin = 'dream' AND cardinality(evidence_message_ids) > 0))
         );
 
-        -- Schema 4: until now every schema also carried an unnamed copy of six of the constraints above (a second
-        -- unique index, two more foreign-key checks per write).
-        ALTER TABLE memory_write_candidates
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_owner_user_id_fkey,
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_agent_id_owner_user_id_fkey,
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_id_owner_user_id_agent_id_key,
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_check,
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_check1,
-            DROP CONSTRAINT IF EXISTS memory_write_candidates_check2;
         CREATE INDEX IF NOT EXISTS memory_write_candidates_available_idx
             ON memory_write_candidates (available_at, created_at, id)
             WHERE status = 'pending';
@@ -704,11 +695,6 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS cron_jobs_owner_agent_created_idx
             ON cron_jobs (owner_user_id, agent_id, created_at, id);
 
-        -- Schema 4: the offset was always 0, and every schedule query leads with the owner, so the global due-time
-        -- index only cost a non-HOT update per fire.
-        ALTER TABLE cron_jobs DROP COLUMN IF EXISTS schedule_offset_seconds;
-        DROP INDEX IF EXISTS cron_jobs_due_idx;
-
         DO $$ BEGIN
             ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_one_shot_run_check CHECK (
                 one_shot_run_id IS NULL OR one_shot);
@@ -841,9 +827,8 @@ internal sealed class DatabaseInitializer(
                     FOR EACH ROW EXECUTE FUNCTION harness_memory_index_job_owner();
             END IF;
         END $owner$;
-        -- Schema 4: the claim reads only jobs that are not quarantined (an owner without an embedding provider
-        -- quarantines every new message), and the embedding guard only asks whether an owner has any job.
-        DROP INDEX IF EXISTS memory_index_jobs_owner_available_idx;
+        -- The claim reads only jobs that are not quarantined (an owner without an embedding provider quarantines every
+        -- new message), and the embedding guard only asks whether an owner has any job.
         CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_due_idx
             ON memory_index_jobs (owner_user_id, available_at, created_at, source_message_id)
             WHERE quarantined_at IS NULL;
@@ -1150,8 +1135,6 @@ internal sealed class DatabaseInitializer(
         BEFORE INSERT OR UPDATE OF assistant_message_id, owner_user_id, conversation_id, run_id
         ON tool_executions
         FOR EACH ROW EXECUTE FUNCTION harness_validate_tool_execution_assistant_message();
-        -- Schema 4: a second copy of the table's own UNIQUE (run_id, run_sequence) index.
-        DROP INDEX IF EXISTS tool_executions_run_sequence_idx;
 
         DO $migration$
         BEGIN
@@ -1230,8 +1213,6 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS base_progress_revision bigint NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS operations jsonb,
             ADD COLUMN IF NOT EXISTS rejected_proposals jsonb NOT NULL DEFAULT '[]'::jsonb;
-        -- Schema 4: written, never read.
-        ALTER TABLE conversation_goal_ledger_updates DROP COLUMN IF EXISTS base_revision;
         ALTER TABLE conversations
             ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
         ALTER TABLE messages
@@ -1367,8 +1348,6 @@ internal sealed class DatabaseInitializer(
             WHEN (OLD.content IS DISTINCT FROM NEW.content)
             EXECUTE FUNCTION invalidate_edited_goal_ledger_evidence();
 
-        -- Schema 4: no query matches it (status before revision, isolated between them).
-        DROP INDEX IF EXISTS conversation_goal_ledger_updates_current_idx;
         -- The latest succeeded observation of a scope (GoalGuidanceStore, every guided turn).
         CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_scope_succeeded_idx
             ON conversation_goal_ledger_updates (execution_scope_id, revision DESC)
@@ -1777,8 +1756,6 @@ internal sealed class DatabaseInitializer(
             CHECK ((status IN ('succeeded', 'failed')) = (completed_at IS NOT NULL)),
             CHECK (updated_at >= created_at)
         );
-        -- Schema 4: never written since consolidation_complete replaced it; the rows that had one are incomplete.
-        ALTER TABLE memory_maintenance_runs DROP COLUMN IF EXISTS cursor_path;
 
         CREATE INDEX IF NOT EXISTS memory_maintenance_runs_claim_idx
             ON memory_maintenance_runs (available_at, created_at, id)
@@ -1825,8 +1802,16 @@ internal sealed class DatabaseInitializer(
         -- Dreaming is a durable, conversation-scoped three-stage pipeline. Legacy
         -- receipts are retained as stage-one evidence and are lazily grouped into
         -- provider-sized pages when their second stage becomes due.
-        CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
-            ON conversations (id, owner_user_id, agent_id);
+        -- Schema 5 drops conversations_id_owner_agent_idx, a copy of conversations_id_owner_agent_key's index, unless a
+        -- foreign key a database's history created is bound to it (pg_constraint.conindid): DROP INDEX would then fail
+        -- the migration, and the copy is only redundant, so it stays there.
+        DO $duplicate_index$
+        DECLARE copy regclass := to_regclass(format('%I.conversations_id_owner_agent_idx', current_schema()));
+        BEGIN
+            IF copy IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conindid = copy) THEN
+                EXECUTE format('DROP INDEX %s', copy);
+            END IF;
+        END $duplicate_index$;
         ALTER TABLE memory_maintenance_runs ADD COLUMN IF NOT EXISTS conversation_id uuid;
         DO $$ BEGIN
             ALTER TABLE memory_maintenance_runs
@@ -1910,8 +1895,6 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER agent_memory_wiki_pages_revision_delete
             AFTER DELETE ON agent_memory_wiki_pages
             FOR EACH ROW EXECUTE FUNCTION harness_advance_wiki_revision();
-        -- Schema 4: the unique (owner, agent, revision) index below serves every query it did.
-        DROP INDEX IF EXISTS agent_memory_wiki_pages_scope_revision_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS agent_memory_wiki_pages_scope_revision_unique_idx
             ON agent_memory_wiki_pages (owner_user_id, agent_id, revision);
 
@@ -2831,7 +2814,6 @@ internal sealed class DatabaseInitializer(
             ON channel_message_mutations (source_event_id, created_at, id)
             WHERE source_event_id IS NOT NULL;
         -- Retention removes one owner's terminal mutations at a time (StorageGovernance).
-        DROP INDEX IF EXISTS channel_message_mutations_cleanup_idx;
         CREATE INDEX IF NOT EXISTS channel_message_mutations_owner_cleanup_idx
             ON channel_message_mutations (owner_user_id, created_at, id)
             WHERE status IN ('applied','ignored');
@@ -2975,6 +2957,18 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_account_attention_idx
             ON channel_outbox (owner_user_id, account_id, status)
             WHERE status IN ('indeterminate', 'rejected', 'failed');
+        -- The referencing side of four foreign keys into runs and messages, for their per-row actions: without them a
+        -- deleted run or message scans the whole outbox or wake table (all owners), about 9 ms per run of a conversation
+        -- deletion at 24,000 outbox rows (review/whole-audit-20261106/D13-ch28.md finding 2). source_run_id's other two
+        -- indexes are partial on source_run_sequence, which the key's query does not imply.
+        CREATE INDEX IF NOT EXISTS channel_outbox_source_run_idx
+            ON channel_outbox (source_run_id) WHERE source_run_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS channel_outbox_source_message_idx
+            ON channel_outbox (source_message_id) WHERE source_message_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS conversation_wakes_delivered_run_idx
+            ON conversation_wakes (delivered_run_id) WHERE delivered_run_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS conversation_wakes_steering_run_idx
+            ON conversation_wakes (steering_run_id) WHERE steering_run_id IS NOT NULL;
         -- Immutable lineage copied from the source event at insert (ChannelRouteSchema).
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS binding_id uuid;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS route_generation bigint;
@@ -3288,7 +3282,6 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS message_attachments_conversation_idx
             ON message_attachments (owner_user_id, conversation_id, created_at, id);
         -- Retention removes one owner's abandoned staged files at a time (StorageGovernance).
-        DROP INDEX IF EXISTS message_attachments_staged_cleanup_idx;
         CREATE INDEX IF NOT EXISTS message_attachments_owner_staged_idx
             ON message_attachments (owner_user_id, created_at, id) WHERE message_id IS NULL;
         DO $migration$
@@ -3601,7 +3594,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 4;
+    internal const int SchemaVersion = 5;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3624,8 +3617,9 @@ internal sealed class DatabaseInitializer(
     }
 
     // The oldest schema this migration converts. Schema 4 removed the code for older shapes (review/whole-audit-20261106/
-    // schema-r2.md S-SCAF), so an older database would be stamped current while still holding them.
-    internal const int OldestMigratableSchemaVersion = 3;
+    // schema-r2.md S-SCAF), and schema 5's steps assume schema 4's (schema-v5.md), so an older database would be stamped
+    // current while still holding them.
+    internal const int OldestMigratableSchemaVersion = 4;
 
     // A fresh schema (no version record and no tables), or one from OldestMigratableSchemaVersion up to this build's. A
     // database without a version record but with tables predates versioning; a newer one belongs to a newer build.
@@ -3656,6 +3650,25 @@ internal sealed class DatabaseInitializer(
             : $"The database schema version is {(found is int older ? older : "absent")}, older than {OldestMigratableSchemaVersion}, "
               + $"which this build cannot migrate; nothing was migrated. Migrate it with a schema-{OldestMigratableSchemaVersion} release first.");
     }
+
+    // Schema 5: a shared HTTP provider's optional credential (basic, bearer or extra headers), stored as the MCP
+    // credential is (mcp_credentials): AES-256-GCM ciphertext under the operator credential key, sized alike, with no
+    // plaintext column. Never part of a read model or API response. After ProviderScopeMigration, the last step that adds
+    // provider columns, so a fresh schema and a migrated one have the same column order.
+    internal const string ProviderCredentialSql = """
+        DO $provider_credential$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'providers'::regclass
+                AND attname = 'credential_kind' AND NOT attisdropped) THEN
+                ALTER TABLE providers
+                    ADD COLUMN credential_kind text NOT NULL DEFAULT 'none'
+                        CONSTRAINT providers_credential_kind_check CHECK (credential_kind IN ('none', 'basic', 'bearer', 'headers')),
+                    ADD COLUMN credential_ciphertext bytea
+                        CONSTRAINT providers_credential_ciphertext_check CHECK (octet_length(credential_ciphertext) BETWEEN 38 AND 300000),
+                    ADD CONSTRAINT providers_credential_pair_check
+                        CHECK ((credential_ciphertext IS NULL) = (credential_kind = 'none'));
+            END IF;
+        END $provider_credential$;
+        """;
 
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
     private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
@@ -3760,6 +3773,8 @@ internal sealed class DatabaseInitializer(
         await RemoteRoots.MigrateAsync(connection, transaction, cancellationToken);
         await CommandTemplateStore.MigrateAsync(connection, transaction, cancellationToken);
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
+        await using (var providerCredential = new NpgsqlCommand(ProviderCredentialSql, connection, transaction))
+            await providerCredential.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

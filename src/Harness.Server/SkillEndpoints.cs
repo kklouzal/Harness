@@ -180,12 +180,13 @@ internal static class SkillEndpoints
                 skillLock.Parameters.AddWithValue("owner", identity.User.Id);
                 if (await skillLock.ExecuteScalarAsync(ct) is null) return Results.NotFound();
             }
+            // In the run lock order (created_at, id), as the withdrawal trigger and every other multi-run cancellation.
             while (true)
             {
                 var runIds = new List<Guid>();
                 await using (var active = new NpgsqlCommand("""
                     SELECT r.id FROM runs r WHERE r.owner_user_id=@owner AND r.status IN ('queued','running')
-                      AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@id)) ORDER BY r.id LIMIT 100;
+                      AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@id)) ORDER BY r.created_at,r.id LIMIT 100;
                     """, connection, transaction))
                 {
                     active.Parameters.AddWithValue("owner", identity.User.Id); active.Parameters.AddWithValue("id", skillId);
