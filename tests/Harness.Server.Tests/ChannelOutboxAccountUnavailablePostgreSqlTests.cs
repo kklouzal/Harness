@@ -107,6 +107,80 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
+    // Runs go on while an account is disconnected, so an outage could queue replies without limit and deliver them days
+    // old. A reply still queued an hour after it was written fails unsent instead, without an attempt, and no longer
+    // holds the later replies of its address; one just inside the hour is sent. Reconnecting does not bring it back.
+    [PostgreSqlFact]
+    public async Task AReplyStillQueuedAnHourAfterItWasWrittenFailsUnsentAndReleasesItsAddress()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-stale-{Guid.NewGuid():N}", "Stale reply"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var host = factory.Services.GetRequiredService<CloakRuntimeHost>();
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            foreach (var (message, reply) in new[] { ("stale-first", "first reply"), ("stale-second", "second reply") })
+            {
+                await inbox.ReceiveAsync(account, Envelope(message, "allowed", message), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                Assert.True(await inbox.FinishWithResponseAsync(receipt, "ignored", "test_reply", reply, CancellationToken.None));
+            }
+
+            // The outage: the first reply waits on the disconnected account; the second waits behind it.
+            var waiting = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("first reply", waiting.Delivery.Content);
+            await outbox.CompleteAsync(waiting, await host.SendAsync(accountId, waiting.Delivery, CancellationToken.None),
+                CancellationToken.None);
+            Assert.Equal("queued", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", waiting.Id));
+            var secondId = await ScalarAsync<Guid>(connectionString,
+                "SELECT id FROM channel_outbox WHERE content='second reply' AND owner_user_id=@id", owner.Id);
+            // The first was written just over the hour ago, the second just inside it.
+            await ExecuteAsync(connectionString, """
+                UPDATE channel_outbox SET created_at=clock_timestamp() - interval '61 minutes', available_at=clock_timestamp()
+                WHERE id=@id
+                """, waiting.Id);
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_outbox SET created_at=clock_timestamp() - interval '55 minutes' WHERE id=@id", secondId);
+
+            // The account reconnects: the stale reply fails unsent, and the same claim takes the next one at once.
+            using (new InertCloakRuntime(host, account))
+                await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+            var next = Require(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(secondId, next.Id);
+            Assert.Equal("second reply", next.Delivery.Content);
+            Assert.Equal(1, next.AttemptNumber);
+            Assert.Equal("failed", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", waiting.Id));
+            Assert.Equal(ChannelOutboxStore.StaleReplyError, await ScalarAsync<string>(connectionString,
+                "SELECT last_error FROM channel_outbox WHERE id=@id", waiting.Id));
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM channel_delivery_attempts WHERE outbox_id=@id", waiting.Id));
+            await outbox.CompleteAsync(next, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-second"), CancellationToken.None);
+            Assert.Equal("sent", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", secondId));
+
+            // Nothing brings the stale reply back.
+            await outbox.ReleaseAccountAsync(accountId, CancellationToken.None);
+            Assert.Null(await outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("failed", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_outbox WHERE id=@id", waiting.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     // The bridge's own event path, as its reader delivers events. No process is launched.
     private static Task RaiseCloakEventAsync(CloakRuntimeHost host, ChannelAccountContext account, string json)
     {
