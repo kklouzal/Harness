@@ -173,8 +173,10 @@ mod linux {
         fn remove(&mut self, der: &[u8], entry: &str) -> Result<Removal, String> {
             // Only the exact file `add` writes for this certificate: a ledger value cannot point elsewhere,
             // nor at another root's file.
+            // An entry with no recorded name (a pending add that crashed before recording it) is that
+            // same exact file: nothing else can be named, so it is not refused.
             let path = self.entry_path(der);
-            if Path::new(entry) != path {
+            if !entry.is_empty() && Path::new(entry) != path {
                 return Err(format!("refusing to remove unowned entry {entry}"));
             }
             let removal = match std::fs::remove_file(&path) {
