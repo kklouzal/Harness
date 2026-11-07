@@ -83,21 +83,13 @@ internal sealed partial class NodeRunSession
                     // A line runs when its newline arrives, whichever call sent its text. The terminal's directory after a cd
                     // is unknown here, so a relative target cannot be resolved and asks.
                     var submitted = SubmitTerminalInput(open.Pending, Encoding.UTF8.GetString(input));
-                    var shells = open.Shells;
-                    var requests = new List<DeviceActionRequest>();
-                    var unreadable = new List<DeviceActionDecision>();
-                    foreach (var line in submitted.Lines)
-                    {
-                        if (!line.Overflow) requests.AddRange(shells.Select(shell => Request(shell, line.Text, null, [])));
-                        if (UnreadableTerminalLine(shells, line) is { } decision) unreadable.Add(decision);
-                        // A line that starts another shell (pwsh in a cmd terminal) makes later lines that shell's too.
-                        shells = TerminalShells(shells, line.Text);
-                    }
-                    return new(requests, string.Join("\n", submitted.Lines.Select(line => line.Text)), () =>
+                    var reading = ReadTerminalLines(submitted.Lines, open.Shells, open.Aliases, (shell, text) => Request(shell, text, null, []));
+                    return new(reading.Requests, string.Join("\n", submitted.Lines.Select(line => line.Text)), () =>
                     {
                         open.Pending = submitted.Pending;
-                        open.Shells = shells;
-                    }, Unreadable: unreadable);
+                        open.Shells = reading.Shells;
+                        open.Aliases = reading.Aliases;
+                    }, Unreadable: reading.Unreadable);
                 }
             case FileTools.EditName:
                 {
@@ -170,6 +162,35 @@ internal sealed partial class NodeRunSession
             }
         }
         return new(lines, new(line.ToString(), overflow));
+    }
+
+    /// <summary>What a terminal's submitted lines ask the policy, and the terminal's shells and aliases after them.</summary>
+    internal sealed record TerminalReading(IReadOnlyList<DeviceActionRequest> Requests, IReadOnlyList<DeviceActionDecision> Unreadable,
+        IReadOnlyList<string> Shells, IReadOnlyList<DeviceAlias> Aliases);
+
+    /// <summary>
+    /// Reads submitted lines in order, each with every shell the terminal may be running and the aliases the terminal's start
+    /// command and earlier lines defined: a line that uses one is read with its text (device-protections.md "Aliases").
+    /// <paramref name="request"/> makes a line's request for one shell.
+    /// </summary>
+    internal static TerminalReading ReadTerminalLines(IReadOnlyList<TerminalLine> lines, IReadOnlyList<string> shells,
+        IReadOnlyList<DeviceAlias> aliases, Func<string, string, DeviceActionRequest> request)
+    {
+        var requests = new List<DeviceActionRequest>();
+        var unreadable = new List<DeviceActionDecision>();
+        foreach (var line in lines)
+        {
+            if (!line.Overflow)
+            {
+                var read = shells.Select(shell => request(shell, line.Text) with { Aliases = aliases }).ToArray();
+                requests.AddRange(read);
+                foreach (var item in read) aliases = DeviceActionPolicy.AliasesAfter(item with { Aliases = aliases });
+            }
+            if (UnreadableTerminalLine(shells, line) is { } decision) unreadable.Add(decision);
+            // A line that starts another shell (pwsh in a cmd terminal) makes later lines that shell's too.
+            shells = TerminalShells(shells, line.Text);
+        }
+        return new(requests, unreadable, shells, aliases);
     }
 
     /// <summary>

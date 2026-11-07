@@ -355,6 +355,7 @@ internal sealed partial class DeviceShellAnalysis
             Catastrophe($"Runs a command whose name is only known when it runs ({words[0].Source}), so it can't be checked before it runs.", display);
             return;
         }
+        AliasUse([(written, words[0].Source), .. words.Skip(1).Select(word => (word.Text, word.Source))], cwd.Current, depth, display);
         if (written.Length == 2 && char.IsAsciiLetter(written[0]) && written[1] == ':')
         {
             cwd.Lose(); // D: switches to that drive's own current directory

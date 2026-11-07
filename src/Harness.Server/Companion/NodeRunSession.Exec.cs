@@ -16,6 +16,8 @@ internal sealed partial class NodeRunSession
         // Input after the last newline sent, which the next newline submits as a line (device protections).
         internal TerminalPending Pending = TerminalPending.Empty;
         internal IReadOnlyList<string> Shells = LineShells;
+        // Aliases its start command and submitted lines defined, which later lines' uses run (device protections).
+        internal IReadOnlyList<DeviceAlias> Aliases = [];
         internal long Offset;
         internal int Rows = ExecInteractiveTool.DefaultRows;
         internal int Columns = ExecInteractiveTool.DefaultColumns;
@@ -47,22 +49,22 @@ internal sealed partial class NodeRunSession
         return (shell, args);
     }
 
-    private async Task<(CompanionStartParams? Start, NodeReceipt? Failure, string? Cwd, string? Shell)> BuildStartAsync(NodeTarget target, NodeArguments arguments,
+    private async Task<(CompanionStartParams? Start, NodeReceipt? Failure, string? Cwd, string? Shell, CompanionDevicePresence? Presence)> BuildStartAsync(NodeTarget target, NodeArguments arguments,
         string command, long runtimeMs, int? rows, int? columns, NodeBook book, CancellationToken cancellationToken)
     {
         var presence = Router.GetPresence(target.DeviceId!.Value);
-        if (presence is null) return (null, NodeReceipts.Offline(target.Label, book.Find(target.DeviceId!.Value)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book)), null, null);
+        if (presence is null) return (null, NodeReceipts.Offline(target.Label, book.Find(target.DeviceId!.Value)?.LastSeenAt, Service.Time.GetUtcNow(), Available(book)), null, null, null);
         var (shell, args) = ShellCommand(presence.Shells, arguments.Shell, command);
         if (shell is null)
             return (null, NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.ExecutableMissing,
                 presence.Shells.Count == 0
                     ? $"Node {target.Label} advertises no shell, so nothing was run. Tell the user."
                     : $"Node {target.Label} has no shell {arguments.Shell}; nothing was run. It has: {string.Join(", ", presence.Shells.Select(item => item.Name))}.",
-                Available(book)), null, null);
+                Available(book)), null, null, null);
         var (cwd, directory) = await CommandDirectoryAsync(target, arguments, presence, cancellationToken);
         var start = new CompanionStartParams(shell.Path, args, directory.Length == 0 ? null : directory, null,
             runtimeMs, CompanionProtocol.OutputRetainedDefaultBytes, rows, columns);
-        return (start, null, cwd, shell.Name);
+        return (start, null, cwd, shell.Name, presence);
     }
 
     // Where a command runs: the call's cwd (relative to the conversation's directory), else that directory, else the home.
@@ -81,7 +83,7 @@ internal sealed partial class NodeRunSession
         if (seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A command on a device runs for at most {MaxDeviceJobSeconds} seconds; nothing was run. Use a shorter timeout_seconds.", Available(book)));
-        var (start, failure, cwd, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
+        var (start, failure, cwd, _, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var started = await CallAsync(target, CompanionProtocol.Methods.ProcessStart, start, request.ExecutionId, null, cancellationToken);
         if (!started.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, started, book, "exec"));
@@ -160,7 +162,7 @@ internal sealed partial class NodeRunSession
         if (seconds == -1 || seconds > MaxDeviceJobSeconds)
             return NodeToolOutcome.Failed(NodeReceipts.Refusal(target.Label, CompanionProtocol.Errors.InvalidParams,
                 $"A background job on a device runs for at most {MaxDeviceJobSeconds} seconds, and unlimited is not available there; nothing was run.", Available(book)));
-        var (start, failure, cwd, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
+        var (start, failure, cwd, _, _) = await BuildStartAsync(target, arguments, request.Command!, seconds * 1000L, null, null, book, cancellationToken);
         if (failure is not null) return NodeToolOutcome.Failed(failure);
         var (jobId, _, refused) = await StartRecordedAsync(target, request, start!, request.Command!, request.TimeoutSeconds is null ? "default" : "override", seconds,
             request.SteerOnComplete, null, "exec", book, cancellationToken);
@@ -271,13 +273,19 @@ internal sealed partial class NodeRunSession
         {
             var rows = interactive.Rows ?? ExecInteractiveTool.DefaultRows;
             var columns = interactive.Columns ?? ExecInteractiveTool.DefaultColumns;
-            var (start, failure, cwd, shell) = await BuildStartAsync(target, arguments, interactive.Command!, CompanionProtocol.JobRuntimeMaxMs, rows, columns, book, cancellationToken);
+            var (start, failure, cwd, shell, presence) = await BuildStartAsync(target, arguments, interactive.Command!, CompanionProtocol.JobRuntimeMaxMs, rows, columns, book, cancellationToken);
             if (failure is not null) return NodeToolOutcome.Failed(failure);
             var (row, job, refused) = await StartRecordedAsync(target, request, start!, interactive.Command!, "override", (int)MaxDeviceJobSeconds, false, (rows, columns),
                 "exec_interactive", book, cancellationToken);
             if (refused is not null) return NodeToolOutcome.Failed(refused);
             if (cwd is not null) await SaveWorkingDirectoryAsync(target, cwd, CancellationToken.None);
-            var session = new InteractiveDeviceSession(row, target, job!.JobId, TerminalShells([shell!], interactive.Command!)) { Rows = rows, Columns = columns, StartedAt = Service.Time.GetUtcNow().UtcDateTime };
+            var session = new InteractiveDeviceSession(row, target, job!.JobId, TerminalShells([shell!], interactive.Command!))
+            {
+                Rows = rows,
+                Columns = columns,
+                StartedAt = Service.Time.GetUtcNow().UtcDateTime,
+                Aliases = DeviceActionPolicy.AliasesAfter(new(ExecInteractiveTool.Name, presence!.Os, shell, interactive.Command, null, [], presence.Home, [])),
+            };
             _terminals[session.Id] = session;
             return await ReadTerminalAsync(session, interactive.WaitSeconds, book, cancellationToken);
         }

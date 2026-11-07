@@ -15,6 +15,7 @@
 /// <param name="WritePaths">Absolute device paths a file tool writes (a node_copy destination included).</param>
 /// <param name="Home">The device's reported home.</param>
 /// <param name="ApprovedFolders">The device's approved folders.</param>
+/// <param name="Aliases">For a terminal's line: the aliases its earlier lines and start command defined (<see cref="DeviceActionPolicy.AliasesAfter(DeviceActionRequest)"/>).</param>
 internal sealed record DeviceActionRequest(
     string ToolName,
     string Os,
@@ -23,7 +24,8 @@ internal sealed record DeviceActionRequest(
     string? WorkingDirectory,
     IReadOnlyList<string> WritePaths,
     string Home,
-    IReadOnlyList<string> ApprovedFolders);
+    IReadOnlyList<string> ApprovedFolders,
+    IReadOnlyList<DeviceAlias>? Aliases = null);
 
 internal enum DeviceActionKind { DeleteOutsideFolders, Catastrophic, ProtectedPath }
 
@@ -81,7 +83,7 @@ internal static class DeviceActionPolicy
         var findings = new List<DeviceActionFinding>();
         if (request.Command is { } command)
         {
-            var analysis = new DeviceShellAnalysis(rules.Paths, parser);
+            var analysis = new DeviceShellAnalysis(rules.Paths, parser, request.Aliases);
             analysis.Analyze(request.Shell, command);
             foreach (var fact in analysis.Catastrophes) findings.Add(rules.Catastrophic(fact.Reason, fact.Subject));
             foreach (var change in analysis.PermissionChanges) rules.PermissionChange(change, findings);
@@ -94,7 +96,7 @@ internal static class DeviceActionPolicy
             // variable already asks as a path that can't be known.
             if (!rules.Paths.TrustsVariables && DeviceShellAnalysis.MentionsFolderVariable(command))
             {
-                var usual = new DeviceShellAnalysis(rules.Paths.WithUsualVariables(), parser);
+                var usual = new DeviceShellAnalysis(rules.Paths.WithUsualVariables(), parser, request.Aliases);
                 usual.Analyze(request.Shell, command);
                 foreach (var write in usual.Writes)
                     foreach (var path in write.Paths) rules.Write(path, "Writes", findings);
@@ -113,6 +115,21 @@ internal static class DeviceActionPolicy
             }
         }
         return Bound(findings);
+    }
+
+    /// <summary>
+    /// The aliases a terminal has once a command ran in it (its start command or a submitted line): those it had and those the
+    /// command defines, so a later line's uses of them are read with their text (device-protections.md "Aliases").
+    /// </summary>
+    internal static IReadOnlyList<DeviceAlias> AliasesAfter(DeviceActionRequest request) => AliasesAfter(request, SharedParser.Value.Parser);
+
+    internal static IReadOnlyList<DeviceAlias> AliasesAfter(DeviceActionRequest request, IBashParser? parser)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        if (request.Command is not { } command) return request.Aliases ?? [];
+        var analysis = new DeviceShellAnalysis(new DeviceRules(request).Paths, parser, request.Aliases);
+        analysis.Analyze(request.Shell, command);
+        return analysis.Aliases;
     }
 
     /// <summary>The folders a device starts with: <c>&lt;home&gt;/Harness</c> plus the OS temporary folders.</summary>

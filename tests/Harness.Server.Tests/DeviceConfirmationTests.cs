@@ -178,6 +178,41 @@ public sealed class DeviceConfirmationTests
     }
 
     [Fact]
+    public void AnAliasATerminalDefinesIsReadWithItsTextWhereALaterLineUsesIt()
+    {
+        static DeviceActionRequest Request(string os, string shell, string text)
+        {
+            var home = os == "windows" ? @"C:\Users\ann" : "/home/ann";
+            return new("exec_interactive", os, shell, text, null, [], home, DeviceActionPolicy.DefaultApprovedFolders(os, home));
+        }
+        static DeviceActionDecision Decide(NodeRunSession.TerminalReading reading) =>
+            DeviceActionDecision.Combine([.. reading.Requests.Select(request => DeviceActionPolicy.Classify(request, BashParserTests.Native))]);
+        static NodeRunSession.TerminalReading Read(string os, IReadOnlyList<string> shells, IReadOnlyList<DeviceAlias> aliases, params string[] lines) =>
+            NodeRunSession.ReadTerminalLines([.. lines.Select(line => new NodeRunSession.TerminalLine(line, false))], shells, aliases,
+                (shell, text) => Request(os, shell, text));
+
+        // One call defines the alias, which runs freely; a later call's use of it asks.
+        var defined = Read("linux", ["bash"], [], "alias x='bash -c'");
+        Assert.False(Decide(defined).RequiresConfirmation);
+        var used = Read("linux", defined.Shells, defined.Aliases, "x 'rm -rf ~/Documents'");
+        Assert.Equal(DeviceActionKind.DeleteOutsideFolders, Assert.Single(Decide(used).Findings).Kind);
+        // Without the definition the same line names an unknown program x and runs freely.
+        Assert.False(Decide(Read("linux", ["bash"], [], "x 'rm -rf ~/Documents'")).RequiresConfirmation);
+        // In one call, and through a shell a line started: a doskey macro of cmd /c in cmd, then a PowerShell alias in pwsh.
+        Assert.True(Decide(Read("windows", ["cmd"], [], "doskey x=cmd /c $*", @"x del C:\Users\ann\Documents\a.txt")).RequiresConfirmation);
+        var nested = Read("windows", ["cmd"], [], "pwsh", "Set-Alias y Remove-Item -Force", @"y C:\Users\ann\Documents -Recurse");
+        Assert.Equal(["cmd", "pwsh"], nested.Shells);
+        Assert.Contains(Decide(nested).Findings, finding => finding.Targets.Contains(@"C:\Users\ann\Documents"));
+        // The terminal's start command defines aliases the same way (pwsh -NoExit -Command …).
+        var start = DeviceActionPolicy.AliasesAfter(Request("windows", "pwsh", "pwsh -NoExit -Command \"Set-Alias z cmd\""), BashParserTests.Native);
+        Assert.Contains(new DeviceAlias("z", DeviceShellFamily.PowerShell, "cmd"), start);
+        Assert.True(Decide(Read("windows", ["pwsh"], start, @"z /c rd /s /q C:\Users\ann\Documents")).RequiresConfirmation);
+        // A benign alias's use stays free.
+        var benign = Read("linux", ["bash"], [], "alias ll='ls -la'");
+        Assert.False(Decide(Read("linux", ["bash"], benign.Aliases, "ll ~/Documents")).RequiresConfirmation);
+    }
+
+    [Fact]
     public void AConversationGrantIsTheTargetsDeepestChoiceEvenPastTheCardsBound()
     {
         var choices = Enumerable.Range(1, 11).Select(depth => "/" + string.Join('/', Enumerable.Range(1, depth).Select(level => "d" + level))).ToArray();

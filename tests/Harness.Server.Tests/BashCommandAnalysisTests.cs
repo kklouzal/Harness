@@ -299,6 +299,13 @@ public sealed class BashCommandAnalysisTests
         // A definition without expansion enabled is not opaque (aliases do not expand then).
         Assert.DoesNotContain(Analyze("alias ll='ls -la'; ll").Opaque,
             opaque => opaque.Construct == "alias expansion enabled");
+        // Assigning to BASH_ALIASES defines an alias too, and is reported with its key and value.
+        Assert.Contains(Analyze("shopt -s expand_aliases; BASH_ALIASES[g]=git; g push -f").Opaque,
+            opaque => opaque.Construct == "alias expansion enabled");
+        var assignment = Assert.Single(Analyze("BASH_ALIASES[x]='rm -rf'").AliasAssignments);
+        Assert.Equal(("x", "rm -rf", false), (assignment.Name?.Literal, assignment.Value?.Literal, assignment.Append));
+        Assert.Null(Assert.Single(Analyze("BASH_ALIASES=([x]=rm)").AliasAssignments).Name);
+        Assert.True(Assert.Single(Analyze("BASH_ALIASES[x]+=' -f'").AliasAssignments).Append);
     }
 
     [Fact]
