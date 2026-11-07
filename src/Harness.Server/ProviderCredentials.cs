@@ -203,7 +203,9 @@ internal sealed record ProviderCredentialChange(string Kind, byte[]? Ciphertext)
 internal sealed class ProviderCredentialStore(IConfiguration configuration, CredentialProtector protector) : IProviderCredentialSource
 {
     private const int MaximumCachedProviders = 1024;
-    private readonly string connectionString = ConfigurationValue.Required(
+    // Read where a credential is first resolved, not at construction: the provider HTTP clients that carry this
+    // handler are built in hosts and tests with no database, and only a request that names a provider needs it.
+    private string ConnectionString => ConfigurationValue.Required(
         configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
     private readonly object gate = new();
     private readonly Dictionary<Guid, ProviderCredentialBinding?> cache = [];
@@ -249,7 +251,7 @@ internal sealed class ProviderCredentialStore(IConfiguration configuration, Cred
         string kind;
         byte[] ciphertext;
         Uri origin;
-        await using (var connection = await SystemDb.OpenAsync(connectionString, cancellationToken))
+        await using (var connection = await SystemDb.OpenAsync(ConnectionString, cancellationToken))
         await using (var command = new NpgsqlCommand("""
             SELECT credential_kind, credential_ciphertext, base_url FROM providers
             WHERE id=@id AND owner_user_id IS NULL AND credential_ciphertext IS NOT NULL AND base_url IS NOT NULL
