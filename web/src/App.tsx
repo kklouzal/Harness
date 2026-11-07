@@ -25,6 +25,7 @@ import type { AccountSession } from './accountSession.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
   attentionPagePath,
+  attentionSummary,
   decodeAttentionPage,
   isAttentionInvalidation,
   isHarnessNotification,
@@ -516,13 +517,14 @@ export function App({ session }: { session: AccountSession }) {
   // This browser's push subscription is reconciled to the signed-in account at each sign-in.
   useEffect(() => { void reconcilePushDelivery(session.scope).catch(() => undefined) }, [session.scope])
 
-  const pendingQuestionCount = attentionPage?.totalCount ?? 0
+  // Questions waiting for an answer and device calls waiting for an approval, together.
+  const attentionNeeded = useMemo(() => attentionSummary(attentionPage), [attentionPage])
   useEffect(() => {
-    document.title = pendingQuestionCount > 0
-      ? `(${pendingQuestionCount}) Harness`
+    document.title = attentionNeeded.count > 0
+      ? `(${attentionNeeded.count}) Harness`
       : 'Harness'
     return () => { document.title = 'Harness' }
-  }, [pendingQuestionCount])
+  }, [attentionNeeded.count])
   const invalidateAttention = useCallback(() => setAttentionRevision((current) => current + 1), [])
   const attention = useMemo<AttentionView>(() => ({
     page: attentionPage, stale: attentionStale, cursor: attentionCursor,
@@ -832,7 +834,7 @@ export function App({ session }: { session: AccountSession }) {
         apiStatus={apiStatus}
         currentUser={currentUser}
         databaseStatus={databaseStatus}
-        pendingQuestionCount={pendingQuestionCount}
+        attention={attentionNeeded}
         providerStatus={providerStatus}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}

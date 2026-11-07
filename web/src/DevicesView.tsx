@@ -1,6 +1,6 @@
 // Spec 3.1: registered companions, adding a computer, and removing one.
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react'
-import { api, failureText, jsonRequest } from './appApi.ts'
+import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import {
   ConfirmButton,
@@ -38,6 +38,8 @@ import {
 } from './devices.ts'
 import {
   approvedFolderOriginLabels,
+  approvedFoldersBody,
+  approvedFoldersFailure,
   approvedFoldersPath,
   checkApprovedFolder,
   folderExample,
@@ -297,14 +299,16 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
   const field = useRef<HTMLInputElement>(null)
   const name = deviceDisplayName(device)
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (): Promise<boolean> => {
     const signal = lifetime.current?.signal
     setLoadError(null)
     try {
       const loaded = readApprovedFolders(await request<unknown>(approvedFoldersPath(device.id), signal ? { signal } : {}), device.id)
       if (!signal?.aborted) setState(loaded)
+      return !signal?.aborted
     } catch (failure) {
       if (!signal?.aborted) setLoadError(failureText(failure, 'The approved folders could not be read.'))
+      return false
     }
   }, [device.id, request])
 
@@ -315,19 +319,33 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
     return () => controller.abort()
   }, [load])
 
-  /** Saves the whole list (PUT replaces it); the answer is the list as stored. */
-  async function save(next: string[], done: string): Promise<boolean> {
+  /**
+   * Saves the whole list (PUT replaces it) if it is still at the revision it was read at; the answer is the list as
+   * stored. A list that changed meanwhile (a confirmation may have added a folder) is reloaded instead, and the change
+   * is not made; a refused folder is named.
+   */
+  async function save(current: DeviceApprovedFolders, next: string[], done: string, adding: string | null = null): Promise<boolean> {
     const signal = lifetime.current?.signal
     setSaving(true); setSaveError(null); setNotice(null)
     try {
       const saved = readApprovedFolders(await request<unknown>(approvedFoldersPath(device.id),
-        { ...jsonRequest({ folders: next }, 'PUT'), ...(signal ? { signal } : {}) }), device.id)
+        { ...jsonRequest(approvedFoldersBody(current, next), 'PUT'), ...(signal ? { signal } : {}) }), device.id)
       if (signal?.aborted) return false
       setState(saved)
       setNotice(done)
       return true
     } catch (failure) {
-      if (!signal?.aborted) setSaveError(failureText(failure, 'The approved folders were not saved.'))
+      if (signal?.aborted) return false
+      const refused = failure instanceof ApiError ? approvedFoldersFailure(failure.status, failure.code, failure.details, next, adding) : null
+      if (refused?.stale) {
+        const reloaded = await load()
+        if (!signal?.aborted) setSaveError(reloaded
+          ? 'The approved folders changed since they were shown (a confirmation may have added one). The current list is shown now; nothing was saved, so make the change again.'
+          : 'The approved folders changed since they were shown, and nothing was saved. Reload them and make the change again.')
+      } else if (refused?.atAddedFolder) {
+        setFieldError(refused.message)
+        field.current?.focus()
+      } else setSaveError(refused?.message ?? failureText(failure, 'The approved folders were not saved.'))
       return false
     } finally {
       if (!signal?.aborted) setSaving(false)
@@ -343,13 +361,13 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
       : checkApprovedFolder(state.os, state.home, draft, paths)
     if (!check.ok) { setFieldError(check.error); field.current?.focus(); return }
     setFieldError(null)
-    if (await save([...paths, check.path], `Added ${check.path}.`)) setDraft('')
+    if (await save(state, [...paths, check.path], `Added ${check.path}.`, check.path)) setDraft('')
   }
 
   async function remove(path: string) {
     if (!state || saving) return
     // The button goes with its row: focus stays in the section.
-    if (await save(state.folders.map(folder => folder.path).filter(item => item !== path), `Removed ${path}.`)) field.current?.focus()
+    if (await save(state, state.folders.map(folder => folder.path).filter(item => item !== path), `Removed ${path}.`)) field.current?.focus()
   }
 
   const os = state?.os ?? null

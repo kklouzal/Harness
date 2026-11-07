@@ -4,8 +4,10 @@ using System.Text.RegularExpressions;
 /// <summary>
 /// One argument as the program receives it. <see cref="Text"/> is null when it is only known at run
 /// time (a variable, substitution or input); <see cref="Glob"/> is the index of its first wildcard, or -1.
+/// <see cref="Alternatives"/> are the other values it may have when it runs (a temp variable that may be unset).
 /// </summary>
-internal readonly record struct DeviceArg(string? Text, int Glob, string Source, bool FromInput = false)
+internal readonly record struct DeviceArg(string? Text, int Glob, string Source, bool FromInput = false,
+    IReadOnlyList<DeviceArg>? Alternatives = null)
 {
     internal static DeviceArg Literal(string text) => new(text, -1, text);
 }
@@ -222,6 +224,17 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     /// <summary>Resolves an argument against the directories a command may run in.</summary>
     private DeviceTarget Target(DeviceArg argument, IReadOnlyList<string>? directories, bool msys = false)
     {
+        if (argument.Alternatives is { Count: > 0 } alternatives)
+        {
+            // Each value the argument may have is a target; one that cannot be resolved makes the whole one unresolved. An
+            // empty one (rm "$TMPDIR" with it unset) names nothing.
+            var targets = alternatives.Where(value => value.Text is not "" || value.Glob >= 0).Prepend(argument with { Alternatives = null })
+                .Select(value => Target(value, directories, msys)).ToArray();
+            var anyGlob = targets.Any(target => target.Glob);
+            return targets.Any(target => target.Paths.Count == 0)
+                ? new(argument.Source, [], anyGlob)
+                : new(argument.Source, [.. targets.SelectMany(target => target.Paths).Distinct(StringComparer.Ordinal)], anyGlob);
+        }
         if (argument.Text is not { } text)
             return new(argument.FromInput ? "the paths it receives on its input" : argument.Source, [], false);
         var glob = argument.Glob >= 0;
@@ -391,6 +404,41 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
     [GeneratedRegex(@"^""?\$(?:HOME|\{HOME\})(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
     private static partial Regex BashHomeReference();
 
+    // $TMPDIR, ${TMPDIR} or ${TMPDIR:-/fallback} (and TEMP, TMP) at the start of a word.
+    [GeneratedRegex(@"^""?\$(?:\{(?<name>TMPDIR|TEMP|TMP)(?::-(?<fallback>/[A-Za-z0-9._/-]*))?\}|(?<name>TMPDIR|TEMP|TMP)(?![A-Za-z0-9_]))",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex BashTempReference();
+
+    // A temp variable's name as a word of its own: exact on POSIX, in any case on Windows, whose names ignore case.
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant)]
+    private static partial Regex PosixTempName();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9_])(?:TMPDIR|TEMP|TMP)(?![A-Za-z0-9_])", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
+    private static partial Regex WindowsTempName();
+
+    // What follows a name that assigns it: =, +=, := (${NAME:=x}) and the other compound forms, but not ==.
+    [GeneratedRegex(@"^\s*(?:[-+*/%:?]|\?\?)?=(?!=)", RegexOptions.CultureInvariant)]
+    private static partial Regex AssignmentAfterName();
+
+    /// <summary>
+    /// Whether a command may set or change a standard temp variable before it reads one: true when any mention of
+    /// TMPDIR, TEMP or TMP as a word is not a plain read ($NAME, ${NAME…}, $env:NAME, ${env:NAME} or %NAME%), or
+    /// is followed by an assignment. Their values are then not trusted to be the OS temp folder.
+    /// </summary>
+    internal static bool MayChangeTempVariables(string command, bool windows)
+    {
+        foreach (Match match in (windows ? WindowsTempName() : PosixTempName()).Matches(command))
+        {
+            var before = command.AsSpan(0, match.Index);
+            var end = match.Index + match.Length;
+            var read = before.EndsWith("$", StringComparison.Ordinal) || before.EndsWith("${", StringComparison.Ordinal)
+                       || before.EndsWith("$env:", StringComparison.OrdinalIgnoreCase) || before.EndsWith("${env:", StringComparison.OrdinalIgnoreCase)
+                       || before.EndsWith("%", StringComparison.Ordinal) && end < command.Length && command[end] == '%';
+            if (!read || AssignmentAfterName().IsMatch(command.AsSpan(end))) return true;
+        }
+        return false;
+    }
+
     /// <summary>A Bash word after quote removal, with <c>~</c> and <c>$HOME</c> expanded to the device's home.</summary>
     private DeviceArg BashArgument(ShellWord word)
     {
@@ -408,6 +456,16 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             if (paths.Home is null) return new(null, -1, word.Source);
             parts[0] = new(paths.Home, true, false);
         }
+        // A temp variable that starts the word is the OS temp folder, or, as it may be unset, nothing (or its written
+        // fallback): each value is checked, so "$TMPDIR"/* also reads as /* when it is unset. Not on Windows, where Bash
+        // names its own temp folder.
+        string? unset = null;
+        if (parts.Count > 0 && parts[0].Dynamic && !Model.IsWindows && BashTempReference().Match(value.Source) is { Success: true } temp
+            && paths.TempFolder(temp.Groups["name"].Value) is { } folder)
+        {
+            parts[0] = new(folder, true, false);
+            unset = temp.Groups["fallback"].Success ? temp.Groups["fallback"].Value : "";
+        }
         if (parts.Any(part => part.Dynamic)) return new(null, -1, word.Source);
         if (parts.Count > 0 && !parts[0].Quoted && parts[0].Text.StartsWith('~'))
         {
@@ -418,14 +476,23 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             parts[0] = new(first[1..], false, false);
             parts.Insert(0, new(paths.Home, true, false));
         }
-        var text = new StringBuilder();
-        var glob = -1;
-        foreach (var part in parts)
+        var (text, glob) = Joined(parts);
+        if (unset is null) return new(text, glob, word.Source);
+        parts[0] = new(unset, true, false);
+        var (other, otherGlob) = Joined(parts);
+        return other == text ? new(text, glob, word.Source) : new(text, glob, word.Source, Alternatives: [new(other, otherGlob, word.Source)]);
+
+        static (string Text, int Glob) Joined(List<ShellWordPart> parts)
         {
-            if (glob < 0 && !part.Quoted && part.Text.AsSpan().IndexOfAny("*?[") is >= 0 and var index) glob = text.Length + index;
-            text.Append(part.Text);
+            var text = new StringBuilder();
+            var glob = -1;
+            foreach (var part in parts)
+            {
+                if (glob < 0 && !part.Quoted && part.Text.AsSpan().IndexOfAny("*?[") is >= 0 and var index) glob = text.Length + index;
+                text.Append(part.Text);
+            }
+            return (text.ToString(), glob);
         }
-        return new(text.ToString(), glob, word.Source);
     }
 
     private void BashDirectoryChange(string name, IReadOnlyList<DeviceArg> arguments, DeviceCwd cwd, bool msys)
@@ -442,7 +509,8 @@ internal sealed partial class DeviceShellAnalysis(DevicePathContext paths, IBash
             else cwd.Widen();
             return;
         }
-        if (operands[0].Text is not { } target) cwd.Lose();
+        // A directory that may be one of several (a temp variable that may be unset) is not followed.
+        if (operands[0].Text is not { } target || operands[0].Alternatives is { Count: > 0 }) cwd.Lose();
         else if (target == "-" || target.StartsWith('+') || target.StartsWith('-')) cwd.Widen();
         else if ((msys ? MsysPath(target) : target) is not { } written) cwd.Lose();
         else cwd.Change(directory => Model.Resolve(written, directory));

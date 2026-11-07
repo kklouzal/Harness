@@ -78,7 +78,7 @@ public sealed class DeviceConfirmationTests
         var many = Enumerable.Range(0, 20).Select(index => new DeviceActionFinding(DeviceActionKind.DeleteOutsideFolders, new string('r', 900),
             [.. Enumerable.Range(0, 9).Select(target => "/srv/" + new string('t', 700))],
             [.. Enumerable.Range(0, 12).Select(choice => "/srv/c" + choice), "/" + new string('x', DeviceApprovedFolders.MaxPathLength)])).ToArray();
-        var stored = DeviceConfirmationFinding.From(many);
+        var stored = DeviceConfirmationFinding.From(new(many[..DeviceConfirmationFinding.MaxFindings]));
         Assert.Equal(DeviceConfirmationFinding.MaxFindings, stored.Count);
         Assert.All(stored, finding =>
         {
@@ -88,8 +88,36 @@ public sealed class DeviceConfirmationTests
             Assert.Equal(DeviceConfirmationFinding.MaxChoices, finding.FolderChoices.Count);
         });
         Assert.True(System.Text.Json.JsonSerializer.Serialize(stored).Length < 65_536);
-        var written = DeviceConfirmationFinding.From([new(DeviceActionKind.ProtectedPath, "Writes ~/.bashrc.", ["/home/me/.bashrc"], ["/home/me"])]);
+        var written = DeviceConfirmationFinding.From(new([new(DeviceActionKind.ProtectedPath, "Writes ~/.bashrc.", ["/home/me/.bashrc"], ["/home/me"])]));
         Assert.Equal(("protected_path", 0), (written[0].Kind, written[0].FolderChoices.Count));
+    }
+
+    [Fact]
+    public void ACardWithMoreFindingsThanItShowsSaysHowManyMoreAndOffersNoScopeForThem()
+    {
+        DeviceActionFinding Delete(int index) => new(DeviceActionKind.DeleteOutsideFolders, $"Deletes /srv/d{index}.", [$"/srv/d{index}"], ["/srv"]);
+        // Twelve deletes and one protected write: seven shown, then "and 6 more" of the most serious kind among the rest.
+        var decision = new DeviceActionDecision([.. Enumerable.Range(0, 12).Select(Delete),
+            new(DeviceActionKind.ProtectedPath, "Writes /home/me/.bashrc.", ["/home/me/.bashrc"], [])]);
+        var stored = DeviceConfirmationFinding.From(decision);
+        Assert.Equal(DeviceConfirmationFinding.MaxFindings, stored.Count);
+        Assert.Equal(["/srv/d0", "/srv/d6"], [stored[0].Targets[0], stored[6].Targets[0]]);
+        Assert.Equal(("protected_path", 0, 0), (stored[^1].Kind, stored[^1].Targets.Count, stored[^1].FolderChoices.Count));
+        Assert.StartsWith("And 6 more actions that need approval", stored[^1].Reason, StringComparison.Ordinal);
+        // Every finding was a delete with a folder, but a grant would not cover the unlisted ones.
+        var deletes = DeviceConfirmationFinding.From(new([.. Enumerable.Range(0, 9).Select(Delete)]));
+        Assert.Equal(("delete_outside_folders", "And 2 more actions that need approval, not listed here; read the whole command before approving it."),
+            (deletes[^1].Kind, deletes[^1].Reason));
+        Assert.Equal("False: /srv", $"{DeviceConfirmationFinding.Scopes(deletes, false).Conversation}: {string.Join(", ", DeviceConfirmationFinding.Scopes(deletes, false).Folders)}");
+        // Findings the policy only counted are counted here too, and exactly eight fit without a summary.
+        Assert.StartsWith("And 31 more actions", DeviceConfirmationFinding.From(new([.. Enumerable.Range(0, 32).Select(Delete)], 6))[^1].Reason, StringComparison.Ordinal);
+        Assert.Equal("Deletes /srv/d7.", DeviceConfirmationFinding.From(new([.. Enumerable.Range(0, 8).Select(Delete)]))[^1].Reason);
+
+        // The model's receipt carries the full count.
+        var receipt = System.Text.Json.Nodes.JsonNode.Parse(DeviceProtectionReceipts.Refused("dev-01", "declined", decision, ["dev-01"]).Content())!;
+        Assert.Equal(13, (int)receipt["confirmation"]!["finding_count"]!);
+        Assert.Equal(DeviceConfirmationFinding.MaxFindings, receipt["confirmation"]!["findings"]!.AsArray().Count);
+        Assert.Contains("And 6 more actions that need approval", (string)receipt["error"]!);
     }
 
     private static DeviceConfirmationService.Created Created(IReadOnlyList<DeviceConfirmationFinding> findings, bool onceOnly, string summary = "rm /srv/data/old.log") =>

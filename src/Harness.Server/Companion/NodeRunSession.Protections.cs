@@ -24,12 +24,12 @@ internal sealed partial class NodeRunSession
         if (action.Requests.Count > 0)
         {
             var folders = await DeviceApprovedFolders.ForCallAsync(Service.ConnectionString, Claim.OwnerUserId, Claim.ConversationId, device, cancellationToken);
-            var decision = new DeviceActionDecision([.. action.Requests.SelectMany(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders }).Findings)]);
+            var decision = DeviceActionDecision.Combine([.. action.Requests.Select(item => DeviceActionPolicy.Classify(item with { ApprovedFolders = folders }))]);
             if (decision.RequiresConfirmation)
             {
                 var outcome = Service.Confirmations is { } confirmations
                     ? await confirmations.RequestAsync(new(Claim.OwnerUserId, Claim.ConversationId, Claim.Id, request.ExecutionId, device, target.Label,
-                        request.ToolName), action.Summary, decision.Findings, decision.OnceOnly, cancellationToken)
+                        request.ToolName), action.Summary, decision, cancellationToken)
                     : new DeviceConfirmationService.Outcome("unavailable");
                 if (!outcome.Approved)
                     return NodeToolOutcome.Failed(DeviceProtectionReceipts.Refused(target.Label, outcome.Status, decision, Available(book)));
@@ -91,7 +91,7 @@ internal static class DeviceProtectionReceipts
 {
     internal static NodeReceipt Refused(string node, string status, DeviceActionDecision decision, IReadOnlyList<string> available)
     {
-        var findings = DeviceConfirmationFinding.From(decision.Findings);
+        var findings = DeviceConfirmationFinding.From(decision);
         var (conversation, folders) = DeviceConfirmationFinding.Scopes(findings, decision.OnceOnly);
         var shown = folders.Count == 0 ? null : string.Join(", ", folders.Take(3)) + (folders.Count > 3 ? ", …" : "");
         var approve = decision.OnceOnly ? "The user can only approve it once, on its confirmation card in Harness."
@@ -112,6 +112,8 @@ internal static class DeviceProtectionReceipts
         var details = new JsonObject
         {
             ["status"] = status,
+            // Every finding the policy made; a card lists at most eight, the last of them counting the rest.
+            ["finding_count"] = decision.Count,
             ["findings"] = new JsonArray([.. findings.Select(finding => (JsonNode)new JsonObject
             {
                 ["kind"] = finding.Kind,

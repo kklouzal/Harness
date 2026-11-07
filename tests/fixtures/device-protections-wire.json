@@ -1,0 +1,52 @@
+{
+  "description": "Device protections wire shapes (docs/design/device-protections.md, \"Data and API\"), as the server sends them. RunWorkerPostgreSqlTests.TheWireShapesAreTheFixtureTheWebDecodes builds each from the real code on PostgreSQL (a pending card as the conversation snapshot serializes it, an approved-folders view as its route returns it, and the attention page's deviceConfirmations), replaces ids, times and names by these, and requires equality. web/src/deviceProtections.test.ts decodes the same sections and requires that the strict decoders read every field and know no other. Change the server and this file together, then the web.",
+  "pendingCard": {
+    "id": "10000000-0000-4000-8000-000000000001",
+    "runId": "10000000-0000-4000-8000-000000000002",
+    "toolExecutionId": "10000000-0000-4000-8000-000000000003",
+    "toolName": "exec",
+    "deviceId": "10000000-0000-4000-8000-000000000004",
+    "node": "dev-01",
+    "summary": "rm /srv/data/old.log",
+    "findings": [
+      {
+        "kind": "delete_outside_folders",
+        "reason": "Deletes /srv/data/old.log, which is outside this device's approved folders.",
+        "targets": ["/srv/data/old.log"],
+        "folderChoices": ["/srv", "/srv/data"]
+      }
+    ],
+    "onceOnly": false,
+    "decisions": ["once", "conversation", "folder", "decline"],
+    "folderChoices": ["/srv", "/srv/data"],
+    "createdAt": "2026-11-07T10:00:00.123456Z",
+    "expiresAt": "2026-11-07T10:10:00.123456Z"
+  },
+  "approvedFolders": {
+    "deviceId": "10000000-0000-4000-8000-000000000004",
+    "os": "linux",
+    "home": "/home/me",
+    "folders": [
+      { "path": "/home/me/Harness", "createdBy": "default", "createdAt": "2026-11-07T10:00:00.123456Z" },
+      { "path": "/tmp", "createdBy": "default", "createdAt": "2026-11-07T10:00:00.123456Z" },
+      { "path": "/var/tmp", "createdBy": "default", "createdAt": "2026-11-07T10:00:00.123456Z" }
+    ],
+    "defaults": ["/home/me/Harness", "/tmp", "/var/tmp"],
+    "maxFolders": 64,
+    "revision": 1
+  },
+  "attentionDeviceConfirmations": {
+    "totalCount": 1,
+    "conversations": [
+      {
+        "conversationId": "10000000-0000-4000-8000-000000000005",
+        "agentId": "10000000-0000-4000-8000-000000000006",
+        "conversationTitle": "Clean the build",
+        "agentName": "Coder",
+        "count": 1,
+        "createdAt": "2026-11-07T10:00:00.123456Z",
+        "expiresAt": "2026-11-07T10:10:00.123456Z"
+      }
+    ]
+  }
+}

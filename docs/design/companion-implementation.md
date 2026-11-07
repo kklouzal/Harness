@@ -76,7 +76,7 @@ Implement:
 | Stop Agent | Stop all agent work on this device immediately and refuse new work until the user chooses **Resume Agent**, while staying connected (section 3.3). |
 | Root replacement | Fully automatic, including when to start, through a tightly locked-down in-cluster job (section 10.3). |
 
-Do not add a second identity provider, browser extension, localhost control server, custom encryption scheme, per-command approval system, or broad Harness security redesign for this work.
+Do not add a second identity provider, browser extension, localhost control server, custom encryption scheme, per-command approval system, or broad Harness security redesign for this work. (Superseded for devices on 2026-11-07: the owner asked for [device protections](device-protections.md), which confirm risky device calls.)
 
 Support actual user-desktop operation. Do not imply that the companion controls login screens, arbitrary elevated windows, other OS users' desktops, or protected content merely because it is online.
 
@@ -1445,7 +1445,7 @@ Every node-targeted call passes `ToolCallPolicyChain` before dispatch, and the r
 
 - **`project_storage`** applies only to Harness targets.
 - **`plan_mode`** currently allows unknown tool names, and relies on Landlock to stop `exec` writing. Plan mode exists only in coding conversations, and a device has no Landlock. So in Plan mode, **every device target is refused**: `exec`, `exec_interactive`, all file tools with a device `node`, `node_copy` in either direction, and all desktop tools. `exec_status`, `exec_cancel` and `exec_history` keep their existing behavior for a job started earlier in Build. The new tools MUST be listed explicitly, with a test that a new device tool cannot default to allowed.
-- **Deny rules:** `tool` rules apply on every node. `shell` rules parse Bash only, and treat anything else as opaque, which is refused while any rule applies. Global defaults are seeded, so PowerShell on a device would always be refused. `path` rules are workspace-root-relative, and have no meaning on a device. Therefore **`shell` and `path` rules apply to Harness targets only**, and a device has no command or path rule in the first release. Settings → Rules and `docs/execution.md` MUST say so, because users could otherwise assume the seeded force-push rule covers a device. Deny rules are documented guardrails rather than the security boundary, and that remains true.
+- **Deny rules:** `tool` rules apply on every node. `shell` rules parse Bash only, and treat anything else as opaque, which is refused while any rule applies. Global defaults are seeded, so PowerShell on a device would always be refused. `path` rules are workspace-root-relative, and have no meaning on a device. Therefore **`shell` and `path` rules apply to Harness targets only**, and a device has no command or path rule in the first release. (Since 2026-11-07 a device has its own command and path checks instead, the [device protections](device-protections.md).) Settings → Rules and `docs/execution.md` MUST say so, because users could otherwise assume the seeded force-push rule covers a device. Deny rules are documented guardrails rather than the security boundary, and that remains true.
 - **Landlock and the sidecar sandbox** do not exist on a device. Commands run with the user's full authority.
 
 `docs/architecture.md` states that each conversation executes in one server-resolved root, and `docs/execution.md` builds on it. Both need an explicit exception for node-targeted calls.

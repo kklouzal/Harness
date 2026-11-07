@@ -413,8 +413,9 @@ internal sealed partial class DeviceShellAnalysis
 
         /// <summary>
         /// $name, ${name}, $env:NAME, $scope:name and $( … ). The home variables expand to the device's
-        /// home ($HOME; $env:USERPROFILE on Windows, $env:HOME elsewhere) and $PROFILE to the profile
-        /// path; any other value is only known at run time.
+        /// home ($HOME; $env:USERPROFILE on Windows, $env:HOME elsewhere), $env:TEMP and $env:TMP on Windows
+        /// to its temp folder (<see cref="DevicePathContext.TempFolder"/>) and $PROFILE to the profile path;
+        /// any other value is only known at run time.
         /// </summary>
         private void Variable(PsElement element, Action<string> appendText, ref bool dynamic, bool quoted)
         {
@@ -470,12 +471,15 @@ internal sealed partial class DeviceShellAnalysis
                 memberName = text[(_pos + 1)..end];
                 _pos = end;
             }
-            if (HomeValue(name, memberName) is { } value) appendText(value);
+            if (KnownValue(name, memberName) is { } value) appendText(value);
             else dynamic = true;
         }
 
-        private string? HomeValue(string name, string? member)
+        private string? KnownValue(string name, string? member)
         {
+            if (member is null && paths.Model.IsWindows && name.StartsWith("env:", StringComparison.OrdinalIgnoreCase)
+                && paths.TempFolder(name[4..]) is { } temp)
+                return temp;
             if (paths.Home is not { } home) return null;
             var windows = paths.Model.IsWindows;
             var lower = name.ToLowerInvariant();

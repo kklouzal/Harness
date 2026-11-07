@@ -186,6 +186,8 @@ export type DeviceApprovedFolders = {
   defaults: string[]
   /** The most folders the device may have. */
   maxFolders: number
+  /** The list's revision: a save names it (`expectedRevision`) and is refused when the list changed since. */
+  revision: number
 }
 
 /** The server's bound on characters per folder path (DeviceApprovedFolders.MaxPathLength). */
@@ -198,11 +200,13 @@ const folderPath = (value: unknown): value is string => typeof value === 'string
 /** The server's path semantics for a reported OS (DeviceApprovedFolders.IsWindows): Windows in any case, else POSIX. */
 const pathOs = (os: string): DevicePathOs => os.toLowerCase() === 'windows' ? 'windows' : os.toLowerCase() === 'macos' ? 'macos' : 'linux'
 
-/** `GET`/`PUT /api/devices/{id}/approved-folders`: `{ deviceId, os, home, folders: [{ path, createdBy, createdAt }], defaults, maxFolders }`. */
+/** `GET`/`PUT /api/devices/{id}/approved-folders`: `{ deviceId, os, home, folders: [{ path, createdBy, createdAt }], defaults, maxFolders, revision }`. */
 export function readApprovedFolders(value: unknown, deviceId: string): DeviceApprovedFolders {
   const invalid = (): never => { throw new Error('The approved folders could not be read.') }
   const body = isRecord(value) ? value : invalid()
   const maxFolders = body.maxFolders
+  const revision = body.revision
+  if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 0) invalid()
   if (body.deviceId !== deviceId || !(body.os === null || typeof body.os === 'string' && body.os.length > 0)
       || !(body.home === null || folderPath(body.home)) || typeof maxFolders !== 'number' || !Number.isSafeInteger(maxFolders) || maxFolders < 1
       || !Array.isArray(body.folders) || body.folders.length > maxFolders
@@ -214,7 +218,26 @@ export function readApprovedFolders(value: unknown, deviceId: string): DeviceApp
     return { path: folder.path, createdBy: folder.createdBy, createdAt: folder.createdAt }
   })
   return { os: body.os === null ? null : pathOs(body.os as string), home: body.home as string | null, folders, defaults: body.defaults as string[],
-    maxFolders: maxFolders as number }
+    maxFolders: maxFolders as number, revision: revision as number }
+}
+
+/** The `PUT` body: the whole list, saved only if it is still at the revision it was read at. */
+export const approvedFoldersBody = (state: Pick<DeviceApprovedFolders, 'revision'>, folders: string[]): { expectedRevision: number; folders: string[] } =>
+  ({ expectedRevision: state.revision, folders })
+
+/**
+ * What a refused save means for the editor: `stale` (409 `revision_conflict`) when the list changed since it was read,
+ * so it is reloaded; or the server's message, naming the folder its field points at (400 `folders[i]`) when there is
+ * one, and whether that folder is the one being added (`sent` is the list the PUT carried).
+ */
+export function approvedFoldersFailure(status: number, code: string | null, details: unknown, sent: readonly string[], adding: string | null):
+  { stale: true } | { stale: false; message: string; atAddedFolder: boolean } | null {
+  if (status === 409 && code === 'revision_conflict') return { stale: true }
+  if (status !== 400 || !isRecord(details) || typeof details.error !== 'string' || typeof details.field !== 'string') return null
+  const index = /^folders\[(\d+)\]$/.exec(details.field)
+  const folder = index ? sent[Number(index[1])] : undefined
+  if (folder === undefined) return { stale: false, message: details.error, atAddedFolder: false }
+  return { stale: false, message: folder === adding ? details.error : `${folder}: ${details.error}`, atAddedFolder: folder === adding }
 }
 
 export const approvedFolderOriginLabels: Record<ApprovedFolderOrigin, string> = {

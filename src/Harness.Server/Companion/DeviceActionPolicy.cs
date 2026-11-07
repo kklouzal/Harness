@@ -9,7 +9,8 @@
 /// <param name="Command">The command or submitted input line; null for file tools.</param>
 /// <param name="WorkingDirectory">
 /// The absolute device path the command runs in (route cwd or home). Null when it is unknown, for example
-/// an input line after the terminal may have changed directory: relative delete targets then ask.
+/// an input line after the terminal may have changed directory: relative delete targets then ask, and the
+/// temp variables, which an earlier line may have changed too, are not trusted.
 /// </param>
 /// <param name="WritePaths">Absolute device paths a file tool writes (a node_copy destination included).</param>
 /// <param name="Home">The device's reported home.</param>
@@ -38,15 +39,26 @@ internal sealed record DeviceActionFinding(
     IReadOnlyList<string> Targets,
     IReadOnlyList<string> FolderChoices);
 
-internal sealed record DeviceActionDecision(IReadOnlyList<DeviceActionFinding> Findings)
+/// <param name="Unlisted">
+/// Findings past <see cref="DeviceActionPolicy.MaxFindings"/>: counted, not listed. Any make the call once-only, so no
+/// grant can cover a target nobody was shown.
+/// </param>
+internal sealed record DeviceActionDecision(IReadOnlyList<DeviceActionFinding> Findings, int Unlisted = 0)
 {
-    internal bool RequiresConfirmation => Findings.Count > 0;
-    internal bool OnceOnly => Findings.Any(f => f.Kind is not DeviceActionKind.DeleteOutsideFolders);
+    internal bool RequiresConfirmation => Findings.Count > 0 || Unlisted > 0;
+    internal bool OnceOnly => Unlisted > 0 || Findings.Any(f => f.Kind is not DeviceActionKind.DeleteOutsideFolders);
+
+    /// <summary>Every finding, listed or not.</summary>
+    internal int Count => Findings.Count + Unlisted;
+
+    /// <summary>One call's decision from several classified requests (a terminal input's lines).</summary>
+    internal static DeviceActionDecision Combine(IReadOnlyList<DeviceActionDecision> decisions) =>
+        decisions.Count == 1 ? decisions[0] : new([.. decisions.SelectMany(decision => decision.Findings)], decisions.Sum(decision => decision.Unlisted));
 }
 
 internal static class DeviceActionPolicy
 {
-    /// <summary>At most this many findings are listed; more become one once-only finding.</summary>
+    /// <summary>At most this many findings are listed; more are counted in <see cref="DeviceActionDecision.Unlisted"/>.</summary>
     internal const int MaxFindings = 32;
     private const int MaxDisplay = 300;
 
@@ -80,7 +92,7 @@ internal static class DeviceActionPolicy
             var path = rules.Paths.Model.Resolve(written, rules.Paths.WorkingDirectory);
             if (path is not null) rules.Write(path, request.ToolName == "node_copy" ? "Copies a file to" : "Writes", findings);
         }
-        return new(Bound(findings));
+        return Bound(findings);
     }
 
     /// <summary>The folders a device starts with: <c>&lt;home&gt;/Harness</c> plus the OS temporary folders.</summary>
@@ -91,12 +103,19 @@ internal static class DeviceActionPolicy
         if (model.NormalizeAbsolute(home) is { } normalized)
         {
             folders.Add(model.Combine(normalized, "Harness"));
-            if (model.IsWindows) folders.Add(model.Combine(normalized, "AppData", "Local", "Temp"));
+            if (model.IsWindows) folders.Add(WindowsTemp(model, normalized));
         }
-        if (model.IsMacOs) folders.AddRange(["/tmp", "/private/tmp", "/private/var/folders"]);
-        else if (!model.IsWindows) folders.AddRange(["/tmp", "/var/tmp"]);
+        if (model.IsMacOs) folders.AddRange([PosixTemp, "/private/tmp", MacOsUserTemp]);
+        else if (!model.IsWindows) folders.AddRange([PosixTemp, "/var/tmp"]);
         return folders;
     }
+
+    // The OS temporary folders, shared by the defaults and the temp variables (DevicePathContext.TempFolder): /tmp; on
+    // macOS also the per-user folders under /private/var/folders, where $TMPDIR lies; on Windows <home>\AppData\Local\Temp.
+    internal const string PosixTemp = "/tmp";
+    internal const string MacOsUserTemp = "/private/var/folders";
+
+    internal static string WindowsTemp(DevicePathModel model, string home) => model.Combine(home, "AppData", "Local", "Temp");
 
     /// <summary>
     /// Whether a folder may be on the device's approved list: false for a root, the home folder or its
@@ -119,28 +138,47 @@ internal static class DeviceActionPolicy
 
     internal static string Display(string text) => TextBounds.BoundDiagnostic(text.ReplaceLineEndings(" ").Trim(), MaxDisplay);
 
-    private static IReadOnlyList<DeviceActionFinding> Bound(List<DeviceActionFinding> findings)
+    private static DeviceActionDecision Bound(List<DeviceActionFinding> findings)
     {
         var distinct = new List<DeviceActionFinding>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
         // Catastrophic findings first: they decide the card's scopes and matter most to read.
         foreach (var finding in findings.OrderBy(finding => finding.Kind == DeviceActionKind.Catastrophic ? 0 : 1))
             if (seen.Add(finding.Kind + "\n" + finding.Reason)) distinct.Add(finding);
-        if (distinct.Count <= MaxFindings) return distinct;
-        var kept = distinct.Take(MaxFindings - 1).ToList();
-        kept.Add(new(DeviceActionKind.Catastrophic,
-            $"This command has {distinct.Count - kept.Count} more actions that need approval, too many to list; read it before approving it once.",
-            [], []));
-        return kept;
+        return distinct.Count <= MaxFindings ? new(distinct) : new([.. distinct.Take(MaxFindings)], distinct.Count - MaxFindings);
     }
 }
 
 /// <summary>The resolved home, working directory and path semantics of one request.</summary>
-internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory)
+/// <param name="tempVariables">
+/// Whether the standard temp variables still name the OS temp folder: false when the shell's state is unknown (no
+/// working directory, as for a terminal's later lines) or the command itself may change them.
+/// </param>
+internal sealed class DevicePathContext(DevicePathModel model, string? home, string? workingDirectory, bool tempVariables = false)
 {
     internal DevicePathModel Model { get; } = model;
     internal string? Home { get; } = home;
     internal string? WorkingDirectory { get; } = workingDirectory;
+
+    /// <summary>
+    /// The folder a standard temp variable names on the device, or null. On Windows %TEMP% and %TMP% ($env:TEMP and
+    /// $env:TMP) are <c>&lt;home&gt;\AppData\Local\Temp</c>. On POSIX $TMPDIR, $TEMP and $TMP are /tmp, and on macOS
+    /// $TMPDIR is <c>/private/var/folders</c>, the folder its per-user value lies in. A deeper real value only makes a
+    /// <c>..</c> that leaves it ask sooner. A POSIX variable may also be unset; the Bash reader checks that case too.
+    /// </summary>
+    internal string? TempFolder(string name)
+    {
+        if (!tempVariables) return null;
+        if (Model.IsWindows)
+            return Home is { } home && (name.Equals("TEMP", StringComparison.OrdinalIgnoreCase) || name.Equals("TMP", StringComparison.OrdinalIgnoreCase))
+                ? DeviceActionPolicy.WindowsTemp(Model, home) : null;
+        return name switch
+        {
+            "TMPDIR" => Model.IsMacOs ? DeviceActionPolicy.MacOsUserTemp : DeviceActionPolicy.PosixTemp,
+            "TEMP" or "TMP" => DeviceActionPolicy.PosixTemp,
+            _ => null,
+        };
+    }
 }
 
 /// <summary>The rules that turn analysed actions into findings (device-protections.md "What asks").</summary>
@@ -151,16 +189,18 @@ internal sealed class DeviceRules
     private readonly IReadOnlyList<string> _approved;
 
     internal DeviceRules(DeviceActionRequest request)
-        : this(request.Os, request.Home, request.WorkingDirectory, request.ApprovedFolders)
+        : this(request.Os, request.Home, request.WorkingDirectory, request.ApprovedFolders, request.Command)
     {
     }
 
-    internal DeviceRules(string os, string? home, string? workingDirectory, IReadOnlyList<string> approvedFolders)
+    internal DeviceRules(string os, string? home, string? workingDirectory, IReadOnlyList<string> approvedFolders, string? command = null)
     {
         _model = DevicePathModel.For(os);
         _home = home is null ? null : _model.NormalizeAbsolute(home);
         if (_home is not null && _model.IsRoot(_home)) _home = null; // a root home would make every path critical
-        Paths = new(_model, _home, workingDirectory is null ? null : _model.NormalizeAbsolute(workingDirectory));
+        var directory = workingDirectory is null ? null : _model.NormalizeAbsolute(workingDirectory);
+        Paths = new(_model, _home, directory,
+            tempVariables: directory is not null && command is not null && !DeviceShellAnalysis.MayChangeTempVariables(command, _model.IsWindows));
         // A folder that may not be approved (a system folder, say) never makes deletes inside it free.
         _approved = approvedFolders.Select(_model.NormalizeAbsolute).OfType<string>().Where(IsApprovable).ToArray();
     }

@@ -1,8 +1,9 @@
 using System.Text;
 
 // cmd.exe for the device protections: statements split on & && || | and newlines, "…" quoting and
-// ^ escapes, %VAR% expansion (%USERPROFILE% is the device's home; anything else is only known at run
-// time), ( … ) blocks, if/else and for … do, and nesting through cmd /c and powershell -Command.
+// ^ escapes, %VAR% expansion (%USERPROFILE% is the device's home, %TEMP% and %TMP% its temp folder;
+// anything else is only known at run time), ( … ) blocks, if/else and for … do, and nesting through
+// cmd /c and powershell -Command.
 internal sealed partial class DeviceShellAnalysis
 {
     private abstract class CmdNode;
@@ -314,6 +315,7 @@ internal sealed partial class DeviceShellAnalysis
             _pos = close + 1;
             if (name.Equals("USERPROFILE", StringComparison.OrdinalIgnoreCase) && paths.Model.IsWindows && paths.Home is { } home)
                 value.Append(home);
+            else if (paths.Model.IsWindows && paths.TempFolder(name) is { } temp) value.Append(temp);
             else dynamic = true;
         }
     }

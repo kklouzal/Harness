@@ -192,7 +192,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         async Task<(DeviceConfirmationService.Outcome Outcome, DeviceConfirmationService.View Card)> AskAsync(Func<DeviceConfirmationService.View, Task> answer)
         {
-            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, findings, false, token);
+            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, new(findings), token);
             var card = await PendingConfirmationAsync(rig);
             await answer(card);
             return (await asked, card);
@@ -255,7 +255,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var token = rig.Token;
         var decision = new DeviceActionDecision(Findings("sudo rm /srv/data/old.log", []));
         Assert.True(decision.OnceOnly);
-        var asked = confirmations.RequestAsync(Call(rig), "sudo rm /srv/data/old.log", decision.Findings, decision.OnceOnly, token);
+        var asked = confirmations.RequestAsync(Call(rig), "sudo rm /srv/data/old.log", decision, token);
         var card = await PendingConfirmationAsync(rig);
         Assert.True(card.OnceOnly);
         Assert.Equal(["once", "decline"], card.Decisions);
@@ -279,13 +279,13 @@ public sealed partial class RunWorkerPostgreSqlTests
         var findings = Findings(OutsideDelete, []);
 
         var expiring = Confirmations(rig.Fixture.ConnectionString, TimeSpan.FromSeconds(1));
-        Assert.Equal("expired", (await expiring.RequestAsync(Call(rig), OutsideDelete, findings, false, token)).Status);
+        Assert.Equal("expired", (await expiring.RequestAsync(Call(rig), OutsideDelete, new(findings), token)).Status);
         Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM device_action_confirmations WHERE conversation_id=@conversation AND status='expired'"));
 
         var confirmations = Confirmations(rig.Fixture.ConnectionString);
         using (var ending = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
-            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, findings, false, ending.Token);
+            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, new(findings), ending.Token);
             var card = await PendingConfirmationAsync(rig);
             await ending.CancelAsync();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asked);
@@ -297,9 +297,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         using (var full = CancellationTokenSource.CreateLinkedTokenSource(token))
         {
             var waiting = Enumerable.Range(0, DeviceConfirmationService.MaxPendingPerConversation)
-                .Select(_ => confirmations.RequestAsync(Call(rig), OutsideDelete, findings, false, full.Token)).ToArray();
+                .Select(_ => confirmations.RequestAsync(Call(rig), OutsideDelete, new(findings), full.Token)).ToArray();
             await PendingConfirmationAsync(rig, DeviceConfirmationService.MaxPendingPerConversation);
-            Assert.Equal("limit", (await confirmations.RequestAsync(Call(rig), OutsideDelete, findings, false, token)).Status);
+            Assert.Equal("limit", (await confirmations.RequestAsync(Call(rig), OutsideDelete, new(findings), token)).Status);
             await full.CancelAsync();
             foreach (var task in waiting) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => task);
         }
@@ -312,7 +312,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             VALUES(@job,@run,@owner,@agent,@conversation,clock_timestamp());
             """, ("job", Guid.NewGuid()), ("run", rig.Fixture.RunId));
         var before = await rig.ScalarAsync<long>("SELECT count(*) FROM device_action_confirmations WHERE conversation_id=@conversation");
-        Assert.Equal("unattended", (await confirmations.RequestAsync(Call(rig), OutsideDelete, findings, false, token)).Status);
+        Assert.Equal("unattended", (await confirmations.RequestAsync(Call(rig), OutsideDelete, new(findings), token)).Status);
         Assert.Equal(before, await rig.ScalarAsync<long>("SELECT count(*) FROM device_action_confirmations WHERE conversation_id=@conversation"));
         var receipt = JsonNode.Parse(DeviceProtectionReceipts.Refused("dev-01", "unattended", new(findings), ["dev-01"]).Content())!;
         Assert.Equal(NodeErrors.ConfirmationUnavailable, (string)receipt["code"]!);
@@ -382,7 +382,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var confirmations = Confirmations(rig.Fixture.ConnectionString);
             var token = rig.Token;
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
-            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, Findings(OutsideDelete, []), false, stop.Token);
+            var asked = confirmations.RequestAsync(Call(rig), OutsideDelete, new(Findings(OutsideDelete, [])), stop.Token);
             var card = await PendingConfirmationAsync(rig);
 
             Assert.Null(await DeviceApprovedFolders.ReadAsync(rig.Fixture.ConnectionString, other.UserId, rig.Device, token));
@@ -420,7 +420,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var confirmations = new DeviceConfirmationService(PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused"),
             new AssistantDeltaBroadcaster(), [], NullLogger<DeviceConfirmationService>.Instance, attention);
         var call = Call(rig);
-        var asked = confirmations.RequestAsync(call, OutsideDelete, Findings(OutsideDelete, []), false, token);
+        var asked = confirmations.RequestAsync(call, OutsideDelete, new(Findings(OutsideDelete, [])), token);
         var card = await PendingConfirmationAsync(rig);
         Assert.Equal($"needs_input/{call.ToolExecutionId}/true", await rig.ScalarAsync<string>("""
             SELECT kind || '/' || question_execution_id || '/' || (run_id IS NULL) FROM user_notification_events WHERE device_confirmation_id=@id
@@ -438,6 +438,84 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Empty(page.DeviceConfirmations.Conversations);
     }
 
+    // The wire shapes the web decodes strictly, checked in as tests/fixtures/device-protections-wire.json, which
+    // web/src/deviceProtections.test.ts decodes too: a real pending card as the conversation snapshot serializes it, a real
+    // approved-folders view as its route returns it, and the attention page's device confirmations. Ids, times and names are
+    // replaced by the fixture's; any renamed, added or dropped field fails here or there.
+    [PostgreSqlFact]
+    public async Task TheWireShapesAreTheFixtureTheWebDecodes()
+    {
+        await using var rig = await NodeRigAsync();
+        await HelloAsync(rig);
+        var token = rig.Token;
+        var confirmations = Confirmations(rig.Fixture.ConnectionString);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var call = Call(rig);
+        var asked = confirmations.RequestAsync(call, OutsideDelete, new(Findings(OutsideDelete, [])), stop.Token);
+        var card = await PendingConfirmationAsync(rig);
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var folders = (await DeviceApprovedFolders.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, rig.Device, token))!;
+        var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, null, token);
+        var actual = new JsonObject
+        {
+            ["pendingCard"] = JsonNode.Parse(ConversationEvents.SerializeBounded(card).Span),
+            ["approvedFolders"] = JsonSerializer.SerializeToNode(DeviceProtectionEndpoints.View(folders), web),
+            ["attentionDeviceConfirmations"] = JsonSerializer.SerializeToNode(page, web)!["deviceConfirmations"]!.DeepClone()
+        };
+        await stop.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => asked);
+
+        var ids = new Dictionary<string, string>
+        {
+            [card.Id.ToString("D")] = "10000000-0000-4000-8000-000000000001",
+            [rig.Fixture.RunId.ToString("D")] = "10000000-0000-4000-8000-000000000002",
+            [call.ToolExecutionId.ToString("D")] = "10000000-0000-4000-8000-000000000003",
+            [rig.Device.ToString("D")] = "10000000-0000-4000-8000-000000000004",
+            [rig.Fixture.ConversationId.ToString("D")] = "10000000-0000-4000-8000-000000000005",
+            [rig.Fixture.AgentId.ToString("D")] = "10000000-0000-4000-8000-000000000006",
+        };
+        var stable = new Dictionary<string, string>
+        {
+            ["createdAt"] = "2026-11-07T10:00:00.123456Z",
+            ["expiresAt"] = "2026-11-07T10:10:00.123456Z",
+            ["conversationTitle"] = "Clean the build",
+            ["agentName"] = "Coder",
+        };
+        Normalize(actual);
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+        var expected = JsonNode.Parse(File.ReadAllText(Path.Combine(root, "tests/fixtures/device-protections-wire.json")))!;
+        var differences = new[] { "pendingCard", "approvedFolders", "attentionDeviceConfirmations" }
+            .Where(section => !JsonNode.DeepEquals(expected[section], actual[section]))
+            .Select(section => $"{section} differs from the fixture; the server now sends:\n{actual[section]!.ToJsonString(new JsonSerializerOptions { WriteIndented = true })}");
+        Assert.True(!differences.Any(), string.Join("\n", differences));
+
+        void Normalize(JsonNode? node)
+        {
+            switch (node)
+            {
+                case JsonObject item:
+                    foreach (var (key, value) in item.ToArray())
+                        if (value is JsonValue leaf && leaf.TryGetValue<string>(out var text) && stable.TryGetValue(key, out var replacement))
+                        {
+                            // Times keep the server's own format: ISO 8601 in UTC with microseconds at most.
+                            if (key.EndsWith("At", StringComparison.Ordinal))
+                                Assert.Matches(@"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,7})?Z$", text);
+                            item[key] = replacement;
+                        }
+                        else Normalize(value);
+                    break;
+                case JsonArray list:
+                    for (var index = 0; index < list.Count; index++)
+                        if (list[index] is JsonValue leaf && leaf.TryGetValue<string>(out var text) && ids.TryGetValue(text, out var id)) list[index] = id;
+                        else Normalize(list[index]);
+                    break;
+                case JsonValue leaf when leaf.TryGetValue<string>(out var text) && ids.TryGetValue(text, out var id):
+                    node.ReplaceWith(id);
+                    break;
+            }
+        }
+    }
+
     // A folder the policy does not let be approved is never added or granted, whatever a card offers.
     [PostgreSqlFact]
     public async Task ASystemFolderIsNeitherAddedNorGrantedFromACard()
@@ -448,7 +526,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var confirmations = Confirmations(rig.Fixture.ConnectionString);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
         DeviceActionFinding[] system = [new(DeviceActionKind.DeleteOutsideFolders, "rm deletes /etc/nginx/old.conf.", ["/etc/nginx/old.conf"], ["/etc", "/etc/nginx"])];
-        var asked = confirmations.RequestAsync(Call(rig), "rm /etc/nginx/old.conf", system, false, stop.Token);
+        var asked = confirmations.RequestAsync(Call(rig), "rm /etc/nginx/old.conf", new(system), stop.Token);
         var card = await PendingConfirmationAsync(rig);
         Assert.Equal("folder", (await Assert.ThrowsAsync<DeviceConfirmationException>(() =>
             confirmations.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, card.Id, "folder", "/etc/nginx", "web", null, token))).Field);

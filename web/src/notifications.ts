@@ -25,11 +25,26 @@ export type HarnessNotification = {
   createdAt: string
 }
 
+/** A conversation whose device calls wait for the owner's confirmation (docs/design/device-protections.md). */
+export type DeviceConfirmationAttention = {
+  conversationId: string
+  agentId: string
+  conversationTitle: string
+  agentName: string
+  /** Its pending confirmations: at most eight. */
+  count: number
+  /** The oldest one's creation and expiry. */
+  createdAt: string
+  expiresAt: string
+}
+
 /**
  * One bounded attention read (`GET /api/notifications/state/v2`, docs/api.md): at most
  * `attentionPageSize` questions, the exact owner total, keyset cursors, the selected agent's
  * pending conversations and the selected conversation's question. `null` agent/selected mean
  * they were not requested; a non-null selected with a null question is authoritative absence.
+ * `deviceConfirmations` is the exact total of pending device confirmations and the conversations
+ * holding them, oldest first, at most `attentionPageSize`.
  */
 export type AttentionPage = {
   totalCount: number
@@ -38,6 +53,7 @@ export type AttentionPage = {
   nextCursor: string | null
   agent: { agentId: string, pendingConversationIds: string[] } | null
   selected: { conversationId: string, pendingQuestion: PendingUserQuestion | null } | null
+  deviceConfirmations: { totalCount: number, conversations: DeviceConfirmationAttention[] }
 }
 
 export type AttentionRequest = { cursor: string | null, agentId: string | null, conversationId: string | null }
@@ -96,6 +112,28 @@ function isPendingQuestion(question: unknown): question is PendingUserQuestion {
     isTimestamp(question.reminderDueAt)
 }
 
+/** The server's bound on pending device confirmations per conversation. */
+const maxConfirmationsPerConversation = 8
+const isCount = (value: unknown, minimum: number, maximum = Number.MAX_SAFE_INTEGER): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum
+
+function isDeviceConfirmationAttention(value: unknown): value is DeviceConfirmationAttention {
+  return isRecord(value) && isId(value.conversationId) && isId(value.agentId) && isId(value.conversationTitle) &&
+    isId(value.agentName) && isCount(value.count, 1, maxConfirmationsPerConversation) &&
+    isTimestamp(value.createdAt) && isTimestamp(value.expiresAt)
+}
+
+/** The page's device confirmations, exactly: each conversation once, and no more listed than the total. */
+function decodeDeviceConfirmations(value: unknown): AttentionPage['deviceConfirmations'] | null {
+  if (!isRecord(value) || !isCount(value.totalCount, 0) || !Array.isArray(value.conversations) ||
+      value.conversations.length > attentionPageSize || !value.conversations.every(isDeviceConfirmationAttention)) return null
+  const conversations = value.conversations.map(({ conversationId, agentId, conversationTitle, agentName, count, createdAt, expiresAt }) =>
+    ({ conversationId, agentId, conversationTitle, agentName, count, createdAt, expiresAt }))
+  if (new Set(conversations.map((item) => item.conversationId)).size !== conversations.length ||
+      conversations.reduce((sum, item) => sum + item.count, 0) > value.totalCount) return null
+  return { totalCount: value.totalCount, conversations }
+}
+
 const isCursor = (value: unknown): value is string | null =>
   value === null || (typeof value === 'string' && attentionCursorShape.test(value))
 
@@ -106,6 +144,8 @@ const isCursor = (value: unknown): value is string | null =>
 export function decodeAttentionPage(value: unknown, request: AttentionRequest): AttentionPage | null {
   if (!isRecord(value) || value.protocol !== attentionProtocol) return null
   const { totalCount, pendingQuestions, previousCursor, nextCursor, agent, selected } = value
+  const deviceConfirmations = decodeDeviceConfirmations(value.deviceConfirmations)
+  if (deviceConfirmations === null) return null
   if (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0) return null
   if (!Array.isArray(pendingQuestions) || pendingQuestions.length > attentionPageSize ||
       pendingQuestions.length > totalCount || !pendingQuestions.every(isPendingQuestion)) return null
@@ -123,7 +163,21 @@ export function decodeAttentionPage(value: unknown, request: AttentionRequest): 
         selected.pendingQuestion.conversationId !== request.conversationId))) return null
   if (isRecord(selected))
     decodedSelected = { conversationId: request.conversationId!, pendingQuestion: selected.pendingQuestion as PendingUserQuestion | null }
-  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected }
+  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected, deviceConfirmations }
+}
+
+/**
+ * What needs the owner across Harness (the badge and the tab title): the conversations whose question waits for an
+ * answer and the device calls that wait for an approval, counted together, and a label naming each.
+ */
+export function attentionSummary(page: Pick<AttentionPage, 'totalCount' | 'deviceConfirmations'> | null): { count: number, label: string } {
+  const questions = page?.totalCount ?? 0
+  const approvals = page?.deviceConfirmations.totalCount ?? 0
+  const parts = [
+    ...questions > 0 ? [`${questions} ${questions === 1 ? 'conversation needs' : 'conversations need'} input`] : [],
+    ...approvals > 0 ? [`${approvals} device ${approvals === 1 ? 'action needs' : 'actions need'} approval`] : [],
+  ]
+  return { count: questions + approvals, label: parts.join(', ') }
 }
 
 /** The constant `attention-invalidated` event of `/api/notifications/events/v2`. */

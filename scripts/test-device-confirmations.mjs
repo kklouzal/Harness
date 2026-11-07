@@ -1,5 +1,6 @@
 // Device protections in the web UI, in isolated Chromium: confirmation cards in a running conversation's
-// transcript (docs/design/device-protections.md, "Surfaces") and Devices → device → Approved folders, in the
+// transcript (docs/design/device-protections.md, "Surfaces"), the attention they ask for (badge, tab title,
+// rail, toast) and Devices → device → Approved folders with its revision, in the
 // real App (vite dev server, StrictMode) against a stateful localhost-only fixture of the API. Never contacts a
 // live service; every external or unexpected request fails the run. Says nothing about the server's classifier.
 // Run: npm --prefix web run test:device-confirmations. HARNESS_DEVICE_SCREENSHOTS=<dir> also saves key states.
@@ -68,13 +69,15 @@ function fixture() {
   return {
     requests: [], errors: [], bodies: [],
     confirmations: [],
+    /** The attention page's conversations with device confirmations waiting. */
+    approvals: [],
     /** Answers to these ids are refused with 409 (the card stopped waiting elsewhere). */
     stale: new Set(),
     folders: {
       // A small limit, so the editor's refusal at the limit is reachable.
-      [linuxDevice]: { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 4,
+      [linuxDevice]: { os: 'linux', home: '/home/me', defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 4, revision: 1,
         folders: [folder('/home/me/Harness'), folder('/tmp'), folder('/var/tmp')] },
-      [windowsDevice]: { os: 'windows', home: 'C:\\Users\\me', maxFolders: 64, defaults: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp'],
+      [windowsDevice]: { os: 'windows', home: 'C:\\Users\\me', maxFolders: 64, revision: 1, defaults: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp'],
         folders: [folder('C:\\Users\\me\\Harness'), folder('C:\\Users\\me\\AppData\\Local\\Temp')] },
     },
   }
@@ -124,7 +127,7 @@ async function route(state, request) {
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
-  if (p === '/api/notifications/state/v2') return json(attentionPage(url))
+  if (p === '/api/notifications/state/v2') return json(attentionPage(url, [], state.approvals))
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
@@ -142,9 +145,16 @@ async function route(state, request) {
     const current = state.folders[folders[1]]
     if (!current) return json({ error: 'No such device.' }, 404)
     if (method === 'PUT') {
+      // The server's PUT (DeviceProtectionEndpoints): a stale revision is refused whole; a refused folder names its index.
       const request = body()
-      if (request.folders.some((item) => !item.startsWith('/') && !/^[A-Za-z]:\\/.test(item))) return json({ error: 'Not an absolute path.', field: 'folders[0]' }, 400)
+      if (request.expectedRevision !== current.revision)
+        return json({ error: 'The approved folders changed since they were read (a confirmation may have added one). Reload them and try again.',
+          code: 'revision_conflict' }, 409)
+      const refusedAt = request.folders.findIndex((item) => item.startsWith('/etc'))
+      if (refusedAt >= 0) return json({ error: 'This folder cannot be approved: it is the home folder or one above it, a system folder or inside one, or a protected location.',
+        field: `folders[${refusedAt}]` }, 400)
       current.folders = request.folders.map((path) => current.folders.find((item) => item.path === path) ?? folder(path, 'user'))
+      current.revision++
     }
     return json({ deviceId: folders[1], ...current })
   }
@@ -379,6 +389,44 @@ try {
     await context.close()
   }
 
+  // 3b. Attention: a waiting confirmation is counted in the badge and the tab title, listed in the rail, and toasted.
+  {
+    const { context, page, state } = await openChat()
+    const notifications = '/api/notifications/events/v2'
+    await page.waitForFunction((value) => window.__sources.some((source) => source.readyState !== 2 && source.url.includes(value)), notifications)
+    const invalidate = () => page.evaluate((match) => window.__emit(match, 'attention-invalidated', { protocol: 'attention-pages-v1' }), notifications)
+    const rail = page.locator('[aria-label="Conversations with device actions waiting for approval"]')
+    await check('attention: a waiting device confirmation is counted in the badge and the tab title and listed in the rail', async () => {
+      assert.equal(await page.title(), 'Harness')
+      state.approvals = [{ conversationId: chat, agentId: agentA, conversationTitle: 'Clean the build', agentName: 'Coder', count: 2,
+        createdAt: stamp(3), expiresAt: later() }]
+      await invalidate()
+      await page.getByText('Needs approval (2)', { exact: true }).waitFor()
+      await rail.getByRole('button', { name: /Clean the build/ }).getByText('2 approvals').waitFor()
+      const badge = page.locator('#primary-navigation .nav-attention-count')
+      assert.equal(await badge.textContent(), '2')
+      assert.equal(await badge.getAttribute('aria-label'), '2 device actions need approval')
+      await page.waitForFunction(() => document.title === '(2) Harness')
+      await page.locator('.workspace-rail button', { hasText: 'Clean the build' }).filter({ hasNotText: 'approvals' }).getByText('Needs approval').waitFor()
+    })
+    await check('attention: the needs_input notification of a confirmation is toasted and opens its conversation', async () => {
+      await page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id: 41, kind: 'needs_input', conversationId: chat,
+        agentId: agentA, runId: null, questionExecutionId: toolRunning, conversationTitle: 'Clean the build', agentName: 'Coder', createdAt: stamp(3) }])
+      const toast = page.getByRole('complementary', { name: 'Notifications' }).getByRole('button', { name: /Coder needs input/ })
+      await toast.click()
+      await toast.waitFor({ state: 'detached' })
+    })
+    await check('attention: an answered confirmation leaves the badge, the title and the rail', async () => {
+      state.approvals = []
+      await invalidate()
+      await rail.waitFor({ state: 'detached' })
+      await page.waitForFunction(() => document.title === 'Harness')
+      assert.equal(await page.locator('#primary-navigation .nav-attention-count').count(), 0)
+    })
+    await check('attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
   // 4. Devices → device → Approved folders.
   for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
     const { context, page, state, shot, overflow } = await open({ viewport, navigation: devicesNavigation })
@@ -425,7 +473,7 @@ try {
       await section.getByRole('button', { name: 'Add folder' }).click()
       await section.getByRole('status').getByText('Added /home/me/projects.').waitFor()
       assert.equal(await field.inputValue(), '')
-      assert.deepEqual(puts().at(-1), [linuxDevice, { folders: ['/home/me/Harness', '/tmp', '/var/tmp', '/home/me/projects'] }])
+      assert.deepEqual(puts().at(-1), [linuxDevice, { expectedRevision: 1, folders: ['/home/me/Harness', '/tmp', '/var/tmp', '/home/me/projects'] }])
       const list = section.getByRole('list', { name: 'Approved folders on dev-01' })
       assert.deepEqual(await list.locator('li small').allTextContents(), ['Default', 'Default', 'Default', 'Added here'])
       await field.fill('/home/me/more')
@@ -434,9 +482,42 @@ try {
       assert.equal(puts().length, 1, 'nothing is sent beyond the limit')
       await section.getByRole('button', { name: 'Remove /tmp' }).click()
       await section.getByRole('status').getByText('Removed /tmp.').waitFor()
-      assert.deepEqual(puts().at(-1), [linuxDevice, { folders: ['/home/me/Harness', '/var/tmp', '/home/me/projects'] }])
+      assert.deepEqual(puts().at(-1), [linuxDevice, { expectedRevision: 2, folders: ['/home/me/Harness', '/var/tmp', '/home/me/projects'] }])
       assert.deepEqual(await list.locator('li code').allTextContents(), ['/home/me/Harness', '/var/tmp', '/home/me/projects'])
       assert.equal(await field.evaluate((element) => element === document.activeElement), true, 'focus stays in the section')
+    })
+    await check(`${label}: a folder the server refuses is named at the field and nothing changes`, async () => {
+      const section = page.getByRole('region', { name: 'Approved folders' })
+      const field = section.getByLabel('Add a folder')
+      await field.fill('/etc/app')
+      await field.press('Enter')
+      await section.getByText(/^This folder cannot be approved: it is the home folder or one above it/).waitFor()
+      assert.equal(await field.getAttribute('aria-invalid'), 'true')
+      assert.equal(await field.inputValue(), '/etc/app', 'the typed folder stays to correct')
+      assert.deepEqual(puts().at(-1), [linuxDevice, { expectedRevision: 3, folders: ['/home/me/Harness', '/var/tmp', '/home/me/projects', '/etc/app'] }])
+      assert.deepEqual(await section.getByRole('list', { name: 'Approved folders on dev-01' }).locator('li code').allTextContents(),
+        ['/home/me/Harness', '/var/tmp', '/home/me/projects'])
+      await field.fill('')
+    })
+    await check(`${label}: an edit made after the list changed elsewhere is refused, the list reloads and says so plainly`, async () => {
+      const section = page.getByRole('region', { name: 'Approved folders' })
+      const list = section.getByRole('list', { name: 'Approved folders on dev-01' })
+      // A confirmation answered meanwhile adds a folder; this page still shows revision 3.
+      const linux = state.folders[linuxDevice]
+      linux.folders.push(folder('/home/me/build', 'confirmation'))
+      linux.revision++
+      await section.getByRole('button', { name: 'Remove /var/tmp' }).click()
+      await section.getByRole('alert').getByText('The approved folders changed since they were shown (a confirmation may have added one). ' +
+        'The current list is shown now; nothing was saved, so make the change again.').waitFor()
+      assert.deepEqual(puts().at(-1), [linuxDevice, { expectedRevision: 3, folders: ['/home/me/Harness', '/home/me/projects'] }])
+      await list.getByText('/home/me/build').waitFor()
+      assert.deepEqual(await list.locator('li code').allTextContents(), ['/home/me/Harness', '/var/tmp', '/home/me/projects', '/home/me/build'])
+      assert.deepEqual(await list.locator('li small').allTextContents(), ['Default', 'Default', 'Added here', 'Added from a confirmation'])
+      // Made again on the current list, it saves and keeps the folder added meanwhile.
+      await section.getByRole('button', { name: 'Remove /var/tmp' }).click()
+      await section.getByRole('status').getByText('Removed /var/tmp.').waitFor()
+      assert.deepEqual(puts().at(-1), [linuxDevice, { expectedRevision: 4, folders: ['/home/me/Harness', '/home/me/projects', '/home/me/build'] }])
+      assert.equal(await section.getByRole('alert').count(), 0)
     })
     await check(`${label}: a Windows device takes drive paths with either separator and compares them case-insensitively`, async () => {
       const section = await openDevice('laptop')
@@ -449,7 +530,8 @@ try {
       await field.fill('d:/Projects/web/')
       await field.press('Enter')
       await section.getByRole('status').getByText('Added d:\\Projects\\web.').waitFor()
-      assert.deepEqual(puts().at(-1), [windowsDevice, { folders: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp', 'd:\\Projects\\web'] }])
+      assert.deepEqual(puts().at(-1), [windowsDevice, { expectedRevision: 1,
+        folders: ['C:\\Users\\me\\Harness', 'C:\\Users\\me\\AppData\\Local\\Temp', 'd:\\Projects\\web'] }])
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
     })
     await check(`${label}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
