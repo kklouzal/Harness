@@ -264,6 +264,11 @@ try {
       assert.equal(await deletion.locator('.device-confirmation-header [role="status"]').textContent(), 'Waiting for you')
       assert.deepEqual(await deletion.locator('.device-confirmation-actions button').allTextContents(),
         ['Approve once', 'Approve for this conversation', 'Add folder ▾', 'Deny'])
+      // The conversation scope names the folder it grants.
+      const grant = deletion.getByRole('button', { name: 'Approve for this conversation' })
+      const described = await grant.getAttribute('aria-describedby')
+      assert.equal(await deletion.locator(`[id="${described}"]`).textContent(),
+        'For this conversation, deletes inside /home/me/projects/site/build run without asking.')
       await shot('desktop-delete-card')
     })
     await check('a catastrophic card without a shown tool call ends the live tail, is marked severe and offers only Approve once and Deny', async () => {
@@ -409,10 +414,11 @@ try {
       await page.waitForFunction(() => document.title === '(2) Harness')
       await page.locator('.workspace-rail button', { hasText: 'Clean the build' }).filter({ hasNotText: 'approvals' }).getByText('Needs approval').waitFor()
     })
-    await check('attention: the needs_input notification of a confirmation is toasted and opens its conversation', async () => {
+    await check('attention: the needs_input notification of a confirmation is toasted as needing approval and opens its conversation', async () => {
       await page.evaluate(([match, data]) => window.__emit(match, 'notification', data), [notifications, { id: 41, kind: 'needs_input', conversationId: chat,
-        agentId: agentA, runId: null, questionExecutionId: toolRunning, conversationTitle: 'Clean the build', agentName: 'Coder', createdAt: stamp(3) }])
-      const toast = page.getByRole('complementary', { name: 'Notifications' }).getByRole('button', { name: /Coder needs input/ })
+        agentId: agentA, runId: null, questionExecutionId: toolRunning, conversationTitle: 'Clean the build', agentName: 'Coder', createdAt: stamp(3),
+        deviceConfirmationId: '55555555-5555-4555-8555-555555555555' }])
+      const toast = page.getByRole('complementary', { name: 'Notifications' }).getByRole('button', { name: /Coder needs approval/ })
       await toast.click()
       await toast.waitFor({ state: 'detached' })
     })

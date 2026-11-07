@@ -334,6 +334,21 @@ public sealed class UserNotificationsTests
         Assert.False(subscription.ConsumeDroppedAttention());
     }
 
+    // A device confirmation's needs_input expires with its card (at most 15 minutes), so its push lives no longer; an
+    // ask_user question's keeps 24 hours. The page event names the card, the push payload does not.
+    [Fact]
+    public void ADeviceConfirmationsPushLivesNoLongerThanItsCard()
+    {
+        var question = new UserNotification(1, Guid.NewGuid(), "needs_input", Guid.NewGuid(), Guid.NewGuid(), null, Guid.NewGuid(),
+            "Conversation", "Agent", DateTime.UtcNow);
+        var confirmation = question with { DeviceConfirmationId = Guid.NewGuid() };
+        Assert.InRange(UserNotificationWorker.RemainingTimeToLive(question), 86_000, 86_400);
+        Assert.InRange(UserNotificationWorker.RemainingTimeToLive(confirmation), 800, DeviceConfirmationService.MaxTimeoutSeconds);
+        Assert.Equal(confirmation.DeviceConfirmationId, JsonSerializer.SerializeToElement(confirmation, new JsonSerializerOptions(JsonSerializerDefaults.Web))
+            .GetProperty("deviceConfirmationId").GetGuid());
+        Assert.DoesNotContain("deviceConfirmation", JsonSerializer.Serialize(confirmation.PushPayload()), StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public void ClientNotificationJsonOmitsServerOwnershipAndPushPayloadIsBounded()
     {

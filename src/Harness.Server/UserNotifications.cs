@@ -65,8 +65,11 @@ internal sealed record UserNotification(
     Guid? QuestionExecutionId,
     string ConversationTitle,
     string AgentName,
-    DateTime CreatedAt)
+    DateTime CreatedAt,
+    Guid? DeviceConfirmationId = null)
 {
+    // DeviceConfirmationId: a needs_input that waits for a device confirmation (docs/design/device-protections.md), so the page
+    // says it needs approval. The push payload below does not carry it: the OS only ever shows fixed text.
     // Identifiers only (spec 17.3): the OS and the push service hold whatever is sent, so no conversation or agent
     // name leaves here. The worker shows fixed text and the page resolves the rest after authorizing the account.
     internal object PushPayload() => new
@@ -947,7 +950,7 @@ internal sealed class UserNotificationWorker(
             SELECT event.id, event.owner_user_id, event.kind, event.conversation_id,
                    conversation.agent_id, event.run_id,
                    event.question_execution_id, conversation.title, agent.name,
-                   event.created_at
+                   event.created_at, event.device_confirmation_id
             FROM user_notification_events event
             JOIN conversations conversation ON conversation.id=event.conversation_id
               AND conversation.owner_user_id=event.owner_user_id
@@ -967,7 +970,7 @@ internal sealed class UserNotificationWorker(
             notifications.Add(new(reader.GetInt64(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3),
                 reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetGuid(5),
                 reader.IsDBNull(6) ? null : reader.GetGuid(6), reader.GetString(7),
-                reader.GetString(8), reader.GetDateTime(9)));
+                reader.GetString(8), reader.GetDateTime(9), reader.IsDBNull(10) ? null : reader.GetGuid(10)));
         return notifications;
     }
 
@@ -1098,10 +1101,11 @@ internal sealed class UserNotificationWorker(
         }
     }
 
-    private static int RemainingTimeToLive(UserNotification notification)
+    internal static int RemainingTimeToLive(UserNotification notification)
     {
-        var maximum = notification.Kind.StartsWith("needs_input", StringComparison.Ordinal)
-            ? TimeSpan.FromHours(24) : TimeSpan.FromHours(1);
+        // A device confirmation expires within its timeout, so its push is not worth delivering later.
+        var maximum = notification.DeviceConfirmationId is not null ? TimeSpan.FromSeconds(DeviceConfirmationService.MaxTimeoutSeconds)
+            : notification.Kind.StartsWith("needs_input", StringComparison.Ordinal) ? TimeSpan.FromHours(24) : TimeSpan.FromHours(1);
         var remaining = maximum - (DateTime.UtcNow - notification.CreatedAt.ToUniversalTime());
         return Math.Clamp((int)Math.Ceiling(remaining.TotalSeconds), 1, (int)maximum.TotalSeconds);
     }

@@ -135,7 +135,8 @@ internal static class DeviceApprovedFolders
     internal sealed record DeviceFolders(Guid DeviceId, string? Os, string? Home, IReadOnlyList<Folder> Folders, IReadOnlyList<string> Defaults,
         long Revision);
 
-    internal static bool IsWindows(string? os) => string.Equals(os, "windows", StringComparison.OrdinalIgnoreCase);
+    // The OS as the policy reads it (DevicePathModel), so the stored list and the classification agree on it.
+    internal static bool IsWindows(string? os) => DevicePathModel.For(os).IsWindows;
 
     /// <summary>
     /// The folder as stored, or null with the reason: an absolute path for the device's OS (a drive or UNC path on Windows,
@@ -200,9 +201,8 @@ internal static class DeviceApprovedFolders
     }
 
     internal static bool Same(string? os, string first, string second) =>
-        IsWindows(os)
-            ? string.Equals(first.Replace('/', '\\'), second.Replace('/', '\\'), StringComparison.OrdinalIgnoreCase)
-            : string.Equals(first, second, StringComparison.Ordinal);
+        IsWindows(os) ? string.Equals(first.Replace('/', '\\'), second.Replace('/', '\\'), DevicePathModel.Windows.Comparison)
+            : string.Equals(first, second, DevicePathModel.For(os).Comparison);
 
     /// <summary>The device's folders, or null when the owner has no such device.</summary>
     internal static async Task<DeviceFolders?> ReadAsync(string connectionString, Guid owner, Guid device, CancellationToken token)
@@ -435,6 +435,7 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
     UserNotificationBroadcaster? attention = null) : IHostedService
 {
     internal const string TimeoutSetting = "Companion:ConfirmationTimeoutSeconds";
+    internal const int MaxTimeoutSeconds = 900;
     internal const int MaxPendingPerConversation = 8;
     internal const int MaxSummaryLength = 2000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -445,8 +446,8 @@ internal sealed class DeviceConfirmationService(IConfiguration configuration, As
 
     /// <summary>How long a confirmation waits for the owner (tests shorten it).</summary>
     internal TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(configuration.GetValue<int?>(TimeoutSetting) is { } seconds
-        ? seconds is >= 30 and <= 900 ? seconds
-            : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to 900 seconds.")
+        ? seconds is >= 30 and <= MaxTimeoutSeconds ? seconds
+            : throw new InvalidOperationException($"Configuration '{TimeoutSetting}' must be an integer from 30 to {MaxTimeoutSeconds} seconds.")
         : 600);
 
     /// <summary>The device call a confirmation belongs to.</summary>

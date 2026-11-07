@@ -120,6 +120,40 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal("succeeded", await RunStatusAsync(rig));
     }
 
+    // D13 review: what the owner approves is what runs. A relative delete is classified in the conversation's directory; the
+    // directory changing while its card waits (another call with cwd) does not move the approved command elsewhere.
+    [PostgreSqlFact]
+    public async Task AnApprovedCallRunsInTheDirectoryItWasClassifiedIn()
+    {
+        await using var rig = await NodeRigAsync();
+        await HelloAsync(rig);
+        ScriptExec(rig);
+        var confirmations = Confirmations(rig.Fixture.ConnectionString);
+        var service = Protected(rig, confirmations);
+        var claim = (await RunWorker.ClaimAsync(rig.Fixture.ConnectionString, rig.Token))!;
+        HarnessToolResult? result = null;
+        var executor = new DelegateTurnExecutor(async (_, request, token) =>
+        {
+            var asked = request.OrderedToolCallback!(new(new("ask", ExecTool.Name, JsonSerializer.Serialize(new { command = "rm -rf build", node = "dev-01" })), []), token);
+            var card = await PendingConfirmationAsync(rig);
+            Assert.Equal("/home/me/build", Assert.Single(Assert.Single(card.Findings).Targets));
+            await rig.SqlAsync("""
+                INSERT INTO conversation_node_state (conversation_id, device_id, owner_user_id, working_directory)
+                VALUES (@conversation, @device, @owner, '/srv/other')
+                """);
+            await confirmations.AnswerAsync(rig.Fixture.UserId, rig.Fixture.ConversationId, card.Id, "once", null, "web", null, token);
+            result = await asked;
+            return new("t", "t", "Done.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+        });
+        await ExecuteClaimedRunAsync(rig.Fixture.ConnectionString, null, rig.Workspaces, null, claim, providerTurnExecutor: executor,
+            providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution, nodeTools: service,
+            execRuntime: new RecordingExecRuntime(rig.Workspaces), runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+
+        Assert.True(result!.Success, result.Content);
+        var start = JsonSerializer.SerializeToElement(rig.Router.Calls.Single(call => call.Method == CompanionProtocol.Methods.ProcessStart).Params);
+        Assert.Equal("/home/me", start.GetProperty("cwd").GetString());
+    }
+
     // A line typed into a device terminal is a command too: it is analysed when its newline is sent, even across calls.
     [PostgreSqlFact]
     public async Task ALineSubmittedToADeviceTerminalIsCheckedWhenItsNewlineArrives()
@@ -425,6 +459,27 @@ public sealed partial class RunWorkerPostgreSqlTests
         Assert.Equal($"needs_input/{call.ToolExecutionId}/true", await rig.ScalarAsync<string>("""
             SELECT kind || '/' || question_execution_id || '/' || (run_id IS NULL) FROM user_notification_events WHERE device_confirmation_id=@id
             """, ("id", card.Id)));
+        // The attention worker's notification names the card, so the page says it needs approval, not input.
+        var configuration = PostgresTestSupport.Configuration(rig.Fixture.ConnectionString, "unused", "unused");
+        var readiness = new DatabaseInitializationReadiness();
+        readiness.MarkReady();
+        using (var worker = new UserNotificationWorker(configuration, readiness, attention, WebPushSettings.FromConfiguration(configuration),
+                   NullLogger<UserNotificationWorker>.Instance))
+        {
+            await worker.StartAsync(token);
+            try
+            {
+                UserNotification? toasted = null;
+                await TestWait.UntilAsync(() =>
+                {
+                    while (toasted is null && subscription.Reader.TryRead(out var item)) toasted = item.Notification;
+                    return Task.FromResult(toasted is not null);
+                });
+                Assert.Equal(("needs_input", call.ToolExecutionId, card.Id), (toasted!.Kind, toasted.QuestionExecutionId, toasted.DeviceConfirmationId));
+            }
+            finally { await worker.StopAsync(token); }
+        }
+        while (subscription.Reader.TryRead(out _)) { }
         var page = await AttentionPages.ReadAsync(rig.Fixture.ConnectionString, rig.Fixture.UserId, null, null, null, token);
         Assert.Equal(1L, page.DeviceConfirmations.TotalCount);
         var waiting = Assert.Single(page.DeviceConfirmations.Conversations);

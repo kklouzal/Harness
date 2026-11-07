@@ -6,6 +6,7 @@ import {
   approvedFoldersFailure,
   approvedFoldersPath,
   checkApprovedFolder,
+  conversationGrantFolders,
   defaultFolderChoice,
   deviceConfirmationBody,
   deviceConfirmationHeadline,
@@ -41,6 +42,8 @@ test('a delete outside the folders offers the server’s scopes, the depth choic
   assert.deepEqual(scopes, { conversation: true, folderChoices: ['/home/me/a', '/home/me/a/b', '/home/me/a/b/c'] })
   assert.equal(defaultFolderChoice(scopes.folderChoices), '/home/me/a/b/c')
   assert.equal(defaultFolderChoice([]), null)
+  // Approve for this conversation grants each finding's deepest choice, and the card says which.
+  assert.deepEqual(conversationGrantFolders(decoded!), ['/home/me/a/b/c'])
 })
 
 test('a catastrophic or protected-path card allows only Approve once and Deny', () => {

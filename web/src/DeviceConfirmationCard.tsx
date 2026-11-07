@@ -2,6 +2,7 @@ import { useContext, useEffect, useId, useRef, useState, type KeyboardEvent } fr
 import { remainingText, useNow } from './answerDeadline.ts'
 import { ApiError, failureText, jsonRequest } from './appApi.ts'
 import {
+  conversationGrantFolders,
   defaultFolderChoice,
   deviceActionKindLabels,
   deviceConfirmationBody,
@@ -49,6 +50,8 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
   const headline = deviceConfirmationHeadline(confirmation)
   const titleId = `${id}-title`
   const pickerId = `${id}-folders`
+  const grantId = `${id}-grant`
+  const granted = scopes.conversation ? conversationGrantFolders(confirmation) : []
   const reasons = [...new Set(confirmation.findings.map(finding => finding.reason))]
   const targets = [...new Set(confirmation.findings.flatMap(finding => finding.targets))].filter(target => target !== confirmation.summary)
 
@@ -107,13 +110,17 @@ export function DeviceConfirmationCard({ confirmation }: { confirmation: DeviceC
     {!settled && !expired && <div className="device-confirmation-actions">
       <button className="primary-button" disabled={disabled} onClick={() => void answer('once')} type="button">
         {sending === 'once' ? 'Approving…' : 'Approve once'}</button>
-      {scopes.conversation && <button className="secondary-button" disabled={disabled} onClick={() => void answer('conversation')} type="button">
+      {scopes.conversation && <button aria-describedby={grantId} className="secondary-button" disabled={disabled}
+        onClick={() => void answer('conversation')} type="button">
         {sending === 'conversation' ? 'Approving…' : 'Approve for this conversation'}</button>}
       {scopes.folderChoices.length > 0 && <button aria-controls={picking ? pickerId : undefined} aria-expanded={picking} className="secondary-button"
         disabled={disabled} onClick={() => openPicker(!picking)} ref={toggle} type="button">Add folder <span aria-hidden="true">▾</span></button>}
       <button className="secondary-button" disabled={disabled} onClick={() => void answer('decline')} type="button">
         {sending === 'decline' ? 'Denying…' : 'Deny'}</button>
     </div>}
+    {granted.length > 0 && !settled && !expired && <p className="device-confirmation-grant muted" id={grantId}>
+      For this conversation, deletes inside {granted.map((folder, index) => <span key={folder}>{index > 0 && ', '}<code>{folder}</code></span>)} run
+      without asking.</p>}
     {picking && !settled && !expired && <fieldset className="device-confirmation-folders" disabled={disabled} id={pickerId} onKeyDown={closeOnEscape}>
       <legend>Approve deletes inside this folder on {confirmation.node} from now on</legend>
       {scopes.folderChoices.map(choice => <label className="checkbox-label" key={choice}>

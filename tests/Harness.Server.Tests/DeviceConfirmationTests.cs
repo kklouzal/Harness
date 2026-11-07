@@ -219,6 +219,8 @@ public sealed class DeviceConfirmationTests
         var choices = ChannelDeviceConfirmations.Choices([Outside], false);
         Assert.Equal(["Approve once", "Approve for this conversation", "Add folder /srv", "Add folder /srv/data", "Deny"], choices.Select(choice => choice.Label));
         Assert.Equal(("folder", "/srv/data"), (choices[3].Decision, choices[3].Folder));
+        // The conversation scope names the folder it grants, as the web card does.
+        Assert.Equal("Also run later deletes inside /srv/data here", choices[1].Description);
         Assert.Equal("once", ChannelDeviceConfirmations.Match(choices, "1", selected: false)!.Decision);
         Assert.Equal("decline", ChannelDeviceConfirmations.Match(choices, " deny ", selected: false)!.Decision);
         Assert.Equal("/srv", ChannelDeviceConfirmations.Match(choices, "folder-1", selected: true)!.Folder);

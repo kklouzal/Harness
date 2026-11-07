@@ -130,6 +130,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT presentation::text FROM channel_outbox WHERE source_elicitation_id=@id", third)).RootElement.GetProperty("kind").GetString());
             var one = await ProcessAsync(Envelope("one", "allowed", "1"));
             Assert.DoesNotContain("device_confirmation", await Disposition(one.Id), StringComparison.Ordinal);
+            // Nor does a control that names the notice's card (it has none to press).
+            var forged = await ProcessAsync(Envelope("interaction:3", "allowed", "Approve once") with { QuestionId = third });
+            Assert.DoesNotContain("device_confirmation", await Disposition(forged.Id), StringComparison.Ordinal);
+            Assert.Equal("pending", await ScalarAsync<string>(cs, "SELECT status FROM device_action_confirmations WHERE id=@id", third));
             var path = $"/api/conversations/{conversation.Id}/device-confirmations/{third}";
             async Task<JsonElement> PostAsync(string route, object body, HttpStatusCode expected)
             {

@@ -147,6 +147,13 @@ export const deviceConfirmationScopes = (card: Pick<DeviceConfirmation, 'decisio
   folderChoices: card.decisions.includes('folder') ? card.folderChoices : [],
 })
 
+/**
+ * What Approve for this conversation grants: each finding's deepest folder choice, as the server's ConversationGrant takes it.
+ * Shown on the card, so the owner sees which folders later deletes may run in without asking.
+ */
+export const conversationGrantFolders = (card: Pick<DeviceConfirmation, 'findings'>): string[] =>
+  [...new Set(card.findings.flatMap(finding => finding.folderChoices.slice(-1)))]
+
 /** The preselected depth: the deepest offered folder, which approves the least. */
 export const defaultFolderChoice = (choices: readonly string[]): string | null => choices.at(-1) ?? null
 
