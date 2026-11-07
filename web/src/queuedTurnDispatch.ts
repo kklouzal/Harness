@@ -115,7 +115,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       const wakePending = reason.code === 'conversation_wake_pending'
       const conflictedRunId = latestRun?.id ?? null
       // The newest known run and any later, with every queued or running run (historyWindow.ts).
-      return api<unknown>(historyListPath(conversationId, 'runs', latestRun?.id ?? null))
+      return api<unknown>(historyListPath(conversationId, 'runs', latestRun ? { runId: latestRun.id, runSequence: null } : null))
         .then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)).then((observedRuns) => {
         const observedLatest = observedRuns.at(-1) ?? null
         const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)

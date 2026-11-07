@@ -231,11 +231,11 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
         tools: new Map(atStart.toolExecutions.map(row => [row.id, row])),
       }
       try {
-        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart?.runId ?? null)
+        const windowStart = floorAtStart !== undefined ? Promise.resolve(floorAtStart)
           : readHistoryWindowStart(conversationId, null, controller.signal)
-        const list = (name: HistoryList) => windowStart.then(fromRunId =>
-          api<unknown>(historyListPath(conversationId, name, fromRunId), { signal: controller.signal }))
-        const [messages, reasoningRows, runs, tools, fromRunId] = await Promise.all([
+        const list = (name: HistoryList) => windowStart.then(from =>
+          api<unknown>(historyListPath(conversationId, name, from), { signal: controller.signal }))
+        const [messages, reasoningRows, runs, tools, from] = await Promise.all([
           list('messages').then(value => decodeConversationMessages(value, conversationId)),
           list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
           list('runs').then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
@@ -243,7 +243,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           windowStart,
         ])
         if (stopped) return
-        const floor = historyFloorAfterRead(fromRunId, runs)
+        const floor = historyFloorAfterRead(from, runs)
         if (floorAtStart === undefined) {
           // A snapshot set the window meanwhile: these rows are another window's, so read the held one instead.
           if (floorRef.current !== undefined) { historyRequested = true; return }
@@ -281,8 +281,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       controller.signal.addEventListener('abort', stopRead, { once: true })
       signal.addEventListener('abort', stopRead, { once: true })
       try {
-        const fromRunId = await readHistoryWindowStart(conversationId, floor.runId, read.signal)
-        const list = (name: HistoryList) => api<unknown>(historyListPath(conversationId, name, fromRunId, floor.runId), { signal: read.signal })
+        const from = await readHistoryWindowStart(conversationId, floor, read.signal)
+        const list = (name: HistoryList) => api<unknown>(historyListPath(conversationId, name, from, floor), { signal: read.signal })
         const reads = [
           list('messages').then(value => decodeConversationMessages(value, conversationId)),
           list('reasoning-messages?includeContent=false').then(value => decodeConversationReasoning(value, conversationId)),
@@ -295,7 +295,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           throw reason
         })
         if (stopped || floorRef.current !== floor) return
-        const next = historyFloorAfterRead(fromRunId, runs)
+        const next = historyFloorAfterRead(from, [...runs, { id: floor.runId, createdAt: floor.createdAt }])
         setChild(current => ({
           ...current,
           messages: mergeOrdered(current.messages, messages),
