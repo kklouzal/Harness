@@ -417,9 +417,12 @@ internal static class OpenAiChatStreamParser
                 await Publish(state.Emissions, onContentDelta, onReasoningDelta, cancellationToken);
             }
 
-            if (delta.TryGetProperty("tool_calls", out var toolCalls))
+            // vLLM's tool parsers send "tool_calls": [] (and some servers null) in deltas that carry no call
+            // fragment; both mean nothing in this delta, as an absent field does.
+            if (delta.TryGetProperty("tool_calls", out var toolCalls) && toolCalls.ValueKind != JsonValueKind.Null
+                && !(toolCalls.ValueKind == JsonValueKind.Array && toolCalls.GetArrayLength() == 0))
             {
-                if (toolCalls.ValueKind != JsonValueKind.Array || toolCalls.GetArrayLength() == 0)
+                if (toolCalls.ValueKind != JsonValueKind.Array)
                     throw Protocol(providerLabel, "returned an invalid streaming tool_calls delta.");
                 foreach (var item in toolCalls.EnumerateArray())
                 {
@@ -811,26 +814,27 @@ internal static class OpenAiChatStreamParser
         if (index == calls.Count) calls.Add(new ToolCallBuilder());
         var call = calls[index];
 
-        if (item.TryGetProperty("id", out var id))
+        // A continuation delta may repeat id, type and name as JSON null (vLLM does): absent, not a change.
+        if (item.TryGetProperty("id", out var id) && id.ValueKind != JsonValueKind.Null)
             SetStable(ref call.Id, ReadBoundedString(
                 id, "tool-call ID", HarnessProviderLimits.MaxToolCallIdLength, providerLabel),
                 "tool-call ID", providerLabel);
-        if (item.TryGetProperty("type", out var type))
+        if (item.TryGetProperty("type", out var type) && type.ValueKind != JsonValueKind.Null)
             SetStable(ref call.Type, ReadBoundedString(
                 type, "tool-call type", MaxToolCallFieldLength, providerLabel),
                 "tool-call type", providerLabel);
         if (call.Type is not null && call.Type != "function") throw Protocol(providerLabel, "returned an invalid tool-call type.");
-        if (item.TryGetProperty("function", out var function))
+        if (item.TryGetProperty("function", out var function) && function.ValueKind != JsonValueKind.Null)
         {
             if (function.ValueKind != JsonValueKind.Object) throw Protocol(providerLabel, "returned an invalid function tool-call delta.");
-            if (function.TryGetProperty("name", out var name))
+            if (function.TryGetProperty("name", out var name) && name.ValueKind != JsonValueKind.Null)
             {
                 SetStable(ref call.Name, ReadBoundedString(
                     name, "tool name", HarnessProviderLimits.MaxToolNameLength, providerLabel),
                     "tool name", providerLabel);
                 hasOutput = true;
             }
-            if (function.TryGetProperty("arguments", out var arguments))
+            if (function.TryGetProperty("arguments", out var arguments) && arguments.ValueKind != JsonValueKind.Null)
             {
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
                 var fragment = ReadText(arguments, providerLabel, "tool arguments");

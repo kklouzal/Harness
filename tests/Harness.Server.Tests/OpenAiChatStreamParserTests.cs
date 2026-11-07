@@ -22,6 +22,43 @@ public sealed class OpenAiChatStreamParserTests
         Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(7, 3, 10), turn.Usage);
     }
 
+    // vLLM 1.5.2's tool parser (captured from a live DeepSeek V4.1 Flash server) sends "tool_calls": [] in a
+    // content delta and repeats id, type and name as JSON null in the arguments delta. Both mean nothing in
+    // that delta; the call assembles as if the fields were absent.
+    [Fact]
+    public async Task AcceptsVllmEmptyToolCallsAndNullContinuationFields()
+    {
+        var stream =
+            Chunk("{\"role\":\"assistant\",\"content\":\"\"}")
+            + Chunk("{\"reasoning\":\"Need call get_time.\"}")
+            + Chunk("{\"content\":\"\\n\\n\",\"tool_calls\":[]}")
+            + Chunk("{\"content\":null,\"tool_calls\":[{\"id\":\"call_347cbb26c9f045eb87e83f43\",\"type\":\"function\",\"index\":0,\"function\":{\"name\":\"get_time\",\"arguments\":\"\"}}]}")
+            + Chunk("{\"content\":null,\"tool_calls\":[{\"id\":null,\"type\":null,\"index\":0,\"function\":{\"name\":null,\"arguments\":\"{}\"}}]}")
+            + Chunk("{\"content\":\"\",\"tool_calls\":null}", "tool_calls")
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(stream)));
+
+        var call = Assert.Single(turn.ToolCalls);
+        Assert.Equal("call_347cbb26c9f045eb87e83f43", call.Id);
+        Assert.Equal("get_time", call.Name);
+        Assert.Equal("{}", call.ArgumentsJson);
+    }
+
+    // A null never replaces a value already received, and a real change still breaks the contract.
+    [Fact]
+    public async Task ANullContinuationFieldIsAbsentButAChangedNameStillFails()
+    {
+        var changed =
+            Chunk("{\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\",\"index\":0,\"function\":{\"name\":\"get_time\",\"arguments\":\"\"}}]}")
+            + Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"other\",\"arguments\":\"{}\"}}]}", "tool_calls")
+            + Done;
+        await Assert.ThrowsAnyAsync<Exception>(() => OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(changed))));
+
+        var notAnArray = Chunk("{\"tool_calls\":{}}", "stop") + Done;
+        await Assert.ThrowsAnyAsync<Exception>(() => OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(notAnArray))));
+    }
+
     [Fact]
     public async Task AssemblesTextAndPublishesExactDeltasAcrossUtf8ReadBoundaries()
     {
