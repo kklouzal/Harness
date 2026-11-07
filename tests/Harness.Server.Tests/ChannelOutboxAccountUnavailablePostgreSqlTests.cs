@@ -67,9 +67,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         "UPDATE channel_outbox SET available_at=clock_timestamp() WHERE id=@id", item.Id);
             }
 
-            // The account connects again: the waiting reply is claimable at once, still first and still on attempt 1.
+            // The account connects again: the waiting reply is claimable at once, still first and still on attempt 1, and
+            // question cards waiting for the account to be retired are woken too.
+            var cardWake = factory.Services.GetRequiredService<ChannelMcpElicitationCardWakeSignal>();
+            Assert.Empty(cardWake.TakeConnectedAccounts());
             using (new InertCloakRuntime(host, account))
                 await RaiseCloakEventAsync(host, account, """{"type":"lifecycle","status":"ready"}""");
+            Assert.Equal(accountId, Assert.Single(cardWake.TakeConnectedAccounts()));
             var released = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.Equal(firstId, released.Id);
             Assert.Equal(1, released.AttemptNumber);

@@ -506,7 +506,8 @@ internal sealed class CloakRuntimeHost(
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger,
     ChannelVoiceActivityLog? voiceActivity = null,
-    ChannelLifecycleWakeSignal? lifecycleWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
+    ChannelLifecycleWakeSignal? lifecycleWake = null,
+    ChannelMcpElicitationCardWakeSignal? cardWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -707,10 +708,12 @@ internal sealed class CloakRuntimeHost(
             : await process.SendAsync(delivery, cancellationToken);
     }
 
-    // Sends refused while the account was not connected are deferred without an attempt (AccountUnavailable). Once it is
-    // ready again they need not wait out their delay. A storage failure here loses nothing: they are claimed after it.
-    private async Task ReleaseDeferredDeliveriesAsync(Guid accountId)
+    // Work that found the account not connected waits for it without using attempts: sends deferred as AccountUnavailable,
+    // and question cards waiting to be retired. Once it is ready again neither waits out its delay. A storage failure here
+    // loses nothing: the sends are claimed after their delay.
+    private async Task AccountReadyAsync(Guid accountId)
     {
+        cardWake?.AccountConnected(accountId);
         try { await outbox.ReleaseAccountAsync(accountId, CancellationToken.None); }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
         {
@@ -1297,7 +1300,7 @@ internal sealed class CloakRuntimeHost(
                 // publication, and the rest of startup have succeeded.
                 // A ready event handled before registration found no runtime to mark ready; release here instead.
                 if (registered && Volatile.Read(ref readyObserved) == 1)
-                    await ReleaseDeferredDeliveriesAsync(account.Context.Id);
+                    await AccountReadyAsync(account.Context.Id);
             }
             finally
             {
@@ -1394,7 +1397,7 @@ internal sealed class CloakRuntimeHost(
                             "Cloak account {AccountId} connected as bot {BotId}",
                             account.Id, identity.BotId);
                     // Before registration, registration releases them once it marks the runtime ready.
-                    if (registered) await ReleaseDeferredDeliveriesAsync(account.Id);
+                    if (registered) await AccountReadyAsync(account.Id);
                     break;
                 }
             case "permissions":
@@ -1809,7 +1812,7 @@ internal sealed class CloakRuntimeHost(
                         if (logger.IsEnabled(LogLevel.Information))
                             logger.LogInformation(
                                 "Cloak account {AccountId} reconnected", account.Id);
-                        if (registered) await ReleaseDeferredDeliveriesAsync(account.Id);
+                        if (registered) await AccountReadyAsync(account.Id);
                     }
                     break;
                 }
