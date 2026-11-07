@@ -285,9 +285,10 @@ public sealed class FeatureEndpointTests
         var value = await client.GetFromJsonAsync<JsonElement>(HistoryPath(conversationId, "history-window", $"limit={limit}",
             before.RunId is { } id ? $"beforeRunId={id}" : null, before.RunSequence is { } sequence ? $"beforeRunSequence={sequence}" : null));
         var run = value.GetProperty("fromRunId");
-        var runSequence = value.GetProperty("fromRunSequence");
+        // A server without run sequences answers whole runs.
         return run.ValueKind == JsonValueKind.Null ? (null, null)
-            : (run.GetGuid(), runSequence.ValueKind == JsonValueKind.Null ? null : runSequence.GetInt32());
+            : (run.GetGuid(), value.TryGetProperty("fromRunSequence", out var runSequence) && runSequence.ValueKind != JsonValueKind.Null
+                ? runSequence.GetInt32() : null);
     }
 
     // Walks the history windows from the newest back to the first, reading each list for each window. Without sequences the

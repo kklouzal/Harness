@@ -1606,7 +1606,7 @@ internal static class FeatureEndpoints
     /// starts inside it, at the oldest provider turn from which it fits (<see cref="HistoryWindowCutAsync"/>), and holds at
     /// least that run's newest turn. <c>fromRunSequence</c> is null at a run's start; <c>fromRunId</c> is null when the
     /// window reaches the conversation's first run, so it is the rest of the history (with any messages without a run older
-    /// than that run). Counting stops after <c>limit + 1</c> runs.
+    /// than that run). Counting stops after <c>limit + 1</c> runs, and after <c>limit + 1</c> replies and tool calls of a run.
     /// </summary>
     private static async Task<IResult> HistoryWindowAsync(
         Guid conversationId,
@@ -1626,14 +1626,15 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             ){HistoryWindow.CursorsExistSql};
 
+            -- A run's items are counted up to limit + 1 of each kind: past the budget only "more" matters.
             WITH candidate AS MATERIALIZED (
                 SELECT run.id, run.created_at,
                        (SELECT count(*) FROM messages message WHERE message.run_id = run.id AND message.role = 'user'
                             AND {HistoryWindow.SequenceSql("run", "message")})
-                       + (SELECT count(*) FROM messages message WHERE message.run_id = run.id AND message.role = 'assistant'
-                            AND {HistoryWindow.SequenceSql("run", "message")})
-                       + (SELECT count(*) FROM tool_executions tool WHERE tool.run_id = run.id
-                            AND {HistoryWindow.SequenceSql("run", "tool")}) AS items
+                       + (SELECT count(*) FROM (SELECT FROM messages message WHERE message.run_id = run.id
+                            AND message.role = 'assistant' AND {HistoryWindow.SequenceSql("run", "message")} LIMIT @runs) replies)
+                       + (SELECT count(*) FROM (SELECT FROM tool_executions tool WHERE tool.run_id = run.id
+                            AND {HistoryWindow.SequenceSql("run", "tool")} LIMIT @runs) calls) AS items
                 FROM runs run
                 WHERE run.conversation_id = @conversation_id AND run.owner_user_id = @owner_user_id AND {HistoryWindow.RowRunSql("run")}
                 ORDER BY run.created_at DESC, run.id DESC
@@ -1702,17 +1703,21 @@ internal static class FeatureEndpoints
         int limit, CancellationToken cancellationToken)
     {
         // Kinds: 0 user message, 1 reply, 2 tool call, 3 reasoning; at one sequence they sort as the transcript does
-        // (messages, tool calls, reasoning).
+        // (messages, tool calls, reasoning). Each kind reads only its newest rows, backwards through its (run_id,
+        // run_sequence) index.
         const string sql = """
             SELECT run_sequence, kind, provider_turn_id FROM (
-                SELECT run_sequence, 0 AS kind, NULL::uuid AS provider_turn_id FROM messages
-                WHERE run_id = @run_id AND role = 'user' AND run_sequence < @below
+                (SELECT run_sequence, 0 AS kind, NULL::uuid AS provider_turn_id FROM messages
+                 WHERE run_id = @run_id AND role = 'user' AND run_sequence < @below)
                 UNION ALL
-                SELECT run_sequence, 1, NULL FROM messages WHERE run_id = @run_id AND role = 'assistant' AND run_sequence < @below
+                (SELECT run_sequence, 1, NULL FROM messages WHERE run_id = @run_id AND role = 'assistant' AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)
                 UNION ALL
-                SELECT run_sequence, 2, provider_turn_id FROM tool_executions WHERE run_id = @run_id AND run_sequence < @below
+                (SELECT run_sequence, 2, provider_turn_id FROM tool_executions WHERE run_id = @run_id AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)
                 UNION ALL
-                SELECT run_sequence, 3, NULL FROM reasoning_messages WHERE run_id = @run_id AND run_sequence < @below) item
+                (SELECT run_sequence, 3, NULL FROM reasoning_messages WHERE run_id = @run_id AND run_sequence < @below
+                 ORDER BY run_sequence DESC LIMIT @rows)) item
             ORDER BY run_sequence DESC, kind DESC
             LIMIT @rows;
             """;
