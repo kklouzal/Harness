@@ -91,6 +91,7 @@ public sealed class RemoteStorageEndToEndTests
             var tree = await engine.CaptureTreeAsync(worktree, serverWorktree, token);
             Assert.Matches("^[0-9a-f]{40}$", tree.TreeSha);
             await RetiresAManagedCopyOnTheShareAsync(TestWorkspaces.Create(workspaces!), owner, agent, project, conversation, serverWorktree, token);
+            await PublishesNewFilesOnTheShareAsync(serverWorktree, token);
             var filemode = await engine.RunAsync(root, ["config", "--get", "core.filemode"], token: token);
             Assert.Equal(report.GitConfig["core.filemode"], System.Text.Encoding.UTF8.GetString(filemode.Stdout).Trim());
             Assert.Equal("succeeded", (await engine.RunAsync(root, ["fsck", "--no-progress"], token: token)).Status);
@@ -133,6 +134,36 @@ public sealed class RemoteStorageEndToEndTests
         }
         Assert.False(Directory.Exists(Path.Combine(Path.GetDirectoryName(serverWorktree)!, ".harness-retirements", id.ToString("D"))));
         Assert.False(Directory.Exists(Path.Combine(settings.ManagedRootPath, ".harness-retirements", id.ToString("D"))));
+    }
+
+    // Create-only publication into a worktree on the share: from the staging directory beside the worktrees (attachments,
+    // file_create) and from a temporary name in the directory itself. A Linux NFS client refuses RENAME_NOREPLACE (EINVAL),
+    // so on NFS this is the hard-link path; neither may replace an existing file.
+    private static async Task PublishesNewFilesOnTheShareAsync(string serverWorktree, CancellationToken token)
+    {
+        var directory = Path.Combine(serverWorktree, "published");
+        using (var published = await WorkspaceFileSystem.CreateNewFileAsync("published/new.txt", serverWorktree, "first"u8.ToArray(), token))
+            published.Commit();
+        var refused = await Assert.ThrowsAnyAsync<IOException>(() =>
+            WorkspaceFileSystem.CreateNewFileAsync("published/new.txt", serverWorktree, "second"u8.ToArray(), token));
+        Assert.Contains("(errno 17)", refused.Message, StringComparison.Ordinal);
+        Assert.Equal("first", await File.ReadAllTextAsync(Path.Combine(directory, "new.txt"), token));
+
+        var created = await FileTools.CreateAsync(new("published/tool.txt", "from file_create"), serverWorktree, token);
+        Assert.Equal(("success", "created"), (created.Outcome, created.Operation));
+        Assert.Equal("from file_create", await File.ReadAllTextAsync(Path.Combine(directory, "tool.txt"), token));
+
+        using (var parent = WorkspaceFileSystem.OpenParent(serverWorktree, "published/new.txt", createParents: false))
+        {
+            await using (var stream = parent.CreateNewFile("prepared.tmp")) await stream.WriteAsync("second"u8.ToArray(), token);
+            Assert.Contains("(errno 17)", Assert.ThrowsAny<IOException>(() => parent.Publish("prepared.tmp", "new.txt", overwrite: false)).Message,
+                StringComparison.Ordinal);
+            parent.Publish("prepared.tmp", "in-place.txt", overwrite: false);
+        }
+        Assert.Equal("first", await File.ReadAllTextAsync(Path.Combine(directory, "new.txt"), token));
+        Assert.Equal(["in-place.txt", "new.txt", "tool.txt"], Directory.EnumerateFileSystemEntries(directory).Select(Path.GetFileName).Order());
+        Assert.Empty(Directory.EnumerateFileSystemEntries(
+            Path.Combine(Path.GetDirectoryName(serverWorktree)!, WorkspaceFileSystem.PublicationStagingDirectoryName)));
     }
 
     // The helper and shares are the subject here; approval is covered by ProjectStorageTests and RemoteRootPostgreSqlTests.

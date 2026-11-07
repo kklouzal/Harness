@@ -67,6 +67,25 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
     }
 
+    // A filesystem that refuses rename flags (a remote project's share on NFS answers RENAME_NOREPLACE with EINVAL): the
+    // journal still captures, proves and removes the copy instead of recording cleanup_unavailable on every pass.
+    [PostgreSqlFact]
+    public async Task ACopyRetiresWhereRenameFlagsAreRefused()
+    {
+        await using var fixture = await Fixture.CreateAsync("upload", project: Guid.NewGuid());
+        await fixture.RetireAsync();
+        WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = true;
+        try
+        {
+            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+                explicitReconciliation: false, CancellationToken.None));
+        }
+        finally { WorkspaceFileSystem.RenameFlagsUnsupportedForTesting.Value = false; }
+        Assert.False(File.Exists(fixture.SourcePath));
+        Assert.False(File.Exists(fixture.QuarantinePath));
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT captured_at IS NOT NULL AND completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
     // An offline remote project share is an unavailable root: the failure is the typed cleanup
     // outcome (retained copy, bounded retry), never an untyped exception that aborts the sweep.
     [PostgreSqlFact]
