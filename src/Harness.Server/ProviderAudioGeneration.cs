@@ -196,6 +196,14 @@ internal static class GenerateAudioTool
 
     internal static bool TryParseArguments(string json, out ProviderAudioGenerationRequest? arguments, out string? error)
     {
+        if (TryParseCore(json, out arguments, out error)) return true;
+        arguments = null;
+        if (!error!.Contains("No audio was generated", StringComparison.Ordinal)) error += " No audio was generated.";
+        return false;
+    }
+
+    private static bool TryParseCore(string json, out ProviderAudioGenerationRequest? arguments, out string? error)
+    {
         arguments = null;
         if (!AttachmentToolJson.TryParseObject(json, Name,
                 ["prompt", "kind", "duration_seconds", "seed", "negative_prompt", "guidance"], out var document, out error))
@@ -247,7 +255,7 @@ internal static class GenerateAudioTool
             try { ProviderAudioGenerationContract.Validate(request); }
             catch (ArgumentException exception)
             {
-                error = exception.Message + " No audio was generated.";
+                error = exception.Message;
                 return false;
             }
             arguments = request;

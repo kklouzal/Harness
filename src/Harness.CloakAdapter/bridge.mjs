@@ -386,6 +386,7 @@ const OUTPUT_LIMIT_FATAL_BYTES = Buffer.byteLength(OUTPUT_LIMIT_FATAL_LINE, 'utf
 
 export class VoicePlaybackInterlock {
   #generation = 0
+  #stops = 0
 
   begin() { return this.#generation }
 
@@ -393,6 +394,16 @@ export class VoicePlaybackInterlock {
     this.#generation++
     session?.player.stop()
   }
+
+  // The voice stop word: an interruption that playback reports as a stop, not a session change.
+  stop(session) {
+    this.#stops++
+    this.interrupt(session)
+  }
+
+  stopMark() { return this.#stops }
+
+  stoppedSince(mark) { return mark !== this.#stops }
 
   interrupted(generation) { return generation !== this.#generation }
 }
@@ -1976,7 +1987,7 @@ export function validateActivityCommand(command) {
 export function validateVoiceCommand(command) {
   if (!command || typeof command !== 'object'
       || !validString(command.operationId, 100)
-      || !['voice_status', 'voice_join', 'voice_leave', 'voice_play'].includes(command.type)) {
+      || !['voice_status', 'voice_join', 'voice_leave', 'voice_play', 'voice_stop'].includes(command.type)) {
     throw new Error('Invalid Cloak voice command.')
   }
   if (Object.hasOwn(command, 'refreshRoster')
@@ -2196,6 +2207,18 @@ async function detachVoiceMedia() {
   voiceCaptureRoom = null
   if (session) resetVoiceReceiveState()
   if (failures.length) throw new AggregateError(failures, 'Cloak voice detach completed with an operation failure.')
+}
+
+// The voice stop word (docs/channels.md#voice-stop-word), in the order that leaves nothing audible: the music
+// queue first (so no track starts under the stop), then whatever the player is pumping (a reply, a clip or a mix),
+// its decoder, and the PCM already queued in the native source. Returns what was stopped, synchronously.
+export function stopVoiceOutput({ music, interlock, media, decoder, nativeOwner }) {
+  const stoppedMusic = music?.stopAll?.() === true
+  const playing = decoder != null
+  interlock.stop(media)
+  decoder?.stop()
+  const droppedMs = media ? (nativeOwner?.takeQueuedMs?.() ?? 0) : 0
+  return { music: stoppedMusic, speech: playing, droppedMs }
 }
 
 function interruptVoicePlayback() {
@@ -5683,7 +5706,15 @@ async function handleVoice(command) {
       })
     } else if (command.type === 'voice_leave') {
       leaveOutcome = await leaveExpectedVoiceRoom(client, command, { beforeLeave: () => voiceRuntime?.manualLeave() })
+    } else if (command.type === 'voice_stop') {
+      const stopped = stopVoiceOutput({ music: voiceMusic, interlock: voicePlaybackInterlock, media: voiceMedia,
+        decoder: voiceDecoder, nativeOwner: voiceNativeOwner })
+      countVoiceDiagnostic('stop-word')
+      emit({ type: 'voice_result', operationId: command.operationId, succeeded: true,
+        session: voiceSessionEnvelope(client), stopped })
+      return
     } else if (command.type === 'voice_play') {
+      const stopMark = voicePlaybackInterlock.stopMark()
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
@@ -5691,10 +5722,13 @@ async function handleVoice(command) {
       const waitStartedAt = performance.now()
       if (command.awaitQuiet === true) {
         const media = voiceMedia
-        waitOutcome = await waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true })
+        waitOutcome = await waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true
+          && !voicePlaybackInterlock.stoppedSince(stopMark) })
         countVoiceDiagnostic(`dead-air-${waitOutcome}`)
       }
       const waitedMs = Math.round(performance.now() - waitStartedAt)
+      if (voicePlaybackInterlock.stoppedSince(stopMark))
+        throw new Error('Cloak voice playback was stopped by the voice stop word.')
       // A reply is mixed into a playing track; otherwise it holds the player so no track starts
       // under it (voice-music.mjs). No await between this check and speak() below.
       const music = voiceMusic
@@ -5726,6 +5760,8 @@ async function handleVoice(command) {
         try { decoder.stop(); await decoder.settled() }
         catch (cleanup) { throw new AggregateError(playbackError ? [playbackError, cleanup] : [cleanup], 'Cloak playback cleanup is unconfirmed.') }
         if (voiceDecoder === decoder) voiceDecoder = null
+        if (voicePlaybackInterlock.stoppedSince(stopMark))
+          throw new Error('Cloak voice playback was stopped by the voice stop word.')
         if (playbackError) throw playbackError
         if (voicePlaybackInterlock.interrupted(generation))
           throw new Error('Cloak voice playback was interrupted by a session change.')
@@ -6892,6 +6928,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
+    } else if (value?.type === 'voice_stop') {
+      // Ahead of the voice queue, where a playing reply holds its place until the audio ends.
+      void handleVoice(value)
     } else if (['voice_join', 'voice_leave', 'voice_play'].includes(value?.type)) {
       // Playback resolves only after the audio ends. Keep media operations ordered
       // with one another without holding text delivery, typing, or reactions behind

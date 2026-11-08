@@ -23,6 +23,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
     [InlineData("empty_context_only")]
     [InlineData("empty_epoch_changed")]
     [InlineData("empty_binding_disabled")]
+    [InlineData("stop_word")]
+    [InlineData("stop_word_context_only")]
     public async Task VoiceIngressCollectsContextAndRechecksTurnAuthorityAfterTranscription(string scenario)
     {
         await WithVoiceNameFixtureAsync(async fixture =>
@@ -48,7 +50,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var spools = new CloakSpoolOwnership(settings);
             var queue = new ChannelVoiceIngressQueue(settings, spools);
             using var contexts = new ChannelVoiceContextStore(configuration);
-            var speaker = scenario is "context_only" or "empty_context_only" ? "context-only-speaker" : "allowed-speaker";
+            var speaker = scenario is "context_only" or "empty_context_only" or "stop_word_context_only" ? "context-only-speaker" : "allowed-speaker";
             var now = DateTime.UtcNow;
             var sessionId = Guid.NewGuid();
             var session = new ChannelVoiceSession("connected", "voice-name-scope", "voice-ingress-context", now,
@@ -57,7 +59,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
             contexts.Observe(account, 1, sessionId, session);
             var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
             var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
-            var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : "Nova, this came from the recorded speaker.");
+            var stopWord = scenario.StartsWith("stop_word", StringComparison.Ordinal);
+            var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : stopWord ? "Voice name agent, stop."
+                : "Nova, this came from the recorded speaker.");
+            var stopRequests = new List<Guid>();
+            var stops = new ChannelVoicePlaybackStops((id, _) => { lock (stopRequests) stopRequests.Add(id); return Task.CompletedTask; });
             var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Voice context test STT",
                 adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
             var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider),
@@ -74,7 +80,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 host,
                 fixture.Services.GetRequiredService<ChannelInboxStore>(), contexts,
                 new ChannelVoiceContextAuthorization(configuration), new DatabaseInitializationReadiness(),
-                NullLogger<ChannelVoiceIngressWorker>.Instance);
+                NullLogger<ChannelVoiceIngressWorker>.Instance, stops: stops, configuration: configuration);
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             Task? processing = null;
             Exception? primary = null;
@@ -132,7 +138,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     else Assert.Contains("could not complete transcription", warning);
                 }
                 var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
-                var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked";
+                // The stop word of an allowed speaker stops the bot's audio and is never recorded; anyone else's is room context.
+                Assert.Equal(scenario == "stop_word" ? [account.Id] : [], stopRequests);
+                var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked" or "stop_word_context_only";
                 if (retainsHistory)
                 {
                     var transcript = Assert.Single(snapshot.Transcripts);

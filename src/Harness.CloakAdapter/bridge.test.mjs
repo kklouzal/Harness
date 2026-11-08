@@ -122,6 +122,7 @@ import {
   voiceSessionEnvelope,
   voiceFollowTargetPresent,
   VoicePlaybackInterlock,
+  stopVoiceOutput,
   voiceUtteranceEnvelope,
   configureOutboundAttachmentLimits,
   configureInboundAttachmentLimit,
@@ -5549,4 +5550,39 @@ test('search candidates list YouTube Music songs with their artist, then playabl
     { source: 'youtube_video', title: 'Queen – Bohemian Rhapsody', channel: 'Queen Official', length: '6:00', views: 2,
       url: 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ' },
   ])
+})
+
+test('the voice stop command needs no room and carries no audio', () => {
+  assert.doesNotThrow(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op' }))
+  assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', audioPath: '/x.audio' }), /Unexpected/)
+  assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', scopeId: 's', conversationId: 'c' }), /Unexpected/)
+})
+
+test('the voice stop word stops music, the playing reply or clip, its decoder and queued audio at once', (t) => {
+  const interlock = new VoicePlaybackInterlock()
+  const generation = interlock.begin()
+  const mark = interlock.stopMark()
+  const order = []
+  const started = performance.now()
+  let playerStoppedAt = null
+  const stopped = stopVoiceOutput({
+    music: { stopAll: () => { order.push('music'); return true } },
+    interlock,
+    media: { player: { stop: () => { order.push('player'); playerStoppedAt = performance.now() } } },
+    decoder: { stop: () => order.push('decoder') },
+    nativeOwner: { takeQueuedMs: () => { order.push('queue'); return 240 } },
+  })
+  const latency = playerStoppedAt - started
+  t.diagnostic(`stop command to player stop: ${latency.toFixed(3)} ms`)
+  // The queue goes first, so no track starts under the stop; buffered PCM is dropped last.
+  assert.deepEqual(order, ['music', 'player', 'decoder', 'queue'])
+  assert.deepEqual(stopped, { music: true, speech: true, droppedMs: 240 })
+  // A stopped playback reports a stop, not a session change, and later playback is unaffected.
+  assert.equal(interlock.stoppedSince(mark), true)
+  assert.equal(interlock.interrupted(generation), true)
+  assert.equal(interlock.stoppedSince(interlock.stopMark()), false)
+  assert.ok(latency < 50, `stop took ${latency} ms`)
+  // Nothing playing and no voice media: nothing to stop, no failure.
+  assert.deepEqual(stopVoiceOutput({ music: null, interlock, media: null, decoder: null, nativeOwner: null }),
+    { music: false, speech: false, droppedMs: 0 })
 })

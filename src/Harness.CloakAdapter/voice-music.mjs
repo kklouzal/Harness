@@ -922,6 +922,14 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       ensureRunning()
       return true
     },
+    // The voice stop word: stops and empties the queue whichever server owns it; a reply being mixed in is
+    // stopped by the bridge with the player. True when something was playing or queued.
+    stopAll() {
+      const had = current !== null || queue.length > 0 || listings.size > 0
+      activeMix?.refuse()
+      clear()
+      return had
+    },
     // Stops whatever plays and empties the queue (and any playlist still being read).
     clear(serverId) {
       if (!owns(serverId)) return false

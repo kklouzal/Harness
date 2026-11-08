@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionFivePostgreSqlTests
 {
     // Everything schema 5 changed, as schema 4 had it.
-    internal const string RestoreSchemaFourSql = """
+    internal const string RestoreSchemaFourSql = SchemaVersionSixPostgreSqlTests.RestoreSchemaFiveSql + """
         UPDATE harness_schema_version SET version = 4;
         ALTER TABLE providers DROP COLUMN credential_kind, DROP COLUMN credential_ciphertext;
         DROP INDEX channel_outbox_source_run_idx, channel_outbox_source_message_idx, conversation_wakes_delivered_run_idx,
@@ -126,7 +126,7 @@ public sealed class SchemaVersionFivePostgreSqlTests
             await connection.OpenAsync(token);
             var refused = await Assert.ThrowsAsync<InvalidOperationException>(
                 () => DatabaseInitializer.RequireSchemaVersionAsync(connection, token));
-            Assert.Contains("version is 4 but this build requires 5", refused.Message, StringComparison.Ordinal);
+            Assert.Contains($"version is 4 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
         await TestDatabase.EnsureMigratedAsync(configuration, token);
@@ -276,7 +276,7 @@ public sealed class SchemaVersionFivePostgreSqlTests
     }
 
     // The schema's shape, independent of its name and of column numbers that dropped columns leave behind.
-    private static async Task<string[]> CatalogAsync(string connectionString)
+    internal static async Task<string[]> CatalogAsync(string connectionString)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -317,7 +317,7 @@ public sealed class SchemaVersionFivePostgreSqlTests
         return [.. rows];
     }
 
-    private static async Task ExecuteAsync(string connectionString, string sql, params (string Name, object Value)[] parameters)
+    internal static async Task ExecuteAsync(string connectionString, string sql, params (string Name, object Value)[] parameters)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -326,7 +326,7 @@ public sealed class SchemaVersionFivePostgreSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task<T> ScalarAsync<T>(string connectionString, string sql, params (string Name, object Value)[] parameters)
+    internal static async Task<T> ScalarAsync<T>(string connectionString, string sql, params (string Name, object Value)[] parameters)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
