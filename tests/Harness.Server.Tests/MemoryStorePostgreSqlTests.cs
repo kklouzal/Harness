@@ -37,6 +37,64 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
     }
 
+    // Pause on provider outage: an embedding provider that is down defers index jobs to the outage's next attempt without
+    // spending their bounded retries (eight failures quarantine a job), and they are indexed once it answers.
+    [PostgreSqlFact]
+    public async Task IndexJobsWaitForADownEmbeddingProviderWithoutSpendingAttempts()
+    {
+        var fixture = await Fixture.CreateAsync();
+        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        var probe = new ProviderOutageTests.ScriptedProbe();
+        await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, time);
+        try
+        {
+            var down = true;
+            var embeddings = new EmbeddingHandler(_ => [1, 0, 0]);
+            var handler = new DelegatingStub(async (request, token) => down
+                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") }
+                : await embeddings.SendForTestAsync(request, token));
+            var store = fixture.Store(handler, tracker);
+            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember beta");
+            for (var attempt = 0; attempt < 10; attempt++)
+            {
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            }
+            var job = await fixture.ReadJobAsync(sourceId);
+            Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
+            var outage = Assert.Single(tracker.Current());
+            Assert.Equal("HTTP 503", outage.Failure);
+            Assert.Equal(outage.NextAttemptAt, job.AvailableAt, TimeSpan.FromMilliseconds(1));
+            // Only the call that found it down reached the provider: later jobs waited without calling it.
+            Assert.Equal(1, handler.CallCount);
+
+            down = false;
+            probe.Next(outage.ProviderId, ProviderProbeResult.Up(new ProviderConfig(outage.ProviderId, null, outage.ProviderName,
+                ProviderTypes.LlamaCpp, null, "m", TimeSpan.FromSeconds(1), true, 0)));
+            time.Advance(TimeSpan.FromSeconds(30));
+            await ProviderOutageTests.Eventually(() => !tracker.IsDown(outage.ProviderId));
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            Assert.True(await fixture.MemoryExistsAsync(sourceId));
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
+    private sealed class DelegatingStub(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        internal int CallCount { get; private set; }
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return respond(request, cancellationToken);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task AttachedTextAndBinaryMetadataAreReindexedWithTheMessage()
     {
@@ -747,6 +805,9 @@ public sealed partial class MemoryStorePostgreSqlTests
         internal int CallCount { get; private set; }
         internal List<string> Inputs { get; } = [];
 
+        internal Task<HttpResponseMessage> SendForTestAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+            SendAsync(request, cancellationToken);
+
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             CallCount++;
@@ -827,7 +888,9 @@ public sealed partial class MemoryStorePostgreSqlTests
             return fixture;
         }
 
-        internal MemoryStore Store(HttpMessageHandler handler)
+        internal MemoryStore Store(HttpMessageHandler handler) => Store(handler, null);
+
+        internal MemoryStore Store(HttpMessageHandler handler, ProviderOutageTracker? outages)
         {
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             {
@@ -844,7 +907,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             return new MemoryStore(
                 configuration,
                 new ProviderRegistryStore(configuration),
-                catalog);
+                catalog, outages: outages);
         }
 
         internal async Task<Guid> ReplaceDefaultEmbeddingProviderAsync()
@@ -948,6 +1011,18 @@ public sealed partial class MemoryStorePostgreSqlTests
         internal Task HideMessageAsync(Guid sourceId) => ExecuteAsync(
             "UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@id",
             command => command.Parameters.AddWithValue("id", sourceId));
+
+        internal async Task<(int FailureAttempts, bool Quarantined, DateTime AvailableAt)> ReadJobAsync(Guid sourceId)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(
+                "SELECT failure_attempts, quarantined_at IS NOT NULL, available_at FROM memory_index_jobs WHERE source_message_id=@id", connection);
+            command.Parameters.AddWithValue("id", sourceId);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetInt32(0), reader.GetBoolean(1), reader.GetDateTime(2));
+        }
 
         internal async Task<bool> JobExistsAsync(Guid sourceId) => (long)await ScalarAsync(
             "SELECT count(*) FROM memory_index_jobs WHERE source_message_id = @id",
