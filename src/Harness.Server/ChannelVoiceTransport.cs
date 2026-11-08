@@ -470,6 +470,9 @@ internal sealed record ChannelVoiceOutboxItem(
     bool BindingActive,
     Guid? SourceRunId = null);
 
+/// <summary>One piece of a voice delivery: text to speak, or a generated clip (an attachment id) to play.</summary>
+internal readonly record struct ChannelVoiceSegment(string? Text, Guid? Clip);
+
 internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -622,28 +625,49 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     }
 
     /// <summary>
-    /// The clips generate_audio made in the delivery's run and published with its replies, in call order: they play after
-    /// the spoken reply. At most the attachments one message may carry.
+    /// What the delivery plays, in its run's output order (docs/channels.md#generated-audio): the reply, or, when the
+    /// run made clips with generate_audio, everything from the text that leads up to the first clip, each clip at its call,
+    /// between the text before and after it. Only clips published on the run's messages play, at most the attachments one
+    /// message may carry. A failed run's notice comes last.
     /// </summary>
-    internal async Task<IReadOnlyList<Guid>> ReadGeneratedClipsAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<ChannelVoiceSegment>> ReadPlaybackAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
-        if (item.SourceRunId is not { } run) return [];
+        var reply = new ChannelVoiceSegment(item.Content, null);
+        if (item.SourceRunId is not { } run) return [reply];
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand($$"""
-            SELECT a.id FROM message_attachments a
-            JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
-                AND t.conversation_id=a.conversation_id
-            WHERE t.run_id=@run AND t.owner_user_id=@owner AND t.provider_tool_name='{{GenerateAudioTool.Name}}'
-              AND t.status='succeeded' AND a.kind='audio' AND a.message_id IS NOT NULL
-            ORDER BY t.sequence, a.id
-            LIMIT {{AttachmentLimits.MaxFilesPerTurn}};
+            WITH clips AS MATERIALIZED (
+                SELECT t.run_sequence, t.sequence, a.id FROM message_attachments a
+                JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
+                    AND t.conversation_id=a.conversation_id
+                WHERE t.run_id=@run AND t.owner_user_id=@owner AND t.provider_tool_name='{{GenerateAudioTool.Name}}'
+                  AND t.status='succeeded' AND a.kind='audio' AND a.message_id IS NOT NULL
+                ORDER BY t.run_sequence, t.sequence, a.id
+                LIMIT {{AttachmentLimits.MaxFilesPerTurn}}
+            ), start AS (
+                SELECT COALESCE(
+                    (SELECT max(m.run_sequence) FROM messages m
+                     WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='assistant'
+                       AND m.run_sequence < (SELECT min(run_sequence) FROM clips)),
+                    (SELECT min(run_sequence) FROM clips)) AS run_sequence
+            )
+            SELECT run_sequence, sequence, id, NULL::text FROM clips
+            UNION ALL
+            SELECT m.run_sequence, 0, NULL, m.content FROM messages m, start
+            WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='assistant' AND m.run_sequence >= start.run_sequence
+            ORDER BY 1, 2;
+            SELECT status='succeeded' FROM runs WHERE id=@run AND owner_user_id=@owner;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("run", run);
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
-        var clips = new List<Guid>();
+        var segments = new List<ChannelVoiceSegment>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) clips.Add(reader.GetGuid(0));
-        return clips;
+        while (await reader.ReadAsync(cancellationToken))
+            segments.Add(reader.IsDBNull(2) ? new(reader.GetString(3), null) : new(null, reader.GetGuid(2)));
+        if (segments.Count == 0) return [reply];
+        await reader.NextResultAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken) || !reader.GetBoolean(0)) segments.Add(reply);
+        return segments;
     }
 
     /// <summary>
@@ -738,10 +762,26 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     }
 }
 
+/// <summary>
+/// The bridge playback a voice delivery drives (<see cref="CloakRuntimeHost"/>), so the delivery's order and its stop are
+/// testable without a bridge process.
+/// </summary>
+internal interface IChannelVoicePlayer
+{
+    /// <summary>Ownership transfers at entry; null when the account cannot take new audio.</summary>
+    Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(Guid accountId, string audioPath, CancellationToken cancellationToken);
+
+    Task<ChannelVoiceSession> ReadPlaybackSessionAsync(Guid accountId, CancellationToken cancellationToken);
+
+    /// <summary>Plays the spool and completes when it has played; awaitQuiet holds it until the room is quiet.</summary>
+    Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target, CloakSpoolOwnership.Lease spool,
+        CancellationToken cancellationToken, bool awaitQuiet = false);
+}
+
 internal sealed class ChannelVoiceOutboxWorker(
     ChannelVoiceOutboxStore store,
     ChannelVoiceOutboxWakeSignal wakeSignal,
-    CloakRuntimeHost cloak,
+    IChannelVoicePlayer cloak,
     ProviderSpeechService speech,
     CloakAdapterSettings settings,
     DatabaseInitializationReadiness readiness,
@@ -814,7 +854,7 @@ internal sealed class ChannelVoiceOutboxWorker(
         internal DateTime? EndedAt;
     }
 
-    private async Task DeliverAsync(
+    internal async Task DeliverAsync(
         ChannelVoiceOutboxItem item,
         CancellationToken cancellationToken)
     {
@@ -855,13 +895,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 cancellationToken);
             return;
         }
-        // The spoken reply, then the clips generate_audio made in its run (docs/channels.md#generated-audio-in-voice):
-        // the clip never cuts the lead-in off, and the stop word ends both.
-        var segments = new List<(string? Text, Guid? Clip)>();
-        if (!string.IsNullOrWhiteSpace(item.Content))
-            segments.AddRange(SpeechChunks(SpokenContent(item.Content)).Select(chunk => ((string?)chunk, (Guid?)null)));
-        foreach (var clip in await store.ReadGeneratedClipsAsync(item, cancellationToken))
-            segments.Add((null, clip));
+        // Speech and generated clips in the run's output order (docs/channels.md#generated-audio): a clip plays
+        // where its call sits, never cutting speech off, and the stop word ends everything after it.
+        var segments = PlanSegments(await store.ReadPlaybackAsync(item, cancellationToken));
         var stop = stops?.Begin(item.AccountId);
         try
         {
@@ -1040,11 +1076,31 @@ internal sealed class ChannelVoiceOutboxWorker(
         return result;
     }
 
-    internal static string SpokenContent(string content)
+    /// <summary>
+    /// The segments as spoken chunks and clips. All texts share the spoken budget: the text that would pass it is shortened
+    /// with the notice, and nothing after it plays, so the notice is the last thing heard.
+    /// </summary>
+    internal static IReadOnlyList<ChannelVoiceSegment> PlanSegments(IReadOnlyList<ChannelVoiceSegment> playback)
+    {
+        var planned = new List<ChannelVoiceSegment>();
+        var remaining = MaxSpokenResponseCharacters;
+        foreach (var segment in playback)
+        {
+            if (segment.Clip is not null) { planned.Add(segment); continue; }
+            if (string.IsNullOrWhiteSpace(segment.Text)) continue;
+            planned.AddRange(SpeechChunks(SpokenContent(segment.Text, remaining)).Select(chunk => new ChannelVoiceSegment(chunk, null)));
+            if (segment.Text.Length > remaining) break;
+            remaining -= segment.Text.Length;
+        }
+        return planned;
+    }
+
+    internal static string SpokenContent(string content, int limit = MaxSpokenResponseCharacters)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(content);
-        if (content.Length <= MaxSpokenResponseCharacters) return content;
-        var prefixLength = MaxSpokenResponseCharacters - TruncationNotice.Length;
+        if (content.Length <= limit) return content;
+        var prefixLength = limit - TruncationNotice.Length;
+        if (prefixLength <= 0) return TruncationNotice.Trim();
         if (char.IsHighSurrogate(content[prefixLength - 1])
             && char.IsLowSurrogate(content[prefixLength])) prefixLength--;
         return content[..prefixLength].TrimEnd() + TruncationNotice;

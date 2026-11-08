@@ -259,7 +259,8 @@ internal sealed class AssistantAttachmentService(
             cancellationToken, extra: new()
             {
                 ["generation"] = new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed },
-                ["playback"] = "Plays in the chat with your next message; in a Cloak voice channel it plays after your spoken reply. You have not heard it."
+                ["delivery"] = "here",
+                ["playback"] = "It plays here, right after what you wrote before this call. Continue naturally from this point; do not mention, point to or describe it. You have not heard it."
             });
     }
 

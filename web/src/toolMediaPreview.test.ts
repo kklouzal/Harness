@@ -4,6 +4,7 @@ import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { loadViewedMedia, parseViewedMedia, ToolMediaPreview, ViewedMediaContent } from './toolMediaPreview.ts'
+import { GeneratedToolAudio } from './generatedToolImage.ts'
 
 const tool = { id: 'view-id', providerToolName: 'media_view', status: 'succeeded' as const }
 
@@ -24,12 +25,19 @@ test('expanded media views and Cloak captures mount lazy metadata while generati
   }
   const generated = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'image_generate' }, expanded: true }))
   assert.match(generated, /\/api\/tool-executions\/view-id\/image/)
-  const audio = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio' }, expanded: true }))
+  // A generated clip is not a bubble preview: it plays inline at its call (GeneratedToolAudio, below).
+  assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio' }, expanded: true })), '')
+})
+
+test('a generated clip renders inline at its call, collapsed or not, and never with an autoplay attribute', () => {
+  const audio = renderToStaticMarkup(createElement(GeneratedToolAudio, { tool: { ...tool, providerToolName: 'generate_audio' } }))
   assert.match(audio, /<audio/)
   assert.match(audio, /src="\/api\/tool-executions\/view-id\/audio"/)
   assert.match(audio, /preload="metadata"/)
   assert.doesNotMatch(audio, /autoplay/i)
-  assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio', status: 'failed' as const }, expanded: true })), '')
+  for (const status of ['running', 'failed'] as const)
+    assert.equal(renderToStaticMarkup(createElement(GeneratedToolAudio, { tool: { ...tool, providerToolName: 'generate_audio', status } })), '')
+  assert.equal(renderToStaticMarkup(createElement(GeneratedToolAudio, { tool })), '')
 })
 
 test('image, video and audio previews use only the exact local snapshot with a download fallback', () => {

@@ -1522,7 +1522,7 @@ internal static class FeatureEndpoints
             SELECT attachment.message_id, attachment.id, attachment.original_file_name,
                    attachment.kind, attachment.media_type, attachment.byte_length,
                    encode(attachment.sha256, 'hex'), attachment.workspace_relative_path,
-                   attachment.created_at
+                   attachment.created_at, attachment.source_tool_execution_id
             FROM message_attachments attachment
             WHERE attachment.owner_user_id=@owner_user_id
               AND attachment.conversation_id=@conversation_id
@@ -3160,7 +3160,7 @@ internal static class FeatureEndpoints
     {
         const string sql = """
             SELECT id, original_file_name, kind, media_type, byte_length,
-                   encode(sha256, 'hex'), workspace_relative_path, created_at
+                   encode(sha256, 'hex'), workspace_relative_path, created_at, source_tool_execution_id
             FROM message_attachments
             WHERE owner_user_id=@owner AND message_id=@message
             ORDER BY ordinal;

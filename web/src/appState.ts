@@ -539,7 +539,9 @@ const isAttachment = (attachment: unknown): attachment is SnapshotAttachment => 
   attachment.byteLength >= 0 && typeof attachment.sha256 === 'string' &&
   /^[0-9a-f]{64}$/.test(attachment.sha256) &&
   typeof attachment.workspacePath === 'string' && attachment.workspacePath.length > 0 &&
-  typeof attachment.createdAt === 'string'
+  typeof attachment.createdAt === 'string' &&
+  (attachment.sourceToolExecutionId === undefined || attachment.sourceToolExecutionId === null
+    || isId(attachment.sourceToolExecutionId))
 
 // The server writes `rewound` only as true; absence means visible.
 const isRewoundFlag = (value: unknown) => value === undefined || value === true

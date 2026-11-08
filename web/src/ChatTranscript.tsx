@@ -70,6 +70,12 @@ export const ChatTranscript = memo(function ChatTranscript({
   editTurn, subagentLinks, mcpResourceLinks, injections = null,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
+  // The generate_audio clips this window plays at their calls (ToolGroupBubble): the messages they are published on do not
+  // repeat them. Keyed by their ids, so only a newly finished call or a moved window changes it.
+  const inlineClipKey = rows.flatMap((row) => row.kind === 'tool-group'
+    ? row.tools.filter((tool) => tool.providerToolName === 'generate_audio' && tool.status === 'succeeded').map((tool) => tool.id)
+    : []).join(',')
+  const inlineClips = useMemo((): ReadonlySet<string> => new Set(inlineClipKey ? inlineClipKey.split(',') : []), [inlineClipKey])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
   // of them are unchanged, so moving the history window re-renders only rows it adds.
   const placement = useMemo(() => injections ? placeInjections(rows, injections.injections, injections.inputSpans) : null, [injections, rows])
@@ -77,7 +83,7 @@ export const ChatTranscript = memo(function ChatTranscript({
     placement,
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-    editTurn, subagentLinks, mcpResourceLinks,
+    editTurn, subagentLinks, mcpResourceLinks, inlineClips,
   ])
   return renderTranscript(
     rows,
@@ -96,7 +102,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           timestamp={message.createdAt}
           tool={questionTool}
         />
-      ) : <TranscriptMessage assistantName={assistantName} message={message} usage={usage}
+      ) : <TranscriptMessage assistantName={assistantName} inlineClips={inlineClips} message={message} usage={usage}
         onEdit={editTurn && isEditableTurnMessage(message) ? editTurn : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
@@ -180,8 +186,10 @@ const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.me
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips }: {
   message: Message
+  /** Tool calls whose clip the transcript shows at the call: left out of this message's files. */
+  inlineClips: ReadonlySet<string>
   usage: string | null
   assistantName: string | null
   onEdit: ((message: Message) => void) | null
@@ -190,6 +198,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
   const reports = useMemo(() => subagentLinks && message.role === 'user' ? subagentReportIds(message.content) : [],
     [message.content, message.role, subagentLinks])
+  const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
+    !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
   return (
     <article data-role={message.role}>
       <div className="message-header">
@@ -202,9 +212,9 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
-      {(message.attachments?.length ?? 0) > 0 && (
+      {attachments.length > 0 && (
         <ul className="message-attachments" aria-label="Message files">
-          {message.attachments!.map((attachment) => (
+          {attachments.map((attachment) => (
             <li key={attachment.id}>
               <div className="attachment-item-main">
                 <AttachmentInlineMedia attachment={attachment} />
@@ -227,6 +237,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
+  && previous.inlineClips === next.inlineClips
   && previous.onEdit === next.onEdit && previous.subagentLinks === next.subagentLinks
   && renderedMessageEqual(previous.message, next.message))
 

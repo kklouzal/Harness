@@ -1,7 +1,7 @@
 import { createElement, useEffect, useState } from 'react'
 import { ApiError, api } from './appApi.ts'
 import type { ToolExecution } from './appTypes.ts'
-import { GeneratedToolAudio, GeneratedToolImage } from './generatedToolImage.ts'
+import { GeneratedToolImage } from './generatedToolImage.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
@@ -38,7 +38,6 @@ const viewedMediaTools = new Set(['media_view', 'cloak_capture', 'desktop_view',
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null
   if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { tool, expanded })
-  if (tool.providerToolName === 'generate_audio') return createElement(GeneratedToolAudio, { tool, expanded })
   if (!tool.providerToolName || !viewedMediaTools.has(tool.providerToolName)) return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }

@@ -507,7 +507,8 @@ internal sealed class CloakRuntimeHost(
     ILogger<CloakRuntimeHost> logger,
     ChannelVoiceActivityLog? voiceActivity = null,
     ChannelLifecycleWakeSignal? lifecycleWake = null,
-    ChannelMcpElicitationCardWakeSignal? cardWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
+    ChannelMcpElicitationCardWakeSignal? cardWake = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter,
+    IChannelVoicePlayer
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -889,7 +890,7 @@ internal sealed class CloakRuntimeHost(
             : await process.ReadVoiceSessionAsync(cancellationToken);
     }
 
-    internal async Task<ChannelVoiceSession> ReadPlaybackSessionAsync(
+    public async Task<ChannelVoiceSession> ReadPlaybackSessionAsync(
         Guid accountId,
         CancellationToken cancellationToken)
     {
@@ -922,7 +923,7 @@ internal sealed class CloakRuntimeHost(
     }
 
     // Ownership transfers at entry, including cancellation or an unavailable account.
-    internal async Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(
+    public async Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(
         Guid accountId, string audioPath, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
@@ -947,7 +948,7 @@ internal sealed class CloakRuntimeHost(
 
     /// <param name="awaitQuiet">Hold the audio until nobody in the room is speaking (the first chunk of
     /// a reply: docs/channels.md, "Speaking into dead air").</param>
-    internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
+    public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,

@@ -435,10 +435,14 @@ public sealed class StableAudioProviderTests
         }
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == GenerateAudioTool.Name);
         var description = GenerateAudioTool.ToolDefinition.Description;
-        // Explicit asks, and the sound an agent's speech cannot make even when nobody says "generate".
-        foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "ambience", "sound effect", "humming", "whistling",
-                     "beat", "imitation", "can't make with speech", "never says 'generate'", "1–380 s", "1–30 s", "seconds to minutes",
-                     "voice channel" })
+        // The sound an agent's words cannot make, for implied cues as well as requests, but never for speech or talk about
+        // sound; the clip plays exactly at the call, so the agent places it there and never announces or describes it.
+        foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "lullaby", "ambience", "sound effect", "humming",
+                     "whistling", "beat", "imitation", "your words can't", "implied cues", "too quiet", "instrument picked up",
+                     "celebration", "game moment", "what does X sound like?", "Not for speech, recommendations or explaining a sound",
+                     "plays exactly where you call this, in chat and voice", "call it where the sound belongs, then carry on",
+                     "never announce, point to or describe it", "1–380 s", "1–30 s", "no lyrics", "seconds to minutes",
+                     "cancelled work may run", "no blind retry" })
             Assert.Contains(hint, description);
     }
 

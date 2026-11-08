@@ -4887,6 +4887,50 @@ test('multi-file delivery uploads one message with one receipt and no plaintext 
   assert.deepEqual(result, { outcome: 'sent', externalMessageId: 'persisted' })
 })
 
+test('a generated clip leads its reply as its own message, before the text and the other files', async () => {
+  const clip = { path: '/private/clip', fileName: 'music.ogg', kind: 'audio', byteLength: 3,
+    mediaType: 'audio/ogg', leading: true }
+  const notes = { path: '/private/notes', fileName: 'notes.txt', kind: 'file', byteLength: 3,
+    mediaType: 'text/plain', leading: false }
+  const replyTo = { messageId: 'source', userId: 'peer', occurredAt: '2026-10-28T00:00:00.000Z' }
+  const read = async (attachment) => ({ name: attachment.fileName, bytes: Buffer.from('abc') })
+  const calls = []
+  const client = { user: { id: 'bot' },
+    async sendFiles(server, channel, files, options) {
+      calls.push({ files: files.map((file) => file.name), text: options.text, replyTo: options.replyTo?.messageId ?? null })
+      return receiptFixture()
+    },
+    async send(server, channel, text, options) {
+      calls.push({ text, replyTo: options?.replyTo?.messageId ?? null }); return receiptFixture()
+    } }
+  assert.deepEqual(await executeSend(sendFixture({ attachments: [notes, clip], replyTo }), client, read),
+    { outcome: 'sent', externalMessageId: 'persisted' })
+  // The clip first, alone and without the reply reference; then the text, which keeps it, with the other files.
+  assert.deepEqual(calls, [
+    { files: ['music.ogg'], text: undefined, replyTo: null },
+    { files: ['notes.txt'], text: 'hello', replyTo: 'source' }])
+
+  calls.length = 0
+  assert.deepEqual(await executeSend(sendFixture({ attachments: [clip], replyTo }), client, read),
+    { outcome: 'sent', externalMessageId: 'persisted' })
+  assert.deepEqual(calls, [{ files: ['music.ogg'], text: undefined, replyTo: null }, { text: 'hello', replyTo: 'source' }])
+
+  // A direct message the same way.
+  const dm = []
+  await executeSend(sendFixture({ conversationKind: 'direct', scopeId: null, targetUserId: 'peer', attachments: [clip] }), {
+    user: { id: 'bot' },
+    async sendFilesDM(user, files, options) { dm.push(['files', files.map((file) => file.name), options.text]); return receiptFixture({ isDM: true, serverId: null }) },
+    async sendDM(user, text) { dm.push(['text', text]); return receiptFixture({ isDM: true, serverId: null }) },
+  }, read)
+  assert.deepEqual(dm, [['files', ['music.ogg'], undefined], ['text', 'hello']])
+
+  // A clip read from its spool before anything is sent: a local failure leaves the reply definitely unsent.
+  assert.equal((await executeSend(sendFixture({ attachments: [clip, notes] }), {
+    user: { id: 'bot' }, async sendFiles() { assert.fail('Nothing is sent before every file is read') },
+  }, async (attachment) => { if (attachment.leading !== true) throw new Error('Spool missing'); return read(attachment) })).outcome, 'failed')
+  assert.throws(() => validateSendCommand(sendFixture({ attachments: [{ ...clip, leading: 'yes' }] })), /Invalid Cloak send/)
+})
+
 test('startup requires bounded outbound attachment limits and installs exactly Core values', () => {
   const base = { mode: 'runtime', token: 'a.b.secret', keystorePath: '/state/keys.json',
     mediaRoot: '/tmp/media', commands: [] }
