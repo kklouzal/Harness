@@ -67,7 +67,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: storage-helper
-          image: harness-storage-helper:5d47f56229d0
+          image: harness-storage-helper:8564b2d3a52a
           imagePullPolicy: IfNotPresent
           env:
             - name: HARNESS_STORAGE_WORKSPACE_ROOT
