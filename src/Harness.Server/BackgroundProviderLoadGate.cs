@@ -20,10 +20,17 @@ internal enum BackgroundProviderWorkload
 // "background", so TensorFold keeps serving foreground requests first. Load
 // readings are advisory and up to TensorFoldServerStatsReader.AvailableLifetime
 // old; TensorFold admission decides.
+//
+// A provider that is down (ProviderOutageTracker, any shared provider type) defers
+// the work too, unbounded: nothing is sent to it until its tracker's probe sees it
+// answer, and a recheck is an in-memory read. A job whose own call finds the
+// provider down reports it (DeferForOutageAsync) and is deferred the same way, so
+// the outage, not each worker's failure hold, decides when the work runs again.
 internal sealed class BackgroundProviderLoadGate(
     TensorFoldServerStatsReader statsReader,
     ILogger<BackgroundProviderLoadGate> logger,
-    TimeProvider? timeProvider = null)
+    TimeProvider? timeProvider = null,
+    ProviderOutageTracker? outages = null)
 {
     internal static readonly TimeSpan MaximumDeferral = TimeSpan.FromMinutes(10);
     // Callers recheck a deferred job after about this long (skill learning's
@@ -41,6 +48,7 @@ internal sealed class BackgroundProviderLoadGate(
     {
         ArgumentNullException.ThrowIfNull(provider);
         if (!Enum.IsDefined(workload)) throw new ArgumentOutOfRangeException(nameof(workload));
+        if (outages?.IsDown(provider.Id) == true) return false;
         if (provider.Type != ProviderTypes.TensorFold) return true;
         var reading = await statsReader.ReadAsync(provider, cancellationToken);
         var load = reading.Stats?.BusyReason();
@@ -92,6 +100,30 @@ internal sealed class BackgroundProviderLoadGate(
         return decision is Decision.Admitted or Decision.Resumed or Decision.Bounded;
     }
 
+    /// <summary>
+    /// A background job's own provider call failed. When the failure means the provider is down (connection, HTTP 5xx
+    /// or 429; a timeout is not, since background calls legitimately wait behind foreground work), the shared tracker
+    /// records it and the caller defers the job as for load (no attempt, error or hold is recorded).
+    /// </summary>
+    internal async Task<bool> DeferForOutageAsync(ProviderConfig? provider, Guid ownerUserId, Exception exception,
+        CancellationToken cancellationToken)
+    {
+        if (outages is null || provider is null || !ProviderOutageSchedule.Participates(provider.Type)
+            || cancellationToken.IsCancellationRequested
+            || BackgroundOutage(exception) is not { } failure) return false;
+        await outages.ReportAsync(provider, ownerUserId, failure, cancellationToken);
+        return true;
+    }
+
+    internal static ProviderTransientRetry.Failure? BackgroundOutage(Exception exception)
+    {
+        for (var current = exception; current is not null; current = current.InnerException)
+            if (ProviderTransientRetry.Classify(current, providerDeadlineExpired: false)
+                is { Kind: not ProviderTransientRetry.FailureKind.Timeout } failure)
+                return failure;
+        return null;
+    }
+
     private void Track((string, BackgroundProviderWorkload) key, Window window)
     {
         if (windows.Count >= MaximumTrackedWindows)
@@ -105,6 +137,9 @@ internal sealed class BackgroundProviderLoadGate(
     private sealed record Window(long Since, long LastDeferredAt);
 }
 
-// Dispatch was deferred for provider load: the caller returns its job to pending.
-internal sealed class ProviderLoadDeferredException()
-    : Exception("Background work was deferred while its provider reported load.");
+// Dispatch was deferred for provider load or a provider outage: the caller returns its job to pending.
+internal class ProviderLoadDeferredException(string message = "Background work was deferred while its provider reported load.")
+    : Exception(message);
+
+internal sealed class ProviderOutageDeferredException()
+    : ProviderLoadDeferredException("Background work was deferred while its provider is down.");

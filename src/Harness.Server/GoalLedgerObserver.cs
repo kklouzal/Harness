@@ -10,7 +10,8 @@ internal sealed class GoalLedgerObserver(
     ILogger<GoalLedgerObserver> logger,
     IRuntimeSettingsAccessor runtimeSettings,
     GoalProgressSummarizer? goalSummarizer = null,
-    RuntimeContextStatusService? runtimeContextStatusService = null)
+    RuntimeContextStatusService? runtimeContextStatusService = null,
+    ProviderOutageTracker? outages = null)
 {
     private readonly RuntimeContextStatusService guidanceRole = runtimeContextStatusService ?? new();
     private readonly GoalProgressSummarizer progressSummarizer = goalSummarizer ?? new(providerRegistry, providerAdapters, runtimeSettings);
@@ -519,7 +520,13 @@ internal sealed class GoalLedgerObserver(
         }
         catch (Exception exception)
         {
-            var shouldHold = ShouldHoldFailure(exception);
+            // An idle observation whose provider is down records the outage on the shared tracker and is not held: the
+            // evidence stays eligible, and the pending worker's gate defers it until the provider answers again.
+            var outage = runId == Guid.Empty && outages is not null && provider is not null
+                && ProviderOutageSchedule.Participates(provider.Type) && !cancellationToken.IsCancellationRequested
+                ? BackgroundProviderLoadGate.BackgroundOutage(exception) : null;
+            if (outage is not null) await outages!.ReportAsync(provider!, ownerUserId, outage, cancellationToken);
+            var shouldHold = outage is null && ShouldHoldFailure(exception);
             var settled = source is { HasNewEvents: true }
                 && await TryFailAsync(source, ownerUserId, conversationId, FailureText(exception), failedUsage,
                     holdGeneration: shouldHold);

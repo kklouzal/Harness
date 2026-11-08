@@ -2544,7 +2544,8 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {RunResponse.ProviderWaitSql}
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             {(window.Narrowed ? $"AND ({HistoryWindow.RunSql("runs")} OR @before_run_id::uuid IS NULL AND status IN ('queued', 'running'))" : "")}
@@ -2712,10 +2713,11 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string sql = $"""
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {RunResponse.ProviderWaitSql}
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;

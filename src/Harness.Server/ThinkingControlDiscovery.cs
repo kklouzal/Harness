@@ -275,10 +275,14 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(discoveryBudget);
                 ProviderThinkingProfile? discovered;
+                Exception? unreachable = null;
                 try { discovered = await DiscoverAsync(provider, timeout.Token); }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                { discovered = null; }
+                {
+                    discovered = null;
+                    if (exception is HttpRequestException or IOException) unreachable = exception;
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (discovered is null && entry.Initialized && entry.Answered)
                 {
@@ -292,6 +296,12 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                             provider.Id, provider.Model);
                     return entry.Profile;
                 }
+                // A provider that cannot be reached gave no answer at all. Caching "unknown" for it would leave work
+                // started right after it comes back (a run resuming from an outage pause) with a degraded profile and
+                // another prompt prefix; the caller sees the provider unavailable instead, and nothing is cached.
+                if (unreachable is not null)
+                    throw new ProviderContextUnavailableException(
+                        "Thinking-profile discovery could not reach the provider.", unreachable);
                 var profile = discovered ?? ProviderThinkingProfile.Unknown;
                 if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
                 profile = profile with { PromptPreparation = preparation };

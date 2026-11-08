@@ -109,6 +109,19 @@ internal sealed class MemoryMaintenanceCoordinator(
         }
         catch (Exception exception)
         {
+            // A Dreaming quantum calls only the curator provider: when it is down (shared tracker) the run is released
+            // like a load deferral, without spending a retry. A consolidation also embeds, so its failure cannot name
+            // the provider that failed and keeps its retry policy.
+            if (loadGate is not null && run.Kind == MemoryMaintenanceStore.MaintenanceKind.Dream
+                && BackgroundProviderLoadGate.BackgroundOutage(exception) is not null
+                && await loadGate.DeferForOutageAsync(await providerRegistry.GetDefaultMemoryCuratorAsync(run.OwnerUserId,
+                    cancellationToken), run.OwnerUserId, exception, cancellationToken))
+            {
+                if (!await store.DeferAsync(run, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
+                    && logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation("Memory maintenance outage deferral was stale for run {RunId}", run.Id);
+                return new MaintenanceWorkResult(false, false);
+            }
             var category = FailureCategory(exception);
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(

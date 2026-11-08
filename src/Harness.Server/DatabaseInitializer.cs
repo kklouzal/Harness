@@ -3594,7 +3594,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 6;
+    internal const int SchemaVersion = 7;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3804,6 +3804,10 @@ internal sealed class DatabaseInitializer(
             await providerCredential.ExecuteNonQueryAsync(cancellationToken);
         await using (var audioDefaults = new NpgsqlCommand(AudioGenerationDefaultsSql, connection, transaction))
             await audioDefaults.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 7: runs paused for a provider outage and the outage schedule (ProviderOutage.cs). After the audio
+        // defaults, so a fresh schema and a migrated one have the same column order.
+        await using (var providerOutages = new NpgsqlCommand(RunProviderPauseStore.SchemaSql, connection, transaction))
+            await providerOutages.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

@@ -28,12 +28,21 @@ internal static class SystemProjections
         -- wakes. An idle worker pass is then this one statement instead of one owner transaction per account; the
         -- claim or schedule read still happens in each listed owner's transaction. Each reads only its queue's
         -- partial index, and returns account IDs only.
+        -- A run paused for its provider whose provider answered again (provider_wait_resume_at) is claimable as well.
         CREATE OR REPLACE FUNCTION harness_owners_with_queued_runs() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS
             $fn$
             SELECT account.id FROM users account
-            WHERE account.state='active' AND account.id IN (SELECT owner_user_id FROM runs WHERE status='queued')
+            WHERE account.state='active' AND (account.id IN (SELECT owner_user_id FROM runs WHERE status='queued')
+                OR account.id IN (SELECT owner_user_id FROM runs
+                    WHERE provider_wait_since IS NOT NULL AND provider_wait_resume_at IS NOT NULL))
             ORDER BY account.id
+            $fn$;
+        -- Accounts in any state with a run paused for a provider outage (ProviderOutage.cs): resume, end and startup recovery.
+        CREATE OR REPLACE FUNCTION harness_owners_with_paused_runs() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT DISTINCT owner_user_id FROM runs WHERE provider_wait_since IS NOT NULL ORDER BY owner_user_id
             $fn$;
         CREATE OR REPLACE FUNCTION harness_owners_with_queued_exec_jobs() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS
@@ -97,7 +106,8 @@ internal static class SystemProjections
                       'harness_reject_retired_attachment_identity', 'harness_owners_with_queued_runs',
                       'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
                       'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
-                      'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs')
+                      'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
+                      'harness_owners_with_paused_runs')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
