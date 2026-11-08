@@ -17,6 +17,8 @@ public sealed class ChannelVoiceStopTests
     [InlineData("Please stop it, Nova")]
     [InlineData("Stop Nova now")]
     [InlineData("…Nova — stop!")]
+    [InlineData("Nova, please stop.")]
+    [InlineData("Nova okay stop it")]
     public void TheAgentsNameWithTheStopPhraseIsACommand(string transcript)
     {
         Assert.True(ChannelVoiceStopWord.MayBeCommand(transcript));
@@ -35,6 +37,8 @@ public sealed class ChannelVoiceStopTests
     [InlineData("Nova, stop it now please")]
     [InlineData("I told Nova to stop")]
     [InlineData("stop stop stop stop Nova")]
+    [InlineData("Nova, please please stop")]
+    [InlineData("Nova, please don't stop")]
     public void ASentenceThatOnlyContainsStopIsNot(string transcript) =>
         Assert.False(ChannelVoiceStopWord.IsCommand(transcript, "Nova"));
 

@@ -6,7 +6,7 @@ using System.Text;
 /// The voice stop word (docs/channels.md#voice-stop-word): an utterance that is only the agent's name and "stop" stops
 /// every sound the bot plays in its voice channel. The match is strict, so a sentence that merely contains "stop" ("don't
 /// stop the music", "Nova, can you stop the timer") stays an ordinary utterance: the name and the stop phrase, optionally
-/// with a greeting or "please" before, a short object ("it", "that", "talking") after, and repeated "stop"s.
+/// with a greeting or "please" before (or "please" between name and stop), a short object ("it", "that", "talking") after, and repeated "stop"s.
 /// </summary>
 internal static class ChannelVoiceStopWord
 {
@@ -26,8 +26,10 @@ internal static class ChannelVoiceStopWord
         if (at < 0) return false;
         var before = tokens[..at];
         var after = tokens[(at + name.Count)..];
-        // "Nova, stop", "hey Nova stop it": the stop phrase follows the name.
-        if (before.All(Leading.Contains) && before.Count <= 2 && StopPhrase(after)) return true;
+        // "Nova, stop", "hey Nova stop it", "Nova, please stop": the stop phrase follows the name, after at most one
+        // politeness word.
+        var polite = after.Count > 0 && after[0] is "please" or "ok" or "okay" ? 1 : 0;
+        if (before.All(Leading.Contains) && before.Count <= 2 && StopPhrase(after[polite..])) return true;
         // "Stop, Nova", "please stop it Nova now": it precedes the name, which may end with "please" or "now".
         var leading = before.TakeWhile(Leading.Contains).Count();
         return leading <= 2 && StopPhrase(before[leading..]) && after.Count <= 1 && after.All(token => token is "please" or "now");

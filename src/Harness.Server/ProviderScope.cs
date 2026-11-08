@@ -16,21 +16,6 @@ internal static class ProviderScope
 
 internal static class ProviderDefaultRoles
 {
-    // Column and the role name recorded when a default is explicitly unavailable.
-    internal static readonly (string Column, string Role)[] Auxiliary =
-    [
-        ("default_goal_ledger_provider_id", "goal_ledger"),
-        ("default_skill_learning_provider_id", "skill_learning"),
-        ("default_compaction_provider_id", "compaction"),
-        ("default_memory_curator_provider_id", "memory_curator"),
-        ("default_embedding_provider_id", "embedding"),
-        ("default_speech_to_text_provider_id", "speech_to_text"),
-        ("default_text_to_speech_provider_id", "text_to_speech"),
-        ("default_image_generation_provider_id", "image_generation"),
-        ("default_music_generation_provider_id", "music_generation"),
-        ("default_sound_effect_generation_provider_id", "sound_effect_generation"),
-    ];
-
     internal const string InstanceChatRole = "chat";
 }
 

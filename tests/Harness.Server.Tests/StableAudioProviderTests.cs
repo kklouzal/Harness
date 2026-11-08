@@ -269,6 +269,91 @@ public sealed class StableAudioProviderTests
     }
 
     [Fact]
+    public async Task AQueuePositionThatIsNotAnIntegerIsIgnoredNotAFailure()
+    {
+        // Diagnostic fields of an untrusted server: a fractional or huge rank must not escape as a FormatException.
+        var server = new FakeGradio(MusicConfig, Wave(2));
+        server.Events = id =>
+        [
+            Event(new { msg = "estimation", event_id = id, rank = 1.5, queue_size = 1e20 }),
+            Completed(id, FileData(WavPath), null, "Seed: 1")
+        ];
+        Assert.Equal(2, (await Generate(server)).DurationSeconds, 3);
+    }
+
+    [Fact]
+    public async Task AWaveWithoutADeclaredLengthIsRefusedOnceItRunsPastTheRequestedDuration()
+    {
+        // ffmpeg's unseekable WAV writer declares no length; 10 s of audio for a 2 s request is refused as it streams,
+        // not after reading (and encoding) up to the 160 MiB cap. The source never ends: only that early refusal returns.
+        var wave = Wave(10, sampleRate: 8_000, channels: 1);
+        BitConverter.GetBytes(uint.MaxValue).CopyTo(wave, 4);
+        BitConverter.GetBytes(uint.MaxValue).CopyTo(wave, 40);
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        var refused = await Assert.ThrowsAsync<ProviderProtocolException>(() => GeneratedAudioEncoder.EncodeAsync(
+            new EndlessStream(wave), 2, GradioAudioTransport.MaxWaveBytes, cancel.Token).WaitAsync(TimeSpan.FromSeconds(20)));
+        Assert.Contains("different length", refused.Message);
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")] // Shell scripts stand in for ffmpeg.
+    public async Task AnEncoderWritingPastTheClipLimitIsEndedInsteadOfBlockingItsInput()
+    {
+        // An encoder whose output outgrows the limit while it no longer reads its input (`yes`, ignoring ffmpeg's
+        // arguments): the overflowing output pipe is closed, so the input writer fails promptly instead of blocking on a
+        // full pipe, and the limit is reported. An encoder that stops reading and fails is reported as itself.
+        var directory = Directory.CreateTempSubdirectory("harness-encoder-");
+        try
+        {
+            string Script(string name, string body)
+            {
+                var path = Path.Combine(directory.FullName, name);
+                File.WriteAllText(path, "#!/bin/sh\n" + body + "\n");
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+                return path;
+            }
+            var refused = await Assert.ThrowsAsync<ProviderProtocolException>(() => GeneratedAudioEncoder.EncodeAsync(
+                new MemoryStream(Wave(2, floatSamples: true)), 2, GradioAudioTransport.MaxWaveBytes, CancellationToken.None,
+                executable: Script("endless", "exec yes")).WaitAsync(TimeSpan.FromSeconds(20)));
+            Assert.Contains("MiB limit", refused.Message);
+            var failed = await Assert.ThrowsAsync<InvalidOperationException>(() => GeneratedAudioEncoder.EncodeAsync(
+                new MemoryStream(Wave(2, floatSamples: true)), 2, GradioAudioTransport.MaxWaveBytes, CancellationToken.None,
+                executable: Script("failing", "echo 'Unknown encoder libopus' >&2; exit 1")).WaitAsync(TimeSpan.FromSeconds(20)));
+            Assert.Contains("ffmpeg failed: Unknown encoder libopus", failed.Message);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    // Returns its bytes, then waits for more that never come (until cancelled).
+    private sealed class EndlessStream(byte[] bytes) : Stream
+    {
+        private int _position;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position == bytes.Length)
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+                return 0;
+            }
+            var count = Math.Min(buffer.Length, Math.Min(bytes.Length - _position, 4096));
+            bytes.AsMemory(_position, count).CopyTo(buffer);
+            _position += count;
+            return count;
+        }
+    }
+
+    [Fact]
     public async Task AudioServiceUsesTheSoundEffectDefaultThenAMusicDefaultThatCanMakeThem()
     {
         var plugin = new RecordingAudioPlugin("test-both", ProviderCapabilities.MusicGeneration | ProviderCapabilities.SoundEffectGeneration);

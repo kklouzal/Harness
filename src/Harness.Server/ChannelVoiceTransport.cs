@@ -477,6 +477,9 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly OwnerRotation _rotation = new();
 
+    // How long a claimed delivery holds its row before recovery may settle it; each generated clip renews it.
+    internal const string LeaseInterval = "30 minutes";
+
     internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
     {
         const string sql = """
@@ -559,7 +562,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         Guid owner,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string sql = $$"""
             WITH candidate AS (
                 SELECT o.id,
                        a.type='cloak'
@@ -592,7 +595,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             )
             UPDATE channel_voice_outbox o
             SET status='playing', attempt_count=attempt_count+1,
-                lease_until=clock_timestamp()+interval '30 minutes',
+                lease_until=clock_timestamp()+interval '{{LeaseInterval}}',
                 updated_at=clock_timestamp()
             FROM candidate WHERE o.id=candidate.id
             RETURNING o.id, o.owner_user_id, o.account_id, o.attempt_count,
@@ -641,6 +644,25 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) clips.Add(reader.GetGuid(0));
         return clips;
+    }
+
+    /// <summary>
+    /// Extends a playing delivery's lease as its claim set it; false when the delivery no longer holds its row (recovery,
+    /// route settlement or an administrative change settled it), when nothing more may be played.
+    /// </summary>
+    internal async Task<bool> RenewLeaseAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        const string sql = $$"""
+            UPDATE channel_voice_outbox
+            SET lease_until=clock_timestamp()+interval '{{LeaseInterval}}', updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     internal async Task<byte[]?> ReadClipAsync(ChannelVoiceOutboxItem item, Guid attachmentId, CancellationToken cancellationToken)
@@ -865,7 +887,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 try
                 {
                     using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, spool.Token);
-                    // Preparing a segment stops at the stop word; playback itself is stopped in the bridge.
+                    // The stop word ends a segment being prepared, and one not yet handed to the bridge: the hand-over
+                    // checks this token under the bridge's command write lock, so either the play is refused or its
+                    // command precedes the stop's voice_stop, which then stops it (the bridge marks a play on receipt).
                     using var preparation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, stop?.Token ?? default);
                     var session = await cloak.ReadPlaybackSessionAsync(item.AccountId, lifetime.Token);
                     if (session.Status != "connected" || !session.CanSpeak
@@ -885,6 +909,13 @@ internal sealed class ChannelVoiceOutboxWorker(
                     }
                     else
                     {
+                        // A clip can run for minutes: each one renews the claim, so recovery and route settlement never
+                        // take a delivery that is still playing (the claim lease covers one reply, not six long tracks).
+                        if (!await store.RenewLeaseAsync(item, lifetime.Token))
+                        {
+                            reply.Outcome = "skipped_settled_elsewhere";
+                            return;
+                        }
                         var content = await store.ReadClipAsync(item, clip!.Value, preparation.Token);
                         if (content is null) { spool.Finish(); transferred = true; continue; } // Deleted with its message.
                         await WriteOwnedAudioAsync(spool, (destination, token) => destination.WriteAsync(content, token).AsTask(),
@@ -897,7 +928,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
                         {
                             transferred = true;
-                            var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token,
+                            var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, preparation.Token,
                                 awaitQuiet: firstSegment);
                             if (chunk is not null)
                             {

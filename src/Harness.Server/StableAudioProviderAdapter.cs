@@ -204,9 +204,11 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
             switch (message)
             {
                 case "estimation":
-                    if (root.TryGetProperty("rank", out var rank) && rank.ValueKind == JsonValueKind.Number)
-                        LogQueued(logger, provider.Id, rank.GetInt32(), root.TryGetProperty("queue_size", out var size)
-                            && size.ValueKind == JsonValueKind.Number ? size.GetInt32() : 0);
+                    // Diagnostic only: a position that is not a 32-bit integer is not logged, never a failure.
+                    if (root.TryGetProperty("rank", out var rank) && rank.ValueKind == JsonValueKind.Number
+                        && rank.TryGetInt32(out var position))
+                        LogQueued(logger, provider.Id, position, root.TryGetProperty("queue_size", out var size)
+                            && size.ValueKind == JsonValueKind.Number && size.TryGetInt32(out var queued) ? queued : 0);
                     continue;
                 case "process_starts" or "progress" or "log":
                     continue;
@@ -508,6 +510,11 @@ internal static class GeneratedAudioEncoder
             {
                 var read = await wave.ReadAsync(buffer, token);
                 if (read > 0) validation.Consume(buffer.AsSpan(0, read));
+                // Bounded by the requested length as it streams, not only at the end: a WAV with no declared length (or
+                // trailing data chunks) would otherwise be encoded up to the byte cap before its length is judged.
+                if (validation.ByteRate > 0
+                    && (double)validation.AudioBytes / validation.ByteRate > requestedSeconds + DurationToleranceSeconds)
+                    throw new ProviderProtocolException("Audio provider returned a clip of a different length than requested.");
                 if (process is null)
                 {
                     if (read > 0) pending.Write(buffer, 0, read);
@@ -536,11 +543,19 @@ internal static class GeneratedAudioEncoder
                 throw new InvalidOperationException("Harness could not encode the generated audio: ffmpeg wrote no Ogg stream.");
             return (content, duration);
         }
-        catch (IOException exception) when (process is not null && output is { IsFaulted: true })
+        catch (IOException exception) when (process is not null && output is not null)
         {
-            // A broken pipe is the symptom; the bounded output's own failure is the cause.
-            await output.ContinueWith(_ => { }, TaskScheduler.Default);
-            throw output.Exception!.InnerException ?? exception;
+            // A broken input pipe is the symptom; when the bounded output failed (and closed its pipe, ending the
+            // encoder), that failure is the cause. The encoder no longer reads, so its output ends promptly; the
+            // wait is bounded all the same.
+            await Task.WhenAny(output, Task.Delay(TimeSpan.FromSeconds(5), CancellationToken.None));
+            if (output.IsFaulted) throw output.Exception!.InnerException ?? exception;
+            // Otherwise the encoder stopped reading on its own: its failure, not the provider's.
+            using var exited = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            try { await process.WaitForExitAsync(exited.Token); }
+            catch (OperationCanceledException) { throw new InvalidOperationException("Harness could not encode the generated audio: ffmpeg stopped reading its input.", exception); }
+            throw new InvalidOperationException("Harness could not encode the generated audio: ffmpeg failed: "
+                + TextBounds.BoundDiagnostic(await errors!, 200), exception);
         }
         finally
         {
@@ -602,8 +617,12 @@ internal static class GeneratedAudioEncoder
         while (await stream.ReadAsync(buffer, token) is var read and > 0)
         {
             if (output.Length + read > maximum)
+            {
+                // Closing the pipe ends ffmpeg (a broken pipe), so the input writer is not left blocked behind it.
+                await stream.DisposeAsync();
                 throw new ProviderProtocolException(
                     $"The encoded clip exceeded the {maximum / (1024 * 1024)} MiB limit; ask for a shorter duration.");
+            }
             output.Write(buffer, 0, read);
         }
         return output.ToArray();

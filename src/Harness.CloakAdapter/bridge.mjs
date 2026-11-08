@@ -2221,6 +2221,14 @@ export function stopVoiceOutput({ music, interlock, media, decoder, nativeOwner 
   return { music: stoppedMusic, speech: playing, droppedMs }
 }
 
+// Voice media work runs in order behind the serialized voice queue. A voice_play takes its stop mark when the bridge
+// receives it, not when the queue reaches it: a voice_stop that arrives after it (handled at once, ahead of the queue)
+// stops it even while it is still waiting behind other voice work.
+export function enqueueVoiceMedia(queue, interlock, command, handle) {
+  const received = command?.type === 'voice_play' ? { stopMark: interlock.stopMark() } : {}
+  return queue.run(() => handle(command, received))
+}
+
 function interruptVoicePlayback() {
   voiceMusic?.interrupted()
   voicePlaybackInterlock.interrupt(voiceMedia)
@@ -5690,7 +5698,7 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
   return api
 }
 
-async function handleVoice(command) {
+async function handleVoice(command, received = {}) {
   let playbackTiming = null
   let leaveOutcome = null
   try {
@@ -5714,7 +5722,7 @@ async function handleVoice(command) {
         session: voiceSessionEnvelope(client), stopped })
       return
     } else if (command.type === 'voice_play') {
-      const stopMark = voicePlaybackInterlock.stopMark()
+      const stopMark = received.stopMark ?? voicePlaybackInterlock.stopMark()
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
@@ -6939,7 +6947,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         invalidateMediaCaptures('Cloak voice room is changing.')
         interruptVoicePlayback()
       }
-      void voiceQueue.run(() => handleVoice(value)).catch((reason) => emit({
+      void enqueueVoiceMedia(voiceQueue, voicePlaybackInterlock, value, handleVoice).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
