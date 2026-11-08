@@ -10,8 +10,9 @@ type Row = { key: string; kind: string }
 // since React keeps a keyed row's node through prepends and merges, so restoring needs no query of the transcript.
 type Anchor = { key: string; row: HTMLElement | null; contentTop: number }
 const topThreshold = 32
-// How far a middle click may move and still toggle autoscroll (the platform drag threshold, 4 px on Windows).
-const autoscrollSlop = 4
+// How far (CSS px, on each axis) a middle press may move and still toggle autoscroll on release: Chromium's
+// kNoMiddleClickAutoscrollRadius. A press that once moved further autoscrolls only while held.
+const autoscrollRadius = 15
 
 // Only mounted rows are inspected, using binary search rather than measuring
 // every message on each scroll. The row identity survives prepends and SSE merges.
@@ -189,9 +190,11 @@ export function useChatHistory<T extends Row>(
     // here is the history window), where it arrives also when the pointer has left the scroller. Losing focus or a
     // context menu (which takes the release on macOS and Linux) ends the hold when no release comes. A touch is held by
     // its touch events: the pointercancel the browser sends when it starts panning is not the finger lifting.
-    // A middle click released where it was pressed starts click-to-toggle autoscroll (Windows), which scrolls on after
-    // the release in steps too small to leave the bottom: it stays held until the click, key, wheel or focus change that
-    // ends it. A middle click on a link or control opens or uses it instead, so it is not held past its release.
+    // A middle press released near where it was pressed toggles autoscroll (Chromium and Edge on Windows), which scrolls
+    // on after the release in steps too small to leave the bottom: it stays held until the press, key or focus change
+    // that ends it. The browser takes the press or key down that stops autoscroll, so the page hears only its release.
+    // A middle click that starts no autoscroll (other platforms, a link or control, a transcript that cannot scroll)
+    // fires auxclick, which the browser suppresses for one that does: it is not held past its release.
     let pressListeners: [string, EventListener, boolean][] = []
     const dropPress = () => {
       for (const [type, listener, capture] of pressListeners) globalThis.removeEventListener(type, listener, capture)
@@ -209,16 +212,19 @@ export function useChatHistory<T extends Row>(
     const onPointerDown = (event: PointerEvent) => {
       if (event.pointerType === 'touch' || event.button !== 1 && event.target !== element) return
       listeners.current.input(true)
-      const toggles = event.button === 1 && !(event.target instanceof Element
-        && event.target.closest('a[href], button, input, textarea, select, [contenteditable]'))
+      let toggles = event.button === 1
       const onRelease = (released: Event) => {
-        if (toggles && released.type === 'pointerup' && released instanceof PointerEvent && released.button === 1
-          && Math.hypot(released.clientX - event.clientX, released.clientY - event.clientY) < autoscrollSlop)
-          holdUntil([['pointerdown', true], ['pointerup', true], ['keydown', true], ['wheel', true], ['contextmenu', true], ['blur', false]],
-            endPress)
+        if (released instanceof PointerEvent && (released.type === 'pointermove' || released.type === 'pointerup'))
+          toggles &&= Math.abs(released.clientX - event.clientX) <= autoscrollRadius
+            && Math.abs(released.clientY - event.clientY) <= autoscrollRadius
+        if (released.type === 'pointermove') return
+        if (toggles && released.type === 'pointerup' && (released as PointerEvent).button === 1)
+          holdUntil([['pointerdown', true], ['pointerup', true], ['keydown', true], ['keyup', true], ['auxclick', true],
+            ['contextmenu', true], ['blur', false]], endPress)
         else endPress()
       }
-      holdUntil([['pointerup', true], ['pointercancel', true], ['contextmenu', true], ['blur', false]], onRelease)
+      holdUntil([['pointerup', true], ['pointercancel', true], ['contextmenu', true], ['blur', false],
+        ...(toggles ? [['pointermove', true] as [string, boolean]] : [])], onRelease)
     }
     const observer = new ResizeObserver(onObserve)
     observer.observe(element)
