@@ -114,7 +114,10 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             var scoped = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name }.ConnectionString;
             var config = PostgresTestSupport.Configuration(scoped, name, "Goal registration owner");
             var token = TestContext.Current.CancellationToken;
-            var owner = await TestDatabase.InitializeAsync(config, token);
+            // Initialized on the instance connection string itself, so the instance is reset and imported for this test
+            // (TestDatabase recognizes it by that string; the ApplicationName copy would inherit the previous test's
+            // defaults, and the seed below copies the instance Chat default).
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, name, "Goal registration owner"), token);
             try
             {
                 var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, "Original registration evidence.");

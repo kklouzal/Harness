@@ -91,7 +91,9 @@ public sealed class SkillLearningCallPostgreSqlTests
             var scoped = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = name }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(scoped, name, "Skill registration owner");
             var token = TestContext.Current.CancellationToken;
-            var owner = await TestDatabase.InitializeAsync(configuration, token);
+            // On the instance connection string itself, so the instance is reset and imported for this test; the
+            // ApplicationName copy would inherit the previous test's defaults, and the seed copies the instance Chat default.
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, name, "Skill registration owner"), token);
             try
             {
                 var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var provider = Guid.NewGuid();
