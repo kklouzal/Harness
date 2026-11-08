@@ -561,7 +561,10 @@ try {
       await wheel(-300)
       await page.evaluate(() => { const b = document.querySelector('.messages'); window.unmounted = [new WeakRef(b), new WeakRef(b.querySelector('[data-transcript-key]'))] })
       await set({ active: false })
-      for (let i = 0; i < 3; i++) { await page.evaluate(() => gc()); await page.waitForTimeout(50) }
+      // A GC run from a task, without a stack: a synchronous gc() called from script scans the native stack
+      // conservatively (V8 StackState::kMayContainHeapPointers), so a stale pointer there sometimes keeps the
+      // detached nodes, which nothing references, for that collection.
+      for (let i = 0; i < 3; i++) { await page.evaluate(() => gc({ type: 'major', execution: 'async' })); await page.waitForTimeout(50) }
       const held = await page.evaluate(() => window.unmounted.map((ref) => ref.deref() !== undefined))
       await set({ active: true })
       assert.deepEqual(held, [false, false], '[scroller, reading row] still reachable')
