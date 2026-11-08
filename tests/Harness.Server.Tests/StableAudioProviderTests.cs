@@ -439,7 +439,7 @@ public sealed class StableAudioProviderTests
         // sound; the clip plays exactly at the call, so the agent places it there and never announces or describes it.
         foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "lullaby", "ambience", "sound effect", "humming",
                      "whistling", "beat", "imitation", "your words can't", "implied cues", "too quiet", "instrument picked up",
-                     "celebration", "game moment", "what does X sound like?", "Not for speech, recommendations or explaining a sound",
+                     "celebration", "game moment", "what does X sound like?", "Not for speech, recommendations, or describing or explaining a sound in words",
                      "plays exactly where you call this, in chat and voice", "call it where the sound belongs, then carry on",
                      "never announce, point to or describe it", "1–380 s", "1–30 s", "no lyrics", "seconds to minutes",
                      "cancelled work may run", "no blind retry" })

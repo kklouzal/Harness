@@ -143,9 +143,9 @@ internal static class GenerateAudioTool
         "Make real sound your words can't: music (a song, jingle, soundtrack, fanfare or lullaby), humming or whistling a " +
         "tune, a beat, ambience, or a sound effect or imitation. Answer implied cues, not only requests: a room that's too " +
         "quiet, an instrument picked up, a celebration, a scene or game moment that calls for sound, 'what does X sound " +
-        "like?'. Not for speech, recommendations or explaining a sound. The clip plays exactly where you call this, in chat " +
-        "and voice: write up to the moment, call it where the sound belongs, then carry on; never announce, point to or " +
-        "describe it. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to minutes; cancelled " +
+        "like?'. Not for speech, recommendations, or describing or explaining a sound in words. The clip plays exactly where " +
+        "you call this, in chat and voice: write up to the moment, call it where the sound belongs, then carry on; never " +
+        "announce, point to or describe it. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to minutes; cancelled " +
         "work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
