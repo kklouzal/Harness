@@ -310,7 +310,9 @@ internal static class ProviderDeletion
                         CASE WHEN d.default_embedding_provider_id=p.id THEN 'Embeddings' END,
                         CASE WHEN d.default_speech_to_text_provider_id=p.id THEN 'Speech to text' END,
                         CASE WHEN d.default_text_to_speech_provider_id=p.id THEN 'Text to speech' END,
-                        CASE WHEN d.default_image_generation_provider_id=p.id THEN 'Image generation' END], NULL),
+                        CASE WHEN d.default_image_generation_provider_id=p.id THEN 'Image generation' END,
+                        CASE WHEN d.default_music_generation_provider_id=p.id THEN 'Music generation' END,
+                        CASE WHEN d.default_sound_effect_generation_provider_id=p.id THEN 'Sound-effect generation' END], NULL),
                     replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type, replacement.retiring_at IS NULL,
                     p.retiring_at IS NOT NULL, COALESCE(retirement.owners_pending, 0), replacement.configuration->>'useFor'
                 FROM providers p
@@ -376,7 +378,8 @@ internal static class ProviderDeletion
             SELECT EXISTS (SELECT 1 FROM provider_defaults d WHERE d.owner_user_id IS NULL AND @id IN (
                 d.default_chat_provider_id, d.default_goal_ledger_provider_id, d.default_skill_learning_provider_id,
                 d.default_compaction_provider_id, d.default_memory_curator_provider_id, d.default_embedding_provider_id,
-                d.default_speech_to_text_provider_id, d.default_text_to_speech_provider_id, d.default_image_generation_provider_id))
+                d.default_speech_to_text_provider_id, d.default_text_to_speech_provider_id, d.default_image_generation_provider_id,
+                d.default_music_generation_provider_id, d.default_sound_effect_generation_provider_id))
             """, connection, transaction))
         {
             defaults.Parameters.AddWithValue("id", providerId);

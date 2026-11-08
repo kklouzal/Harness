@@ -940,6 +940,13 @@ internal sealed class CloakRuntimeHost(
 
     /// <param name="awaitQuiet">Hold the audio until nobody in the room is speaking (the first chunk of
     /// a reply: docs/channels.md, "Speaking into dead air").</param>
+    /// <summary>Stops the bot's audio in its voice channel (the voice stop word); nothing to stop when the account is not connected.</summary>
+    internal async Task StopVoicePlaybackAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        if (process is not null) await process.StopVoicePlaybackAsync(cancellationToken);
+    }
+
     internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,

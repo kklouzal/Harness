@@ -3,7 +3,9 @@ using System.Buffers.Binary;
 // Validates the requested RIFF/WAVE container while it is streamed. Codec data
 // remains opaque; only PCM/float frame boundaries are checked. The destination
 // may contain a partial response on failure, and callers publish only on success.
-internal sealed class WaveAudioValidation
+internal sealed class WaveAudioValidation(int maximumBytes = ProviderSpeechContract.MaxAudioBytes,
+    string invalidMessage = "Text-to-speech provider returned invalid or truncated WAV audio.",
+    string oversizedMessage = "Text-to-speech provider response exceeded the 25 MiB limit.")
 {
     private enum Stage { FileHeader, ChunkHeader, ChunkBody, Padding, StreamingData }
     private enum Chunk { Other, Format, Data }
@@ -26,10 +28,24 @@ internal sealed class WaveAudioValidation
     // decoded-size proof; existing speech streaming still accepts them.
     internal bool IsUncompressed => _frameAlignment != 0;
 
+    // The format chunk's fields, once it has been read.
+    internal int Channels { get; private set; }
+    internal uint SampleRate { get; private set; }
+    internal uint ByteRate { get; private set; }
+
+    /// <summary>The declared length of the data chunk once its header has been read; null before it or while streaming.</summary>
+    internal long? DeclaredDataBytes { get; private set; }
+
+    /// <summary>The audio payload bytes consumed so far.</summary>
+    internal long AudioBytes => _audioBytes;
+
+    /// <summary>True once the data chunk's header has been read: everything a decoder needs to know is validated.</summary>
+    internal bool InData => _stage == Stage.StreamingData || _stage == Stage.ChunkBody && _chunk == Chunk.Data;
+
     internal void Consume(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length > ProviderSpeechContract.MaxAudioBytes - _total)
-            throw new ProviderProtocolException("Text-to-speech provider response exceeded the 25 MiB limit.");
+        if (bytes.Length > maximumBytes - _total)
+            throw new ProviderProtocolException(oversizedMessage);
         _total += bytes.Length;
         if (_fileLength is { } length && _total > length) throw InvalidWave();
 
@@ -96,7 +112,7 @@ internal sealed class WaveAudioValidation
         // byte cap and framing checks instead of treating this as an allocation.
         if (size != uint.MaxValue)
         {
-            if (size < 4 || (long)size + 8 > ProviderSpeechContract.MaxAudioBytes) throw InvalidWave();
+            if (size < 4 || (long)size + 8 > maximumBytes) throw InvalidWave();
             _fileLength = (long)size + 8;
             if (_total > _fileLength) throw InvalidWave();
         }
@@ -119,12 +135,13 @@ internal sealed class WaveAudioValidation
         else
         {
             var paddedLength = (long)_chunkLength + (_chunkLength & 1);
-            if (paddedLength > ProviderSpeechContract.MaxAudioBytes - _position
+            if (paddedLength > maximumBytes - _position
                 || _fileLength is { } length && paddedLength > length - _position
                 || _chunk == Chunk.Data && _frameAlignment != 0 && _chunkLength % _frameAlignment != 0)
                 throw InvalidWave();
             _remaining = _chunkLength;
             _stage = Stage.ChunkBody;
+            if (_chunk == Chunk.Data) DeclaredDataBytes = _chunkLength;
         }
         _headerLength = 0;
         if (_stage == Stage.ChunkBody && _remaining == 0) FinishChunk();
@@ -182,8 +199,8 @@ internal sealed class WaveAudioValidation
             || (long)channels * ((bits + 7) / 8) != alignment
             || (ulong)sampleRate * alignment != byteRate) throw InvalidWave();
         _frameAlignment = alignment;
+        (Channels, SampleRate, ByteRate) = (channels, sampleRate, byteRate);
     }
 
-    private static ProviderProtocolException InvalidWave() =>
-        new("Text-to-speech provider returned invalid or truncated WAV audio.");
+    private ProviderProtocolException InvalidWave() => new(invalidMessage);
 }

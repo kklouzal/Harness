@@ -140,6 +140,7 @@ internal static class AttachmentEndpoints
         app.MapGet("/api/attachments/{attachmentId:guid}/content", DownloadAsync);
         app.MapGet("/api/attachments/{attachmentId:guid}/preview", PreviewAsync);
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/image", PreviewGeneratedImageAsync);
+        app.MapGet("/api/tool-executions/{toolExecutionId:guid}/audio", PreviewGeneratedAudioAsync);
         app.MapToolMediaPreviews();
     }
 
@@ -308,7 +309,7 @@ internal static class AttachmentEndpoints
     // before the wait: up to 32 waiters for up to 15 s each must not hold as many pooled connections idle in a transaction.
     // The read that follows opens a new scope, whose owner predicate decides again.
     private static async Task<IResult?> ReserveForResponseAsync(string connectionString, string sizeSql, Guid id, Guid owner,
-        HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken)
+        HttpResponse response, MediaMemoryGate memory, CancellationToken cancellationToken, (string Tool, string Kind)? generated = null)
     {
         int size;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
@@ -316,6 +317,11 @@ internal static class AttachmentEndpoints
         {
             measure.Parameters.AddWithValue("id", id);
             measure.Parameters.AddWithValue("owner", owner);
+            if (generated is { } source)
+            {
+                measure.Parameters.AddWithValue("tool", source.Tool);
+                measure.Parameters.AddWithValue("kind", source.Kind);
+            }
             if (await measure.ExecuteScalarAsync(cancellationToken) is not int measured) return Results.NotFound();
             size = measured;
         }
@@ -359,43 +365,48 @@ internal static class AttachmentEndpoints
     private static Task<IResult> PreviewAsync(
         Guid attachmentId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
-        ServePreviewAsync(attachmentId, false, response, configuration, identity, memory, cancellationToken);
+        ServePreviewAsync(attachmentId, null, response, configuration, identity, memory, cancellationToken);
 
     internal static Task<IResult> PreviewGeneratedImageAsync(
         Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
-        ServePreviewAsync(toolExecutionId, true, response, configuration, identity, memory, cancellationToken);
+        ServePreviewAsync(toolExecutionId, (ImageGenerateTool.Name, "image"), response, configuration, identity, memory, cancellationToken);
 
+    internal static Task<IResult> PreviewGeneratedAudioAsync(
+        Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken) =>
+        ServePreviewAsync(toolExecutionId, (GenerateAudioTool.Name, "audio"), response, configuration, identity, memory, cancellationToken);
+
+    // generated: the media a tool call produced (its tool and attachment kind), by the tool execution's id.
     private static async Task<IResult> ServePreviewAsync(
-        Guid id, bool generatedImage, HttpResponse response, IConfiguration configuration,
+        Guid id, (string Tool, string Kind)? generated, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, MediaMemoryGate memory, CancellationToken cancellationToken)
     {
-        var sql = generatedImage ? """
-            SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex')
+        const string GeneratedFrom = """
             FROM message_attachments a
             INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
               AND t.owner_user_id=a.owner_user_id AND t.conversation_id=a.conversation_id
             WHERE t.id=@id AND a.owner_user_id=@owner
-              AND t.provider_tool_name='image_generate' AND t.status='succeeded' AND a.kind='image';
-            """ : """
+              AND t.provider_tool_name=@tool AND t.status='succeeded' AND a.kind=@kind;
+            """;
+        var sql = generated is not null ? "SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex') " + GeneratedFrom : """
             SELECT content, kind, media_type, encode(sha256, 'hex')
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner;
             """;
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        if (await ReserveForResponseAsync(connectionString, generatedImage ? """
-            SELECT octet_length(a.content)
-            FROM message_attachments a
-            INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
-              AND t.owner_user_id=a.owner_user_id AND t.conversation_id=a.conversation_id
-            WHERE t.id=@id AND a.owner_user_id=@owner
-              AND t.provider_tool_name='image_generate' AND t.status='succeeded' AND a.kind='image';
-            """ : "SELECT octet_length(content) FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
-            id, identity.User.Id, response, memory, cancellationToken) is { } refused) return refused;
+        if (await ReserveForResponseAsync(connectionString, generated is not null ? "SELECT octet_length(a.content) " + GeneratedFrom
+            : "SELECT octet_length(content) FROM message_attachments WHERE id=@id AND owner_user_id=@owner;",
+            id, identity.User.Id, response, memory, cancellationToken, generated) is { } refused) return refused;
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", identity.User.Id);
+        if (generated is { } source)
+        {
+            command.Parameters.AddWithValue("tool", source.Tool);
+            command.Parameters.AddWithValue("kind", source.Kind);
+        }
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
         var kind = reader.GetString(1);
