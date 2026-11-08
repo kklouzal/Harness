@@ -500,6 +500,7 @@ internal static class RunProviderPauseStore
         END $provider_wait$;
         CREATE INDEX IF NOT EXISTS runs_provider_wait_idx ON runs (provider_id, provider_wait_since, id)
             WHERE provider_wait_since IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS runs_provider_wait_notice_idx ON runs (owner_user_id) WHERE provider_wait_notice IS NOT NULL;
         CREATE OR REPLACE FUNCTION harness_runs_end_provider_wait() RETURNS trigger LANGUAGE plpgsql AS $function$
         BEGIN
             NEW.provider_wait_since := NULL;

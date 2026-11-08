@@ -543,6 +543,7 @@ internal sealed class CloakChannelAdapter(
       IChannelInboundMessageDeletesCapability,
       IChannelOutboundReactionsCapability,
       IChannelQuestionRetirementCapability,
+      IChannelOutageNoticeCapability,
       IChannelOutboundTypingIndicatorsCapability,
       IChannelOutboundPresenceCapability,
       IChannelVoiceControlCapability,
@@ -772,6 +773,14 @@ internal sealed class CloakChannelAdapter(
         ChannelQuestionRetirement retirement,
         CancellationToken cancellationToken) =>
         runtime.RetireQuestionAsync(account.Id, retirement, cancellationToken);
+
+    public async Task<ChannelOutageNoticePost> PostOutageNoticeAsync(ChannelAccountContext account, ChannelOutageNoticeTarget target,
+        string content, CancellationToken cancellationToken) =>
+        (await runtime.OutageNoticeAsync(account.Id, target, content, null, null, cancellationToken))!;
+
+    public Task DeleteOutageNoticeAsync(ChannelAccountContext account, ChannelOutageNoticeTarget target, string nativeMessageId,
+        DateTime? sentAt, CancellationToken cancellationToken) =>
+        runtime.OutageNoticeAsync(account.Id, target, null, nativeMessageId, sentAt, cancellationToken);
 
     public Task DownloadAsync(
         ChannelAccountContext account,
@@ -1291,7 +1300,7 @@ internal sealed partial class CloakBridgeProcess(
         // Called under _gate. The corresponding Node queues are also bounded;
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
-            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count + _pendingMusic.Count
+            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingNotices.Count + _pendingBotState.Count + _pendingMusic.Count
             + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
@@ -1312,7 +1321,7 @@ internal sealed partial class CloakBridgeProcess(
                 return new(ChannelSendOutcome.Retryable,
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
-                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count + _pendingMusic.Count
+                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingNotices.Count + _pendingBotState.Count + _pendingMusic.Count
                 + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
@@ -2400,6 +2409,7 @@ internal sealed partial class CloakBridgeProcess(
                     lock (_gate) _pendingQuestionRetirements.TryGetValue(retirementId, out completion);
                     completion?.TrySetResult(retirementResult);
                 }
+                else if (type == "notice_result") CompleteNotice(value);
                 else if (type == "voice_result"
                          && TryReadVoiceResult(value, out var voiceOperationId,
                              out var voiceResult))
@@ -2524,6 +2534,7 @@ internal sealed partial class CloakBridgeProcess(
                 foreach (var completion in _pendingQuestionRetirements.Values)
                     completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before retiring the question card."));
+                FailPendingNotices();
                 foreach (var completion in _pendingBotState.Values)
                     completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before updating the bot's activity state."));

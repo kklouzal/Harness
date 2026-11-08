@@ -44,6 +44,16 @@ internal static class SystemProjections
             $fn$
             SELECT DISTINCT owner_user_id FROM runs WHERE provider_wait_since IS NOT NULL ORDER BY owner_user_id
             $fn$;
+        -- Accounts in any state with a Cloak outage notice to post or remove (ChannelOutageNotices): a paused run that a
+        -- channel message started, or a run whose notice is still posted.
+        CREATE OR REPLACE FUNCTION harness_owners_with_provider_wait_notices() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT DISTINCT owner_user_id FROM runs
+            WHERE provider_wait_notice IS NOT NULL
+               OR (provider_wait_since IS NOT NULL AND provider_wait_resume_at IS NULL AND channel_origin_event_id IS NOT NULL)
+            ORDER BY owner_user_id
+            $fn$;
         CREATE OR REPLACE FUNCTION harness_owners_with_queued_exec_jobs() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS
             $fn$
@@ -107,7 +117,7 @@ internal static class SystemProjections
                       'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
                       'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
                       'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
-                      'harness_owners_with_paused_runs')
+                      'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);

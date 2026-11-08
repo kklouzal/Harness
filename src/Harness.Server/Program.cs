@@ -243,6 +243,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>(
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelActivityWorker>();
+// Cloak notices for runs paused on a provider outage (ChannelOutageNotices.cs); it attaches to RunProviderPauses.
+builder.Services.AddSingleton<ChannelOutageNotices>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelOutageNotices>());
 builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();

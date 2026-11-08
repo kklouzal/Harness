@@ -158,11 +158,12 @@ internal sealed class RunProviderPauses : IProviderOutageListener
                 if (!states.TryGetValue(run.Id, out var state))
                 {
                     // Deleted with its conversation: nothing is left to settle.
-                    _paused.TryRemove(run.Id, out _);
+                    if (_paused.TryRemove(run.Id, out _)) PauseEnded();
                     continue;
                 }
                 if (state.Paused) continue;
                 if (!_paused.TryRemove(run.Id, out _)) continue;
+                PauseEnded();
                 // Still running without a pause means a worker claimed it; it owns its end.
                 if (state.Status == "running") continue;
                 if (DetachedSettlement is { } settle) await settle(run, cancellationToken);
@@ -173,6 +174,12 @@ internal sealed class RunProviderPauses : IProviderOutageListener
     private IProviderOutageListener[] Notices()
     {
         lock (_notices) return [.. _notices];
+    }
+
+    // A pause ended without a provider transition (cancel, Stop, deletion): notices follow at once, not at their next pass.
+    private void PauseEnded()
+    {
+        foreach (var notice in Notices().OfType<IProviderPauseEndListener>()) notice.PauseEnded();
     }
 
     private void Notify(Guid owner, Guid conversation, Guid? parent)

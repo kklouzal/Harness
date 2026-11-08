@@ -22,6 +22,7 @@ public sealed class SchemaVersionSevenPostgreSqlTests
             DROP COLUMN IF EXISTS provider_wait_state, DROP COLUMN IF EXISTS provider_wait_notice;
         DROP TABLE IF EXISTS provider_outages;
         DROP FUNCTION IF EXISTS harness_owners_with_paused_runs();
+        DROP FUNCTION IF EXISTS harness_owners_with_provider_wait_notices();
         CREATE OR REPLACE FUNCTION harness_owners_with_queued_runs() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS
             $fn$
