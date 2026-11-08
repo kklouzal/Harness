@@ -12,6 +12,7 @@ import {
   providerModelValue,
   providerRequest as makeProviderRequest,
   providerSupports,
+  initialProviderConfiguration,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
@@ -92,7 +93,7 @@ test('provider plugin descriptors drive dynamic provider validation and capabili
   }])
   assert.equal(providerSupports(plugins[0], 'health'), true)
   assert.equal(providerSupports(plugins[0], 'authentication'), false)
-  assert.equal(providerSupportsPurpose(plugins[0], 'chat'), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'chat', null), false)
   assert.equal(decodeProviderRecords([rawProvider({
     type: 'custom',
     baseUrl: null,
@@ -165,11 +166,11 @@ test('provider workflow eligibility mirrors the server capability contract', () 
     capabilityNames: [], supportedPurposes,
     configurationFields: [],
   })
-  assert.equal(providerSupportsPurpose(descriptor(['chat']), 'chat'), true)
-  assert.equal(providerSupportsPurpose(descriptor([]), 'chat'), false)
-  assert.equal(providerSupportsPurpose(descriptor([]), 'compaction'), false)
-  assert.equal(providerSupportsPurpose(descriptor(['compaction']), 'compaction'), true)
-  assert.equal(providerSupportsPurpose(descriptor(['memoryCurator']), 'memoryCurator'), true)
+  assert.equal(providerSupportsPurpose(descriptor(['chat']), 'chat', null), true)
+  assert.equal(providerSupportsPurpose(descriptor([]), 'chat', null), false)
+  assert.equal(providerSupportsPurpose(descriptor([]), 'compaction', null), false)
+  assert.equal(providerSupportsPurpose(descriptor(['compaction']), 'compaction', null), true)
+  assert.equal(providerSupportsPurpose(descriptor(['memoryCurator']), 'memoryCurator', null), true)
 })
 
 const rawProvider = (overrides: Record<string, unknown> = {}) => ({
@@ -308,8 +309,8 @@ test('provider decoding retains the memory-curator default flag', () => {
 test('goal-ledger role and default actions remain provider driven', () => {
   const [provider] = decodeProviders([rawProvider({ isDefaultGoalLedger: true })])
   assert.equal(provider.isDefaultGoalLedger, true)
-  assert.equal(providerSupportsPurpose(plugins[0], 'goalLedger'), true)
-  assert.equal(providerSupportsPurpose(plugins[2], 'goalLedger'), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'goalLedger', null), true)
+  assert.equal(providerSupportsPurpose(plugins[2], 'goalLedger', null), false)
   assert.equal(defaultProviderPath('goal-ledger', 'provider-1'),
     '/api/providers/default-goal-ledger/provider-1')
   assert.equal(defaultProviderPath('goal-ledger', '../provider/1'),
@@ -323,8 +324,8 @@ test('skill-learning selection is independent of the goal-ledger selection', () 
   assert.equal(provider.isDefaultGoalLedger, false)
   assert.equal(decodeProviders([rawProvider()])[0].isDefaultSkillLearning, false)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultSkillLearning: 'true' })]), /state is invalid/)
-  assert.equal(providerSupportsPurpose(plugins[0], 'skillLearning'), true)
-  assert.equal(providerSupportsPurpose(plugins[2], 'skillLearning'), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'skillLearning', null), true)
+  assert.equal(providerSupportsPurpose(plugins[2], 'skillLearning', null), false)
   assert.equal(defaultProviderPath('skill-learning', 'provider-1'), '/api/providers/default-skill-learning/provider-1')
   assert.equal(defaultProviderPath('skill-learning', '../provider/1'), '/api/providers/default-skill-learning/..%2Fprovider%2F1')
   assert.equal(defaultProviderPath('skill-learning'), '/api/providers/default-skill-learning')
@@ -351,11 +352,11 @@ test('image generation is a descriptor-driven optional role, not a chat provider
     capabilityNames: ['health'], supportedPurposes: ['imageGeneration'],
     configurationFields: [httpConfigurationFields[0]],
   }])
-  assert.equal(providerSupportsPurpose(imagePlugins[0], 'imageGeneration'), true)
-  assert.equal(providerSupportsPurpose(imagePlugins[0], 'chat'), false)
-  assert.equal(providerSupportsPurpose(imagePlugins[0], 'compaction'), false)
-  assert.equal(providerSupportsPurpose(plugins[0], 'imageGeneration'), false)
-  assert.equal(providerSupportsPurpose(undefined, 'imageGeneration'), false)
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'imageGeneration', null), true)
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'chat', null), false)
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'compaction', null), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'imageGeneration', null), false)
+  assert.equal(providerSupportsPurpose(undefined, 'imageGeneration', null), false)
 
   const [provider] = decodeProviderRecords([rawProvider({
     type: 'automatic1111', isDefaultChat: false, isDefaultImageGeneration: true,
@@ -736,4 +737,96 @@ test('a base URL ending in /v1 is refused except for TensorFold, which splits it
   for (const baseUrl of ['http://host:8080', 'http://host/v1beta', 'http://host/v10/'])
     assert.equal(validateDraft({ ...fresh, configuration: { baseUrl } }, plugins).configuration, undefined, baseUrl)
   assert.equal(validateDraft({ ...fresh, type: 'tensorfold', configuration: { baseUrl: 'http://host:8888/v1/' } }, plugins).configuration, undefined)
+})
+
+const useForField = {
+  key: 'useFor', label: 'Use for', kind: 'choice', required: false, helpText: 'What Harness may use this provider for.',
+  minimum: null, maximum: null, maximumLength: null, projectionName: 'useFor',
+  options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }],
+}
+const useForPlugins = decodeProviderPlugins([{
+  type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['health'],
+  supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
+  configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), useForField],
+}, {
+  type: 'tensorfold', displayName: 'TensorFold', capabilities: 0, capabilityNames: ['health'],
+  supportedPurposes: ['chat', 'compaction'], configurationFields: [{ ...httpConfigurationFields[0], options: null }],
+}])
+
+test('Use for narrows a provider to its family; a type without the setting is unrestricted', () => {
+  const [llama, tensorFold] = useForPlugins
+  const conversation = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning'] as const
+  for (const purpose of conversation) {
+    assert.equal(providerSupportsPurpose(llama, purpose, 'conversations'), true)
+    assert.equal(providerSupportsPurpose(llama, purpose, 'both'), true)
+    assert.equal(providerSupportsPurpose(llama, purpose, 'embeddings'), false, purpose)
+  }
+  assert.equal(providerSupportsPurpose(llama, 'embedding', 'embeddings'), true)
+  assert.equal(providerSupportsPurpose(llama, 'embedding', 'both'), true)
+  assert.equal(providerSupportsPurpose(llama, 'embedding', 'conversations'), false)
+  // The setting never adds what the type lacks.
+  assert.equal(providerSupportsPurpose(tensorFold, 'embedding', null), false)
+  assert.equal(providerSupportsPurpose(tensorFold, 'chat', null), true)
+  assert.equal(providerSupportsPurpose(undefined, 'chat', 'both'), false)
+})
+
+test('choice descriptors decode with their options, and the Use for field must offer exactly its three values', () => {
+  const field = useForPlugins[0].configurationFields.find((item) => item.key === 'useFor')
+  assert.deepEqual(field?.options?.map((option) => option.label), ['Conversations', 'Embeddings', 'Both'])
+  assert.equal(field?.projectionName, 'useFor')
+  const descriptor = (configurationField: Record<string, unknown>) => [{
+    type: 'custom', displayName: 'Custom', capabilities: 0, capabilityNames: [], supportedPurposes: [],
+    configurationFields: [configurationField],
+  }]
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: null })), /choices are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [] })), /choices are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [useForField.options[0], useForField.options[0]] })), /choices are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: useForField.options.slice(0, 2) })), /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, kind: 'string', options: null })), /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...httpConfigurationFields[0], options: useForField.options })), /field is invalid/)
+  assert.equal(decodeProviderPlugins(descriptor({ ...useForField, projectionName: null, key: 'flavour',
+    options: [{ value: 'plain', label: 'Plain' }] }))[0].configurationFields[0].kind, 'choice')
+})
+
+test('provider records carry Use for, consistent with configuration, for shared rows in the consumer view too', () => {
+  const withUseFor = (useFor: unknown, configuration: unknown = { baseUrl: 'http://local.invalid/root/', useFor }) =>
+    rawProvider({ useFor, configuration, isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+  const [record] = decodeProviderRecords([withUseFor('embeddings')], useForPlugins)
+  assert.equal(record.useFor, 'embeddings')
+  assert.equal(record.configuration.useFor, 'embeddings')
+  assert.throws(() => decodeProviderRecords([withUseFor('chat')], useForPlugins), /Use for (setting )?is invalid/)
+  assert.throws(() => decodeProviderRecords([withUseFor('both', { baseUrl: 'http://local.invalid/root/', useFor: 'embeddings' })], useForPlugins),
+    /Use for setting is invalid/)
+  assert.throws(() => decodeProviderRecords([withUseFor(undefined, { baseUrl: 'http://local.invalid/root/' })], useForPlugins), /Use for setting is invalid/)
+  // A type without the setting reports null and may not claim one.
+  const tensorFold = rawProvider({ type: 'tensorfold', isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })
+  assert.equal(decodeProviderRecords([tensorFold], useForPlugins)[0].useFor, null)
+  assert.throws(() => decodeProviderRecords([{ ...tensorFold, useFor: 'both' }], useForPlugins), /Use for setting is invalid/)
+
+  const visible = {
+    id: 'shared', scope: 'instance', name: 'Embeddings', type: 'llama.cpp', model: 'embed', requestTimeoutSeconds: 30, enabled: true,
+    displayOrder: 0, embeddingDimensions: 768, configuration: null, isDefaultChat: false, isPersonalDefaultChat: false,
+    isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: true, isDefaultSpeechToText: false,
+    isDefaultTextToSpeech: false, isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false, useFor: 'embeddings',
+  }
+  const [shared] = decodeVisibleProviders([visible], useForPlugins)
+  assert.equal(shared.useFor, 'embeddings')
+  assert.deepEqual(shared.configuration, {})
+  assert.equal(providerSupportsPurpose(useForPlugins[0], 'chat', shared.useFor), false)
+  assert.throws(() => decodeVisibleProviders([{ ...visible, useFor: null }], useForPlugins), /Use for setting is invalid/)
+})
+
+test('the provider form starts Use for on Conversations, validates it, and sends it in configuration', () => {
+  assert.deepEqual(initialProviderConfiguration(useForPlugins[0]), { useFor: 'conversations' })
+  const draft = makeProviderDraft(undefined, useForPlugins)
+  assert.equal(draft.configuration.useFor, 'conversations')
+  const complete = { ...draft, name: 'Embeddings', model: 'embed', configuration: { ...draft.configuration, baseUrl: 'http://embed.invalid/', useFor: 'embeddings' } }
+  assert.deepEqual(validateDraft(complete, useForPlugins), {})
+  assert.deepEqual(validateDraft({ ...complete, configuration: { ...complete.configuration, useFor: 'chat' } }, useForPlugins).configuration,
+    { useFor: 'Choose one of the listed options.' })
+  assert.deepEqual(makeProviderRequest(complete, 0, useForPlugins).configuration, { baseUrl: 'http://embed.invalid/', useFor: 'embeddings' })
+  // Editing keeps the saved choice.
+  const [saved] = decodeProviderRecords([rawProvider({ useFor: 'both', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
+    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins)
+  assert.equal(makeProviderDraft(saved, useForPlugins).configuration.useFor, 'both')
 })
