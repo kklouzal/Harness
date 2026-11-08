@@ -232,6 +232,16 @@ try {
       ? `${text} (scale ${scale}${autoscroll ? ', autoscroll' : ''})` : null
     const followsGrowth = async (what) => { await grow(); locked(await gap(), `${what}, then more content`) }
     const scroller = page.locator('.messages')
+    // The middle of the scrollbar thumb, from the scroller's geometry, for the checks that drag it: a press 12 px above
+    // the bottom could land on the scrollbar's down-arrow button, whose auto-repeat moved the reading position after the
+    // release. Checks that keep the button down without dragging press there on purpose: a held thumb follows the pointer.
+    const thumbPoint = () => scroller.evaluate((element) => {
+      const box = element.getBoundingClientRect(), width = element.offsetWidth - element.clientWidth
+      const track = element.clientHeight - 2 * width
+      const thumb = Math.max(2 * width, track * element.clientHeight / element.scrollHeight)
+      const top = width + (track - thumb) * element.scrollTop / Math.max(1, element.scrollHeight - element.clientHeight)
+      return { x: box.right - width / 2, y: box.top + top + thumb / 2 }
+    })
     const wheel = async (deltaY) => { await scroller.hover(); await page.mouse.wheel(0, deltaY); await page.waitForTimeout(400); await harness('frames') }
 
     await check(label('a transcript opens at its bottom and follows streamed content'), async () => {
@@ -347,10 +357,9 @@ try {
     })
     await check(label('dragging the scrollbar lets go'), async () => {
       await mount()
-      const box = await scroller.boundingBox()
       const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
       assert.ok(width > 0, 'the transcript shows a scrollbar')
-      await page.mouse.move(box.x + box.width - width / 2, box.y + box.height - 12)
+      { const thumb = await thumbPoint(); await page.mouse.move(thumb.x, thumb.y) }
       await page.mouse.down()
       await harness('moveWhileGrowing', 300)
       await page.mouse.up()
@@ -365,8 +374,8 @@ try {
       await check(label(`${name} held before it moves lets go`), async () => {
         await mount()
         const box = await scroller.boundingBox()
-        const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
-        await page.mouse.move(at === 'scrollbar' ? box.x + box.width - width / 2 : box.x + box.width / 2, box.y + box.height - 12)
+        const thumb = await thumbPoint()
+        await page.mouse.move(at === 'scrollbar' ? thumb.x : box.x + box.width / 2, at === 'scrollbar' ? thumb.y : box.y + box.height - 12)
         await page.mouse.down({ button })
         await page.waitForTimeout(500)
         await harness('moveWhileGrowing', 300)
