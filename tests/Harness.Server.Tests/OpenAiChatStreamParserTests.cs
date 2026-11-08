@@ -45,6 +45,48 @@ public sealed class OpenAiChatStreamParserTests
         Assert.Equal("{}", call.ArgumentsJson);
     }
 
+    // Captured from the owner's remote provider (vLLM 1.5.2 behind a LiteLLM gateway): the final usage chunk carries one
+    // empty choice instead of vLLM's empty choices list.
+    [Fact]
+    public async Task AcceptsAGatewayUsageChunkWithOneEmptyChoiceAfterTheFinish()
+    {
+        const string usage = "{\"completion_tokens\":33,\"prompt_tokens\":280,\"total_tokens\":313,\"completion_tokens_details\":{\"reasoning_tokens\":11,\"text_tokens\":22},\"prompt_tokens_details\":{\"cached_tokens\":256}}";
+        var stream =
+            Chunk("{\"role\":\"assistant\",\"content\":\"\"}")
+            + Chunk("{\"reasoning_content\":\"Need use clock tool.\"}")
+            + Chunk("{\"tool_calls\":[{\"id\":\"call_d319c2f26711468fbd782b94\",\"function\":{\"arguments\":\"\",\"name\":\"clock\"},\"type\":\"function\",\"index\":0}]}")
+            + Chunk("{\"tool_calls\":[{\"function\":{\"arguments\":\"{}\"},\"type\":\"function\",\"index\":0}]}")
+            + Chunk("{}", "tool_calls")
+            + "data: {\"id\":\"chatcmpl-871bc335be238b7c\",\"object\":\"chat.completion.chunk\",\"model\":\"deepseek-v4.1-flash\",\"system_fingerprint\":\"vllm-1.5.2\",\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":" + usage + "}\n\n"
+            + Done;
+
+        var turn = await OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(stream)));
+
+        var call = Assert.Single(turn.ToolCalls);
+        Assert.Equal("clock", call.Name);
+        Assert.Equal("{}", call.ArgumentsJson);
+        Assert.NotNull(turn.Usage);
+    }
+
+    // Output after the finish, or a second usage chunk, still breaks the contract.
+    [Fact]
+    public async Task AChoiceCarryingOutputAfterTheFinishStillFails()
+    {
+        const string usage = "{\"completion_tokens\":1,\"prompt_tokens\":1,\"total_tokens\":2}";
+        string Trailer(string choice) => "data: {\"choices\":[" + choice + "],\"usage\":" + usage + "}\n\n";
+        foreach (var trailer in new[]
+                 {
+                     Trailer("{\"index\":0,\"delta\":{\"content\":\"late\"}}"),
+                     Trailer("{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}"),
+                     Trailer("{\"index\":1,\"delta\":{}}"),
+                     Trailer("{\"index\":0,\"delta\":{}}") + Trailer("{\"index\":0,\"delta\":{}}")
+                 })
+        {
+            var stream = Chunk("{\"content\":\"hi\"}", "stop") + trailer + Done;
+            await Assert.ThrowsAnyAsync<Exception>(() => OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(stream))));
+        }
+    }
+
     // A null never replaces a value already received, and a real change still breaks the contract.
     [Fact]
     public async Task ANullContinuationFieldIsAbsentButAChangedNameStillFails()

@@ -328,7 +328,9 @@ internal static class OpenAiChatStreamParser
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
                 throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
-            if (choices.GetArrayLength() == 0)
+            // vLLM ends with a usage-only chunk whose choices are empty; a gateway in front of it (LiteLLM) sends the same
+            // chunk with one empty choice. After the finish, a choice that carries nothing is that usage chunk.
+            if (choices.GetArrayLength() == 0 || state.SawFinish && IsEmptyTrailingChoice(choices[0]))
             {
                 if (!state.SawFinish || state.Usage is not null || !root.TryGetProperty("usage", out var usage))
                     throw Protocol(providerLabel, "returned an invalid streaming choices shape or usage-only chunk.");
@@ -439,6 +441,24 @@ internal static class OpenAiChatStreamParser
             if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol(providerLabel, "returned an unsupported finish reason.");
             state.SawFinish = true;
         }
+    }
+
+    private static bool IsEmptyTrailingChoice(JsonElement choice)
+    {
+        if (choice.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in choice.EnumerateObject())
+        {
+            var empty = property.Name switch
+            {
+                "index" => property.Value.ValueKind == JsonValueKind.Number && property.Value.TryGetInt32(out var index) && index == 0,
+                "delta" => property.Value.ValueKind == JsonValueKind.Null || property.Value.ValueKind == JsonValueKind.Object
+                    && property.Value.EnumerateObject().All(field => field.Value.ValueKind == JsonValueKind.Null),
+                "finish_reason" or "logprobs" or "stop_reason" => property.Value.ValueKind == JsonValueKind.Null,
+                _ => false
+            };
+            if (!empty) return false;
+        }
+        return true;
     }
 
     private static bool HasOutputDelta(JsonElement delta) =>

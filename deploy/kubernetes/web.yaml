@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "1fe16d409fa3"
   annotations:
-    harness.openclaw.dev/source-commit: 87c3c96e4d99a87ff6d8ddf0a154f04b298139ae
+    harness.openclaw.dev/source-commit: 5d47f56229d05cb9a3607fdc6a46556062c2e582
     harness.openclaw.dev/rebuilt-at: "2026-10-26T02:20:46.847619+00:00"
 spec:
   replicas: 1
@@ -25,13 +25,13 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "1fe16d409fa3"
       annotations:
-        harness.openclaw.dev/source-commit: 87c3c96e4d99a87ff6d8ddf0a154f04b298139ae
+        harness.openclaw.dev/source-commit: 5d47f56229d05cb9a3607fdc6a46556062c2e582
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:87c3c96e4d99
+          image: harness-web:5d47f56229d0
           imagePullPolicy: IfNotPresent
           # Rendered into the /api proxy's X-Harness-Proxy-Key header at start
           # (deploy/nginx-proxy-key.sh); the server rejects API requests without it.
