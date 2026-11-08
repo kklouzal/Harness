@@ -156,7 +156,8 @@ internal sealed class RunWorker(
                 var providerPlugin = providerAdapters.ResolvePlugin(claim.ProviderType);
                 var providerDescriptor = providerAdapters.GetDescriptor(claim.ProviderType);
                 providerDisplayName = providerDescriptor.DisplayName;
-                if (!providerDescriptor.Supports(ProviderPurpose.Chat))
+                // Admission judged the snapshot; like disabling, a later Use for change affects new admissions only.
+                if (!providerDescriptor.Supports(ProviderPurpose.Chat, ProviderUsage.Read(claim.ProviderConfigurationJson)))
                     throw new UnsupportedProviderCapabilityException(
                         claim.ProviderType, nameof(ProviderPurpose.Chat));
                 var providerTurnExecutor = providerAdapters

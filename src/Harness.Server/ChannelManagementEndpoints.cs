@@ -1750,7 +1750,7 @@ internal static partial class ChannelManagementEndpoints
                 "A disabled provider cannot be selected for a channel conversation.",
                 conflict: true);
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
-            || !descriptor.Supports(ProviderPurpose.Chat))
+            || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
             return SelectionInvalid(
                 "This provider does not support Harness chat orchestration.",
                 conflict: true);

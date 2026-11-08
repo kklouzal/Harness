@@ -21,7 +21,9 @@ internal sealed record ConversationWakeCandidate(
     long? ActiveUserMessageBytes,
     Guid? ChannelOriginEventId,
     IReadOnlyList<ConversationWakeRecord> Wakes,
-    Guid ExecutionScopeId);
+    Guid ExecutionScopeId,
+    // The active run's snapshot, otherwise the conversation's provider now, as ProviderType.
+    ProviderUseFor ProviderUseFor = ProviderUseFor.Both);
 
 internal sealed record ConversationWakeQueuedRun(
     Guid RunId,
@@ -421,7 +423,7 @@ internal sealed class ConversationWakeStore(
             WITH active AS (
                 SELECT run.id, run.owner_user_id, run.conversation_id,
                        run.status, run.provider_type, run.execution_scope_id,
-                       run.channel_origin_event_id,
+                       run.channel_origin_event_id, run.provider_configuration->>'useFor' AS provider_use_for,
                        message.user_message_bytes
                 FROM runs run
                 INNER JOIN LATERAL (
@@ -475,7 +477,8 @@ internal sealed class ConversationWakeStore(
                    active.id, active.status,
                    wake.kind, wake.content, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
-                   wake.channel_origin_event_id, wake.execution_scope_id
+                   wake.channel_origin_event_id, wake.execution_scope_id,
+                   CASE WHEN active.id IS NULL THEN provider.configuration->>'useFor' ELSE active.provider_use_for END
             FROM candidate
             INNER JOIN conversation_wakes wake
                 ON wake.conversation_id=candidate.conversation_id
@@ -521,6 +524,7 @@ internal sealed class ConversationWakeStore(
         Guid conversationId = default;
         Guid executionScopeId = default;
         string? providerType = null;
+        var providerUseFor = ProviderUseFor.Both;
         Guid? activeRunId = null;
         string? activeStatus = null;
         long? activeUserMessageBytes = null;
@@ -532,6 +536,7 @@ internal sealed class ConversationWakeStore(
                 conversationId = reader.GetGuid(2);
                 executionScopeId = reader.GetGuid(12);
                 providerType = reader.GetString(3);
+                providerUseFor = ProviderUsage.FromStored(reader.IsDBNull(13) ? null : reader.GetString(13));
                 activeRunId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
                 activeStatus = reader.IsDBNull(5) ? null : reader.GetString(5);
                 activeUserMessageBytes = reader.IsDBNull(10) ? null : reader.GetInt64(10);
@@ -546,7 +551,7 @@ internal sealed class ConversationWakeStore(
             ? null
             : new(ownerUserId, conversationId, providerType!, activeRunId,
                 activeStatus, activeUserMessageBytes,
-                wakes[0].ChannelOriginEventId, wakes.AsReadOnly(), executionScopeId);
+                wakes[0].ChannelOriginEventId, wakes.AsReadOnly(), executionScopeId, providerUseFor);
     }
 
     // A timed-out steering waiter does not retract an already queued provider offer.
@@ -709,7 +714,7 @@ internal sealed class ConversationWakeStore(
             while (await reader.ReadAsync(cancellationToken)) { }
         }
         await using (var conversation = new NpgsqlCommand("""
-            SELECT provider.type
+            SELECT provider.type, provider.configuration->>'useFor'
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
@@ -722,8 +727,10 @@ internal sealed class ConversationWakeStore(
         {
             conversation.Parameters.AddWithValue("conversation_id", conversationId);
             conversation.Parameters.AddWithValue("owner_user_id", ownerUserId);
-            if (await conversation.ExecuteScalarAsync(cancellationToken) is not string providerType
-                || providerType != expectedProviderType)
+            await using var reader = await conversation.ExecuteReaderAsync(cancellationToken);
+            // The sweep judged the type; its Use for may have changed since (ProviderUsage).
+            if (!await reader.ReadAsync(cancellationToken) || reader.GetString(0) != expectedProviderType
+                || !ProviderUsage.Allows(ProviderUsage.FromStored(reader.IsDBNull(1) ? null : reader.GetString(1)), ProviderPurpose.Chat))
                 return null;
         }
 
@@ -1163,7 +1170,7 @@ internal sealed class ConversationWakeWorker(
                 blockedConversations);
             if (candidate is null) break;
             if (!providerPlugins.TryGet(candidate.ProviderType, out var descriptor)
-                || !descriptor.Supports(ProviderPurpose.Chat))
+                || !descriptor.Supports(ProviderPurpose.Chat, candidate.ProviderUseFor))
             {
                 blockedConversations.Add(candidate.ConversationId);
                 continue;

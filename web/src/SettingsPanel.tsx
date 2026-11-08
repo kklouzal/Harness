@@ -15,6 +15,7 @@ import {
   MAX_PROVIDER_USERNAME,
   providerCredentialAction,
   providerCredentialOriginChanged,
+  initialProviderConfiguration,
   providerModelValue,
   providerSupports,
   providerSupportsPurpose,
@@ -257,14 +258,14 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
             ...providerForm,
             type,
             model: providerModelValue(type, providerForm.type === 'automatic1111' ? '' : providerForm.model),
-            configuration: Object.fromEntries((plugin?.configurationFields ?? [])
-              .filter((field) => field.kind === 'boolean')
-              .map((field) => [field.key, false])),
+            configuration: initialProviderConfiguration(plugin),
           })
           setProviderModelCatalog(null)
           setProviderDiscoveryConnectionStatus(null)
         }}>{providerPlugins.filter((plugin) => !isNativeProviderKind(plugin.type) || plugin.type === providerForm.type).map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
-        {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
+        {providerFormPlugin?.configurationFields.map((field) => field.kind === 'choice'
+          ? <label key={field.key}>{field.label}<select disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })}>{(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>
+          : field.kind === 'boolean'
           ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
           : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
         {providerTakesCredential(providerFormPlugin) && <ProviderCredentialFieldset settings={settings} />}
@@ -353,15 +354,16 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const blocker = review ? providerDeletionBlocker(review) : null
   const plugin = providerPlugins.find((item) => item.type === provider.type)
   const hasHealth = providerSupports(plugin, 'health')
-  const supportsChat = providerSupportsPurpose(plugin, 'chat')
-  const supportsGoalLedger = providerSupportsPurpose(plugin, 'goalLedger')
-  const supportsSkillLearning = providerSupportsPurpose(plugin, 'skillLearning')
-  const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
-  const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
-  const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
-  const supportsSpeechToText = providerSupportsPurpose(plugin, 'speechToText')
-  const supportsTextToSpeech = providerSupportsPurpose(plugin, 'textToSpeech')
-  const supportsImageGeneration = providerSupportsPurpose(plugin, 'imageGeneration')
+  const supports = (purpose: Parameters<typeof providerSupportsPurpose>[1]) => providerSupportsPurpose(plugin, purpose, provider.useFor)
+  const supportsChat = supports('chat')
+  const supportsGoalLedger = supports('goalLedger')
+  const supportsSkillLearning = supports('skillLearning')
+  const supportsCompaction = supports('compaction')
+  const supportsMemoryCurator = supports('memoryCurator')
+  const supportsEmbeddings = supports('embedding')
+  const supportsSpeechToText = supports('speechToText')
+  const supportsTextToSpeech = supports('textToSpeech')
+  const supportsImageGeneration = supports('imageGeneration')
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader

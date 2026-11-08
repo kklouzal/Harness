@@ -241,7 +241,8 @@ internal static class HarnessToolCatalog
             provider.Id,
             provider.Type,
             provider.Model,
-            provider.ConfigurationJson,
+            // Use for routes work; it never changes a generation.
+            ConfigurationJson = ProviderUsage.WithoutUseFor(provider.ConfigurationJson),
             providerScope,
             systemPrompt,
             tools = (effectiveTools ?? All).Select(tool => selectStrictness

@@ -19,6 +19,8 @@ export type ProviderRecord = {
   displayOrder: number
   embeddingDimensions: number | null
   configuration: Record<string, ProviderConfigurationValue>
+  /** What this provider may be used for, on types that serve both conversations and embeddings; null for any other type. */
+  useFor: ProviderUseFor | null
   isDefaultChat: boolean
   isDefaultCompaction: boolean
   isDefaultMemoryCurator: boolean
@@ -75,17 +77,27 @@ const transportHeaders = new Set(TRANSPORT_HEADERS)
 
 type ProviderConfigurationValue = string | number | boolean
 
+type ProviderConfigurationOption = { value: string; label: string }
+
 type ProviderConfigurationFieldDescriptor = {
   key: string
   label: string
-  kind: 'string' | 'httpUrl' | 'integer' | 'boolean'
+  kind: 'string' | 'httpUrl' | 'integer' | 'boolean' | 'choice'
   required: boolean
   helpText: string | null
   minimum: number | null
   maximum: number | null
   maximumLength: number | null
-  projectionName: 'baseUrl' | 'embeddingDimensions' | null
+  projectionName: 'baseUrl' | 'embeddingDimensions' | 'useFor' | null
+  /** The allowed values of a `choice` field, in display order; null for every other kind. */
+  options: ProviderConfigurationOption[] | null
 }
+
+const providerUseForValues = ['conversations', 'embeddings', 'both'] as const
+/** A provider's Use for setting (the server's ProviderUsage). */
+export type ProviderUseFor = typeof providerUseForValues[number]
+/** The conversation family: chat and the background work that runs on a chat model. */
+const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning']
 
 export type ProviderPluginDescriptor = {
   type: string
@@ -109,6 +121,24 @@ function nullableInteger(value: unknown, field: string): number | null {
   return value as number
 }
 
+function decodeConfigurationOptions(value: unknown, kind: unknown): ProviderConfigurationOption[] | null {
+  if (kind !== 'choice') {
+    if (value !== null && value !== undefined) throw new Error('Provider plugin configuration field is invalid.')
+    return null
+  }
+  if (!Array.isArray(value) || value.length === 0 || value.length > 20) throw new Error('Provider plugin configuration choices are invalid.')
+  const options = value.map((item): ProviderConfigurationOption => {
+    if (!isRecord(item) || typeof item.value !== 'string' || !/^[a-z][A-Za-z0-9]{0,99}$/.test(item.value)) {
+      throw new Error('Provider plugin configuration choices are invalid.')
+    }
+    return { value: item.value, label: requireBoundedString(item.label, 'configuration choice label', 100) }
+  })
+  if (new Set(options.map((option) => option.value)).size !== options.length) {
+    throw new Error('Provider plugin configuration choices are invalid.')
+  }
+  return options
+}
+
 function decodeConfigurationFields(value: unknown[]): ProviderConfigurationFieldDescriptor[] {
   if (value.length > 100) {
     throw new Error('Provider plugin configuration field limit was exceeded.')
@@ -123,13 +153,13 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
     const key = requireBoundedString(field.key, 'configuration key', 100)
     const label = requireBoundedString(field.label, 'configuration label', 100)
     if (!/^[a-z][A-Za-z0-9]*$/.test(key) || keys.has(key)
-        || !['string', 'httpUrl', 'integer', 'boolean'].includes(String(field.kind))
+        || !['string', 'httpUrl', 'integer', 'boolean', 'choice'].includes(String(field.kind))
         || typeof field.required !== 'boolean'
         || (field.helpText !== null && typeof field.helpText !== 'string')
         || (typeof field.helpText === 'string'
           && (!hasServerText(field.helpText) || !isServerTrimmed(field.helpText)
             || field.helpText.length > 500))
-        || !['baseUrl', 'embeddingDimensions', null].includes(field.projectionName as never)) {
+        || !['baseUrl', 'embeddingDimensions', 'useFor', null].includes(field.projectionName as never)) {
       throw new Error('Provider plugin configuration field is invalid.')
     }
     const minimum = nullableInteger(field.minimum, 'configuration minimum')
@@ -137,14 +167,18 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
     const maximumLength = nullableInteger(field.maximumLength, 'configuration maximum length')
     const kind = field.kind as ProviderConfigurationFieldDescriptor['kind']
     const projectionName = field.projectionName as ProviderConfigurationFieldDescriptor['projectionName']
+    const options = decodeConfigurationOptions(field.options, kind)
     if (minimum !== null && maximum !== null && minimum > maximum
         || maximumLength !== null && (maximumLength < 1 || maximumLength > 65536)
         || kind === 'httpUrl' && maximumLength !== null && maximumLength > 2000
         || (kind === 'string' || kind === 'httpUrl') && (minimum !== null || maximum !== null)
         || kind === 'integer' && maximumLength !== null
-        || kind === 'boolean' && (minimum !== null || maximum !== null || maximumLength !== null)
+        || (kind === 'boolean' || kind === 'choice') && (minimum !== null || maximum !== null || maximumLength !== null)
         || projectionName === 'baseUrl' && kind !== 'httpUrl'
-        || projectionName === 'embeddingDimensions' && kind !== 'integer') {
+        || projectionName === 'embeddingDimensions' && kind !== 'integer'
+        || projectionName === 'useFor' && (kind !== 'choice' || options === null
+          || options.length !== providerUseForValues.length
+          || !providerUseForValues.every((value) => options.some((option) => option.value === value)))) {
       throw new Error('Provider plugin configuration bounds are invalid.')
     }
     if (projectionName !== null && projections.has(projectionName)) {
@@ -162,6 +196,7 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
       maximum,
       maximumLength,
       projectionName,
+      options,
     }
   })
 }
@@ -199,11 +234,41 @@ export function providerSupports(
   return plugin?.capabilityNames.includes(capability) ?? false
 }
 
+/**
+ * Whether a provider serves a purpose, as the server's ProviderPluginDescriptor.Supports(purpose, useFor) decides: its
+ * type must support the purpose and its Use for setting must include the purpose's family. Pass the provider's `useFor`;
+ * null (a type without the setting, or no provider yet) imposes nothing.
+ */
 export function providerSupportsPurpose(
   plugin: ProviderPluginDescriptor | undefined,
   purpose: ProviderPurpose,
+  useFor: ProviderUseFor | null,
 ): boolean {
-  return plugin?.supportedPurposes.includes(purpose) ?? false
+  if (!(plugin?.supportedPurposes.includes(purpose) ?? false)) return false
+  if (useFor === 'conversations') return purpose !== 'embedding'
+  if (useFor === 'embeddings') return !conversationPurposes.includes(purpose)
+  return true
+}
+
+const useForField = (plugin: ProviderPluginDescriptor | undefined) =>
+  plugin?.configurationFields.find((field) => field.projectionName === 'useFor')
+
+/** A record's `useFor`: one of the three values where its type offers the setting, null otherwise. */
+function decodeUseFor(value: unknown, plugin: ProviderPluginDescriptor): ProviderUseFor | null {
+  if (!useForField(plugin)) {
+    if (value !== null && value !== undefined) throw new Error('Provider Use for setting is invalid.')
+    return null
+  }
+  if (!isOneOf(providerUseForValues, value)) throw new Error('Provider Use for setting is invalid.')
+  return value
+}
+
+/** A new draft's configuration for a plugin: switches off, and each choice on its first option. */
+export function initialProviderConfiguration(plugin: ProviderPluginDescriptor | undefined): Record<string, string | boolean> {
+  return Object.fromEntries((plugin?.configurationFields ?? []).flatMap((field): [string, string | boolean][] => {
+    const first = field.kind === 'choice' ? field.options?.[0] : undefined
+    return field.kind === 'boolean' ? [[field.key, false]] : first ? [[field.key, first.value]] : []
+  }))
 }
 
 export type ProviderStatusRequestIdentity = {
@@ -278,6 +343,11 @@ function decodeProviderConfiguration(
     else if (field.kind === 'string') {
       const text = requireBoundedString(raw, field.label, field.maximumLength ?? 4096)
       result[field.key] = text
+    } else if (field.kind === 'choice') {
+      if (typeof raw !== 'string' || !field.options?.some((option) => option.value === raw)) {
+        throw new Error(`Provider configuration ${field.label} is invalid.`)
+      }
+      result[field.key] = raw
     } else if (field.kind === 'integer') {
       if (!Number.isSafeInteger(raw)
           || (field.minimum !== null && (raw as number) < field.minimum)
@@ -344,6 +414,7 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       displayOrder: record.displayOrder as number,
       embeddingDimensions: (record.embeddingDimensions ?? null) as number | null,
       configuration: record.scope === 'personal' && record.configuration ? decodeProviderConfiguration(record.configuration, plugin) : {},
+      useFor: decodeUseFor(record.useFor, plugin),
       isDefaultChat: record.isDefaultChat as boolean,
       isDefaultCompaction: record.isDefaultCompaction as boolean,
       isDefaultMemoryCurator: record.isDefaultMemoryCurator as boolean,
@@ -416,6 +487,9 @@ export function decodeProviders(
     if ((configuredBaseUrl ?? null) !== (record.baseUrl ?? null)) {
       throw new Error('Provider base URL is invalid.')
     }
+    const useFor = decodeUseFor(record.useFor, plugin)
+    const configuredUseFor = useForField(plugin) ? configuration[useForField(plugin)!.key] ?? null : null
+    if (configuredUseFor !== useFor) throw new Error('Provider Use for setting is invalid.')
     if ((configuredDimensions ?? null) !== embeddingDimensions) {
       throw new Error('Provider embedding dimensions are invalid.')
     }
@@ -441,6 +515,7 @@ export function decodeProviders(
       displayOrder: displayOrder as number,
       embeddingDimensions: embeddingDimensions as number | null,
       configuration,
+      useFor,
       isDefaultChat: record.isDefaultChat,
       isDefaultCompaction: record.isDefaultCompaction,
       isDefaultMemoryCurator,
@@ -484,9 +559,7 @@ export function providerDraft(
     type: plugins[0]?.type ?? '',
     model: providerModelValue(plugins[0]?.type ?? '', ''),
     requestTimeoutSeconds: '120',
-    configuration: Object.fromEntries((plugins[0]?.configurationFields ?? [])
-      .filter((field) => field.kind === 'boolean')
-      .map((field) => [field.key, false])),
+    configuration: initialProviderConfiguration(plugins[0]),
     enabled: true,
     credential: emptyProviderCredentialDraft(),
   }
@@ -598,6 +671,8 @@ export function validateProviderDraft(
             || field.maximum !== null && number > field.maximum) {
           configurationErrors[field.key] = `Enter a whole number${field.minimum === null ? '' : ` of at least ${field.minimum}`}${field.maximum === null ? '' : ` and at most ${field.maximum}`}.`
         }
+      } else if (field.kind === 'choice') {
+        if (!field.options?.some((option) => option.value === text)) configurationErrors[field.key] = 'Choose one of the listed options.'
       } else if (field.kind === 'httpUrl') {
         try {
           if (text.length > 2000) throw new Error()

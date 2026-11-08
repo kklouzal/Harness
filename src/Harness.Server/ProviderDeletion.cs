@@ -258,7 +258,7 @@ internal static class ProviderDeletion
                 (SELECT count(*) FROM conversations c WHERE c.owner_user_id=@owner AND c.provider_id=p.id),
                 CASE WHEN d.default_chat_provider_id=p.id THEN ARRAY['Chat'] ELSE ARRAY[]::text[] END,
                 replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type,
-                {ActiveWorkSql}
+                {ActiveWorkSql}, replacement.configuration->>'useFor'
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id=p.owner_user_id
             LEFT JOIN providers replacement ON replacement.id=harness_effective_chat_provider(@owner)
@@ -274,7 +274,7 @@ internal static class ProviderDeletion
         var active = reader.GetBoolean(8);
         var eligible = replacementId is not null && replacementId != providerId
             && reader.GetBoolean(6) && plugins.TryGet(reader.GetString(7), out var plugin)
-            && plugin.Supports(ProviderPurpose.Chat);
+            && plugin.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(9) ? null : reader.GetString(9)));
         var blocker = roles.Length > 0
             ? $"Choose a different default provider for these roles before removal: {string.Join(", ", roles)}."
             : active ? "This provider or its conversations have queued or running work. Finish or cancel that work before removal."
@@ -312,7 +312,7 @@ internal static class ProviderDeletion
                         CASE WHEN d.default_text_to_speech_provider_id=p.id THEN 'Text to speech' END,
                         CASE WHEN d.default_image_generation_provider_id=p.id THEN 'Image generation' END], NULL),
                     replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type, replacement.retiring_at IS NULL,
-                    p.retiring_at IS NOT NULL, COALESCE(retirement.owners_pending, 0)
+                    p.retiring_at IS NOT NULL, COALESCE(retirement.owners_pending, 0), replacement.configuration->>'useFor'
                 FROM providers p
                 LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
                 LEFT JOIN provider_retirements retirement ON retirement.provider_id=p.id
@@ -329,7 +329,8 @@ internal static class ProviderDeletion
             replacementName = reader.IsDBNull(3) ? null : reader.GetString(3);
             replacementModel = reader.IsDBNull(4) ? null : reader.GetString(4);
             eligible = replacementId is not null && replacementId != providerId && reader.GetBoolean(5) && reader.GetBoolean(7)
-                && plugins.TryGet(reader.GetString(6), out var plugin) && plugin.Supports(ProviderPurpose.Chat);
+                && plugins.TryGet(reader.GetString(6), out var plugin)
+                && plugin.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(10) ? null : reader.GetString(10)));
             retiring = reader.GetBoolean(8);
             ownersPending = reader.GetInt32(9);
         }

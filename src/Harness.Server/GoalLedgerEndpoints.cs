@@ -19,7 +19,7 @@ internal static class GoalLedgerEndpoints
         var eligible = provider is not null
             && provider.Enabled
             && providerAdapters.TryGetDescriptor(provider.Type, out var descriptor)
-            && descriptor.Supports(ProviderPurpose.GoalLedger);
+            && descriptor.Supports(ProviderPurpose.GoalLedger, provider.UseFor);
         return Results.Ok(new
         {
             mode = settings.WireMode,

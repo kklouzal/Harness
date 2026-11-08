@@ -127,6 +127,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             Minimum: 1,
             Maximum: HarnessProviderLimits.MaxEmbeddingDimensions,
             Projection: ProviderConfigurationProjection.EmbeddingDimensions),
+        ProviderUsage.Field,
         new("thinkingKeyword", "Thinking control override", ProviderConfigurationFieldType.String,
             HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank for verified model/template capability discovery. Applies to every model selected through this provider.", MaximumLength: 64),
         new("thinkingOnValue", "Thinking on value (JSON)", ProviderConfigurationFieldType.String,

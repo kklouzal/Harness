@@ -107,10 +107,10 @@ const defaultProvider = (
 ): ProviderRecord | undefined => providers.find((provider) => {
   const plugin = providerPlugins.find((item) => item.type === provider.type)
   return provider.enabled && provider.isDefaultChat
-    && providerSupportsPurpose(plugin, 'chat')
+    && providerSupportsPurpose(plugin, 'chat', provider.useFor)
 }) ?? providers.find((provider) => {
   const plugin = providerPlugins.find((item) => item.type === provider.type)
-  return provider.enabled && providerSupportsPurpose(plugin, 'chat')
+  return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
 })
 
 const emptyBinding = (
@@ -469,7 +469,7 @@ export function ChannelSettings({
     .includes('outboundRichMessages') === true
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
-    return provider.enabled && providerSupportsPurpose(plugin, 'chat')
+    return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
   }), [providerPlugins, providers])
   const selectedProviderModel = providerCatalog?.providerId === bindingDraft.providerId
     && providerCatalog.availability === 'available'

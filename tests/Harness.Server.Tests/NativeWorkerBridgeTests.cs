@@ -800,10 +800,10 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
         foreach (var kind in new[] { ProviderTypes.Codex, ProviderTypes.ClaudeCode })
         {
             var descriptor = catalog.GetDescriptor(kind);
-            Assert.True(descriptor.Supports(ProviderPurpose.Chat));
+            Assert.True(descriptor.TypeSupports(ProviderPurpose.Chat));
             foreach (var purpose in new[] { ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
                 ProviderPurpose.Embedding, ProviderPurpose.SpeechToText, ProviderPurpose.TextToSpeech, ProviderPurpose.ImageGeneration })
-                Assert.False(descriptor.Supports(purpose));
+                Assert.False(descriptor.TypeSupports(purpose));
             Assert.True(catalog.ResolveCapability<IProviderChatCapability>(kind).TurnExecutor.SupportsImageToolResults);
             Assert.False(catalog.ResolveCapability<IProviderChatCapability>(kind).TurnExecutor.SupportsVideoToolResults);
         }

@@ -165,7 +165,8 @@ internal sealed class ConversationTurnAdmissionService(
             || attachments.Distinct().Count() != attachments.Length)
             return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
-            SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=c.id)
+            SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=c.id),
+                p.configuration->>'useFor'
             FROM conversations c
             INNER JOIN providers p
                 ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
@@ -214,6 +215,7 @@ internal sealed class ConversationTurnAdmissionService(
             if (reader.GetBoolean(2)) return new(ConversationTurnAdmissionStatus.SubagentReadOnly);
             var enabled = reader.GetBoolean(0);
             var providerType = reader.GetString(1);
+            var useFor = ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3));
             await reader.DisposeAsync();
             if (requestId is not null)
             {
@@ -246,7 +248,7 @@ internal sealed class ConversationTurnAdmissionService(
             if (!enabled)
                 return new(ConversationTurnAdmissionStatus.ProviderDisabled);
             if (!providerPlugins.TryGet(providerType, out var descriptor)
-                || !descriptor.Supports(ProviderPurpose.Chat))
+                || !descriptor.Supports(ProviderPurpose.Chat, useFor))
                 return new(ConversationTurnAdmissionStatus.ProviderUnsupported);
         }
         if (modelSelection is not null)

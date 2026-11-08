@@ -106,7 +106,7 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 ## Provider roles
 
-[Providers](providers.md#provider-defaults) lists the actual default-resolution chains. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
+[Providers](providers.md#provider-defaults) lists the actual default-resolution chains. The imported embeddings section becomes a provider whose [Use for](providers.md#use-for) is Embeddings; when it reuses the imported chat or compaction provider instead, that provider's becomes Both. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
 
 ## Container paths and toolchain
 

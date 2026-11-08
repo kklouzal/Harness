@@ -107,7 +107,7 @@ internal sealed record ProviderConfig(
         input = new(
             cleanName, type!, providerConfiguration!.BaseUrl?.AbsoluteUri, cleanModel,
             requestTimeoutSeconds, enabled, displayOrder,
-            providerConfiguration.EmbeddingDimensions, providerConfiguration.Json);
+            providerConfiguration.EmbeddingDimensions, providerConfiguration.Json, providerConfiguration.UseFor);
         error = null;
         return true;
     }
@@ -138,6 +138,9 @@ internal sealed record ProviderConfig(
 
     internal JsonElement Configuration => ProviderConfiguration.Parse(ConfigurationJson);
 
+    /// <summary>The Use for setting; judge a purpose with <see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>.</summary>
+    internal ProviderUseFor UseFor => ProviderUsage.Read(ConfigurationJson);
+
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.IsDBNull(offset + 1) ? null : reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
@@ -154,7 +157,7 @@ internal sealed record ProviderConfig(
 internal sealed record ProviderConfigInput(
     string Name, string Type, string? BaseUrl, string Model,
     int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
-    string ConfigurationJson);
+    string ConfigurationJson, ProviderUseFor UseFor = ProviderUseFor.Both);
 
 internal interface IProviderRegistryReader
 {
@@ -400,12 +403,13 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                         LIMIT 1
                     ) candidate ON TRUE
                 ), reusable_update AS (
+                    -- The reused row is a chat or compaction default, so it now serves both (ProviderUsage).
                     UPDATE providers p
                     SET embedding_dimensions = @dimensions,
                         configuration = p.configuration ||
-                            jsonb_build_object('embeddingDimensions', @dimensions)
+                            jsonb_build_object('embeddingDimensions', @dimensions, 'useFor', 'both')
                     FROM reusable r
-                    WHERE p.id = r.id AND p.embedding_dimensions IS NULL
+                    WHERE p.id = r.id
                     RETURNING p.id
                 ), embedding_insert AS (
                     INSERT INTO providers (

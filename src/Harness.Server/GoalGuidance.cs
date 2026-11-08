@@ -219,7 +219,7 @@ internal static class GoalGuidance
                 provider.Id,
                 provider.Type,
                 provider.Model,
-                provider.ConfigurationJson,
+                ConfigurationJson = ProviderUsage.WithoutUseFor(provider.ConfigurationJson),
                 url = provider.BaseUrl?.AbsoluteUri,
                 reasoningEffort,
                 instructions = HarnessTranscript.WithCompactionAwareness(instructions),

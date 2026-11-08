@@ -3779,6 +3779,12 @@ internal sealed class DatabaseInitializer(
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.ImportInstanceConfigurationAsync(connection, transaction, configuration, cancellationToken);
+        // After the import, whose rows it settles too. Data only: the serving code treats a row without the key as Both.
+        await using (var useFor = new NpgsqlCommand(ProviderUsage.BackfillSql, connection, transaction))
+        {
+            useFor.Parameters.AddWithValue("types", ProviderUsage.SettingTypes);
+            await useFor.ExecuteNonQueryAsync(cancellationToken);
+        }
         await using (var version = new NpgsqlCommand("""
             CREATE TABLE IF NOT EXISTS harness_schema_version (
                 singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),
