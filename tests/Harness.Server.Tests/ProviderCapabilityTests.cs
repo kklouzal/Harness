@@ -46,6 +46,67 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
+    public void UseForNarrowsAProvidersPurposesToItsFamily_OnlyOnTypesServingBoth()
+    {
+        ProviderPurpose[] conversation = [ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
+            ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning];
+        foreach (var descriptor in new[] { LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor })
+        {
+            Assert.True(descriptor.OffersUseFor);
+            Assert.Single(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+            foreach (var purpose in conversation)
+            {
+                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Conversations));
+                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Both));
+                Assert.False(descriptor.Supports(purpose, ProviderUseFor.Embeddings));
+            }
+            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Embeddings));
+            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
+            Assert.False(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Conversations));
+            Assert.False(descriptor.Supports(ProviderPurpose.SpeechToText, ProviderUseFor.Both));
+            // The type's own purposes are unchanged.
+            Assert.Contains("embedding", descriptor.SupportedPurposes);
+            Assert.Contains("chat", descriptor.SupportedPurposes);
+        }
+        foreach (var descriptor in new[] { TensorFoldProviderAdapter.PluginDescriptor, CodexProviderAdapter.PluginDescriptor,
+                     OpenAiSpeechToTextProviderAdapter.PluginDescriptor, Automatic1111ProviderAdapter.PluginDescriptor })
+        {
+            Assert.False(descriptor.OffersUseFor);
+            Assert.DoesNotContain(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+        }
+        Assert.Equal(["conversations", "embeddings", "both"], ProviderUsage.Field.Options!.Select(option => option.Value));
+        Assert.Equal(["Conversations", "Embeddings", "Both"], ProviderUsage.Field.Options!.Select(option => option.Label));
+
+        // The descriptor contract: the setting exactly where both families are served, and well-formed choices.
+        var llama = LlamaCppProviderAdapter.PluginDescriptor;
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+        {
+            ConfigurationFields = [.. llama.ConfigurationFields.Where(field => field.Projection != ProviderConfigurationProjection.UseFor)]
+        }));
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(TensorFoldProviderAdapter.PluginDescriptor with
+        {
+            ConfigurationFields = [.. TensorFoldProviderAdapter.PluginDescriptor.ConfigurationFields, ProviderUsage.Field]
+        }));
+        foreach (var broken in new[]
+        {
+            ProviderUsage.Field with { Options = null },
+            ProviderUsage.Field with { Options = [new("conversations", "Conversations"), new("both", "Both")] },
+            ProviderUsage.Field with { Key = "usage" },
+            ProviderUsage.Field with { Type = ProviderConfigurationFieldType.String, Options = null },
+        })
+            Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+            {
+                ConfigurationFields = [.. llama.ConfigurationFields.Select(field => field.Projection == ProviderConfigurationProjection.UseFor ? broken : field)]
+            }));
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+        {
+            ConfigurationFields = [.. llama.ConfigurationFields, new("flavour", "Flavour", ProviderConfigurationFieldType.String,
+                Options: [new("a", "A")])]
+        }));
+        ProviderConfiguration.ValidateDescriptor(llama);
+    }
+
+    [Fact]
     public void BuiltInDescriptorsExpressWorkflowEligibilityWithoutTransportChecks()
     {
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Chat));

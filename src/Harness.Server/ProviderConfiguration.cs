@@ -225,7 +225,7 @@ internal static partial class ProviderConfiguration
                 || field.Projection == ProviderConfigurationProjection.EmbeddingDimensions
                 && field.Type != ProviderConfigurationFieldType.Integer
                 || field.Projection == ProviderConfigurationProjection.UseFor
-                && (field.Key != ProviderUsage.ConfigurationKey || field.Required
+                && (field.Type != ProviderConfigurationFieldType.Choice || field.Key != ProviderUsage.ConfigurationKey || field.Required
                     || !field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal)
                         .SequenceEqual(ProviderUsage.Field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal))))
                 throw new InvalidOperationException(

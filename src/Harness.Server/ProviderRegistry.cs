@@ -446,6 +446,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             embeddingCommand.Parameters.AddWithValue("dimensions", embedding.Dimensions);
             await embeddingCommand.ExecuteNonQueryAsync(cancellationToken);
         }
+
+        // Last, so it settles the rows just imported too. Data only: the serving code treats a row without it as Both.
+        await using var useFor = new NpgsqlCommand(ProviderUsage.BackfillSql, connection, transaction);
+        useFor.Parameters.AddWithValue("types", ProviderUsage.SettingTypes);
+        await useFor.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy.
