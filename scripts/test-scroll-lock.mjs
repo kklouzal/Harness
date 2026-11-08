@@ -368,20 +368,56 @@ try {
         await grow()
         assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
       })
-    await check(label('a released press, or one whose window loses focus, holds nothing after it'), async () => {
-      for (const end of ['up', 'blur']) {
+    await check(label('a released press, or one whose window loses focus or opens a context menu, holds nothing after it'), async () => {
+      // A native context menu (a right press, Ctrl+click on macOS) takes the release, and the window keeps its focus.
+      for (const end of ['up', 'blur', 'contextmenu']) {
         await mount()
         const box = await scroller.boundingBox()
         const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
         await page.mouse.move(box.x + box.width - width / 2, box.y + box.height - 12)
         await page.mouse.down()
         if (end === 'up') await page.mouse.up()
-        else await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+        else if (end === 'blur') await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+        else await scroller.dispatchEvent('contextmenu')
         await page.waitForTimeout(400)
         await harness('moveWhileGrowing', 300)
         locked(await gap(), `moved while growing after ${end}`)
-        if (end === 'blur') await page.mouse.up()
+        if (end !== 'up') await page.mouse.up()
       }
+    })
+    await check(label('a press held while the transcript is switched away and back holds nothing after it'), async () => {
+      await mount()
+      const box = await scroller.boundingBox()
+      const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
+      await page.mouse.move(box.x + box.width - width / 2, box.y + box.height - 12)
+      await page.mouse.down()
+      await set({ active: false }); await set({ active: true })
+      await page.mouse.up()
+      await page.waitForTimeout(400)
+      await harness('moveWhileGrowing', 300)
+      locked(await gap(), 'moved while growing after the switch')
+      await followsGrowth('after the switch')
+    })
+    // The browser cancels a touch's pointer when it takes the touch over as a pan; the touch itself stays down. The headless
+    // shell pans for no synthesized touch, so the check sends that pointercancel.
+    await check(label('a touch drag from the transcript\'s margin, paused before it moves, lets go'), async () => {
+      await mount()
+      const cdp = await context.newCDPSession(page)
+      const box = await scroller.boundingBox()
+      const x = Math.round(box.x + 8), y = Math.round(box.y + 100)
+      assert.ok(await scroller.evaluate((element, [x, y]) => document.elementFromPoint(x, y) === element, [x, y]), 'the touch is on the margin')
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x, y: y + 10 }] })
+      await scroller.dispatchEvent('pointercancel', { pointerType: 'touch', isPrimary: true })
+      await page.waitForTimeout(500)
+      await harness('moveWhileGrowing', 300)
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+      await harness('frames')
+      const reading = await harness('anchor')
+      assert.ok(await gap() > 100, 'the drag moved the transcript')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      await cdp.detach()
     })
     await check(label('switching the view away and back keeps the lock, or the reading position'), async () => {
       await mount()

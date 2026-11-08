@@ -93,7 +93,7 @@ export function applyChatScroll(decision: ChatScrollDecision, target: { scrollTo
   return { ...decision.state, scrollTop: target.scrollTop }
 }
 
-/** An upward input began: it may scroll for INTENT_WINDOW, or until released when `held` (a touch). */
+/** An upward input began: it may scroll for INTENT_WINDOW, or until released when `held` (a touch, a scrollbar or middle-button press). */
 export const beginChatScrollInput = (state: ChatScrollState, now: number, held = false): ChatScrollState =>
   ({ ...state, intentUntil: held ? Infinity : Math.max(state.intentUntil, now + INTENT_WINDOW) })
 
