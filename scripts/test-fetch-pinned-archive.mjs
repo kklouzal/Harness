@@ -32,6 +32,7 @@ try {
     const range = request.headers.range ?? null
     requests.push({ endpoint, range })
     if (endpoint === '/missing') { response.writeHead(404); response.end(); return }
+    if (endpoint === '/busy' && count === 1) { response.writeHead(504); response.end(); return }
     let payload = endpoint === '/other' ? second : body
     if (endpoint === '/wrong') payload = Buffer.from(payload.map(value => value ^ 2))
     if (endpoint === '/large' || endpoint === '/chunked-large') payload = Buffer.concat([payload, Buffer.alloc(4096)])
@@ -71,6 +72,12 @@ try {
   assert.equal(requests.filter(item => item.endpoint === '/partial')[1].range, 'bytes=512-')
   passed.push('interrupted HTTPS transfer resumes and verifies exact bytes/digest')
 
+  const busy = cache('busy')
+  assert.equal((await run('/busy', busy)).code, 0)
+  assert.deepEqual(await fs.readFile(busy), body)
+  assert.equal(counts.get('/busy'), 2)
+  passed.push('a transient server error (504) is retried, then verified')
+
   const beforeWarm = requests.length
   assert.equal((await run('/partial', partial)).code, 0)
   assert.equal(requests.length, beforeWarm)
@@ -78,10 +85,10 @@ try {
 
   const stopped = cache('stopped')
   assert.notEqual((await run('/always-partial', stopped)).code, 0)
-  assert.equal(counts.get('/always-partial'), 3)
-  assert.equal((await fs.stat(stopped)).size, 3)
+  assert.equal(counts.get('/always-partial'), 5)
+  assert.equal((await fs.stat(stopped)).size, 5)
   assert.equal((await run('/good', stopped)).code, 0)
-  assert.equal(requests.findLast(item => item.endpoint === '/good').range, 'bytes=3-')
+  assert.equal(requests.findLast(item => item.endpoint === '/good').range, 'bytes=5-')
   assert.deepEqual(await fs.readFile(stopped), body)
   passed.push('three-attempt exhaustion retains only a bounded resumable partial')
 

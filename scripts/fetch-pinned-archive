@@ -72,7 +72,7 @@ else fail 'Pinned downloads require curl 8.4 or newer for streaming response bou
 printf 'Pinned archive transport: curl %s\n' "$curl_version"
 
 attempt=0
-while [ "$attempt" -lt 3 ]; do
+while [ "$attempt" -lt 5 ]; do
     attempt=$((attempt + 1))
     offset=0
     if [ -f "$archive_path" ]; then offset=$(wc -c < "$archive_path"); fi
@@ -80,10 +80,10 @@ while [ "$attempt" -lt 3 ]; do
     # HTTPS and the final exact digest remain mandatory on every attempt.
     # curl bounds each response; a resumed corrupt response can temporarily
     # retain at most twice the pinned bytes before the exact-size rejection.
-    curl -q --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+    http_code=$(curl -q --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
         --connect-timeout 10 --max-time "$archive_timeout" \
         --max-filesize "$archive_bytes" --continue-at "$offset" \
-        --output "$archive_path" "$archive_url" || status=$?
+        --write-out '%{http_code}' --output "$archive_path" "$archive_url") || status=$?
     if [ "$status" -eq 0 ]; then
         if verify_archive; then
             printf '%s\n' "$expected_pin:complete" > "$archive_pin"
@@ -97,6 +97,9 @@ while [ "$attempt" -lt 3 ]; do
     case "$status" in
         33) rm -f -- "$archive_path" ;; # Server cannot resume; retry a full, still-pinned request.
         5|6|7|16|18|28|35|52|55|56|92) ;; # Bounded transient transport recovery.
+        # A server error or rate limit (a release CDN answering 502/503/504) is retried after a growing pause,
+        # about 30 seconds in all; any other HTTP error is final.
+        22) case "$http_code" in 5[0-9][0-9]|429) [ "$attempt" -lt 5 ] && sleep $((1 << attempt)) ;; *) exit "$status" ;; esac ;;
         *) exit "$status" ;;
     esac
 done
