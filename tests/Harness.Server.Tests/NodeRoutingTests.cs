@@ -226,8 +226,10 @@ public sealed class NodeRoutingTests
         var known = new HashSet<string>(HarnessToolCatalog.All.Select(tool => tool.Name)
             .Concat(GitTools.Definitions.Select(tool => tool.Name)).Concat(CloakTools.Definitions.Select(tool => tool.Name))
             .Concat(CloakTools.VoiceDefinitions.Select(tool => tool.Name)).Concat(LanguageTools.Definitions.Select(tool => tool.Name)));
-        // ssh is the other tool outside those catalogs; its Plan-mode rule is per action (below).
-        var outside = HarnessToolCatalog.KnownTools.Where(tool => !known.Contains(tool.Name) && tool.Name != SshTool.Name).Select(tool => tool.Name).ToArray();
+        // ssh and generate_audio are the other tools outside those catalogs: ssh's Plan-mode rule is per action (below), and
+        // generate_audio (offered while an audio default is set) touches no device or file, so Plan mode allows it.
+        var outside = HarnessToolCatalog.KnownTools.Where(tool => !known.Contains(tool.Name) && tool.Name != SshTool.Name
+            && tool.Name != GenerateAudioTool.Name).Select(tool => tool.Name).ToArray();
         Assert.Equal(NodeTools.DeviceOnly.Order(), outside.Order());
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == SshTool.Name);
 
@@ -244,7 +246,7 @@ public sealed class NodeRoutingTests
         // A node_copy resolves as a device target in either direction.
         Assert.NotNull(PlanModeToolPolicy.Evaluate(plan, new(NodeTools.CopyName, null, [new("a", PathAccess.Read)], Device: "dev-01")).Refusal);
         // The existing tools keep their existing behavior for a job started in Build.
-        foreach (var name in new[] { ExecStatusTool.Name, ExecCancelTool.Name, ExecHistoryTool.Name, ExecTool.Name, FileTools.ReadName })
+        foreach (var name in new[] { ExecStatusTool.Name, ExecCancelTool.Name, ExecHistoryTool.Name, ExecTool.Name, FileTools.ReadName, GenerateAudioTool.Name })
             Assert.Null(PlanModeToolPolicy.Evaluate(plan, new(name, null, [])).Refusal);
         // ssh run acts on another system with effects Harness cannot know; list only reads Harness's own records.
         Assert.Equal(PlanModeToolPolicy.PolicyName, PlanModeToolPolicy.Evaluate(plan, new(SshTool.Name, null, [], RemoteEffect: true)).Refusal?.Policy);
