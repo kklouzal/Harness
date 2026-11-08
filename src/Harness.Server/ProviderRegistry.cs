@@ -11,6 +11,8 @@ internal static class ProviderTypes
     internal const string OpenAiSpeechToText = "openai-speech-to-text";
     internal const string OpenAiTextToSpeech = "openai-text-to-speech";
     internal const string Automatic1111 = "automatic1111";
+    internal const string StableAudioMusic = "stable-audio-music";
+    internal const string StableAudioSoundEffects = "stable-audio-sound-effects";
 }
 
 internal sealed record ProviderConfig(
@@ -184,6 +186,12 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultImageGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    Task<ProviderConfig?> GetDefaultMusicGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -196,6 +204,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultSpeechToTextSelector = "d.default_speech_to_text_provider_id";
     private const string DefaultTextToSpeechSelector = "d.default_text_to_speech_provider_id";
     private const string DefaultImageGenerationSelector = "d.default_image_generation_provider_id";
+    private const string DefaultMusicGenerationSelector = "d.default_music_generation_provider_id";
+    private const string DefaultSoundEffectGenerationSelector = "d.default_sound_effect_generation_provider_id";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -287,6 +297,16 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultImageGenerationSelector, ownerUserId, cancellationToken);
+
+    public Task<ProviderConfig?> GetDefaultMusicGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultMusicGenerationSelector, ownerUserId, cancellationToken);
+
+    public Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultSoundEffectGenerationSelector, ownerUserId, cancellationToken);
 
     private async Task<ProviderConfig?> GetDefaultAsync(
         string providerIdSelector,

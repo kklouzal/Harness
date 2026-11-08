@@ -122,6 +122,8 @@ import {
   voiceSessionEnvelope,
   voiceFollowTargetPresent,
   VoicePlaybackInterlock,
+  stopVoiceOutput,
+  enqueueVoiceMedia,
   voiceUtteranceEnvelope,
   configureOutboundAttachmentLimits,
   configureInboundAttachmentLimit,
@@ -5549,4 +5551,57 @@ test('search candidates list YouTube Music songs with their artist, then playabl
     { source: 'youtube_video', title: 'Queen – Bohemian Rhapsody', channel: 'Queen Official', length: '6:00', views: 2,
       url: 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ' },
   ])
+})
+
+test('the voice stop command needs no room and carries no audio', () => {
+  assert.doesNotThrow(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op' }))
+  assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', audioPath: '/x.audio' }), /Unexpected/)
+  assert.throws(() => validateVoiceCommand({ type: 'voice_stop', operationId: 'op', scopeId: 's', conversationId: 'c' }), /Unexpected/)
+})
+
+test('a voice play received before a stop is stopped by it, even while it waits in the voice queue', async () => {
+  const interlock = new VoicePlaybackInterlock()
+  const queue = createBoundedSerialQueue(4)
+  const seen = []
+  const handle = async (command, received) => {
+    seen.push([command.type, interlock.stoppedSince(received.stopMark ?? interlock.stopMark())])
+  }
+  // The server writes voice_play, then the stop word's voice_stop: the stop is handled at once, before the queue
+  // reaches the play, which must still see it.
+  const before = enqueueVoiceMedia(queue, interlock, { type: 'voice_play' }, handle)
+  stopVoiceOutput({ music: null, interlock, media: null, decoder: null, nativeOwner: null })
+  // A play received after the stop is a new reply and plays.
+  const after = enqueueVoiceMedia(queue, interlock, { type: 'voice_play' }, handle)
+  const join = enqueueVoiceMedia(queue, interlock, { type: 'voice_join' }, handle)
+  await Promise.all([before, after, join])
+  assert.deepEqual(seen, [['voice_play', true], ['voice_play', false], ['voice_join', false]])
+})
+
+test('the voice stop word stops music, the playing reply or clip, its decoder and queued audio at once', (t) => {
+  const interlock = new VoicePlaybackInterlock()
+  const generation = interlock.begin()
+  const mark = interlock.stopMark()
+  const order = []
+  const started = performance.now()
+  let playerStoppedAt = null
+  const stopped = stopVoiceOutput({
+    music: { stopAll: () => { order.push('music'); return true } },
+    interlock,
+    media: { player: { stop: () => { order.push('player'); playerStoppedAt = performance.now() } } },
+    decoder: { stop: () => order.push('decoder') },
+    nativeOwner: { takeQueuedMs: () => { order.push('queue'); return 240 } },
+  })
+  const latency = playerStoppedAt - started
+  t.diagnostic(`stop command to player stop: ${latency.toFixed(3)} ms`)
+  // The queue goes first, so no track starts under the stop; buffered PCM is dropped last.
+  assert.deepEqual(order, ['music', 'player', 'decoder', 'queue'])
+  assert.deepEqual(stopped, { music: true, speech: true, droppedMs: 240 })
+  // A stopped playback reports a stop, not a session change, and later playback is unaffected.
+  assert.equal(interlock.stoppedSince(mark), true)
+  assert.equal(interlock.interrupted(generation), true)
+  assert.equal(interlock.stoppedSince(interlock.stopMark()), false)
+  assert.ok(latency < 50, `stop took ${latency} ms`)
+  // Nothing playing and no voice media: nothing to stop, no failure.
+  assert.deepEqual(stopVoiceOutput({ music: null, interlock, media: null, decoder: null, nativeOwner: null }),
+    { music: false, speech: false, droppedMs: 0 })
 })

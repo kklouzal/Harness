@@ -2181,6 +2181,10 @@ internal sealed partial class CloakBridgeProcess(
         return new(result.Left ?? throw new ChannelProtocolException("Cloak returned no voice-leave outcome."), result.Session!);
     }
 
+    // Handled by the bridge ahead of its serialized voice queue, so it reaches audio that is playing now.
+    internal Task StopVoicePlaybackAsync(CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_stop", null, cancellationToken);
+
     // Consumes this generated audio file, including failure before dispatch.
     internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
         ChannelVoiceTarget target,

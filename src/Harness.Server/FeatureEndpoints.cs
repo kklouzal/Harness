@@ -78,6 +78,10 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/default-text-to-speech", ClearDefaultTextToSpeechProviderAsync).RequireAdministrator();
         app.MapPut("/api/providers/default-image-generation/{providerId:guid}", SetDefaultImageGenerationProviderAsync).RequireAdministrator();
         app.MapDelete("/api/providers/default-image-generation", ClearDefaultImageGenerationProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-music-generation/{providerId:guid}", SetDefaultMusicGenerationProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-music-generation", ClearDefaultMusicGenerationProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-sound-effect-generation/{providerId:guid}", SetDefaultSoundEffectGenerationProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-sound-effect-generation", ClearDefaultSoundEffectGenerationProviderAsync).RequireAdministrator();
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
@@ -148,7 +152,9 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL, p.credential_kind, p.credential_ciphertext
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.credential_ciphertext,
+                   COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
+                   COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE)
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
             WHERE p.owner_user_id IS NULL ORDER BY p.display_order, p.id;
             """;
@@ -292,7 +298,9 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor'
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor',
+                   COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
+                   COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -308,6 +316,8 @@ internal static class FeatureEndpoints
         bool isDefaultGoalLedger;
         bool isDefaultImageGeneration;
         bool isDefaultSkillLearning;
+        bool isDefaultMusicGeneration;
+        bool isDefaultSoundEffectGeneration;
         string credentialKind;
         Uri? currentBaseUrl;
         ProviderUseFor currentUseFor;
@@ -333,6 +343,8 @@ internal static class FeatureEndpoints
             credentialKind = reader.GetString(12);
             currentBaseUrl = reader.IsDBNull(13) ? null : new Uri(reader.GetString(13));
             currentUseFor = ProviderUsage.FromStored(reader.IsDBNull(14) ? null : reader.GetString(14));
+            isDefaultMusicGeneration = reader.GetBoolean(15);
+            isDefaultSoundEffectGeneration = reader.GetBoolean(16);
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -346,7 +358,8 @@ internal static class FeatureEndpoints
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
-            || isDefaultImageGeneration || isDefaultSkillLearning;
+            || isDefaultImageGeneration || isDefaultSkillLearning
+            || isDefaultMusicGeneration || isDefaultSoundEffectGeneration;
         if (!input!.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
@@ -387,6 +400,8 @@ internal static class FeatureEndpoints
             || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText, useFor))
             || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech, useFor))
             || (isDefaultImageGeneration && !descriptor.Supports(ProviderPurpose.ImageGeneration, useFor))
+            || (isDefaultMusicGeneration && !descriptor.Supports(ProviderPurpose.MusicGeneration, useFor))
+            || (isDefaultSoundEffectGeneration && !descriptor.Supports(ProviderPurpose.SoundEffectGeneration, useFor))
             || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
             || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
             return Results.Conflict(new
@@ -509,6 +524,8 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, t);
     private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, t);
     private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, t);
+    private static Task<IResult> SetDefaultMusicGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MusicGeneration, c, p, a, t);
+    private static Task<IResult> SetDefaultSoundEffectGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SoundEffectGeneration, c, p, a, t);
 
     // The instance defaults name shared services with the required capability only (spec 9.2.1). Choosing one
     // also ends an explicit unavailable state for that role.
@@ -570,6 +587,8 @@ internal static class FeatureEndpoints
         ProviderPurpose.SpeechToText => ("default_speech_to_text_provider_id", "speech_to_text"),
         ProviderPurpose.TextToSpeech => ("default_text_to_speech_provider_id", "text_to_speech"),
         ProviderPurpose.ImageGeneration => ("default_image_generation_provider_id", "image_generation"),
+        ProviderPurpose.MusicGeneration => ("default_music_generation_provider_id", "music_generation"),
+        ProviderPurpose.SoundEffectGeneration => ("default_sound_effect_generation_provider_id", "sound_effect_generation"),
         _ => throw new ArgumentOutOfRangeException(nameof(purpose))
     };
 
@@ -581,6 +600,8 @@ internal static class FeatureEndpoints
     private static Task<IResult> ClearDefaultSpeechToTextProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SpeechToText, c, t);
     private static Task<IResult> ClearDefaultTextToSpeechProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.TextToSpeech, c, t);
     private static Task<IResult> ClearDefaultImageGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.ImageGeneration, c, t);
+    private static Task<IResult> ClearDefaultMusicGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.MusicGeneration, c, t);
+    private static Task<IResult> ClearDefaultSoundEffectGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SoundEffectGeneration, c, t);
 
     private static async Task<IResult> ClearDefaultAsync(ProviderPurpose purpose, IConfiguration configuration, CancellationToken cancellationToken)
     {
@@ -1130,7 +1151,7 @@ internal static class FeatureEndpoints
             r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
             r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
             credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)),
-            ProviderUsage.ApiValue(descriptor, r.GetString(10)));
+            ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(23), r.GetBoolean(24));
     }
 
     private static async Task<IResult> ListAgentsAsync(
@@ -3219,7 +3240,7 @@ internal static class FeatureEndpoints
         bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
         bool Retiring, ProviderCredentialSummary Credential,
         // The Use for setting (ProviderUsage), or null for a type without it; also in Configuration.
-        string? UseFor = null);
+        string? UseFor = null, bool IsDefaultMusicGeneration = false, bool IsDefaultSoundEffectGeneration = false);
     private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
     // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
     // only on the caller's own native rows, where it is limited to the plugin's supported fields.

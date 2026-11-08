@@ -15,3 +15,18 @@ export function GeneratedToolImage({ tool, expanded }: {
     onError: () => setFailed(true),
   })
 }
+
+/** The clip a generate_audio call stored, played in its tool bubble (the reply carries it as an attachment too). */
+export function GeneratedToolAudio({ tool, expanded }: {
+  tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
+  expanded: boolean
+}) {
+  const [failed, setFailed] = useState(false)
+  if (!expanded || tool.providerToolName !== 'generate_audio' || tool.status !== 'succeeded') return null
+  if (failed) return createElement('p', { className: 'tool-phase-note' }, 'Generated audio preview is unavailable.')
+  return createElement('audio', {
+    className: 'attachment-audio', 'aria-label': 'Generated audio', controls: true, preload: 'metadata',
+    src: sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/audio`),
+    onError: () => setFailed(true),
+  })
+}

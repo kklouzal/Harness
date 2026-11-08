@@ -830,3 +830,33 @@ test('the provider form starts Use for on Conversations, validates it, and sends
     isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins)
   assert.equal(makeProviderDraft(saved, useForPlugins).configuration.useFor, 'both')
 })
+
+test('music and sound-effect generation are separate default roles with fixed server models', () => {
+  const audioPlugins = decodeProviderPlugins([
+    { type: 'stable-audio-music', displayName: 'Stable Audio music (Gradio)', capabilities: 0, capabilityNames: ['health'],
+      supportedPurposes: ['musicGeneration', 'soundEffectGeneration'], configurationFields: [httpConfigurationFields[0]] },
+    { type: 'stable-audio-sound-effects', displayName: 'Stable Audio sound effects (Gradio)', capabilities: 0, capabilityNames: ['health'],
+      supportedPurposes: ['soundEffectGeneration'], configurationFields: [httpConfigurationFields[0]] },
+  ])
+  assert.equal(providerSupportsPurpose(audioPlugins[0], 'musicGeneration', null), true)
+  assert.equal(providerSupportsPurpose(audioPlugins[0], 'soundEffectGeneration', null), true)
+  assert.equal(providerSupportsPurpose(audioPlugins[1], 'musicGeneration', null), false)
+  assert.equal(providerSupportsPurpose(audioPlugins[1], 'chat', null), false)
+  const [music, effects] = decodeProviderRecords([
+    rawProvider({ type: 'stable-audio-music', isDefaultChat: false, isDefaultMusicGeneration: true }),
+    rawProvider({ id: 'provider-2', type: 'stable-audio-sound-effects', isDefaultChat: false, isDefaultSoundEffectGeneration: true }),
+  ], audioPlugins)
+  assert.equal(music.isDefaultMusicGeneration, true)
+  assert.equal(music.isDefaultSoundEffectGeneration, false)
+  assert.equal(effects.isDefaultSoundEffectGeneration, true)
+  // Older responses without the flags read as not a default; malformed flags are refused.
+  assert.equal(decodeProviders([rawProvider()])[0].isDefaultMusicGeneration, false)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultSoundEffectGeneration: 1 })]), /state is invalid/)
+  const draft = { ...makeProviderDraft(undefined, audioPlugins), name: 'GB10 music', configuration: { baseUrl: 'http://192.168.1.50:7862/' } }
+  assert.equal(draft.model, 'stable-audio-3-medium')
+  assert.deepEqual(validateDraft(draft, audioPlugins), {})
+  assert.equal(makeProviderRequest({ ...draft, model: 'typed' }, 0, audioPlugins).model, 'stable-audio-3-medium')
+  assert.equal(providerModelValue('stable-audio-sound-effects', ''), 'stable-audio-3-small-sfx')
+  assert.equal(defaultProviderPath('music-generation', 'p 1'), '/api/providers/default-music-generation/p%201')
+  assert.equal(defaultProviderPath('sound-effect-generation'), '/api/providers/default-sound-effect-generation')
+})

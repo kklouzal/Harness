@@ -108,6 +108,8 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 [Providers](providers.md#provider-defaults) lists the actual default-resolution chains. The imported embeddings section becomes a provider whose [Use for](providers.md#use-for) is Embeddings; when it reuses the imported chat or compaction provider instead, that provider's becomes Both. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
 
+Image, music and sound-effect generation have no deployment keys: their providers and defaults exist only in the registry (Settings → Providers), and the music and sound-effect defaults are schema 6 columns (`provider_defaults.default_music_generation_provider_id`, `default_sound_effect_generation_provider_id`). Generated audio is encoded with the server image's `ffmpeg`; the server needs HTTP access to the Gradio servers' origins ([Stable Audio](providers.md#stable-audio)).
+
 ## Container paths and toolchain
 
 `Workspaces:RootPath` is the managed root: each owner's tree is `users/<owner>` beneath it, and `.harness-retirements` stays directly in it, outside every owner's tree (a remote project's copies are retired on its share instead, see [Media](media.md#retiring-staged-copies)). The server creates an owner's tree only when `.harness-backing` exists in the root and `users` is provisioned, so an unmounted store is unavailable rather than empty.

@@ -1325,3 +1325,22 @@ test('skipping a real ffmpeg track under the mix settles it and plays the next t
   music.release()
   await music.close()
 })
+
+test('the voice stop word stops the playing track and empties the queue whichever server owns it', async () => {
+  const h = harness()
+  assert.equal(h.music.stopAll(), false)
+  h.enqueue('aaaaaaaaaaa')
+  h.enqueue('bbbbbbbbbbb')
+  h.downloads.get('aaaaaaaaaaa').finish()
+  await until(() => h.player.active, 'play')
+  assert.equal(h.music.stopAll(), true)
+  await until(() => h.player.active === null, 'stopped')
+  await new Promise(resolve => setTimeout(resolve, 30))
+  // Nothing started after the stop and the upcoming track's download was abandoned.
+  assert.equal(h.decoders.length, 1)
+  assert.equal(h.downloads.get('bbbbbbbbbbb').signal.aborted, true)
+  assert.equal(h.music.nowPlaying('s1'), null)
+  assert.deepEqual(h.music.upcoming('s1'), [])
+  assert.equal(h.music.stopAll(), false)
+  await h.music.close()
+})

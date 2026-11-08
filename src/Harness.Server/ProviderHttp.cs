@@ -11,10 +11,13 @@ internal static class ProviderHttp
 {
     internal static readonly HttpRequestOptionsKey<Guid> ProviderIdOption = new("Harness.ProviderId");
 
+    /// <summary>Set on a request whose every hop must stay on its first origin, credential or not (generated-audio downloads).</summary>
+    internal static readonly HttpRequestOptionsKey<bool> SameOriginOnlyOption = new("Harness.SameOriginOnly");
+
     internal static readonly string[] ClientNames =
     [
         OpenAiCompatibleContextService.HttpClientName, OpenAiChatTransport.HttpClientName, OpenAiEmbeddingTransport.HttpClientName,
-        OpenAiSpeechTransport.HttpClientName, Automatic1111Transport.HttpClientName
+        OpenAiSpeechTransport.HttpClientName, Automatic1111Transport.HttpClientName, GradioAudioTransport.HttpClientName
     ];
 
     internal static IServiceCollection AddProviderHttpClients(this IServiceCollection services)
@@ -69,6 +72,13 @@ internal sealed class ProviderCredentialHandler(IProviderCredentialSource creden
             var target = location.IsAbsoluteUri ? location : new Uri(current, location);
             if (target.Scheme != Uri.UriSchemeHttp && target.Scheme != Uri.UriSchemeHttps
                 || current.Scheme == Uri.UriSchemeHttps && target.Scheme == Uri.UriSchemeHttp) return response;
+            if (request.Options.TryGetValue(ProviderHttp.SameOriginOnlyOption, out var sameOrigin) && sameOrigin
+                && !ProviderHttp.SameOrigin(current, target))
+            {
+                response.Dispose();
+                throw new HttpRequestException(
+                    $"The provider redirected a request to another origin ({target.Scheme}://{target.Authority}); this request must stay on the provider's own origin.");
+            }
             if (carries && !binding!.Covers(target))
             {
                 response.Dispose();

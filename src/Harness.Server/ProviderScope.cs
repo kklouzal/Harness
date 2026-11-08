@@ -16,19 +16,6 @@ internal static class ProviderScope
 
 internal static class ProviderDefaultRoles
 {
-    // Column and the role name recorded when a default is explicitly unavailable.
-    internal static readonly (string Column, string Role)[] Auxiliary =
-    [
-        ("default_goal_ledger_provider_id", "goal_ledger"),
-        ("default_skill_learning_provider_id", "skill_learning"),
-        ("default_compaction_provider_id", "compaction"),
-        ("default_memory_curator_provider_id", "memory_curator"),
-        ("default_embedding_provider_id", "embedding"),
-        ("default_speech_to_text_provider_id", "speech_to_text"),
-        ("default_text_to_speech_provider_id", "text_to_speech"),
-        ("default_image_generation_provider_id", "image_generation"),
-    ];
-
     internal const string InstanceChatRole = "chat";
 }
 
@@ -183,7 +170,8 @@ internal static class ProviderScopeMigration
             FOREACH selected IN ARRAY ARRAY[NEW.default_chat_provider_id, NEW.default_goal_ledger_provider_id,
                 NEW.default_skill_learning_provider_id, NEW.default_compaction_provider_id, NEW.default_memory_curator_provider_id,
                 NEW.default_embedding_provider_id, NEW.default_speech_to_text_provider_id, NEW.default_text_to_speech_provider_id,
-                NEW.default_image_generation_provider_id]
+                NEW.default_image_generation_provider_id, NEW.default_music_generation_provider_id,
+                NEW.default_sound_effect_generation_provider_id]
             LOOP
                 IF selected IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM providers p WHERE p.id=selected AND p.retiring_at IS NULL

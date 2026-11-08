@@ -10,7 +10,9 @@ internal enum ProviderPurpose
     Embedding,
     SpeechToText,
     TextToSpeech,
-    ImageGeneration
+    ImageGeneration,
+    MusicGeneration,
+    SoundEffectGeneration
 }
 
 [Flags]
@@ -38,7 +40,9 @@ internal enum ProviderCapabilities
     RunSteering = 1 << 18,
     StructuredOutput = 1 << 19,
     ImageGeneration = 1 << 20,
-    FunctionSubmission = 1 << 21
+    FunctionSubmission = 1 << 21,
+    MusicGeneration = 1 << 22,
+    SoundEffectGeneration = 1 << 23
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -69,7 +73,9 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.RunSteering |
         ProviderCapabilities.StructuredOutput |
         ProviderCapabilities.ImageGeneration |
-        ProviderCapabilities.FunctionSubmission;
+        ProviderCapabilities.FunctionSubmission |
+        ProviderCapabilities.MusicGeneration |
+        ProviderCapabilities.SoundEffectGeneration;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -122,6 +128,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.SpeechToText => Supports(ProviderCapabilities.SpeechToText),
         ProviderPurpose.TextToSpeech => Supports(ProviderCapabilities.TextToSpeech),
         ProviderPurpose.ImageGeneration => Supports(ProviderCapabilities.ImageGeneration),
+        ProviderPurpose.MusicGeneration => Supports(ProviderCapabilities.MusicGeneration),
+        ProviderPurpose.SoundEffectGeneration => Supports(ProviderCapabilities.SoundEffectGeneration),
         _ => false
     };
 

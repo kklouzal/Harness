@@ -125,12 +125,16 @@ internal sealed class AssistantAttachmentService(
     IConfiguration configuration,
     ProviderSpeechService speech,
     ProviderImageGenerationService? images = null,
-    MediaMemoryGate? memory = null)
+    MediaMemoryGate? memory = null,
+    ProviderAudioGenerationService? audio = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly MediaMemoryGate _memory = memory ?? new();
+
+    /// <summary>Whether this service can run generate_audio, so a run offers it while an audio default is configured.</summary>
+    internal bool GeneratesAudio => audio is not null;
 
     internal async Task<string> AttachFileAsync(
         RunWorker.RunClaim claim,
@@ -243,6 +247,22 @@ internal sealed class AssistantAttachmentService(
             "generated" + extension, image.MediaType, image.Content, cancellationToken, image);
     }
 
+    internal async Task<string> GenerateAudioAsync(
+        RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
+        ProviderAudioGenerationRequest arguments, CancellationToken cancellationToken)
+    {
+        if (audio is null) throw new InvalidOperationException("Audio generation is unavailable for this run.");
+        var (clip, _) = await audio.GenerateAsync(claim.OwnerUserId, arguments, cancellationToken);
+        var kind = ProviderAudioGenerationContract.Name(arguments.Kind);
+        return await PersistAsync(claim, agentId, toolExecutionId, workspace, GenerateAudioTool.Name,
+            (arguments.Kind == AudioGenerationKind.Music ? "music" : "sound-effect") + ".ogg", clip.MediaType, clip.Content,
+            cancellationToken, extra: new()
+            {
+                ["generation"] = new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed },
+                ["playback"] = "Plays in the chat with your next message; in a Cloak voice channel it plays after your spoken reply. You have not heard it."
+            });
+    }
+
     private async Task<string> PersistAsync(
         RunWorker.RunClaim claim,
         Guid agentId,
@@ -254,7 +274,8 @@ internal sealed class AssistantAttachmentService(
         byte[] bytes,
         CancellationToken cancellationToken,
         ProviderGeneratedImage? image = null,
-        string? note = null)
+        string? note = null,
+        Dictionary<string, object?>? extra = null)
     {
         if (!AttachmentLimits.FitsFileLimit(bytes))
             throw new IOException(AttachmentLimits.FileLimitMessage);
@@ -282,6 +303,8 @@ internal sealed class AssistantAttachmentService(
             payload["inspection"] = "You have not seen the pixels. To inspect or critique, call media_view with workspace_path as path (requires supported vision input).";
         }
         if (note is not null) payload["note"] = note;
+        if (extra is not null)
+            foreach (var (key, value) in extra) payload[key] = value;
         var providerContent = ModelInputJson.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(

@@ -3594,7 +3594,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 5;
+    internal const int SchemaVersion = 6;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3668,6 +3668,33 @@ internal sealed class DatabaseInitializer(
                         CHECK ((credential_ciphertext IS NULL) = (credential_kind = 'none'));
             END IF;
         END $provider_credential$;
+        """;
+
+    // Schema 6: the instance defaults for music and sound-effect generation (docs/providers.md#stable-audio), shared
+    // services only, as every other auxiliary default: simple keys, a private row holds neither (a separate rule, so
+    // schema 5's private-chat rule stays as it is), and harness_validate_provider_defaults checks their scope. After
+    // ProviderCredentialSql, so a fresh schema and a migrated one have the same column order.
+    internal const string AudioGenerationDefaultsSql = """
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_music_generation_provider_id uuid;
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_sound_effect_generation_provider_id uuid;
+        DO $audio_defaults$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='provider_defaults'::regclass
+                AND conname='provider_defaults_music_generation_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_music_generation_fkey
+                    FOREIGN KEY (default_music_generation_provider_id) REFERENCES providers (id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='provider_defaults'::regclass
+                AND conname='provider_defaults_sound_effect_generation_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_sound_effect_generation_fkey
+                    FOREIGN KEY (default_sound_effect_generation_provider_id) REFERENCES providers (id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='provider_defaults'::regclass
+                AND conname='provider_defaults_private_no_audio') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_private_no_audio CHECK (
+                    owner_user_id IS NULL OR (default_music_generation_provider_id IS NULL
+                        AND default_sound_effect_generation_provider_id IS NULL));
+            END IF;
+        END $audio_defaults$;
         """;
 
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
@@ -3775,6 +3802,8 @@ internal sealed class DatabaseInitializer(
         await ProviderScopeMigration.ApplyAsync(connection, transaction, cancellationToken);
         await using (var providerCredential = new NpgsqlCommand(ProviderCredentialSql, connection, transaction))
             await providerCredential.ExecuteNonQueryAsync(cancellationToken);
+        await using (var audioDefaults = new NpgsqlCommand(AudioGenerationDefaultsSql, connection, transaction))
+            await audioDefaults.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

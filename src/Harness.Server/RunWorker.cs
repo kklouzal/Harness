@@ -727,14 +727,16 @@ internal sealed class RunWorker(
                 connection, transaction, claim.OwnerUserId, claim.DefaultNodeId, claim.NodeScope, token),
             ssh is null ? null : (connection, transaction, token) =>
                 SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
-            claim.DisabledTools, connectionString);
+            claim.DisabledTools, connectionString,
+            assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
         var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
-            || nodeTools is not null || ssh is not null || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
+            || nodeTools is not null || ssh is not null || assistantAttachments?.GeneratesAudio == true
+            || claim.DisabledTools.Count > 0 || mcpCatalog.Tools.Count > 0;
         if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
         if (providerRuntimeSystemMessage is not null && dynamicCatalog)
@@ -2776,6 +2778,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, MediaViewPath: path)
                 : Malformed(error);
         }
+        if (call.Name == GenerateAudioTool.Name)
+        {
+            return GenerateAudioTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, AudioGeneration: arguments)
+                : Malformed(error);
+        }
         if (call.Name == ImageGenerateTool.Name)
         {
             return ImageGenerateTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
@@ -3765,6 +3773,16 @@ internal sealed class RunWorker(
                 content = await context.AssistantAttachments.GenerateImageAsync(
                     context.Claim, context.AgentId, call.ExecutionId,
                     context.Workspace, call.ImageGeneration, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
+            else if (call.AudioGeneration is not null)
+            {
+                if (context.AssistantAttachments is null)
+                    throw new InvalidOperationException("Audio attachment storage is unavailable for this run.");
+                content = await context.AssistantAttachments.GenerateAudioAsync(
+                    context.Claim, context.AgentId, call.ExecutionId,
+                    context.Workspace, call.AudioGeneration, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
             }
@@ -6783,6 +6801,7 @@ internal sealed class RunWorker(
         AttachFileArguments? Attachment = null,
         TextToSpeechArguments? TextToSpeech = null,
         ProviderImageGenerationRequest? ImageGeneration = null,
+        ProviderAudioGenerationRequest? AudioGeneration = null,
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,
         MemoryTools.MemoryListArguments? MemoryList = null,

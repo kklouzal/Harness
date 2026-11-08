@@ -16,6 +16,7 @@ import {
   type ProviderDraftErrors,
   type ProviderPluginDescriptor,
   type ProviderRecord,
+  fixedProviderModels,
 } from './providerRegistry.ts'
 import { decodeProviderModelCatalog, type ProviderModelCatalog } from './providerSelection.ts'
 import { decodeRuntimeSettings, reservePercentage } from './runtimeSettings.ts'
@@ -278,7 +279,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   }
 
   function discoverProviderModels() {
-    if (providerMutation !== null || providerModelCatalogLoading || providerForm.type === 'automatic1111') return
+    if (providerMutation !== null || providerModelCatalogLoading || fixedProviderModels[providerForm.type]) return
     const draft = { ...providerForm, model: 'model-discovery' }
     // Editing: the server may use the stored credential, but only for an unchanged base URL origin.
     const editing = editingProviderId === null ? undefined : providers.find((provider) => provider.id === editingProviderId)
