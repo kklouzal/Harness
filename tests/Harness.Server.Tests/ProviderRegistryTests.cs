@@ -1284,8 +1284,11 @@ public sealed class ProviderRegistryTests
             }
 
             // A project pins only a provider that can chat, on create and when the pin changes.
-            await AssertStatusAsync(HttpStatusCode.Conflict, client.PostAsJsonAsync("/api/projects",
-                new { name = "Use for project", defaultProviderId = embeddings.Id }));
+            using (var refusedProject = await client.PostAsJsonAsync("/api/projects", new { name = "Use for project", defaultProviderId = embeddings.Id }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, refusedProject.StatusCode);
+                Assert.Contains("does not support Harness chat orchestration", await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
             var project = Guid.NewGuid();
             await using (var connection = await OpenAsync(connectionString))
             {

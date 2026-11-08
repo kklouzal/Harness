@@ -76,6 +76,14 @@ internal static class ProviderUsage
         WHERE p.type = ANY(@types) AND NOT p.configuration ? 'useFor';
         """;
 
+    /// <summary>
+    /// <see cref="Allows"/> for Chat as SQL, for a worker that selects conversation work in bulk on a provider whose type
+    /// already chats (a conversation's): such work is held while the provider is not for conversations, as it is while
+    /// the provider is disabled, instead of being queued to fail.
+    /// </summary>
+    internal static string ServesConversationsSql(string provider) =>
+        $"{provider}.configuration->>'{ConfigurationKey}' IS DISTINCT FROM '{EmbeddingsValue}'";
+
     internal static bool Allows(ProviderUseFor useFor, ProviderPurpose purpose) => useFor switch
     {
         ProviderUseFor.Both => true,
