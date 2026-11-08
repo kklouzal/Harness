@@ -786,6 +786,38 @@ public sealed class CloakChannelAdapterTests
         Assert.False(char.IsHighSurrogate(surrogateBoundary[surrogateNoticeAt - 1]));
     }
 
+    // A voice delivery with generated clips speaks several texts between them (docs/channels.md#generated-audio): they share
+    // the one spoken limit, the text that would pass it ends with the shortening notice, and nothing after it plays.
+    [Fact]
+    public void VoiceSegmentsShareTheSpokenLimitAndEndAtTheShorteningNotice()
+    {
+        const int limit = ChannelVoiceOutboxWorker.MaxSpokenResponseCharacters;
+        static ChannelVoiceSegment Text(string text) => new(text, null);
+        var (first, second, third) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+
+        // A reply alone is spoken exactly as before the clips existed.
+        var reply = new string('r', limit + 500) + " end";
+        Assert.Equal(ChannelVoiceOutboxWorker.SpeechChunks(ChannelVoiceOutboxWorker.SpokenContent(reply)),
+            ChannelVoiceOutboxWorker.PlanSegments([Text(reply)]).Select(segment => segment.Text!));
+
+        var planned = ChannelVoiceOutboxWorker.PlanSegments([Text(new string('a', limit - 1_000)), new(null, first),
+            Text(new string('b', 2_000)), new(null, second), Text("Never spoken.")]);
+        Assert.Equal([null, first, null], planned.Select(segment => segment.Clip));
+        Assert.Equal(limit - 1_000, planned[0].Text!.Length);
+        Assert.StartsWith("bbb", planned[2].Text, StringComparison.Ordinal);
+        Assert.EndsWith("The full response is available in the Harness transcript.", planned[2].Text, StringComparison.Ordinal);
+        Assert.InRange(planned.Sum(segment => segment.Text?.Length ?? 0), 1, limit);
+
+        // A budget spent exactly: the clip at its call still plays, and the text after it is only the notice.
+        planned = ChannelVoiceOutboxWorker.PlanSegments([Text(new string('a', limit)), new(null, first), Text("After."),
+            new(null, third)]);
+        Assert.Equal([null, first, null], planned.Select(segment => segment.Clip));
+        Assert.Equal("The response was shortened for voice. The full response is available in the Harness transcript.", planned[2].Text);
+        // Blank texts are skipped and clips keep their order.
+        Assert.Equal([first, second], ChannelVoiceOutboxWorker.PlanSegments([new(null, first), Text("  "), new(null, second)])
+            .Select(segment => segment.Clip!.Value));
+    }
+
     [Fact]
     public void VoiceUtteranceParserRejectsNonAudioAndAmbiguousTimes()
     {

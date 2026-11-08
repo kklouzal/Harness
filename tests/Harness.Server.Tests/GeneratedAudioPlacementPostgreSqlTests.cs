@@ -9,7 +9,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // A generate_audio clip is presented where the agent called the tool: after the text before the call and before the text
-// after it (docs/channels.md#generated-audio-in-voice). The clip is published on the next message, as every tool file is.
+// after it (docs/channels.md#generated-audio). The clip is published on the next message, as every tool file is.
 public sealed partial class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
@@ -32,6 +32,20 @@ public sealed partial class ChannelTransportPostgreSqlTests
     public Task TheStopWordDuringAClipEndsTheDeliveryBeforeTheSpeechAfterIt() => VerifyVoicePlacementAsync(
         [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The room falls silent.")],
         ["speech:The bard lifts her lute.", "clip:lute"], stopDuring: "clip:lute");
+
+    // The call's own provider turn wrote nothing: the last text before it leads up to the clip.
+    [PostgreSqlFact]
+    public Task VoiceDeliveryLeadsUpToAClipWithTheLastTextBeforeItsCall() => VerifyVoicePlacementAsync(
+        [SpokenText("Too early."), OtherTool(), SpokenText("Let me check the forecast."), OtherTool(), GeneratedClip("rain"),
+            SpokenText("Rain all afternoon.")],
+        ["speech:Let me check the forecast.", "clip:rain", "speech:Rain all afternoon."]);
+
+    // A run that failed after its clip was published: what it said and played comes first, its failure notice last.
+    [PostgreSqlFact]
+    public Task AFailedRunsNoticeComesAfterItsClipsAndText() => VerifyVoicePlacementAsync(
+        [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The song")],
+        ["speech:The bard lifts her lute.", "clip:lute", "speech:The song", "speech:Harness could not complete that request."],
+        runStatus: "failed");
 
     // A text channel sends the clip as its own message ahead of the text it is published with; other files stay with the text.
     [PostgreSqlFact]
@@ -75,7 +89,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
-    private static async Task VerifyVoicePlacementAsync(ClipStep[] steps, string[] expected, string? stopDuring = null)
+    private static async Task VerifyVoicePlacementAsync(ClipStep[] steps, string[] expected, string? stopDuring = null,
+        string runStatus = "succeeded")
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -97,7 +112,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var received = Require(await inbox.ClaimAsync(CancellationToken.None));
             await CreateInboxWorker(factory, inbox).ProcessAsync(received, CancellationToken.None);
             var runId = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", received.Id);
-            await SeedRunAsync(connectionString, owner.Id, conversation.AgentId, conversation.Id, runId, steps);
+            await SeedRunAsync(connectionString, owner.Id, conversation.AgentId, conversation.Id, runId, steps, runStatus);
             await voice.ProjectTerminalRunsAsync(CancellationToken.None);
             var item = Require(await voice.ClaimAsync(CancellationToken.None));
             Assert.True(item.BindingActive);
@@ -146,12 +161,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private static ClipStep OtherTool(string? file = null) => new(null, null, file);
 
     /// <summary>
-    /// Writes a succeeded run as RunWorker does: each text an assistant message, each tool call a tool execution between
+    /// Writes a settled run as RunWorker does: each text an assistant message, each tool call a tool execution between
     /// them, every tool file published on the next message (a clip is generate_audio's, any other file attach_file's).
     /// Returns the message texts.
     /// </summary>
     private static async Task<string[]> SeedRunAsync(string connectionString, Guid owner, Guid agent, Guid conversation, Guid run,
-        ClipStep[] steps)
+        ClipStep[] steps, string runStatus = "succeeded")
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -211,7 +226,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 ("length", (long)bytes.Length), ("sha", System.Security.Cryptography.SHA256.HashData(bytes)), ("content", bytes),
                 ("tool", tool));
         }
-        await Execute("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run");
+        await Execute("""
+            UPDATE runs SET status=@status, completed_at=clock_timestamp(),
+                error=CASE WHEN @status='failed' THEN 'Provider failed.' END
+            WHERE id=@run
+            """, ("status", runStatus));
         await transaction.CommitAsync();
         return steps.Where(step => step.Text is not null).Select(step => step.Text!).ToArray();
     }
