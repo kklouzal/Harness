@@ -183,19 +183,21 @@ export function useChatHistory<T extends Row>(
     }
     // The scrollbar and middle-button autoscroll are held until the button is released, however long the press waits
     // before it moves. A press on the scroller itself (not on its content) covers classic scrollbars, outside the client
-    // box, and overlay scrollbars (macOS, mobile), drawn inside it. The release is heard on the page (`globalThis`, as
-    // `window` here is the history window), where it arrives also when the pointer has left the scroller; losing focus
-    // ends the hold when no release comes.
+    // box, and overlay scrollbars (macOS), drawn inside it. The release is heard on the page (`globalThis`, as `window`
+    // here is the history window), where it arrives also when the pointer has left the scroller. Losing focus or a
+    // context menu (which takes the release on macOS and Linux) ends the hold when no release comes. A touch is held by
+    // its touch events: the pointercancel the browser sends when it starts panning is not the finger lifting.
     let pressEnd: (() => void) | null = null
     const dropPress = () => {
       if (!pressEnd) return
       globalThis.removeEventListener('pointerup', pressEnd, true)
       globalThis.removeEventListener('pointercancel', pressEnd, true)
+      globalThis.removeEventListener('contextmenu', pressEnd, true)
       globalThis.removeEventListener('blur', pressEnd)
       pressEnd = null
     }
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button !== 1 && event.target !== element) return
+      if (event.pointerType === 'touch' || event.button !== 1 && event.target !== element) return
       dropPress()
       listeners.current.input(true)
       pressEnd = () => {
@@ -204,6 +206,7 @@ export function useChatHistory<T extends Row>(
       }
       globalThis.addEventListener('pointerup', pressEnd, true)
       globalThis.addEventListener('pointercancel', pressEnd, true)
+      globalThis.addEventListener('contextmenu', pressEnd, true)
       globalThis.addEventListener('blur', pressEnd)
     }
     const observer = new ResizeObserver(onObserve)
@@ -221,9 +224,10 @@ export function useChatHistory<T extends Row>(
       element.removeEventListener('touchstart', onTouchStart)
       element.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKey)
-      dropPress()
       if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
       if (messagesRef.current === element) messagesRef.current = null
+      // A press on this scroller ends with it: the hook outlives it, and a hold left on would stop the next one following.
+      pressEnd?.()
       // Hold no node of the unmounted transcript: the hook outlives it (another page, a subagent's transcript).
       if (anchor.current) anchor.current = { ...anchor.current, row: null }
     }
