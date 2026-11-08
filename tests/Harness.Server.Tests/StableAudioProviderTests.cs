@@ -696,7 +696,15 @@ public sealed class LiveStableAudioFactAttribute : FactAttribute
 public sealed class StableAudioLiveTests
 {
     [LiveStableAudioFact]
-    public async Task ALiveMusicServerGeneratesAShortClipThroughTheProvider()
+    public Task ALiveMusicServerGeneratesAShortClipThroughTheProvider() =>
+        GenerateAsync("TrackType: Music, VocalType: Instrumental. Short bright marimba jingle, 120 BPM", AudioGenerationKind.Music, 3);
+
+    // With no sound-effect server, a sound effect falls back to the music default (docs/providers.md).
+    [LiveStableAudioFact]
+    public Task ALiveMusicServerGeneratesAShortSoundEffectThroughTheProvider() =>
+        GenerateAsync("Wooden door creaks open slowly, then a soft thud", AudioGenerationKind.SoundEffect, 2);
+
+    private static async Task GenerateAsync(string prompt, AudioGenerationKind kind, int seconds)
     {
         var url = new Uri(Environment.GetEnvironmentVariable("HARNESS_LIVE_STABLE_AUDIO_URL")!);
         var services = new Microsoft.Extensions.DependencyInjection.ServiceCollection();
@@ -710,14 +718,12 @@ public sealed class StableAudioLiveTests
             TimeSpan.FromSeconds(300), true, 0);
         Assert.Equal(ProviderHealthState.Reachable, (await adapter.GetHealthAsync(config, default)).State);
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        var audio = await adapter.GenerateAsync(config,
-            new("TrackType: Music, VocalType: Instrumental. Short bright marimba jingle, 120 BPM", AudioGenerationKind.Music, 3),
-            TestContext.Current.CancellationToken);
+        var audio = await adapter.GenerateAsync(config, new(prompt, kind, seconds), TestContext.Current.CancellationToken);
         var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
         TestContext.Current.SendDiagnosticMessage(
-            $"Live clip: {audio.Content.Length} bytes Ogg Opus, {audio.DurationSeconds:0.###} s, seed {audio.Seed}, {elapsed.TotalSeconds:0.0} s end to end.");
-        Assert.Equal(3, audio.DurationSeconds, 2);
+            $"Live {kind} clip: {audio.Content.Length} bytes Ogg Opus, {audio.DurationSeconds:0.###} s, seed {audio.Seed}, {elapsed.TotalSeconds:0.0} s end to end.");
+        Assert.Equal(seconds, audio.DurationSeconds, 2);
         Assert.NotNull(audio.Seed);
-        Assert.Equal(3, GeneratedAudioTestSupport.DecodedSeconds(audio.Content), 1);
+        Assert.Equal(seconds, GeneratedAudioTestSupport.DecodedSeconds(audio.Content), 1);
     }
 }
