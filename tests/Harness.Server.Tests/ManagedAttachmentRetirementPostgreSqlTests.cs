@@ -982,7 +982,17 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                 cs = new NpgsqlConnectionStringBuilder(cs)
                 { Pooling = true, MaxPoolSize = 1, Timeout = 2, ApplicationName = "retirement-pool-" + Guid.NewGuid().ToString("N") }.ConnectionString;
             var configuration = PostgresTestSupport.Configuration(cs, $"retirement-{Guid.NewGuid():N}", "Retirement fixture");
-            var owner = await TestDatabase.InitializeAsync(configuration);
+            CurrentUser owner;
+            // Until the fixture exists, its disposal cannot drop the owned schema: a failed initialization drops it here.
+            try { owner = await TestDatabase.InitializeAsync(configuration); }
+            catch when (ownedSchema is not null)
+            {
+                await using var administrative = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await administrative.OpenAsync();
+                await using var drop = new NpgsqlCommand($"DROP SCHEMA IF EXISTS \"{ownedSchema}\" CASCADE", administrative);
+                await drop.ExecuteNonQueryAsync();
+                throw;
+            }
             var root = Directory.CreateTempSubdirectory("harness-retirement-");
             var id = Guid.NewGuid(); var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
             var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var channelEvent = Guid.NewGuid(); var account = Guid.NewGuid();
