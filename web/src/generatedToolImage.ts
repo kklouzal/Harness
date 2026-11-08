@@ -16,23 +16,41 @@ export function GeneratedToolImage({ tool, expanded }: {
   })
 }
 
+// A call that finished longer ago than this was not seen live: a reconnect's snapshot, not the run, reported it.
+const liveCompletionMilliseconds = 30_000
+
 /**
  * The clip a generate_audio call made, shown inline in the transcript at the call: the clip plays where the agent called
  * the tool, between what it wrote before and after (the message it is published on does not repeat it: ChatTranscript).
- * It starts by itself only when this transcript saw the call finish, that is a live run, while the page is visible;
- * history never plays by itself. A browser that refuses to autoplay leaves the visible player.
+ * It starts by itself only when this transcript saw the call finish just now (a live run, not a reconnect's snapshot of a
+ * call that finished while away), while the page is visible; history never plays by itself. Clips of one run play one
+ * after another, as in voice: a clip whose call finished while an earlier one plays starts when that one ends. A browser
+ * that refuses to autoplay leaves the visible player.
  */
-export function GeneratedToolAudio({ tool }: { tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status'> }) {
+export function GeneratedToolAudio({ tool }: { tool: Pick<ToolExecution, 'id' | 'providerToolName' | 'status' | 'completedAt'> }) {
   const [failed, setFailed] = useState(false)
   const live = useRef(tool.status !== 'succeeded')
   const audio = useRef<HTMLAudioElement | null>(null)
   useEffect(() => {
     if (tool.status !== 'succeeded' || !live.current) return
     live.current = false
-    if (document.visibilityState !== 'visible') return
+    const element = audio.current
+    // A client clock behind the server's makes the age negative: still live.
+    const age = Date.now() - Date.parse(tool.completedAt ?? '')
+    if (!element || document.visibilityState !== 'visible' || !(age <= liveCompletionMilliseconds)) return
     // A refused autoplay (no user gesture yet) is the browser's policy, not a failure: the player stays.
-    audio.current?.play().catch(() => {})
-  }, [tool.status])
+    const start = () => {
+      delete element.dataset.autoplay
+      if (element.isConnected) element.play().catch(() => {})
+    }
+    // The nearest earlier clip still playing or waiting its turn (transcript order is document order).
+    const clips = [...document.querySelectorAll<HTMLAudioElement>('audio.generated-audio')]
+    const earlier = clips.slice(0, clips.indexOf(element)).reverse()
+      .find((other) => other.dataset.autoplay === 'queued' || (!other.paused && !other.ended))
+    if (!earlier) { start(); return }
+    element.dataset.autoplay = 'queued'
+    earlier.addEventListener('ended', start, { once: true })
+  }, [tool.status, tool.completedAt])
   if (tool.providerToolName !== 'generate_audio' || tool.status !== 'succeeded') return null
   if (failed) return createElement('p', { className: 'tool-phase-note' }, 'Generated audio is unavailable.')
   return createElement('audio', {

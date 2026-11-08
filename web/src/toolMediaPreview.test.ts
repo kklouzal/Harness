@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { loadViewedMedia, parseViewedMedia, ToolMediaPreview, ViewedMediaContent } from './toolMediaPreview.ts'
 import { GeneratedToolAudio } from './generatedToolImage.ts'
 
-const tool = { id: 'view-id', providerToolName: 'media_view', status: 'succeeded' as const }
+const tool = { id: 'view-id', providerToolName: 'media_view', status: 'succeeded' as const, completedAt: null }
 
 test('collapsed, failed, running and unrelated tools do not mount a preview', () => {
   for (const props of [
