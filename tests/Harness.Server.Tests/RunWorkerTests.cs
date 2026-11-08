@@ -2084,13 +2084,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 message => message.Kind == HarnessMessageKind.RuntimeInstruction)).ToArray();
             Assert.Contains("100 / 1,000 tokens (10.0%)", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
-            Assert.Contains(
-                $"provider={JsonSerializer.Serialize(claim.ProviderName)} " +
-                $"(type={JsonSerializer.Serialize(claim.ProviderType)}); " +
-                $"model={JsonSerializer.Serialize(claim.ProviderModel)}; thinking=\"high\".",
-                runtimeMessages[0].Content,
-                StringComparison.Ordinal);
-            Assert.Contains("Snapshot time: ", runtimeMessages[0].Content,
+            Assert.DoesNotContain("provider=", runtimeMessages[0].Content, StringComparison.Ordinal);
+            Assert.Contains("Snapshot: date=", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
             Assert.Equal(runtimeMessages[0].Content, runtimeMessages[1].Content);
             foreach (var request in observed)

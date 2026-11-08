@@ -5,36 +5,37 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeContextStatusTests
 {
     [Fact]
-    public void CreateReportsPromptSnapshotWithoutACompactionCountdown()
+    public void CreateReportsTheLocalSnapshotAndContextUtilizationOnly()
     {
-        var service = new RuntimeContextStatusService(
-            new StaticTimeProvider(new DateTimeOffset(
-                2026, 8, 30, 20, 45, 59, TimeSpan.Zero)));
+        // 20:45 UTC on Sunday 2026-08-30 is 13:45 in Phoenix (MST all year) and 14:45 in Denver (MDT in summer).
+        var at = new DateTimeOffset(2026, 8, 30, 20, 45, 59, TimeSpan.Zero);
+        var service = new RuntimeContextStatusService(new StaticTimeProvider(at), timeZoneId: "America/Phoenix");
 
-        var below = service.Create(Provider(), "high", 141_516, 262_144);
-        var reached = service.Create(Provider(), null, 183_501, 262_144);
+        var below = service.Create(141_516, 262_144);
+        var reached = service.Create(183_501, 262_144);
 
-        Assert.Contains(
-            "Runtime: provider=\"Provider\" (type=\"llama.cpp\"); " +
-            "model=\"model\"; thinking=\"high\".",
-            below, StringComparison.Ordinal);
-        Assert.Contains("Snapshot time: 2026-08-30T20:45Z.", below,
-            StringComparison.Ordinal);
-        Assert.Contains("141,516 / 262,144 tokens (54.0%)", below, StringComparison.Ordinal);
-        Assert.Contains("Prompt snapshot (excluding this notice)", below, StringComparison.Ordinal);
-        Assert.Contains("thinking=provider-default", reached, StringComparison.Ordinal);
-        Assert.Contains("183,501 / 262,144 tokens (70.0%)", reached, StringComparison.Ordinal);
+        Assert.Contains("Snapshot: date=2026-08-30 (Sunday) time=13:45 MST\n", below, StringComparison.Ordinal);
+        Assert.Contains("Context utilization: 141,516 / 262,144 tokens (54.0%)\n", below, StringComparison.Ordinal);
+        Assert.Contains("Context utilization: 183,501 / 262,144 tokens (70.0%)\n", reached, StringComparison.Ordinal);
+        Assert.Contains("time=14:45 MDT", new RuntimeContextStatusService(new StaticTimeProvider(at), timeZoneId: "America/Denver")
+            .Create(1, 2), StringComparison.Ordinal);
+        Assert.Contains("date=2026-01-05 (Monday) time=13:00 MST", new RuntimeContextStatusService(
+            new StaticTimeProvider(new DateTimeOffset(2026, 1, 5, 20, 0, 0, TimeSpan.Zero)), timeZoneId: "America/Denver")
+            .Create(1, 2), StringComparison.Ordinal);
+        Assert.Contains("time=02:15 IST", new RuntimeContextStatusService(
+            new StaticTimeProvider(new DateTimeOffset(2026, 1, 4, 20, 45, 0, TimeSpan.Zero)), timeZoneId: "Asia/Kolkata")
+            .Create(1, 2), StringComparison.Ordinal);
+        // Owner request: the runtime line, the replay and maintenance explanation, "Continue normal work" and the context
+        // tool pointers (those tools are advertised with the others) are gone; the snapshot never counts down.
         foreach (var notice in new[] { below, reached })
         {
-            Assert.DoesNotContain(" remain", notice, StringComparison.Ordinal);
-            Assert.DoesNotContain("threshold reached", notice, StringComparison.Ordinal);
-            Assert.Contains("not refreshed during tool exchanges", notice, StringComparison.Ordinal);
-            Assert.Contains("excludes later output", notice, StringComparison.Ordinal);
-            Assert.Contains("at completed tool-group or turn boundaries, not at a token countdown", notice, StringComparison.Ordinal);
-            Assert.Contains("current task, pending work and recent suffix stay protected", notice, StringComparison.Ordinal);
+            foreach (var removed in new[] { "Runtime:", "provider=", "model=", "thinking=", "Snapshot time", "Prompt snapshot",
+                         "not refreshed", "automatic maintenance", "Continue normal work", "context_status", "context_compact",
+                         " remain", "threshold reached" })
+                Assert.DoesNotContain(removed, notice, StringComparison.Ordinal);
+            Assert.StartsWith("[Harness context status]\nSnapshot: ", notice, StringComparison.Ordinal);
+            Assert.EndsWith("[/Harness context status]", notice, StringComparison.Ordinal);
         }
-        Assert.Contains("context_status", reached, StringComparison.Ordinal);
-        Assert.Contains("context_compact", reached, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -625,9 +626,9 @@ public sealed class RuntimeContextStatusTests
         Assert.Contains("next message, call it now", RuntimeContextStatusService.ToolUseNudge([AskUserTool.ToolDefinition]));
         // Inside the frame, right before its closing line; a status without tools carries none.
         var status = new RuntimeContextStatusService();
-        var framed = status.Create(Provider(), null, 1_000, 262_144, tools: HarnessToolCatalog.All);
+        var framed = status.Create(1_000, 262_144, tools: HarnessToolCatalog.All);
         Assert.EndsWith("from a tool this turn.\n[/Harness context status]", framed);
-        Assert.DoesNotContain("Tools come first", status.Create(Provider(), null, 1_000, 262_144));
+        Assert.DoesNotContain("Tools come first", status.Create(1_000, 262_144));
     }
 
     private sealed class StaticTimeProvider(DateTimeOffset utcNow) : TimeProvider

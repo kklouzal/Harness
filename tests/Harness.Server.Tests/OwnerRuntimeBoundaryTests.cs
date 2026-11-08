@@ -573,13 +573,11 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
         var (first, second, stopped) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         var owners = new PerOwner((first, new Budget("1 vCPU")), (second, new Budget("9 vCPU")));
         var service = new RuntimeContextStatusService(ownerRuntimes: owners);
-        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "provider", "llama.cpp",
-            new Uri("http://localhost/"), "model", TimeSpan.FromSeconds(30), true, 0);
-        Assert.Contains("1 vCPU", await service.CreateAsync(first, provider, null, 100, 1000, Token), StringComparison.Ordinal);
-        var other = await service.CreateAsync(second, provider, null, 100, 1000, Token);
+        Assert.Contains("1 vCPU", await service.CreateAsync(first, 100, 1000, Token), StringComparison.Ordinal);
+        var other = await service.CreateAsync(second, 100, 1000, Token);
         Assert.Contains("9 vCPU", other, StringComparison.Ordinal);
         Assert.DoesNotContain("1 vCPU", other, StringComparison.Ordinal);
-        var none = await service.CreateAsync(stopped, provider, null, 100, 1000, Token);
+        var none = await service.CreateAsync(stopped, 100, 1000, Token);
         Assert.DoesNotContain("vCPU /", none, StringComparison.Ordinal);
         Assert.Empty(owners.Acquired);
     }
