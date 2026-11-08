@@ -65,7 +65,7 @@ public sealed class OpenAiChatStreamParserTests
         var call = Assert.Single(turn.ToolCalls);
         Assert.Equal("clock", call.Name);
         Assert.Equal("{}", call.ArgumentsJson);
-        Assert.NotNull(turn.Usage);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(280, 33, 313, 256), turn.Usage);
     }
 
     // Output after the finish, or a second usage chunk, still breaks the contract.
@@ -74,16 +74,20 @@ public sealed class OpenAiChatStreamParserTests
     {
         const string usage = "{\"completion_tokens\":1,\"prompt_tokens\":1,\"total_tokens\":2}";
         string Trailer(string choice) => "data: {\"choices\":[" + choice + "],\"usage\":" + usage + "}\n\n";
-        foreach (var trailer in new[]
+        const string afterFinish = "llama.cpp returned a choice chunk after its finish reason.";
+        foreach (var (trailer, message) in new[]
                  {
-                     Trailer("{\"index\":0,\"delta\":{\"content\":\"late\"}}"),
-                     Trailer("{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}"),
-                     Trailer("{\"index\":1,\"delta\":{}}"),
-                     Trailer("{\"index\":0,\"delta\":{}}") + Trailer("{\"index\":0,\"delta\":{}}")
+                     (Trailer("{\"index\":0,\"delta\":{\"content\":\"late\"}}"), afterFinish),
+                     (Trailer("{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}"), afterFinish),
+                     (Trailer("{\"index\":1,\"delta\":{}}"), afterFinish),
+                     (Trailer("{\"index\":0,\"delta\":{}}") + Trailer("{\"index\":0,\"delta\":{}}"),
+                         "llama.cpp returned an invalid streaming choices shape or usage-only chunk.")
                  })
         {
             var stream = Chunk("{\"content\":\"hi\"}", "stop") + trailer + Done;
-            await Assert.ThrowsAnyAsync<Exception>(() => OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(stream))));
+            var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+                OpenAiChatStreamParser.ParseAsync(new OneByteStream(Encoding.UTF8.GetBytes(stream))));
+            Assert.Equal(message, exception.Message);
         }
     }
 
