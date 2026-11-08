@@ -435,7 +435,10 @@ public sealed class StableAudioProviderTests
         }
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == GenerateAudioTool.Name);
         var description = GenerateAudioTool.ToolDefinition.Description;
-        foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "ambience", "sound effect", "1–380 s", "1–30 s", "seconds to minutes", "voice channel" })
+        // Explicit asks, and the sound an agent's speech cannot make even when nobody says "generate".
+        foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "ambience", "sound effect", "humming", "whistling",
+                     "beat", "imitation", "can't make with speech", "never says 'generate'", "1–380 s", "1–30 s", "seconds to minutes",
+                     "voice channel" })
             Assert.Contains(hint, description);
     }
 
