@@ -190,8 +190,10 @@ const fakeStreams = () => {
 }
 
 const failures = [], checks = []
-let browser, server, ownsHtml = false
+let browser, autoscroller, server, ownsHtml = false
+// A null label skips the check (one that does not apply to the browser's middle-button behavior).
 const check = async (label, run) => {
+  if (label === null) return
   try { await run(); checks.push(label) } catch (error) { failures.push(new Error(`${label}: ${error.message}`)) }
 }
 const locked = (gap, label) => assert.ok(Math.abs(gap) <= 1, `${label}: ${gap.toFixed(2)} px from the bottom`)
@@ -204,10 +206,15 @@ try {
   // With scrollbars shown, so that one can be dragged.
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined,
     ignoreDefaultArgs: ['--hide-scrollbars'], args: ['--js-flags=--expose-gc'] })
+  // Chromium autoscrolls on a middle press on Windows only (MiddleClickAutoscroll), as this one does: the middle-button
+  // checks run again in it.
+  autoscroller = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined,
+    ignoreDefaultArgs: ['--hide-scrollbars'], args: ['--js-flags=--expose-gc', '--enable-blink-features=MiddleClickAutoscroll'] })
+  const middleChecks = ['the middle button held', 'a middle click', 'no page errors'], toggleCheck = 'a middle click toggles autoscroll'
 
-  // Part 1, at 100 % and at a fractional device scale.
-  for (const scale of [1, 1.5]) {
-    const context = await browser.newContext({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: scale, hasTouch: true })
+  // Part 1, at 100 % and at a fractional device scale, without and with middle-button autoscroll.
+  for (const [scale, autoscroll] of [[1, false], [1.5, false], [1, true], [1.5, true]]) {
+    const context = await (autoscroll ? autoscroller : browser).newContext({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: scale, hasTouch: true })
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
     const errors = []
@@ -216,11 +223,13 @@ try {
     await page.waitForFunction(() => window.ready)
     const harness = (method, ...args) => page.evaluate(([method, args]) => window.harness[method](...args), [method, args])
     const gap = () => harness('gap')
-    const mount = async () => { await harness('mount'); locked(await gap(), 'opened') }
+    // Escape stops any autoscroll a check left toggled, which would take the next press.
+    const mount = async () => { if (autoscroll) await page.keyboard.press('Escape'); await harness('mount'); locked(await gap(), 'opened') }
     // A function patch runs in the page on the current props.
     const set = (patch) => typeof patch === 'function' ? page.evaluate(`window.harness.set(${patch})`) : harness('set', patch)
     const grow = (by) => harness('grow', by)
-    const label = (text) => `${text} (scale ${scale})`
+    const label = (text) => (autoscroll ? middleChecks.some((prefix) => text.startsWith(prefix)) : !text.startsWith(toggleCheck))
+      ? `${text} (scale ${scale}${autoscroll ? ', autoscroll' : ''})` : null
     const followsGrowth = async (what) => { await grow(); locked(await gap(), `${what}, then more content`) }
     const scroller = page.locator('.messages')
     const wheel = async (deltaY) => { await scroller.hover(); await page.mouse.wheel(0, deltaY); await page.waitForTimeout(400); await harness('frames') }
@@ -385,41 +394,74 @@ try {
         if (end !== 'up') await page.mouse.up()
       }
     })
-    // Windows click-to-toggle autoscroll: a middle click released in place keeps scrolling after the release, in steps too
-    // small to leave the bottom on their own, until a click, key, wheel or focus change ends it.
-    const middleClick = async (x, y) => { await page.mouse.move(x, y); await page.mouse.down({ button: 'middle' }); await page.mouse.up({ button: 'middle' }) }
-    await check(label('a middle click (click-to-toggle autoscroll) is the reader\'s until the click or key that ends it'), async () => {
+    // Click-to-toggle autoscroll: a middle press released within 15 px of where it was pressed, on each axis, keeps
+    // scrolling after the release, in steps too small to leave the bottom on their own, until a press or key ends it. The
+    // browser takes that press or key down: the page hears only its release.
+    const middleClick = async (x, y, dx = 0, dy = 0) => {
+      await page.mouse.move(x, y); await page.mouse.down({ button: 'middle' })
+      if (dx || dy) await page.mouse.move(x + dx, y + dy)
+      await page.mouse.up({ button: 'middle' })
+    }
+    await check(label(`${toggleCheck}: it is the reader's until the press or key that ends it`), async () => {
+      const box = await scroller.boundingBox(), x = box.x + box.width / 2, y = box.y + box.height / 2
+      for (const [dx, dy] of [[0, 0], [10, -14]]) {
+        await mount()
+        await middleClick(x, y, dx, dy)
+        await page.waitForTimeout(600)
+        await harness('moveWhileGrowing', 300)
+        assert.ok(await gap() > 100, `the autoscroll move was kept (released ${dx}, ${dy} px away)`)
+        const reading = await harness('anchor')
+        await grow()
+        assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      }
+      // The wheel does not stop autoscroll.
       await mount()
-      const box = await scroller.boundingBox()
-      await middleClick(box.x + box.width / 2, box.y + box.height / 2)
-      await page.waitForTimeout(600)
+      await middleClick(x, y)
+      await page.mouse.wheel(0, 100)
+      await page.waitForTimeout(400)
       await harness('moveWhileGrowing', 300)
-      assert.ok(await gap() > 100, 'the autoscroll move was kept')
-      const reading = await harness('anchor')
-      await grow()
-      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      assert.ok(await gap() > 100, 'the autoscroll move after a wheel was kept')
       for (const end of ['click', 'Escape']) {
         await mount()
-        await middleClick(box.x + box.width / 2, box.y + box.height / 2)
+        await middleClick(x, y)
         if (end === 'click') { await page.mouse.down(); await page.mouse.up() } else await page.keyboard.press('Escape')
         await page.waitForTimeout(400)
         await harness('moveWhileGrowing', 300)
         locked(await gap(), `moved while growing after the ${end} that ends autoscroll`)
+        await followsGrowth(`after the ${end} that ends autoscroll`)
       }
-    })
-    await check(label('a middle click on a link holds nothing after its release'), async () => {
+      // A press that moved further autoscrolls only while held, also when it comes back before its release.
       await mount()
-      const link = await page.evaluate(() => {
-        const b = document.querySelector('.messages')
-        const row = [...b.querySelectorAll('[data-transcript-key]')].at(-1)
-        const a = document.createElement('a'); a.href = '#middle'; a.textContent = 'link'; a.id = 'middle-link'
-        a.addEventListener('auxclick', (event) => event.preventDefault()); row.append(a)
-        const r = a.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
-      })
-      await middleClick(link.x, link.y)
+      await page.mouse.move(x, y); await page.mouse.down({ button: 'middle' })
+      await page.mouse.move(x, y + 40); await page.mouse.move(x, y); await page.mouse.up({ button: 'middle' })
       await page.waitForTimeout(400)
       await harness('moveWhileGrowing', 300)
-      locked(await gap(), 'moved while growing after a middle click on a link')
+      locked(await gap(), 'moved while growing after a middle press that moved away and back')
+    })
+    // A middle click that starts no autoscroll (other platforms, a link, a transcript that cannot scroll) gets auxclick.
+    await check(label('a middle click that starts no autoscroll holds nothing after its release'), async () => {
+      for (const at of autoscroll ? ['link', 'short'] : ['content', 'link', 'short']) {
+        await mount()
+        if (at === 'short') await set(() => ({ rows: window.harness.rowsOf(0, 2) }))
+        const point = await page.evaluate((at) => {
+          const b = document.querySelector('.messages')
+          const row = [...b.querySelectorAll('[data-transcript-key]')].at(-1)
+          let target = row
+          if (at === 'link') {
+            target = document.createElement('a'); target.href = '#middle'; target.textContent = 'link'
+            target.addEventListener('auxclick', (event) => event.preventDefault()); row.append(target)
+          }
+          const r = target.getBoundingClientRect(); return { x: r.x + Math.min(r.width / 2, 20), y: r.y + r.height / 2 }
+        }, at)
+        await middleClick(point.x, point.y)
+        await page.waitForTimeout(400)
+        if (at === 'short') { await grow(1500); locked(await gap(), 'grown to scroll after a middle click on a transcript that could not') }
+        else {
+          await harness('moveWhileGrowing', 300)
+          locked(await gap(), `moved while growing after a middle click on the ${at}`)
+          await followsGrowth(`a middle click on the ${at}`)
+        }
+      }
     })
     await check(label('a press held while the transcript is switched away and back holds nothing after it'), async () => {
       await mount()
@@ -679,7 +721,7 @@ try {
   }
   console.log(JSON.stringify({ checks, browser: browser.version() }, null, 2))
 } catch (error) { failures.push(error) } finally {
-  const cleanup = await Promise.allSettled([browser?.close(), server?.close(), ownsHtml ? fs.unlink(htmlPath) : undefined])
+  const cleanup = await Promise.allSettled([browser?.close(), autoscroller?.close(), server?.close(), ownsHtml ? fs.unlink(htmlPath) : undefined])
   for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
 }
 if (failures.length) {
