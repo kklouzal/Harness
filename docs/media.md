@@ -200,6 +200,20 @@ Harness sanitizes the returned copy before workspace/attachment persistence with
 
 The settings snapshot is backend-wide, not per conversation. Another successful generation can change it between calls. Snapshot fetch and generation share a deadline but no global atomic lock. Requests are not automatically retried, and Harness does not call a global interrupt that could cancel another user’s work. After an ambiguous timeout/cancellation, inspect the backend before retrying.
 
+## Generated audio
+
+`generate_audio` makes music or a sound effect with the instance's [music or sound-effect default](providers.md#stable-audio) and attaches it to the agent's next message. It is offered only while one of those defaults is configured and enabled, after the other tools, so conversations without one keep their tool list and continuation fingerprints unchanged.
+
+```json
+{"prompt":"Upbeat chiptune jingle, 140 BPM, square lead and arpeggios","kind":"music","duration_seconds":12}
+```
+
+`prompt` (1–2,000 Unicode scalar values), `kind` (`music` or `sound_effect`) and `duration_seconds` are required: music is 1–380 s and a sound effect 1–30 s. `seed` (0–2,147,483,647) reproduces an earlier result with the same prompt; without it the server picks one, and the receipt reports it when the server does. For music only, `negative_prompt` lists sounds to avoid and needs `guidance` above 1 (1–8, default 1, the model's recommended value), the servers' own rule. The tool's description tells agents to use it whenever a user asks for or hints at music, a song, jingle, soundtrack, ambience or a sound effect, that generation takes seconds to minutes, and that cancelled work may still run on the server.
+
+The clip is stored as **Ogg Opus at 128 kb/s** (`music.ogg` or `sound-effect.ogg`, `audio/ogg`), at most 10 MiB. The servers return WAV (Medium writes 44.1 kHz stereo float32, 21 MB a minute; 380 s is 134 MB, over every attachment limit), and the server image already has ffmpeg. Measured on a 60 s clip of real Medium output (one thread, three runs each): Opus 128 kb/s 0.86 MB in 0.53–0.54 s, Opus 96 kb/s 0.62 MB in 0.49–0.51 s, FLAC 7.4 MB in 0.13 s, MP3 192 kb/s 1.44 MB in 0.71–0.74 s. FLAC would keep the samples but a long track would not fit a Cloak attachment; Opus at 128 kb/s keeps 380 s near 6 MB at a cost far below the generation itself. The receipt records the attachment, kind, measured duration and seed, never the audio.
+
+The web plays the clip in the transcript, on the assistant message and in the tool bubble (`GET /api/tool-executions/{id}/audio`). A Cloak text channel receives it as a file attachment like any other; in a Cloak voice channel it plays after the spoken reply ([Cloak voice](channels.md#generated-audio-in-voice)).
+
 ## Speech
 
 Speech-to-text and text-to-speech have independent explicit defaults. The supported OpenAI-compatible adapters use bounded transcription multipart input and bounded WAV synthesis, with provider-neutral stream contracts. A compatible local endpoint can supply them; Core does not need a vendor-specific branch.
