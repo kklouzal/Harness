@@ -181,10 +181,30 @@ export function useChatHistory<T extends Row>(
       target.addEventListener('touchend', onTouchEnd, { passive: true })
       target.addEventListener('touchcancel', onTouchEnd, { passive: true })
     }
-    // The scrollbar (a press on the scroller outside its content box) and middle-button autoscroll.
+    // The scrollbar and middle-button autoscroll are held until the button is released, however long the press waits
+    // before it moves. A press on the scroller itself (not on its content) covers classic scrollbars, outside the client
+    // box, and overlay scrollbars (macOS, mobile), drawn inside it. The release is heard on the page (`globalThis`, as
+    // `window` here is the history window), where it arrives also when the pointer has left the scroller; losing focus
+    // ends the hold when no release comes.
+    let pressEnd: (() => void) | null = null
+    const dropPress = () => {
+      if (!pressEnd) return
+      globalThis.removeEventListener('pointerup', pressEnd, true)
+      globalThis.removeEventListener('pointercancel', pressEnd, true)
+      globalThis.removeEventListener('blur', pressEnd)
+      pressEnd = null
+    }
     const onPointerDown = (event: PointerEvent) => {
-      if (event.button === 1 || event.target === element && (event.offsetX >= element.clientWidth || event.offsetY >= element.clientHeight))
-        listeners.current.input()
+      if (event.button !== 1 && event.target !== element) return
+      dropPress()
+      listeners.current.input(true)
+      pressEnd = () => {
+        dropPress()
+        listeners.current.release()
+      }
+      globalThis.addEventListener('pointerup', pressEnd, true)
+      globalThis.addEventListener('pointercancel', pressEnd, true)
+      globalThis.addEventListener('blur', pressEnd)
     }
     const observer = new ResizeObserver(onObserve)
     observer.observe(element)
@@ -201,6 +221,7 @@ export function useChatHistory<T extends Row>(
       element.removeEventListener('touchstart', onTouchStart)
       element.removeEventListener('pointerdown', onPointerDown)
       document.removeEventListener('keydown', onKey)
+      dropPress()
       if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
       if (messagesRef.current === element) messagesRef.current = null
       // Hold no node of the unmounted transcript: the hook outlives it (another page, a subagent's transcript).

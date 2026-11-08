@@ -351,6 +351,38 @@ try {
       await grow()
       assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
     })
+    // A press may wait before it moves (holding the thumb, middle-button autoscroll): it is the reader's until released.
+    for (const [name, at, button] of [['the scrollbar', 'scrollbar', 'left'], ['the middle button', 'content', 'middle']])
+      await check(label(`${name} held before it moves lets go`), async () => {
+        await mount()
+        const box = await scroller.boundingBox()
+        const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
+        await page.mouse.move(at === 'scrollbar' ? box.x + box.width - width / 2 : box.x + box.width / 2, box.y + box.height - 12)
+        await page.mouse.down({ button })
+        await page.waitForTimeout(500)
+        await harness('moveWhileGrowing', 300)
+        await page.mouse.up({ button })
+        await harness('frames')
+        const reading = await harness('anchor')
+        assert.ok(await gap() > 100, 'the move was kept')
+        await grow()
+        assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      })
+    await check(label('a released press, or one whose window loses focus, holds nothing after it'), async () => {
+      for (const end of ['up', 'blur']) {
+        await mount()
+        const box = await scroller.boundingBox()
+        const width = await scroller.evaluate((element) => element.offsetWidth - element.clientWidth)
+        await page.mouse.move(box.x + box.width - width / 2, box.y + box.height - 12)
+        await page.mouse.down()
+        if (end === 'up') await page.mouse.up()
+        else await page.evaluate(() => window.dispatchEvent(new Event('blur')))
+        await page.waitForTimeout(400)
+        await harness('moveWhileGrowing', 300)
+        locked(await gap(), `moved while growing after ${end}`)
+        if (end === 'blur') await page.mouse.up()
+      }
+    })
     await check(label('switching the view away and back keeps the lock, or the reading position'), async () => {
       await mount()
       await set({ active: false }); await set({ active: true })
