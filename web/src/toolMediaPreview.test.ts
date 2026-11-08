@@ -24,6 +24,12 @@ test('expanded media views and Cloak captures mount lazy metadata while generati
   }
   const generated = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'image_generate' }, expanded: true }))
   assert.match(generated, /\/api\/tool-executions\/view-id\/image/)
+  const audio = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio' }, expanded: true }))
+  assert.match(audio, /<audio/)
+  assert.match(audio, /src="\/api\/tool-executions\/view-id\/audio"/)
+  assert.match(audio, /preload="metadata"/)
+  assert.doesNotMatch(audio, /autoplay/i)
+  assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'generate_audio', status: 'failed' as const }, expanded: true })), '')
 })
 
 test('image, video and audio previews use only the exact local snapshot with a download fallback', () => {

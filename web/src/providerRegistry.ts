@@ -28,6 +28,8 @@ export type ProviderRecord = {
   isDefaultSpeechToText: boolean
   isDefaultTextToSpeech: boolean
   isDefaultImageGeneration: boolean
+  isDefaultMusicGeneration: boolean
+  isDefaultSoundEffectGeneration: boolean
   isDefaultGoalLedger: boolean
   isDefaultSkillLearning: boolean
   /** The shared catalog's credential view; null in the consumer view (GET /api/providers), which does not report it. */
@@ -109,7 +111,7 @@ export type ProviderPluginDescriptor = {
 }
 
 type ProviderPurpose = 'chat' | 'goalLedger' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
-  | 'speechToText' | 'textToSpeech' | 'imageGeneration'
+  | 'speechToText' | 'textToSpeech' | 'imageGeneration' | 'musicGeneration' | 'soundEffectGeneration'
 type ProviderCapabilityName =
   | 'health'
   | 'authentication'
@@ -290,7 +292,7 @@ export function providerStatusRequestIsCurrent(
 /** Default-role selection routes: PUT `/api/providers/default-<role>/<id>` selects; DELETE
  * `/api/providers/default-<role>` clears roles that have no implicit fallback requirement. */
 export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-ledger' | 'image-generation'
-  | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech'
+  | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech' | 'music-generation' | 'sound-effect-generation'
 
 export function defaultProviderPath(role: DefaultProviderRole, providerId?: string): string {
   // The instance's Chat default; a person's own preference is a separate route (Account).
@@ -422,6 +424,8 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       isDefaultSpeechToText: record.isDefaultSpeechToText as boolean,
       isDefaultTextToSpeech: record.isDefaultTextToSpeech as boolean,
       isDefaultImageGeneration: record.isDefaultImageGeneration as boolean,
+      isDefaultMusicGeneration: false,
+      isDefaultSoundEffectGeneration: false,
       isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
       isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
       credential: null,
@@ -472,6 +476,8 @@ export function decodeProviders(
     const isDefaultSpeechToText = record.isDefaultSpeechToText ?? false
     const isDefaultTextToSpeech = record.isDefaultTextToSpeech ?? false
     const isDefaultImageGeneration = record.isDefaultImageGeneration ?? false
+    const isDefaultMusicGeneration = record.isDefaultMusicGeneration ?? false
+    const isDefaultSoundEffectGeneration = record.isDefaultSoundEffectGeneration ?? false
     const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
     const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
@@ -499,6 +505,8 @@ export function decodeProviders(
         || typeof isDefaultSpeechToText !== 'boolean'
         || typeof isDefaultTextToSpeech !== 'boolean'
         || typeof isDefaultImageGeneration !== 'boolean'
+        || typeof isDefaultMusicGeneration !== 'boolean'
+        || typeof isDefaultSoundEffectGeneration !== 'boolean'
         || typeof isDefaultGoalLedger !== 'boolean'
         || typeof isDefaultSkillLearning !== 'boolean') {
       throw new Error('Provider state is invalid.')
@@ -523,6 +531,8 @@ export function decodeProviders(
       isDefaultSpeechToText,
       isDefaultTextToSpeech,
       isDefaultImageGeneration,
+      isDefaultMusicGeneration,
+      isDefaultSoundEffectGeneration,
       isDefaultGoalLedger,
       isDefaultSkillLearning,
       credential: decodeProviderCredential(record.credential, plugin),
@@ -626,8 +636,18 @@ function providerCredentialError(draft: ProviderCredentialDraft): string | undef
 /** Harness appends /v1 to these base URLs itself; TensorFold splits its routes at /v1, so it keeps accepting it. */
 const baseUrlEndsInVersion = (type: string, url: URL) => type !== 'tensorfold' && /\/v1\/?$/i.test(url.pathname)
 
+/** Types whose model is fixed by the server they talk to, with what Settings says instead of a model field. */
+export const fixedProviderModels: Readonly<Record<string, { model: string; summary: string; detail: string }>> = {
+  automatic1111: { model: 'last-generation', summary: 'Last A1111 generation settings',
+    detail: 'Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.' },
+  'stable-audio-music': { model: 'stable-audio-3-medium', summary: 'Stable Audio 3 Medium',
+    detail: 'Music (1–380 s) and sound effects (1–30 s) from the Gradio server\'s generate endpoint, 8 steps. Clips are stored as Ogg Opus.' },
+  'stable-audio-sound-effects': { model: 'stable-audio-3-small-sfx', summary: 'Stable Audio 3 Small SFX',
+    detail: 'Sound effects (1–30 s) from the Gradio server\'s generate endpoint. Clips are stored as Ogg Opus.' },
+}
+
 export function providerModelValue(type: string, model: string): string {
-  return type === 'automatic1111' ? 'last-generation' : model.trim()
+  return fixedProviderModels[type]?.model ?? model.trim()
 }
 
 /** `saved` is the provider being edited (undefined while adding one). */
@@ -759,7 +779,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
     'chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
-    'imageGeneration',
+    'imageGeneration', 'musicGeneration', 'soundEffectGeneration',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')
   if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {
