@@ -281,11 +281,12 @@ internal sealed partial class SkillContextSession
     internal static string WindowKey(Guid? compactionId, ProviderConfig provider, string? reasoningEffort) =>
         WindowKey(compactionId, provider.Id, provider.Model, provider.ConfigurationJson, reasoningEffort);
 
-    // Also the runtime status frame window (RuntimeStatusFrames).
+    // Also the runtime status frame window (RuntimeStatusFrames). Use for routes work and never changes the window's
+    // context, so it is left out (ProviderUsage.WithoutUseFor): choosing it starts no new window.
     internal static string WindowKey(Guid? compactionId, Guid providerId, string model, string configurationJson,
         string? reasoningEffort) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
-        { compactionId, Id = providerId, Model = model, ConfigurationJson = configurationJson, reasoningEffort })));
+        { compactionId, Id = providerId, Model = model, ConfigurationJson = ProviderUsage.WithoutUseFor(configurationJson), reasoningEffort })));
 
     internal static async Task<List<(SkillGuidanceReference Reference, StoredSkill Skill)>> LoadRetainedAsync(
         string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token,

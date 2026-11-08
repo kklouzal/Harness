@@ -292,7 +292,7 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor'
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -310,6 +310,7 @@ internal static class FeatureEndpoints
         bool isDefaultSkillLearning;
         string credentialKind;
         Uri? currentBaseUrl;
+        ProviderUseFor currentUseFor;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -331,17 +332,22 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "This provider is being removed and cannot be changed." });
             credentialKind = reader.GetString(12);
             currentBaseUrl = reader.IsDBNull(13) ? null : new Uri(reader.GetString(13));
+            currentUseFor = ProviderUsage.FromStored(reader.IsDBNull(14) ? null : reader.GetString(14));
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
             {
                 error = "Provider plugin type cannot be changed; create a new provider record instead."
             });
+        // An update that does not choose Use for keeps the current one (ProviderConfiguration.TryNormalize).
+        if (requestedDescriptor.OffersUseFor
+            && !TryNormalizeProviderRequest(request, requestedDescriptor, out input, out error, currentUseFor))
+            return Invalid(error!);
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
             || isDefaultImageGeneration || isDefaultSkillLearning;
-        if (!input.Enabled && isDefault)
+        if (!input!.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
         ProviderCredentialChange? credential;
@@ -3175,18 +3181,19 @@ internal static class FeatureEndpoints
         ProviderMutationRequest request,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         if (request.Configuration is not { } configuration)
             return ProviderConfig.TryNormalize(
                 request.Name, request.Type, request.BaseUrl, request.Model,
                 request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
-                request.EmbeddingDimensions, descriptor, out input, out error);
+                request.EmbeddingDimensions, descriptor, out input, out error, currentUseFor);
 
         if (!ProviderConfig.TryNormalize(
                 request.Name, request.Type, request.Model,
                 request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
-                configuration, descriptor, out input, out error))
+                configuration, descriptor, out input, out error, currentUseFor))
             return false;
 
         if (request.BaseUrl is not null

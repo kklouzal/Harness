@@ -11,11 +11,13 @@ internal static partial class ProviderConfiguration
 {
     internal const int MaxSerializedBytes = 65_536;
 
+    /// <param name="currentUseFor">An update's stored Use for, kept when the configuration does not choose one.</param>
     internal static bool TryNormalize(
         ProviderPluginDescriptor descriptor,
         JsonElement? configuration,
         out NormalizedProviderConfiguration? normalized,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         var fields = descriptor.ConfigurationFields;
@@ -116,11 +118,12 @@ internal static partial class ProviderConfiguration
             canonical.Add(field.Key, value);
         }
 
-        // Use for is always stored where the type offers it; a configuration that does not choose gets the rule a new
-        // provider would get from the backfill (ProviderUsage.DefaultFor), so a PUT omitting it resets it like any field.
+        // Use for is always stored where the type offers it. A configuration that does not choose keeps an update's
+        // current setting, so a client unaware of it never reroutes work; a new provider gets the rule the backfill gives a
+        // provider nothing references yet (ProviderUsage.DefaultFor).
         if (useFor is null && fields.FirstOrDefault(field => field.Projection == ProviderConfigurationProjection.UseFor) is { } useForField)
         {
-            useFor = ProviderUsage.DefaultFor(embeddingDimensions);
+            useFor = currentUseFor ?? ProviderUsage.DefaultFor(embeddingDimensions);
             canonical.Add(useForField.Key, ProviderUsage.Value(useFor.Value));
         }
 

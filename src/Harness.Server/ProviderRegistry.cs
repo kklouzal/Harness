@@ -45,7 +45,8 @@ internal sealed record ProviderConfig(
         int? embeddingDimensions,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         var supportsBaseUrl = descriptor.ConfigurationFields.Any(field =>
             field.Projection == ProviderConfigurationProjection.BaseUrl);
@@ -61,7 +62,7 @@ internal sealed record ProviderConfig(
         return TryNormalize(
             name, type, model, requestTimeoutSeconds, enabled, displayOrder,
             ProviderConfiguration.LegacyConfiguration(descriptor, baseUrlValue, embeddingDimensions),
-            descriptor, out input, out error);
+            descriptor, out input, out error, currentUseFor);
     }
 
     internal static bool TryNormalize(
@@ -74,7 +75,8 @@ internal sealed record ProviderConfig(
         JsonElement? configuration,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         if (!string.Equals(type, descriptor.Type, StringComparison.Ordinal))
         {
@@ -99,7 +101,7 @@ internal sealed record ProviderConfig(
             input = null; error = "Display order must be non-negative."; return false;
         }
         if (!ProviderConfiguration.TryNormalize(
-                descriptor, configuration, out var providerConfiguration, out error))
+                descriptor, configuration, out var providerConfiguration, out error, currentUseFor))
         {
             input = null;
             return false;

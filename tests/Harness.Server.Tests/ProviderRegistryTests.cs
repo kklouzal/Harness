@@ -1228,6 +1228,7 @@ public sealed class ProviderRegistryTests
             Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "system"),
                 HarnessToolCatalog.ContinuationFingerprint(chosen, "scope", "system"));
             Assert.Equal(GoalGuidance.Key(provider, null, "instructions", null, null), GoalGuidance.Key(chosen, null, "instructions", null, null));
+            Assert.Equal(SkillContextSession.WindowKey(null, provider, null), SkillContextSession.WindowKey(null, chosen, null));
         }
         // Everything else still counts.
         Assert.NotEqual(EmbeddingIndexProfile.Fingerprint(provider),
@@ -1239,9 +1240,11 @@ public sealed class ProviderRegistryTests
     {
         var connectionString = InstanceScope.ConnectionString!;
         var owner = await InitializeConfiguredAsync(connectionString, "use-for");
+        // The projects API needs a workspace root; no project here reaches git.
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-use-for-{Guid.NewGuid():N}");
         try
         {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, workspace);
             using var client = factory.CreateClient();
             Assert.Equal(ProviderUsage.SettingTypes.Order(StringComparer.Ordinal),
                 factory.Services.GetRequiredService<ProviderPluginDescriptorCatalog>().All
@@ -1280,6 +1283,25 @@ public sealed class ProviderRegistryTests
                 Assert.Contains(conversational.Id, options);
             }
 
+            // A project pins only a provider that can chat, on create and when the pin changes.
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PostAsJsonAsync("/api/projects",
+                new { name = "Use for project", defaultProviderId = embeddings.Id }));
+            var project = Guid.NewGuid();
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit)
+                    VALUES (@id, @owner, 'Use for project', 'main', 'ready', repeat('a', 40))
+                    """, connection);
+                insert.Parameters.AddWithValue("id", project);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/projects/{project}",
+                new { revision = 1, name = "Use for project", defaultProviderId = embeddings.Id }));
+            await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync($"/api/projects/{project}",
+                new { revision = 1, name = "Use for project", defaultProviderId = conversational.Id }));
+
             using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Use for", systemPrompt = "" });
             var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
             using var conversationResult = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title = "Use for" });
@@ -1309,6 +1331,11 @@ public sealed class ProviderRegistryTests
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "both" })));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{embeddings.Id}", null));
 
+            // An update that does not choose keeps the setting: a client unaware of it cannot reroute the conversation.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8 })));
+            Assert.Equal("both", (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor);
+
             // Back to Embeddings while a conversation selects it: allowed, as disabling is, and its next turn is refused.
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "embeddings" })));
@@ -1322,6 +1349,7 @@ public sealed class ProviderRegistryTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
         }
     }
 

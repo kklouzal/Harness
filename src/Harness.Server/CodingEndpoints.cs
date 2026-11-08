@@ -222,7 +222,7 @@ internal static class CodingEndpoints
         Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken)).Select(ToResponse));
 
     private static Task<IResult> CreateProjectAsync(CreateProjectRequest request, CodingService service, CurrentIdentity identity,
-        LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
+        LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
         if (request.AddDefaultIgnores == true && request.CloneSource is not null)
@@ -234,6 +234,8 @@ internal static class CodingEndpoints
         if (!CodingSchema.IsValidDefaultBranch(branch))
             return Invalid("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
         if (!ValidModel(request.DefaultProviderId, request.DefaultModel, out var model, out var modelError)) return Invalid(modelError!);
+        if (await ProviderCannotChatAsync(request.DefaultProviderId, service, providerPlugins, identity.User.Id, cancellationToken) is { } refusal)
+            return refusal;
         string? path = null;
         if (request.Import is { } import)
         {
@@ -257,6 +259,29 @@ internal static class CodingEndpoints
         });
     });
 
+    /// <summary>
+    /// A pinned provider must be able to run the project's conversations: its type and Use for setting
+    /// (<see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>). One missing, foreign or being
+    /// removed is left to the projects trigger, which refuses it as before.
+    /// </summary>
+    private static async Task<IResult?> ProviderCannotChatAsync(Guid? providerId, CodingService service,
+        ProviderPluginDescriptorCatalog providerPlugins, Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        if (providerId is not { } id) return null;
+        await using var ownerDb = await service.Store.ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT type, configuration->>'useFor' FROM providers WHERE id = @id AND (owner_user_id IS NULL OR owner_user_id = @owner)",
+            ownerDb.Connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return providerPlugins.TryGet(reader.GetString(0), out var descriptor)
+            && descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(1) ? null : reader.GetString(1)))
+            ? null
+            : Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+    }
+
     private static bool ValidModel(Guid? provider, string? model, out string? normalized, out string? error)
     {
         normalized = model?.Trim() is { Length: > 0 } text ? text : null;
@@ -274,7 +299,8 @@ internal static class CodingEndpoints
             ? Results.Ok(ToResponse(project)) : Results.NotFound();
 
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
-        CurrentIdentity identity, LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
+        CurrentIdentity identity, LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim();
@@ -287,6 +313,11 @@ internal static class CodingEndpoints
         if (current is null) return Results.NotFound();
         if (!ValidLanguage(request.Language, packs, out var language, out var languageError, current.Language?.Packs))
             return Invalid(languageError!);
+        // A pin left unchanged is not judged again, as with the projects trigger: a provider changed since is refused at
+        // its next turn, as a disabled one is.
+        if (request.DefaultProviderId != current.DefaultProviderId
+            && await ProviderCannotChatAsync(request.DefaultProviderId, service, providerPlugins, identity.User.Id, cancellationToken) is { } refusal)
+            return refusal;
         // A project's storage is fixed at creation (docs/remote-storage.md): moving a repository,
         // its worktrees and caches between storages is not done in place. Repeating the current
         // settings is accepted, so a settings form can send them back unchanged.
