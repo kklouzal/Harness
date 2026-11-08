@@ -364,19 +364,30 @@ public sealed class StableAudioProviderTests
 
     private static object FileData(string path, string? url = null) => new
     {
-        path, url = url ?? "http://192.168.1.50:7862/gradio_api/file=" + path, size = (long?)null,
-        orig_name = Path.GetFileName(path), mime_type = (string?)null, is_stream = false, meta = new { _type = "gradio.FileData" }
+        path,
+        url = url ?? "http://192.168.1.50:7862/gradio_api/file=" + path,
+        size = (long?)null,
+        orig_name = Path.GetFileName(path),
+        mime_type = (string?)null,
+        is_stream = false,
+        meta = new { _type = "gradio.FileData" }
     };
 
     // Two outputs (sound effects: file, status) or three (music: file, settings, status).
     private static string Completed(string id, object file, string? settingsOrStatus, string? status = null) =>
         Event(new
         {
-            msg = "process_completed", event_id = id, success = true, title = (string?)null,
+            msg = "process_completed",
+            event_id = id,
+            success = true,
+            title = (string?)null,
             output = new
             {
                 data = status is null ? new object?[] { file, settingsOrStatus } : [file, null, status],
-                is_generating = false, duration = 8.2, average_duration = 8.2, render_config = (object?)null
+                is_generating = false,
+                duration = 8.2,
+                average_duration = 8.2,
+                render_config = (object?)null
             }
         });
 
