@@ -54,9 +54,9 @@ internal static class FeatureEndpoints
         app.MapGet("/api/providers", ListProvidersAsync);
         app.MapGet("/api/admin/providers", ListSharedProvidersAsync).RequireAdministrator();
         app.MapPost("/api/providers", CreateProviderAsync);
-        app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync);
+        app.MapPut("/api/providers/{providerId:guid}", UpdateProviderAsync).AddEndpointFilter(ProbeChangedProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/deletion-preview", ProviderDeletion.PreviewAsync);
-        app.MapDelete("/api/providers/{providerId:guid}", ProviderDeletion.DeleteAsync);
+        app.MapDelete("/api/providers/{providerId:guid}", ProviderDeletion.DeleteAsync).AddEndpointFilter(ProbeChangedProviderAsync);
         app.MapPut("/api/providers/reorder", ReorderProvidersAsync);
         // A person's own Chat preference, from the visible union. The instance's default has its own route.
         app.MapPut("/api/providers/default-chat/{providerId:guid}", SetPersonalChatPreferenceAsync);
@@ -272,6 +272,16 @@ internal static class FeatureEndpoints
             false, false, false, false, false, false, false, false, false, false,
             credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None,
             ProviderUsage.ApiValue(descriptor, input.ConfigurationJson)));
+    }
+
+    // An edited, disabled or removed provider that is down is probed at once (docs/providers.md#provider-outages): its
+    // paused runs resume on the new settings or end, instead of waiting for the next scheduled attempt.
+    private static async ValueTask<object?> ProbeChangedProviderAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+    {
+        var result = await next(context);
+        if (context.HttpContext.Request.RouteValues["providerId"] is string id && Guid.TryParse(id, out var providerId))
+            context.HttpContext.RequestServices.GetRequiredService<ProviderOutageTracker>().ProviderChanged(providerId);
+        return result;
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)

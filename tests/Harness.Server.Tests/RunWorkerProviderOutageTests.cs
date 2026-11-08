@@ -487,6 +487,20 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal([fixture.RunId], settled);
             Assert.Equal(0, harness.Pauses.PausedCount);
 
+            // Authority can end without leaving 'running' (a scheduled run's cancellation, an ended subagent parent, a
+            // disabled account): reconcile makes such a paused run claimable so its worker ends it as usual.
+            var lost = await QueueToolReplayContinuationAsync(fixture);
+            var (_, lostClaim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+            Assert.Equal(lost, lostClaim.Id);
+            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                Workspace(fixture), client, lostClaim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                providerDisplayName: label, pauses: harness.Pauses));
+            await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='disabled' WHERE id=@id", fixture.UserId);
+            await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+            Assert.True((await ReadPauseAsync(fixture.ConnectionString, lost)).Resumable);
+            await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='active' WHERE id=@id", fixture.UserId);
+            await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", lost);
+
             // A provider disabled while a run waits for it: the run ends with a clear failure and its partial output saved.
             var queued = await QueueToolReplayContinuationAsync(fixture);
             var (secondStored, second) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);

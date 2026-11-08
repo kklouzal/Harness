@@ -1192,13 +1192,15 @@ internal sealed partial class MemoryStore
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand("""
-            UPDATE memory_index_jobs SET locked_at=NULL, lease_id=NULL, available_at=GREATEST(@until, clock_timestamp()),
+            UPDATE memory_index_jobs SET locked_at=NULL, lease_id=NULL, available_at=GREATEST(@until, clock_timestamp() + @recheck),
                 updated_at=clock_timestamp()
             WHERE source_message_id=@source_message_id AND lease_id=@lease_id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
         command.Parameters.AddWithValue("lease_id", job.LeaseId);
         command.Parameters.AddWithValue("until", until);
+        // Never at once: a probe can still be running when its attempt time has passed.
+        command.Parameters.AddWithValue("recheck", BackgroundProviderLoadGate.RecheckDelay);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

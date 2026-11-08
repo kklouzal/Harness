@@ -118,9 +118,14 @@ internal sealed class BackgroundProviderLoadGate(
     internal static ProviderTransientRetry.Failure? BackgroundOutage(Exception exception)
     {
         for (var current = exception; current is not null; current = current.InnerException)
+        {
             if (ProviderTransientRetry.Classify(current, providerDeadlineExpired: false)
                 is { Kind: not ProviderTransientRetry.FailureKind.Timeout } failure)
                 return failure;
+            // A raw transport failure some background callers see unwrapped.
+            if (current is HttpRequestException { StatusCode: null } && ProviderTransientRetry.IsUnreachable(current))
+                return new(ProviderTransientRetry.FailureKind.Connection, null, null);
+        }
         return null;
     }
 

@@ -58,6 +58,8 @@ internal static class ProviderTransientRetry
 
     // DNS, connect, reset and a response that ended early. A TLS, protocol or proxy
     // failure is a configuration fault that waiting does not cure.
+    internal static bool IsUnreachable(Exception inner) => Unreachable(inner);
+
     private static bool Unreachable(Exception inner) => inner switch
     {
         HttpRequestException

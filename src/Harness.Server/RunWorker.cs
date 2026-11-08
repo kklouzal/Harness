@@ -309,6 +309,7 @@ internal sealed class RunWorker(
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.SettleAsync(claim.OwnerUserId, claim.Id, token), claim.Id,
                 logger, stoppingToken);
+        await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
         NotifySubagentParent(deltaBroadcaster, claim);
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -577,7 +578,10 @@ internal sealed class RunWorker(
             -- to cancel, or committed first and this claims nothing (spec 16.3).
             WITH authority AS MATERIALIZED (
                 SELECT 1 FROM users WHERE id=@owner AND state='active' FOR KEY SHARE
-            ), candidate AS (
+            ), resumed AS MATERIALIZED (
+                -- A run paused for its provider is claimed again once the provider answers (ProviderOutage.cs), ahead of
+                -- queued runs (it started first). It already started: the start gates of queued runs do not apply, and its
+                -- execution authority is rechecked when it runs. Its own branch reads its own partial index.
                 SELECT r.id, c.agent_id, scope.kind='isolated' AS isolated, r.provider_wait_state::text AS resume_state
                 FROM runs r
                 INNER JOIN conversations c
@@ -598,10 +602,33 @@ internal sealed class RunWorker(
                           WHERE task.owner_user_id=r.owner_user_id
                       )
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
-                  -- A run paused for its provider is claimed again once the provider answers (ProviderOutage.cs). It
-                  -- already started: the start gates below do not apply, and its execution authority is rechecked.
-                  AND (r.status = 'running' AND r.provider_wait_since IS NOT NULL AND r.provider_wait_resume_at <= clock_timestamp()
-                       OR r.status = 'queued'
+                  AND r.status = 'running' AND r.provider_wait_since IS NOT NULL
+                  AND r.provider_wait_resume_at <= clock_timestamp()
+                ORDER BY r.created_at, r.id
+                FOR NO KEY UPDATE OF r SKIP LOCKED
+                LIMIT 1
+            ), queued AS MATERIALIZED (
+                SELECT r.id, c.agent_id, scope.kind='isolated' AS isolated, NULL::text AS resume_state
+                FROM runs r
+                INNER JOIN conversations c
+                    ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
+                INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
+                    AND scope.kind<>'legacy_unknown'
+                WHERE r.owner_user_id = @owner
+                  AND EXISTS (SELECT 1 FROM authority)
+                  AND NOT (r.conversation_id = ANY(@unsettled_conversations))
+                  AND NOT (c.agent_id = ANY(@deleting_agents))
+                  AND (cardinality(@deleting_roots)=0 OR NOT EXISTS (
+                      WITH RECURSIVE ancestors(id) AS (
+                          SELECT r.conversation_id
+                          UNION
+                          SELECT task.parent_conversation_id
+                          FROM subagent_tasks task JOIN ancestors ancestor
+                            ON task.child_conversation_id=ancestor.id
+                          WHERE task.owner_user_id=r.owner_user_id
+                      )
+                      SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
+                  AND r.status = 'queued' AND NOT EXISTS (SELECT 1 FROM resumed)
                   -- Channel-originated work starts only while the route that admitted it is live (spec 10.3).
                   AND (r.channel_origin_event_id IS NULL OR EXISTS (
                       SELECT 1 FROM channel_inbound_events origin
@@ -611,12 +638,14 @@ internal sealed class RunWorker(
                       JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
                       WHERE child.child_conversation_id=r.conversation_id AND
                         (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                         OR child.created_at < clock_timestamp()-interval '1 hour')))
+                         OR child.created_at < clock_timestamp()-interval '1 hour'))
                 ORDER BY r.created_at, r.id
                 -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
                 -- (FOR KEY SHARE, for example a message inserted for it) does not make the claim skip it.
                 FOR NO KEY UPDATE OF r SKIP LOCKED
                 LIMIT 1
+            ), candidate AS (
+                SELECT * FROM resumed UNION ALL SELECT * FROM queued
             )
             UPDATE runs AS r
             SET status = 'running', started_at = COALESCE(r.started_at, clock_timestamp()),
@@ -672,7 +701,7 @@ internal sealed class RunWorker(
                 reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
                 reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
                 reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
-                reader.GetBoolean(19), reader.IsDBNull(20) ? null : RunResumeState.Parse(reader.GetString(20)))
+                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20))
             : null;
     }
 
@@ -6932,9 +6961,11 @@ internal sealed class RunWorker(
         // The conversation is a cron job's own (CronJobStore creates one per job): only such a run's end can let the
         // scheduler queue a pending occurrence or the retirement worker retire a finished one-shot job.
         bool CronConversation = false,
-        // A run claimed again after a provider outage: what its paused execution kept in memory (ProviderOutage.cs).
-        RunResumeState? Resume = null)
+        // A run claimed again after a provider outage: what its paused execution kept in memory (ProviderOutage.cs), as
+        // stored. Read through Resume inside the run's execution, so an unreadable record fails that run, not the worker.
+        string? ResumeStateJson = null)
     {
+        internal RunResumeState? Resume => ResumeStateJson is null ? null : RunResumeState.Parse(ResumeStateJson);
         internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
         internal bool IsSubagent => ParentConversationId is not null;

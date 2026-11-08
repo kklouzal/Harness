@@ -56,13 +56,25 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         ProviderTransientRetry.Failure failure, RunResumeState state, CancellationToken cancellationToken)
     {
         // Report first: the outage (and its prober) exists before the run depends on it, and a joined outage keeps its
-        // schedule. A crash in between leaves an outage without runs, which the next start drops.
+        // schedule. A crash in between leaves an outage row without runs: the next start restores and probes it, and its
+        // recovery resumes nothing.
         var outage = await Tracker.ReportAsync(provider, claim.OwnerUserId, failure, cancellationToken);
-        if (!await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken))
-            throw new OperationCanceledException(
-                "Run was cancelled or its execution authority expired before it could pause.", cancellationToken);
+        // Known before the commit, so a pause that ends at once (claimed after a quick recovery) is never settled twice.
         _paused[claim.Id] = new(claim.Id, claim.OwnerUserId, claim.ConversationId, claim.ProviderId, claim.ProviderName,
             claim.ProviderType, claim.ProviderModel, outage.Since, claim.ParentConversationId, null);
+        if (!await RunProviderPauseStore.PauseAsync(connectionString, claim, outage.Since, state, cancellationToken))
+        {
+            _paused.TryRemove(claim.Id, out _);
+            throw new OperationCanceledException(
+                "Run was cancelled or its execution authority expired before it could pause.", cancellationToken);
+        }
+        // The outage may have ended while this pause committed, after its recovery passed this owner: the run resumes
+        // itself rather than wait for an outage that no longer exists.
+        if (!Tracker.IsDown(provider.Id))
+        {
+            await RunProviderPauseStore.ResumeNowAsync(connectionString, claim.OwnerUserId, [claim.Id], CancellationToken.None);
+            _wake.Signal();
+        }
         Notify(claim.OwnerUserId, claim.ConversationId, claim.ParentConversationId);
         return outage;
     }
@@ -82,7 +94,8 @@ internal sealed class RunProviderPauses : IProviderOutageListener
         foreach (var (outage, owner) in await RunProviderPauseStore.RecoverAsync(_connectionString, cancellationToken))
             Tracker.Restore(outage, owner);
         foreach (var owner in await RunProviderPauseStore.OwnersAsync(_connectionString, cancellationToken))
-            foreach (var run in await RunProviderPauseStore.ListAsync(_connectionString, owner, null, cancellationToken))
+            foreach (var run in await RunProviderPauseStore.ListAsync(_connectionString, owner, null, cancellationToken,
+                includeResuming: true))
                 _paused[run.Id] = run;
         _wake.Signal();
     }
@@ -153,6 +166,10 @@ internal sealed class RunProviderPauses : IProviderOutageListener
                 while (await reader.ReadAsync(cancellationToken))
                     states[reader.GetGuid(0)] = (reader.GetString(1), reader.GetBoolean(2));
             }
+            // A paused run whose execution authority ended without leaving 'running' (a scheduled run's cancellation or
+            // timeout, an expired subagent parent) is claimed now: its worker finds the authority gone and ends it as usual.
+            if (await RunProviderPauseStore.ResumeWithoutAuthorityAsync(_connectionString, group.Key, ids, cancellationToken) > 0)
+                _wake.Signal();
             foreach (var run in group)
             {
                 if (!states.TryGetValue(run.Id, out var state))

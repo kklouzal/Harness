@@ -69,6 +69,41 @@ public sealed class ProviderOutageTests
             new ProviderTransientCompletionException(429))));
     }
 
+    // Real sockets, no stubs: a server that dies mid-stream and a port nobody listens on are both "provider down".
+    [Fact]
+    public async Task ARealDroppedConnectionAndARefusedConnectionClassifyAsDown()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var listener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var server = Task.Run(async () =>
+        {
+            using var socket = await listener.AcceptSocketAsync(token);
+            var buffer = new byte[8192];
+            await socket.ReceiveAsync(buffer, token);
+            const string frame = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial\"},\"finish_reason\":null}]}\n\n";
+            var head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                + $"{System.Text.Encoding.UTF8.GetByteCount(frame):x}\r\n{frame}\r\n";
+            await socket.SendAsync(System.Text.Encoding.UTF8.GetBytes(head), token);
+            socket.LingerState = new System.Net.Sockets.LingerOption(true, 0);
+            socket.Close(); // the provider process dies: no terminal chunk
+        }, token);
+        using var client = new HttpClient();
+        using var response = await client.GetAsync($"http://127.0.0.1:{port}/v1/chat/completions", HttpCompletionOption.ResponseHeadersRead, token);
+        await using var stream = await response.Content.ReadAsStreamAsync(token);
+        var dropped = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamUnavailableException>(() =>
+            OpenAiChatStreamParser.ParseAsync(stream, cancellationToken: token));
+        await server;
+        listener.Stop();
+        Assert.Equal("Partial", ((IHarnessProviderStreamFailure)dropped).PartialTurn.Content);
+        Assert.Equal(ProviderTransientRetry.FailureKind.Connection, ProviderTransientRetry.Classify(dropped, false)!.Kind);
+
+        var refused = await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAsync($"http://127.0.0.1:{port}/health", token));
+        Assert.Equal(ProviderTransientRetry.FailureKind.Connection,
+            ProviderTransientRetry.Classify(new ProviderUnavailableException("chat is unavailable", refused), false)!.Kind);
+    }
+
     [Fact]
     public async Task OneProberPerProviderRunsTheScheduleAndRecoveryWakesListeners()
     {
@@ -85,6 +120,7 @@ public sealed class ProviderOutageTests
         Assert.Equal((Start.UtcDateTime, Start.UtcDateTime.AddSeconds(30), 0, "connection failure"),
             (opened.Since, opened.NextAttemptAt, opened.FailedAttempts, opened.Failure));
         // A second unit on the same provider joins the outage: no second prober, no schedule reset.
+        await Eventually(() => time.PendingTimers == 1);
         time.Advance(TimeSpan.FromSeconds(10));
         var joined = await tracker.ReportAsync(provider, Guid.NewGuid(), Connection, CancellationToken.None);
         Assert.Equal(opened, joined);
@@ -147,6 +183,7 @@ public sealed class ProviderOutageTests
         await tracker.ReportAsync(provider, Guid.NewGuid(), new(ProviderTransientRetry.FailureKind.RateLimited, 429, TimeSpan.FromSeconds(600)),
             CancellationToken.None);
         Assert.Equal(Start.UtcDateTime.AddSeconds(600), tracker.Get(provider.Id)!.NextAttemptAt);
+        await Eventually(() => time.PendingTimers == 1);
         time.Advance(TimeSpan.FromSeconds(300));
         await Task.Delay(50, TestContext.Current.CancellationToken);
         Assert.Equal(0, probe.Calls(provider.Id));
@@ -196,6 +233,7 @@ public sealed class ProviderOutageTests
         tracker.Restore(restored, Guid.NewGuid());
         Assert.Equal(restored, tracker.Get(provider.Id));
         probe.Next(provider.Id, ProviderProbeResult.Up(provider));
+        await Eventually(() => time.PendingTimers == 1);
         time.Advance(TimeSpan.FromSeconds(44));
         await Task.Delay(50, TestContext.Current.CancellationToken);
         Assert.Equal(1, probe.Calls(provider.Id));
@@ -204,6 +242,80 @@ public sealed class ProviderOutageTests
         // Native providers never pause.
         await Assert.ThrowsAsync<ArgumentException>(() => tracker.ReportAsync(Provider(type: ProviderTypes.Codex), Guid.NewGuid(),
             Connection, CancellationToken.None));
+    }
+
+    // Thinking-profile discovery reports a provider that is down (no connection, HTTP 5xx or 429) instead of caching an
+    // unknown profile, and keeps the degraded profile for any other refusal (401 must not pause a run).
+    [Fact]
+    public async Task DiscoveryReportsOnlyAProviderThatIsDown()
+    {
+        async Task<Exception?> ResolveAsync(Func<HttpResponseMessage> respond)
+        {
+            var discovery = new ThinkingControlDiscovery(new StubFactory(respond));
+            try
+            {
+                await discovery.ResolveProfileAsync(Provider(), TestContext.Current.CancellationToken);
+                return null;
+            }
+            catch (Exception exception) { return exception; }
+        }
+        Assert.Equal(ProviderTransientRetry.FailureKind.Connection, ProviderTransientRetry.Classify((await ResolveAsync(() =>
+            throw new HttpRequestException(HttpRequestError.ConnectionError, "refused")))!, false)!.Kind);
+        Assert.Equal(503, ProviderTransientRetry.Classify((await ResolveAsync(() =>
+            new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)))!, false)!.StatusCode);
+        Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Unauthorized)));
+        Assert.Null(await ResolveAsync(() => new HttpResponseMessage(HttpStatusCode.Forbidden)));
+    }
+
+    private sealed class StubFactory(Func<HttpResponseMessage> respond) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new Stub(respond));
+        private sealed class Stub(Func<HttpResponseMessage> respond) : HttpMessageHandler
+        {
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
+                Task.FromResult(respond());
+        }
+    }
+
+    // A reporter cancelled mid-report (Stop during the last retry) or a storage failure never leaves an outage unprobed,
+    // and a listener that fails while the outage ends is retried until it succeeds.
+    [Fact]
+    public async Task AnOutageIsAlwaysProbedAndItsEndIsRetriedUntilListenersSucceed()
+    {
+        var time = new ManualTimeProvider(Start);
+        var probe = new ScriptedProbe();
+        await using var tracker = new ProviderOutageTracker(probe, new FailingStore(), NullLogger<ProviderOutageTracker>.Instance, time);
+        var listener = new FlakyListener();
+        tracker.AddListener(listener);
+        var provider = Provider();
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        await tracker.ReportAsync(provider, Guid.NewGuid(), Connection, cancelled.Token);
+        probe.Next(provider.Id, ProviderProbeResult.Up(provider));
+        await Eventually(() => time.PendingTimers == 1);
+        time.Advance(TimeSpan.FromSeconds(30));
+        await Eventually(() => listener.Calls == 1);
+        // Forgotten at once: a new failure opens a fresh outage while the first one's end is retried.
+        Assert.False(tracker.IsDown(provider.Id));
+        await Eventually(() => time.PendingTimers == 1);
+        time.Advance(TimeSpan.FromSeconds(30));
+        await Eventually(() => listener.Calls == 2);
+    }
+
+    private sealed class FailingStore : IProviderOutageStore
+    {
+        public Task SaveAsync(ProviderOutageSnapshot outage, CancellationToken cancellationToken) => throw new TimeoutException("storage");
+        public Task DeleteAsync(Guid providerId, CancellationToken cancellationToken) => Task.CompletedTask;
+    }
+
+    private sealed class FlakyListener : IProviderOutageListener
+    {
+        private int _calls;
+        internal int Calls => Volatile.Read(ref _calls);
+        public Task OutageChangedAsync(ProviderOutageSnapshot outage, CancellationToken cancellationToken) => Task.CompletedTask;
+        public Task ProviderRecoveredAsync(Guid providerId, ProviderConfig live, CancellationToken cancellationToken) =>
+            Interlocked.Increment(ref _calls) == 1 ? throw new TimeoutException("storage") : Task.CompletedTask;
+        public Task ProviderGoneAsync(Guid providerId, string reason, CancellationToken cancellationToken) => Task.CompletedTask;
     }
 
     [Fact]
@@ -400,6 +512,7 @@ internal sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
     private DateTimeOffset _now = start;
 
     internal TimeSpan Elapsed { get { lock (_gate) return _now - _start; } }
+    internal int PendingTimers { get { lock (_gate) return _timers.Count; } }
 
     public override DateTimeOffset GetUtcNow() { lock (_gate) return _now; }
     public override long GetTimestamp() { lock (_gate) return _now.UtcTicks; }

@@ -112,7 +112,7 @@ internal interface IProviderOutageListener
 /// later report joins it (a Retry-After can only push the next attempt later). Probing runs the 30/60/90/90… schedule
 /// until the provider answers (recovered: listeners resume everything waiting), is disabled, removed or loses its
 /// health check (gone: listeners end the waiting work cleanly), or the host stops. Only shared HTTP providers
-/// participate.
+/// participate (native Codex and Claude Code are the only private provider types, and they never pause).
 /// </summary>
 internal sealed class ProviderOutageTracker : IAsyncDisposable
 {
@@ -185,7 +185,7 @@ internal sealed class ProviderOutageTracker : IAsyncDisposable
             else if (failure.RetryAfter is { } hint)
             {
                 // Joining never resets the schedule; a provider's own hint can only make the next attempt later.
-                var asked = now + ProviderOutageSchedule.Delay(0, hint);
+                var asked = now + (hint > ProviderOutageSchedule.MaximumRetryAfter ? ProviderOutageSchedule.MaximumRetryAfter : hint);
                 if (asked > outage.Snapshot.NextAttemptAt)
                 {
                     outage.Snapshot = outage.Snapshot with { NextAttemptAt = asked, Failure = description };
@@ -198,9 +198,11 @@ internal sealed class ProviderOutageTracker : IAsyncDisposable
             if (_logger.IsEnabled(LogLevel.Warning))
                 _logger.LogWarning("Provider {ProviderId} ({ProviderName}) is down ({Failure}); work on it pauses and Harness retries at {NextAttempt:O}",
                     provider.Id, provider.Name, description, outage.Snapshot.NextAttemptAt);
-            await _store.SaveAsync(outage.Snapshot, cancellationToken);
+            // The prober first: an outage in memory is always probed. The durable mirror and the notices are presentation and
+            // restart state, so neither the reporter's cancellation nor a storage failure can leave an outage unprobed.
             outage.Prober = Task.Run(() => ProbeLoopAsync(outage), CancellationToken.None);
-            await NotifyChangedAsync(outage.Snapshot, cancellationToken);
+            await SaveQuietlyAsync(outage.Snapshot, CancellationToken.None);
+            await NotifyChangedAsync(outage.Snapshot, CancellationToken.None);
         }
         return outage.Snapshot;
     }
@@ -288,7 +290,8 @@ internal sealed class ProviderOutageTracker : IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            // A listener failed: the outage stays recorded (durable rows unchanged) and the next process restores it.
+            // Unexpected (probe, store and listener failures are handled above): the durable row stays and the next process
+            // restores the outage; this one is forgotten so new failures open a fresh outage with a prober.
             if (_logger.IsEnabled(LogLevel.Error))
                 _logger.LogError(exception, "Provider outage tracking for {ProviderId} stopped", outage.ProviderId);
             lock (_gate) if (_outages.TryGetValue(outage.ProviderId, out var current) && ReferenceEquals(current, outage))
@@ -299,35 +302,55 @@ internal sealed class ProviderOutageTracker : IAsyncDisposable
     private async Task EndAsync(Outage outage, ProviderProbeResult result, CancellationToken token)
     {
         IProviderOutageListener[] listeners;
-        lock (_gate) listeners = [.. _listeners];
         var downFor = _clock.GetUtcNow().UtcDateTime - outage.Snapshot.Since;
-        // Listeners first, then forget the outage: a crash between leaves the durable row, so the next process probes
-        // again and repeats the (idempotent) resume.
-        if (result.Outcome == ProviderProbeOutcome.Up)
-        {
-            if (_logger.IsEnabled(LogLevel.Warning))
-                _logger.LogWarning("Provider {ProviderId} answers again after {DownSeconds:F0} s; resuming paused work",
-                    outage.ProviderId, downFor.TotalSeconds);
-            foreach (var listener in listeners) await listener.ProviderRecoveredAsync(outage.ProviderId, result.Live!, token);
-        }
-        else
-        {
-            if (_logger.IsEnabled(LogLevel.Warning))
-                _logger.LogWarning("Provider {ProviderId} stopped being usable while down: {Reason}", outage.ProviderId, result.Detail);
-            foreach (var listener in listeners) await listener.ProviderGoneAsync(outage.ProviderId, result.Detail!, token);
-        }
+        // Forget the outage first: a unit that finds the provider down from now on opens a new one (with its own prober),
+        // and a run that joined this one and commits its pause after the listeners passed its owner resumes itself
+        // (RunProviderPauses.PauseAsync checks IsDown after its commit). The durable row stays until the listeners
+        // succeed, so a crash in between makes the next process probe again and repeat the (idempotent) resume.
         lock (_gate)
         {
-            _outages.Remove(outage.ProviderId);
+            listeners = [.. _listeners];
+            if (_outages.TryGetValue(outage.ProviderId, out var current) && ReferenceEquals(current, outage))
+                _outages.Remove(outage.ProviderId);
             if (result.Outcome == ProviderProbeOutcome.Up)
             {
-                _recent[outage.ProviderId] = new(_clock.GetUtcNow().UtcDateTime, outage.Snapshot.Since, outage.Snapshot.FailedAttempts);
+                var now = _clock.GetUtcNow().UtcDateTime;
+                _recent[outage.ProviderId] = new(now, outage.Snapshot.Since, outage.Snapshot.FailedAttempts);
                 // Bounded: only providers that recovered within the grace window matter.
-                foreach (var stale in _recent.Where(item => _clock.GetUtcNow().UtcDateTime - item.Value.At > ProviderOutageSchedule.RecoveryGrace)
+                foreach (var stale in _recent.Where(item => now - item.Value.At > ProviderOutageSchedule.RecoveryGrace)
                     .Select(item => item.Key).ToArray()) _recent.Remove(stale);
             }
         }
-        await _store.DeleteAsync(outage.ProviderId, token);
+        if (_logger.IsEnabled(LogLevel.Warning))
+        {
+            if (result.Outcome == ProviderProbeOutcome.Up)
+                _logger.LogWarning("Provider {ProviderId} answers again after {DownSeconds:F0} s; resuming paused work",
+                    outage.ProviderId, downFor.TotalSeconds);
+            else
+                _logger.LogWarning("Provider {ProviderId} stopped being usable while down: {Reason}", outage.ProviderId, result.Detail);
+        }
+        // Each listener's work is idempotent; one that fails (storage, say) is retried until it succeeds, so no paused run
+        // is stranded until a restart.
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                foreach (var listener in listeners)
+                {
+                    if (result.Outcome == ProviderProbeOutcome.Up)
+                        await listener.ProviderRecoveredAsync(outage.ProviderId, result.Live!, token);
+                    else await listener.ProviderGoneAsync(outage.ProviderId, result.Detail!, token);
+                }
+                await _store.DeleteAsync(outage.ProviderId, token);
+                return;
+            }
+            catch (Exception exception) when (!token.IsCancellationRequested && exception is not OutOfMemoryException)
+            {
+                if (_logger.IsEnabled(LogLevel.Error))
+                    _logger.LogError(exception, "Ending the outage of provider {ProviderId} failed; retrying", outage.ProviderId);
+                await Task.Delay(ProviderOutageSchedule.Delay(Math.Min(attempt, ProviderOutageSchedule.Initial.Length)), _clock, token);
+            }
+        }
     }
 
     private async Task SaveQuietlyAsync(ProviderOutageSnapshot snapshot, CancellationToken token)
@@ -498,7 +521,8 @@ internal static class RunProviderPauseStore
                         AND octet_length(provider_wait_notice::text) <= 4096)));
             END IF;
         END $provider_wait$;
-        CREATE INDEX IF NOT EXISTS runs_provider_wait_idx ON runs (provider_id, provider_wait_since, id)
+        -- Every reader of paused runs is per owner (claim, resume, end, listing), oldest first.
+        CREATE INDEX IF NOT EXISTS runs_provider_wait_idx ON runs (owner_user_id, created_at, id)
             WHERE provider_wait_since IS NOT NULL;
         CREATE INDEX IF NOT EXISTS runs_provider_wait_notice_idx ON runs (owner_user_id) WHERE provider_wait_notice IS NOT NULL;
         CREATE OR REPLACE FUNCTION harness_runs_end_provider_wait() RETURNS trigger LANGUAGE plpgsql AS $function$
@@ -522,9 +546,6 @@ internal static class RunProviderPauseStore
         );
         """;
 
-    // A run is paused and no worker holds it.
-    internal const string PausedSql = "provider_wait_since IS NOT NULL";
-
     internal static async Task<bool> PauseAsync(string connectionString, RunWorker.RunClaim claim, DateTime since,
         RunResumeState state, CancellationToken cancellationToken)
     {
@@ -547,27 +568,62 @@ internal static class RunProviderPauseStore
     internal static Task<IReadOnlyList<Guid>> OwnersAsync(string connectionString, CancellationToken cancellationToken) =>
         AccountDirectory.ReadAsync(connectionString, "SELECT id FROM harness_owners_with_paused_runs() AS id ORDER BY id", cancellationToken);
 
+    // The columns PausedRun reads, from runs r and its subagent task.
+    private const string PausedRunSql = """
+        SELECT r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name, r.provider_type, r.provider_model,
+               r.provider_wait_since, task.parent_conversation_id, r.channel_origin_event_id
+        FROM runs r LEFT JOIN subagent_tasks task ON task.child_conversation_id=r.conversation_id AND task.owner_user_id=r.owner_user_id
+        """;
+
+    private static PausedRun ReadPausedRun(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+        reader.GetGuid(3), reader.GetString(4), reader.GetString(5), reader.GetString(6), reader.GetDateTime(7),
+        reader.IsDBNull(8) ? null : reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9));
+
+    // includeResuming: also the runs whose provider answered and that wait for a worker.
     internal static async Task<IReadOnlyList<PausedRun>> ListAsync(string connectionString, Guid ownerUserId, Guid? providerId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool includeResuming = false)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name, r.provider_type, r.provider_model,
-                   r.provider_wait_since, task.parent_conversation_id, r.channel_origin_event_id
-            FROM runs r LEFT JOIN subagent_tasks task ON task.child_conversation_id=r.conversation_id AND task.owner_user_id=r.owner_user_id
-            WHERE r.owner_user_id=@owner AND r.provider_wait_since IS NOT NULL AND r.provider_wait_resume_at IS NULL
+        await using var command = new NpgsqlCommand($"""
+            {PausedRunSql}
+            WHERE r.owner_user_id=@owner AND r.provider_wait_since IS NOT NULL AND (@resuming OR r.provider_wait_resume_at IS NULL)
               AND (@provider::uuid IS NULL OR r.provider_id=@provider)
             ORDER BY r.created_at, r.id;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("resuming", includeResuming);
         command.Parameters.AddWithValue("provider", NpgsqlDbType.Uuid, (object?)providerId ?? DBNull.Value);
         var runs = new List<PausedRun>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            runs.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4),
-                reader.GetString(5), reader.GetString(6), reader.GetDateTime(7),
-                reader.IsDBNull(8) ? null : reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9)));
+        while (await reader.ReadAsync(cancellationToken)) runs.Add(ReadPausedRun(reader));
         return runs;
+    }
+
+    internal static async Task ResumeNowAsync(string connectionString, Guid ownerUserId, Guid[] runIds, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE runs SET provider_wait_resume_at=clock_timestamp()
+            WHERE owner_user_id=@owner AND id = ANY(@ids) AND provider_wait_since IS NOT NULL AND provider_wait_resume_at IS NULL;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("ids", runIds);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Paused runs of runIds that lost their execution authority while still 'running' become claimable now.
+    internal static async Task<int> ResumeWithoutAuthorityAsync(string connectionString, Guid ownerUserId, Guid[] runIds,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            UPDATE runs run SET provider_wait_resume_at=clock_timestamp()
+            WHERE run.owner_user_id=@owner AND run.id = ANY(@ids) AND run.provider_wait_since IS NOT NULL
+              AND run.provider_wait_resume_at IS NULL AND NOT ({RunWorker.ExecutionAuthoritySql});
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("ids", runIds);
+        return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <summary>
@@ -581,10 +637,8 @@ internal static class RunProviderPauseStore
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, cancellationToken);
         var runs = new List<PausedRun>();
-        await using (var select = new NpgsqlCommand("""
-            SELECT r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name, r.provider_type, r.provider_model,
-                   r.provider_wait_since, task.parent_conversation_id, r.channel_origin_event_id
-            FROM runs r LEFT JOIN subagent_tasks task ON task.child_conversation_id=r.conversation_id AND task.owner_user_id=r.owner_user_id
+        await using (var select = new NpgsqlCommand($"""
+            {PausedRunSql}
             WHERE r.owner_user_id=@owner AND r.provider_id=@provider AND r.provider_wait_since IS NOT NULL
               AND r.provider_wait_resume_at IS NULL
             ORDER BY r.created_at, r.id
@@ -594,10 +648,7 @@ internal static class RunProviderPauseStore
             select.Parameters.AddWithValue("owner", ownerUserId);
             select.Parameters.AddWithValue("provider", live.Id);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                runs.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3), reader.GetString(4),
-                    reader.GetString(5), reader.GetString(6), reader.GetDateTime(7),
-                    reader.IsDBNull(8) ? null : reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9)));
+            while (await reader.ReadAsync(cancellationToken)) runs.Add(ReadPausedRun(reader));
         }
         for (var index = 0; index < runs.Count; index++)
         {
