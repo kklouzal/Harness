@@ -32,9 +32,9 @@ public sealed class ProviderCapabilityTests
     {
         var descriptor = new ProviderPluginDescriptor(
             ProviderTypes.Automatic1111, "AUTOMATIC1111", ProviderCapabilities.ImageGeneration, []);
-        Assert.True(descriptor.Supports(ProviderPurpose.ImageGeneration));
-        Assert.False(descriptor.Supports(ProviderPurpose.Chat));
-        Assert.False(descriptor.Supports(ProviderPurpose.TextToSpeech));
+        Assert.True(descriptor.TypeSupports(ProviderPurpose.ImageGeneration));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.Chat));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.TextToSpeech));
         Assert.Contains("imageGeneration", descriptor.CapabilityNames);
         Assert.Equal(["imageGeneration"], descriptor.SupportedPurposes);
         Assert.Equal(ProviderCapabilities.ImageGeneration,
@@ -46,19 +46,80 @@ public sealed class ProviderCapabilityTests
     }
 
     [Fact]
+    public void UseForNarrowsAProvidersPurposesToItsFamily_OnlyOnTypesServingBoth()
+    {
+        ProviderPurpose[] conversation = [ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
+            ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning];
+        foreach (var descriptor in new[] { LlamaCppProviderAdapter.PluginDescriptor, VllmProviderAdapter.PluginDescriptor })
+        {
+            Assert.True(descriptor.OffersUseFor);
+            Assert.Single(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+            foreach (var purpose in conversation)
+            {
+                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Conversations));
+                Assert.True(descriptor.Supports(purpose, ProviderUseFor.Both));
+                Assert.False(descriptor.Supports(purpose, ProviderUseFor.Embeddings));
+            }
+            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Embeddings));
+            Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
+            Assert.False(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Conversations));
+            Assert.False(descriptor.Supports(ProviderPurpose.SpeechToText, ProviderUseFor.Both));
+            // The type's own purposes are unchanged.
+            Assert.Contains("embedding", descriptor.SupportedPurposes);
+            Assert.Contains("chat", descriptor.SupportedPurposes);
+        }
+        foreach (var descriptor in new[] { TensorFoldProviderAdapter.PluginDescriptor, CodexProviderAdapter.PluginDescriptor,
+                     OpenAiSpeechToTextProviderAdapter.PluginDescriptor, Automatic1111ProviderAdapter.PluginDescriptor })
+        {
+            Assert.False(descriptor.OffersUseFor);
+            Assert.DoesNotContain(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+        }
+        Assert.Equal(["conversations", "embeddings", "both"], ProviderUsage.Field.Options!.Select(option => option.Value));
+        Assert.Equal(["Conversations", "Embeddings", "Both"], ProviderUsage.Field.Options!.Select(option => option.Label));
+
+        // The descriptor contract: the setting exactly where both families are served, and well-formed choices.
+        var llama = LlamaCppProviderAdapter.PluginDescriptor;
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+        {
+            ConfigurationFields = [.. llama.ConfigurationFields.Where(field => field.Projection != ProviderConfigurationProjection.UseFor)]
+        }));
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(TensorFoldProviderAdapter.PluginDescriptor with
+        {
+            ConfigurationFields = [.. TensorFoldProviderAdapter.PluginDescriptor.ConfigurationFields, ProviderUsage.Field]
+        }));
+        foreach (var broken in new[]
+        {
+            ProviderUsage.Field with { Options = null },
+            ProviderUsage.Field with { Options = [new("conversations", "Conversations"), new("both", "Both")] },
+            ProviderUsage.Field with { Key = "usage" },
+            ProviderUsage.Field with { Type = ProviderConfigurationFieldType.String, Options = null },
+        })
+            Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+            {
+                ConfigurationFields = [.. llama.ConfigurationFields.Select(field => field.Projection == ProviderConfigurationProjection.UseFor ? broken : field)]
+            }));
+        Assert.Throws<InvalidOperationException>(() => ProviderConfiguration.ValidateDescriptor(llama with
+        {
+            ConfigurationFields = [.. llama.ConfigurationFields, new("flavour", "Flavour", ProviderConfigurationFieldType.String,
+                Options: [new("a", "A")])]
+        }));
+        ProviderConfiguration.ValidateDescriptor(llama);
+    }
+
+    [Fact]
     public void BuiltInDescriptorsExpressWorkflowEligibilityWithoutTransportChecks()
     {
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.GoalLedger));
-        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.SkillLearning));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Chat));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Compaction));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Embedding));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.GoalLedger));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.SkillLearning));
 
-        Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));
-        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Compaction));
-        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Embedding));
-        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.GoalLedger));
-        Assert.False(CodexProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.SkillLearning));
+        Assert.True(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Chat));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Compaction));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.Embedding));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.GoalLedger));
+        Assert.False(CodexProviderAdapter.PluginDescriptor.TypeSupports(ProviderPurpose.SkillLearning));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.NativeContinuation));
         Assert.True(CodexProviderAdapter.PluginDescriptor.Supports(
@@ -87,23 +148,23 @@ public sealed class ProviderCapabilityTests
         var incompleteChat = new ProviderPluginDescriptor(
             "incomplete-chat", "Incomplete chat", ProviderCapabilities.Chat,
             []);
-        Assert.False(incompleteChat.Supports(ProviderPurpose.Chat));
+        Assert.False(incompleteChat.TypeSupports(ProviderPurpose.Chat));
         var textOnly = incompleteChat with
         {
             Capabilities = ProviderCapabilities.TextCompletion
         };
-        Assert.False(textOnly.Supports(ProviderPurpose.MemoryCurator));
-        Assert.False(textOnly.Supports(ProviderPurpose.Compaction));
-        Assert.False(textOnly.Supports(ProviderPurpose.GoalLedger));
-        Assert.False(textOnly.Supports(ProviderPurpose.SkillLearning));
+        Assert.False(textOnly.TypeSupports(ProviderPurpose.MemoryCurator));
+        Assert.False(textOnly.TypeSupports(ProviderPurpose.Compaction));
+        Assert.False(textOnly.TypeSupports(ProviderPurpose.GoalLedger));
+        Assert.False(textOnly.TypeSupports(ProviderPurpose.SkillLearning));
 
         var speech = new ProviderPluginDescriptor(
             "speech", "Speech",
             ProviderCapabilities.SpeechToText | ProviderCapabilities.TextToSpeech,
             []);
-        Assert.True(speech.Supports(ProviderPurpose.SpeechToText));
-        Assert.True(speech.Supports(ProviderPurpose.TextToSpeech));
-        Assert.False(speech.Supports(ProviderPurpose.Chat));
+        Assert.True(speech.TypeSupports(ProviderPurpose.SpeechToText));
+        Assert.True(speech.TypeSupports(ProviderPurpose.TextToSpeech));
+        Assert.False(speech.TypeSupports(ProviderPurpose.Chat));
         Assert.Contains("speechToText", speech.CapabilityNames);
         Assert.Contains("textToSpeech", speech.SupportedPurposes);
 
@@ -114,12 +175,12 @@ public sealed class ProviderCapabilityTests
             Capabilities = ProviderCapabilities.Chat | ProviderCapabilities.Tools |
                 ProviderCapabilities.InlineToolExecution | ProviderCapabilities.ModelCatalog
         };
-        Assert.False(inlineWithoutContinuation.Supports(ProviderPurpose.Chat));
+        Assert.False(inlineWithoutContinuation.TypeSupports(ProviderPurpose.Chat));
         Assert.True((inlineWithoutContinuation with
         {
             Capabilities = inlineWithoutContinuation.Capabilities |
                 ProviderCapabilities.PromptMetrics
-        }).Supports(ProviderPurpose.Chat));
+        }).TypeSupports(ProviderPurpose.Chat));
     }
 
     [Fact]
@@ -128,9 +189,9 @@ public sealed class ProviderCapabilityTests
         var descriptor = new ProviderPluginDescriptor("structured", "Structured",
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
             ProviderCapabilities.StructuredOutput, []);
-        Assert.False(descriptor.Supports(ProviderPurpose.GoalLedger));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.GoalLedger));
         descriptor = descriptor with { Capabilities = descriptor.Capabilities | ProviderCapabilities.FunctionSubmission };
-        Assert.True(descriptor.Supports(ProviderPurpose.GoalLedger));
+        Assert.True(descriptor.TypeSupports(ProviderPurpose.GoalLedger));
         Assert.Contains("functionSubmission", descriptor.CapabilityNames);
         Assert.Equal(ProviderCapabilities.FunctionSubmission,
             ProviderPluginDescriptor.KnownCapabilities & ProviderCapabilities.FunctionSubmission);
@@ -291,8 +352,8 @@ public sealed class ProviderCapabilityTests
         var plugin = new SeparateCompactionPlugin();
         var catalog = new ProviderAdapterCatalog([plugin]);
 
-        Assert.True(plugin.Descriptor.Supports(ProviderPurpose.Compaction));
-        Assert.True(plugin.Descriptor.Supports(ProviderPurpose.MemoryCurator));
+        Assert.True(plugin.Descriptor.TypeSupports(ProviderPurpose.Compaction));
+        Assert.True(plugin.Descriptor.TypeSupports(ProviderPurpose.MemoryCurator));
         Assert.Same(plugin,
             catalog.ResolveCapability<IProviderPromptMetricsCapability>(plugin.Descriptor.Type));
         Assert.Same(plugin,

@@ -1097,6 +1097,57 @@ try {
     })
     await context.close()
   }
+  {
+    // Use for (providers.md#use-for): an embedding server of a type that also chats is offered only where it serves.
+    const useForPlugin = { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
+      supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
+      configurationFields: [
+        { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null,
+          maximumLength: 2000, projectionName: 'baseUrl', options: null },
+        { key: 'embeddingDimensions', label: 'Embedding dimensions', kind: 'integer', required: false, helpText: null, minimum: 1,
+          maximum: 4096, maximumLength: null, projectionName: 'embeddingDimensions', options: null },
+        { key: 'useFor', label: 'Use for', kind: 'choice', required: false, helpText: 'What Harness may use this provider for.',
+          minimum: null, maximum: null, maximumLength: null, projectionName: 'useFor',
+          options: [{ value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }] },
+      ] }
+    const useForProvider = (id, name, useFor, dimensions, extra = {}) => ({ ...authenticationProvider(id, name, 'llama.cpp'),
+      baseUrl: 'http://fixture.invalid/', embeddingDimensions: dimensions, useFor,
+      configuration: { baseUrl: 'http://fixture.invalid/', ...dimensions === null ? {} : { embeddingDimensions: dimensions }, useFor }, ...extra })
+    const providers = [useForProvider('provider-a', 'Fixture provider', 'both', 768, { isDefaultChat: true }),
+      useForProvider('provider-embed', 'Embedding server', 'embeddings', 768, { displayOrder: 1 }),
+      useForProvider('provider-chat', 'Chat server', 'conversations', null, { displayOrder: 2 })]
+    const { context, page, state } = await open({ plugins: [useForPlugin], providers })
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+
+    await check('the conversation provider picker leaves out an Embeddings-only provider', async () => {
+      const options = await page.locator('#conversation-provider option').allTextContents()
+      assert.deepEqual(options, ['Fixture provider', 'Chat server'])
+    })
+
+    await check('Settings shows Use for with plain labels and offers each provider only the roles it serves', async () => {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.locator('.provider-card-select').filter({ hasText: 'Embedding server' }).click()
+      await page.getByRole('heading', { name: 'Edit provider', exact: true }).waitFor()
+      const useFor = page.getByRole('combobox', { name: 'Use for', exact: true })
+      assert.equal(await useFor.inputValue(), 'embeddings')
+      assert.deepEqual(await useFor.locator('option').allTextContents(), ['Conversations', 'Embeddings', 'Both'])
+      assert.equal(await page.getByRole('button', { name: 'Set embedding default', exact: true }).count(), 1)
+      assert.equal(await page.getByRole('button', { name: 'Set chat default', exact: true }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Set compaction default', exact: true }).count(), 0)
+      await page.locator('.provider-card-select').filter({ hasText: 'Chat server' }).click()
+      await page.getByRole('combobox', { name: 'Use for', exact: true }).waitFor()
+      assert.equal(await page.getByRole('combobox', { name: 'Use for', exact: true }).inputValue(), 'conversations')
+      assert.equal(await page.getByRole('button', { name: 'Set chat default', exact: true }).count(), 1)
+      assert.equal(await page.getByRole('button', { name: 'Set embedding default', exact: true }).count(), 0)
+      // A new provider of the type starts on Conversations.
+      await page.getByRole('button', { name: /Add provider/ }).first().click()
+      await page.getByRole('combobox', { name: 'Type', exact: true }).selectOption('llama.cpp')
+      assert.equal(await page.getByRole('combobox', { name: 'Use for', exact: true }).inputValue(), 'conversations')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
 
   {
     const { context, page, state, requested, gate } = await open()

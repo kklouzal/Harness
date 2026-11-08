@@ -7,7 +7,8 @@ internal sealed class TensorFoldProviderAdapter(
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.TensorFold, "TensorFold",
         Capabilities & ~ProviderCapabilities.Embeddings,
-        ConfigurationFields.Where(field => field.Projection != ProviderConfigurationProjection.EmbeddingDimensions).ToArray());
+        ConfigurationFields.Where(field => field.Projection is not (ProviderConfigurationProjection.EmbeddingDimensions
+            or ProviderConfigurationProjection.UseFor)).ToArray());
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     // TensorFold has its own native metadata/counting/budget/telemetry contracts.

@@ -663,7 +663,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                                AND r.started_at
                                    + make_interval(secs => j.max_run_duration_seconds)
                                    <= @now)))
-               OR (p.enabled
+               OR (p.enabled AND {{ProviderUsage.ServesConversationsSql("p")}}
                    AND j.one_shot_run_id IS NULL
                    AND (j.pending_due_at IS NOT NULL OR j.next_run_at <= @now)
                    AND NOT EXISTS (
@@ -781,8 +781,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             return new(false);
         }
 
-        await using (var command = new NpgsqlCommand("""
-            SELECT p.enabled
+        // Held, not failed, while the provider is disabled or no longer for conversations (its Use for).
+        await using (var command = new NpgsqlCommand($"""
+            SELECT p.enabled AND {ProviderUsage.ServesConversationsSql("p")}
             FROM conversations c
             INNER JOIN providers p
                 ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
@@ -909,7 +910,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
                 ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
-            WHERE j.owner_user_id=@owner AND ((p.enabled AND j.one_shot_run_id IS NULL
+            WHERE j.owner_user_id=@owner AND ((p.enabled AND {{ProviderUsage.ServesConversationsSql("p")}} AND j.one_shot_run_id IS NULL
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id

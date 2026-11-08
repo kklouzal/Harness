@@ -365,13 +365,13 @@ public sealed class TensorFoldProviderAdapterTests
             ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
             ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning
         })
-            Assert.True(adapter.Descriptor.Supports(purpose));
+            Assert.True(adapter.Descriptor.TypeSupports(purpose));
         foreach (var purpose in new[]
         {
             ProviderPurpose.Embedding, ProviderPurpose.SpeechToText,
             ProviderPurpose.TextToSpeech, ProviderPurpose.ImageGeneration
         })
-            Assert.False(adapter.Descriptor.Supports(purpose));
+            Assert.False(adapter.Descriptor.TypeSupports(purpose));
         Assert.True(adapter.TurnExecutor.SupportsImageToolResults);
         Assert.True(adapter.TurnExecutor.SupportsVideoToolResults);
         Assert.False(catalog.TryResolveCapability<IProviderEmbeddingCapability>(ProviderTypes.TensorFold, out _));

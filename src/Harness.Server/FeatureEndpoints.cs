@@ -88,7 +88,7 @@ internal static class FeatureEndpoints
 
     // The visible union, as every signed-in section consumes it (spec 8.2, 9.1): enabled shared services and the caller's
     // own native configurations. A shared service's endpoint and configuration stay behind the administrative route.
-    private static async Task<IResult> ListProvidersAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> ListProvidersAsync(IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -118,19 +118,21 @@ internal static class FeatureEndpoints
         while (await reader.ReadAsync(cancellationToken))
         {
             var native = !reader.IsDBNull(1);
+            providerPlugins.TryGet(reader.GetString(3), out var descriptor);
             result.Add(new(
                 reader.GetGuid(0), native ? ProviderScope.Personal : ProviderScope.Instance, reader.GetString(2), reader.GetString(3),
                 reader.GetString(5), reader.GetInt32(6), reader.GetBoolean(7), reader.GetInt32(8),
                 reader.IsDBNull(9) ? null : reader.GetInt32(9),
-                native ? ProviderConfiguration.Parse(reader.GetString(10)) : null,
+                native ? ProviderUsage.ApiConfiguration(descriptor, reader.GetString(10)) : null,
                 reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14), reader.GetBoolean(15),
-                reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20)));
+                reader.GetBoolean(16), reader.GetBoolean(17), reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20),
+                ProviderUsage.ApiValue(descriptor, reader.GetString(10))));
         }
         return Results.Ok(result);
     }
 
     // Full detail of the shared catalog, with the instance's defaults, for Settings.
-    private static async Task<IResult> ListSharedProvidersAsync(IConfiguration configuration, ProviderCredentialStore credentials, CancellationToken cancellationToken)
+    private static async Task<IResult> ListSharedProvidersAsync(IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderCredentialStore credentials, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
@@ -154,7 +156,7 @@ internal static class FeatureEndpoints
         await using var connection = await SystemDb.OpenAsync(ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres"), cancellationToken);
         await using (var command = new NpgsqlCommand(sql, connection))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-            while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader, credentials));
+            while (await reader.ReadAsync(cancellationToken)) result.Add(ReadProviderResponse(reader, providerPlugins, credentials));
         await using var unavailable = new NpgsqlCommand("SELECT unavailable_default_roles FROM provider_defaults WHERE owner_user_id IS NULL", connection);
         return Results.Ok(new SharedProvidersResponse(result, await unavailable.ExecuteScalarAsync(cancellationToken) as string[] ?? []));
     }
@@ -262,7 +264,8 @@ internal static class FeatureEndpoints
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
             false, false, false, false, false, false, false, false, false, false,
-            credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None));
+            credential?.Ciphertext is { } stored ? credentials.Summarize(id, credential.Kind, stored) : ProviderCredentialSummary.None,
+            ProviderUsage.ApiValue(descriptor, input.ConfigurationJson)));
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, ProviderCredentialStore credentials, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, MemoryIndexWakeSignal indexWakeSignal, CancellationToken cancellationToken)
@@ -289,7 +292,7 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
                    COALESCE(p.id = d.default_image_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_skill_learning_provider_id, FALSE),
-                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url
+                   p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor'
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -307,6 +310,7 @@ internal static class FeatureEndpoints
         bool isDefaultSkillLearning;
         string credentialKind;
         Uri? currentBaseUrl;
+        ProviderUseFor currentUseFor;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -328,17 +332,22 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "This provider is being removed and cannot be changed." });
             credentialKind = reader.GetString(12);
             currentBaseUrl = reader.IsDBNull(13) ? null : new Uri(reader.GetString(13));
+            currentUseFor = ProviderUsage.FromStored(reader.IsDBNull(14) ? null : reader.GetString(14));
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
             {
                 error = "Provider plugin type cannot be changed; create a new provider record instead."
             });
+        // An update that does not choose Use for keeps the current one (ProviderConfiguration.TryNormalize).
+        if (requestedDescriptor.OffersUseFor
+            && !TryNormalizeProviderRequest(request, requestedDescriptor, out input, out error, currentUseFor))
+            return Invalid(error!);
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
             || isDefaultImageGeneration || isDefaultSkillLearning;
-        if (!input.Enabled && isDefault)
+        if (!input!.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
         ProviderCredentialChange? credential;
@@ -368,16 +377,18 @@ internal static class FeatureEndpoints
                 embeddingDimensionsAvailable = false;
             }
         }
-        if ((isDefaultChat && !descriptor.Supports(ProviderPurpose.Chat))
-            || (isDefaultCompaction && !descriptor.Supports(ProviderPurpose.Compaction))
-            || (isDefaultMemoryCurator && !descriptor.Supports(ProviderPurpose.MemoryCurator))
-            || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding)
+        // Use for included: a provider stays a default only for what its new setting still serves.
+        var useFor = input.UseFor;
+        if ((isDefaultChat && !descriptor.Supports(ProviderPurpose.Chat, useFor))
+            || (isDefaultCompaction && !descriptor.Supports(ProviderPurpose.Compaction, useFor))
+            || (isDefaultMemoryCurator && !descriptor.Supports(ProviderPurpose.MemoryCurator, useFor))
+            || (isDefaultEmbedding && (!descriptor.Supports(ProviderPurpose.Embedding, useFor)
                 || !embeddingDimensionsAvailable))
-            || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText))
-            || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech))
-            || (isDefaultImageGeneration && !descriptor.Supports(ProviderPurpose.ImageGeneration))
-            || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger))
-            || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning)))
+            || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText, useFor))
+            || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech, useFor))
+            || (isDefaultImageGeneration && !descriptor.Supports(ProviderPurpose.ImageGeneration, useFor))
+            || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
+            || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
             return Results.Conflict(new
             {
                 error = "The updated provider would no longer support one of its current default purposes."
@@ -452,7 +463,7 @@ internal static class FeatureEndpoints
     {
         await using var scope = await ProviderWriteScope.OpenAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
         await using (var state = new NpgsqlCommand(
-            "SELECT enabled, type FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) AND retiring_at IS NULL FOR SHARE",
+            "SELECT enabled, type, configuration->>'useFor' FROM providers WHERE id=@id AND (owner_user_id IS NULL OR owner_user_id=@owner) AND retiring_at IS NULL FOR SHARE",
             scope.Connection, scope.Transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -460,7 +471,8 @@ internal static class FeatureEndpoints
             await using var reader = await state.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
-            if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor) || !descriptor.Supports(ProviderPurpose.Chat))
+            if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor)
+                || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(2) ? null : reader.GetString(2))))
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
         await using var command = new NpgsqlCommand("""
@@ -533,7 +545,7 @@ internal static class FeatureEndpoints
                 }
             }
             if (!providerPlugins.TryGet(provider.Type, out var descriptor)
-                || !descriptor.Supports(purpose))
+                || !descriptor.Supports(purpose, provider.UseFor))
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
         await using var command = new NpgsqlCommand(
@@ -908,7 +920,7 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Conversation has queued or running work." });
         }
         string providerModel;
-        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE", connection, transaction))
+        await using (var provider = new NpgsqlCommand("SELECT enabled, model, type, configuration->>'useFor' FROM providers WHERE id=@provider AND (owner_user_id IS NULL OR owner_user_id=@owner) FOR SHARE", connection, transaction))
         {
             provider.Parameters.AddWithValue("provider", providerId);
             provider.Parameters.AddWithValue("owner", currentIdentity.User.Id);
@@ -916,7 +928,7 @@ internal static class FeatureEndpoints
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
-                || !descriptor.Supports(ProviderPurpose.Chat))
+                || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
                 return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
             providerModel = reader.GetString(1);
         }
@@ -973,7 +985,7 @@ internal static class FeatureEndpoints
         if (!discoveredProvider.Enabled)
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
-            || !descriptor.Supports(ProviderPurpose.Chat))
+            || !descriptor.Supports(ProviderPurpose.Chat, discoveredProvider.UseFor))
             return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
@@ -1107,14 +1119,19 @@ internal static class FeatureEndpoints
         return Math.Min(requestedOrder, updating ? count - 1 : count);
     }
 
-    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r, ProviderCredentialStore credentials) => new(
-        r.GetGuid(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
-        r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6),
-        r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
-        ProviderConfiguration.Parse(r.GetString(10)),
-        r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
-        credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)));
+    private static ProviderResponse ReadProviderResponse(NpgsqlDataReader r, ProviderPluginDescriptorCatalog plugins, ProviderCredentialStore credentials)
+    {
+        plugins.TryGet(r.GetString(3), out var descriptor);
+        return new(
+            r.GetGuid(0), r.IsDBNull(1) ? null : r.GetGuid(1), r.GetString(2), r.GetString(3),
+            r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), r.GetInt32(6),
+            r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
+            ProviderUsage.ApiConfiguration(descriptor, r.GetString(10)),
+            r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
+            r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
+            credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)),
+            ProviderUsage.ApiValue(descriptor, r.GetString(10)));
+    }
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -3164,18 +3181,19 @@ internal static class FeatureEndpoints
         ProviderMutationRequest request,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         if (request.Configuration is not { } configuration)
             return ProviderConfig.TryNormalize(
                 request.Name, request.Type, request.BaseUrl, request.Model,
                 request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
-                request.EmbeddingDimensions, descriptor, out input, out error);
+                request.EmbeddingDimensions, descriptor, out input, out error, currentUseFor);
 
         if (!ProviderConfig.TryNormalize(
                 request.Name, request.Type, request.Model,
                 request.RequestTimeoutSeconds, request.Enabled, request.DisplayOrder,
-                configuration, descriptor, out input, out error))
+                configuration, descriptor, out input, out error, currentUseFor))
             return false;
 
         if (request.BaseUrl is not null
@@ -3199,7 +3217,9 @@ internal static class FeatureEndpoints
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
         bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
-        bool Retiring, ProviderCredentialSummary Credential);
+        bool Retiring, ProviderCredentialSummary Credential,
+        // The Use for setting (ProviderUsage), or null for a type without it; also in Configuration.
+        string? UseFor = null);
     private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
     // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
     // only on the caller's own native rows, where it is limited to the plugin's supported fields.
@@ -3210,7 +3230,9 @@ internal static class FeatureEndpoints
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
         bool IsDefaultGoalLedger, bool IsDefaultImageGeneration, bool IsDefaultSkillLearning,
-        bool IsPersonalDefaultChat);
+        bool IsPersonalDefaultChat,
+        // The Use for setting even for a shared row, whose configuration is not shown, so pickers can honour it.
+        string? UseFor = null);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,

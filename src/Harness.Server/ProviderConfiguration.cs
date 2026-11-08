@@ -4,17 +4,20 @@ using System.Text.RegularExpressions;
 internal sealed record NormalizedProviderConfiguration(
     string Json,
     Uri? BaseUrl,
-    int? EmbeddingDimensions);
+    int? EmbeddingDimensions,
+    ProviderUseFor UseFor = ProviderUseFor.Both);
 
 internal static partial class ProviderConfiguration
 {
     internal const int MaxSerializedBytes = 65_536;
 
+    /// <param name="currentUseFor">An update's stored Use for, kept when the configuration does not choose one.</param>
     internal static bool TryNormalize(
         ProviderPluginDescriptor descriptor,
         JsonElement? configuration,
         out NormalizedProviderConfiguration? normalized,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         ArgumentNullException.ThrowIfNull(descriptor);
         var fields = descriptor.ConfigurationFields;
@@ -41,6 +44,7 @@ internal static partial class ProviderConfiguration
         var canonical = new Dictionary<string, object?>(StringComparer.Ordinal);
         Uri? baseUrl = null;
         int? embeddingDimensions = null;
+        ProviderUseFor? useFor = null;
         foreach (var field in fields)
         {
             if (!supplied.TryGetValue(field.Key, out var raw)
@@ -97,10 +101,30 @@ internal static partial class ProviderConfiguration
                         return InvalidField(field, out normalized, out error);
                     value = raw.GetBoolean();
                     break;
+                case ProviderConfigurationFieldType.Choice:
+                    {
+                        if (!ConfigurationJson.TryReadString(raw, out var text)
+                            || !field.Options!.Any(option => option.Value == text))
+                            return InvalidField(field, out normalized, out error);
+                        value = text;
+                        if (field.Projection == ProviderConfigurationProjection.UseFor)
+                            useFor = ProviderUsage.TryParse(text, out var parsed) ? parsed
+                                : throw new InvalidOperationException("Use for options are out of step with ProviderUsage.");
+                        break;
+                    }
                 default:
                     throw new InvalidOperationException("Unknown provider configuration field type.");
             }
             canonical.Add(field.Key, value);
+        }
+
+        // Use for is always stored where the type offers it. A configuration that does not choose keeps an update's
+        // current setting, so a client unaware of it never reroutes work; a new provider gets the rule the backfill gives a
+        // provider nothing references yet (ProviderUsage.DefaultFor).
+        if (useFor is null && fields.FirstOrDefault(field => field.Projection == ProviderConfigurationProjection.UseFor) is { } useForField)
+        {
+            useFor = currentUseFor ?? ProviderUsage.DefaultFor(embeddingDimensions);
+            canonical.Add(useForField.Key, ProviderUsage.Value(useFor.Value));
         }
 
         if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold
@@ -109,7 +133,7 @@ internal static partial class ProviderConfiguration
         var json = JsonSerializer.Serialize(canonical);
         if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Count, MaxSerializedBytes))
             return Fail("Provider configuration exceeded its size limit.", out normalized, out error);
-        normalized = new(json, baseUrl, embeddingDimensions);
+        normalized = new(json, baseUrl, embeddingDimensions, useFor ?? ProviderUseFor.Both);
         error = null;
         return true;
     }
@@ -184,8 +208,16 @@ internal static partial class ProviderConfiguration
             else if (field.Minimum is not null || field.Maximum is not null || field.MaximumLength is not null)
             {
                 throw new InvalidOperationException(
-                    $"Provider plugin '{descriptor.Type}' has invalid boolean configuration bounds.");
+                    $"Provider plugin '{descriptor.Type}' has invalid {(field.Type == ProviderConfigurationFieldType.Choice ? "choice" : "boolean")} configuration bounds.");
             }
+            if ((field.Type == ProviderConfigurationFieldType.Choice) != (field.Options is not null)
+                || field.Options is { } options
+                    && (options.Count is 0 or > 20
+                        || options.Any(option => option is null || !ConfigurationKey().IsMatch(option.Value)
+                            || string.IsNullOrWhiteSpace(option.Label) || option.Label != option.Label.Trim() || option.Label.Length > 100)
+                        || options.Select(option => option.Value).Distinct(StringComparer.Ordinal).Count() != options.Count))
+                throw new InvalidOperationException(
+                    $"Provider plugin '{descriptor.Type}' has invalid configuration choices.");
 
             if (field.Projection != ProviderConfigurationProjection.None
                 && !projections.Add(field.Projection))
@@ -194,7 +226,11 @@ internal static partial class ProviderConfiguration
             if (field.Projection == ProviderConfigurationProjection.BaseUrl
                 && field.Type != ProviderConfigurationFieldType.HttpUrl
                 || field.Projection == ProviderConfigurationProjection.EmbeddingDimensions
-                && field.Type != ProviderConfigurationFieldType.Integer)
+                && field.Type != ProviderConfigurationFieldType.Integer
+                || field.Projection == ProviderConfigurationProjection.UseFor
+                && (field.Type != ProviderConfigurationFieldType.Choice || field.Key != ProviderUsage.ConfigurationKey || field.Required
+                    || !field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal)
+                        .SequenceEqual(ProviderUsage.Field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal))))
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has an incompatible configuration projection.");
         }
@@ -203,6 +239,10 @@ internal static partial class ProviderConfiguration
             && !descriptor.Supports(ProviderCapabilities.Embeddings))
             throw new InvalidOperationException(
                 $"Provider plugin '{descriptor.Type}' cannot configure embedding dimensions without Embeddings.");
+        // The owner's rule: exactly the types serving both families let a provider choose between them.
+        if (projections.Contains(ProviderConfigurationProjection.UseFor) != descriptor.OffersUseFor)
+            throw new InvalidOperationException(
+                $"Provider plugin '{descriptor.Type}' must offer Use for exactly when it serves conversations and embeddings.");
     }
 
     private static bool InvalidField(

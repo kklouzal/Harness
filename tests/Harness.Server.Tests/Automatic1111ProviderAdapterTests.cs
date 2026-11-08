@@ -48,9 +48,9 @@ public sealed class Automatic1111ProviderAdapterTests
     public void DescriptorExposesImagePurposeWithoutChatOrSpeech()
     {
         var descriptor = Automatic1111ProviderAdapter.PluginDescriptor;
-        Assert.True(descriptor.Supports(ProviderPurpose.ImageGeneration));
-        Assert.False(descriptor.Supports(ProviderPurpose.Chat));
-        Assert.False(descriptor.Supports(ProviderPurpose.TextToSpeech));
+        Assert.True(descriptor.TypeSupports(ProviderPurpose.ImageGeneration));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.Chat));
+        Assert.False(descriptor.TypeSupports(ProviderPurpose.TextToSpeech));
         Assert.True(descriptor.Supports(ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health));
         Assert.Contains(descriptor.ConfigurationFields, field => field.Key == "baseUrl" && field.Required);
     }

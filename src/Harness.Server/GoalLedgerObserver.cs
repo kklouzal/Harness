@@ -182,7 +182,7 @@ internal sealed class GoalLedgerObserver(
                 throw new GoalLedgerUnavailableException(
                     "The configured goal-ledger provider is disabled.");
             var descriptor = providerAdapters.GetDescriptor(provider.Type);
-            if (!descriptor.Supports(ProviderPurpose.GoalLedger))
+            if (!descriptor.Supports(ProviderPurpose.GoalLedger, provider.UseFor))
                 throw new GoalLedgerUnavailableException(
                     "The configured provider does not support structured goal-ledger completion.");
             var promptMetrics = providerAdapters.ResolveCapability<IProviderPromptMetricsCapability>(

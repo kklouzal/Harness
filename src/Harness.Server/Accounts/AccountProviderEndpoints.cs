@@ -55,7 +55,7 @@ internal static class AccountProviderEndpoints
             while (await reader.ReadAsync(cancellationToken))
             {
                 var (id, shared, name, type, model) = (reader.GetGuid(0), reader.GetBoolean(1), reader.GetString(2), reader.GetString(3), reader.GetString(4));
-                if (reader.GetBoolean(6) && plugins.TryGet(type, out var descriptor) && descriptor.Supports(ProviderPurpose.Chat))
+                if (reader.GetBoolean(6) && plugins.TryGet(type, out var descriptor) && descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.Read(reader.GetString(8))))
                     options.Add(new(id, name, type, model, shared ? ProviderScope.Instance : ProviderScope.Personal));
                 if (!shared)
                     rows.Add((type, new(id, name, model, reader.GetInt32(5), reader.GetBoolean(6), reader.GetInt32(7), ProviderConfiguration.Parse(reader.GetString(8)), false)));

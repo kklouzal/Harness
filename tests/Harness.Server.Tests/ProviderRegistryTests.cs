@@ -1165,6 +1165,323 @@ public sealed class ProviderRegistryTests
         }
     }
 
+    [Fact]
+    public void UseFor_IsNormalizedOnlyWhereTheTypeServesConversationsAndEmbeddings()
+    {
+        static ProviderConfigInput? Normalize(ProviderPluginDescriptor descriptor, string configuration, out string? error)
+        {
+            ProviderConfig.TryNormalize("Provider", descriptor.Type, "model", 30, true, 0,
+                JsonDocument.Parse(configuration).RootElement, descriptor, out var input, out error);
+            return input;
+        }
+
+        var llama = LlamaCppProviderAdapter.PluginDescriptor;
+        // Not chosen: dimensions decide, and the choice is stored so it never depends on later references.
+        var embeddings = Normalize(llama, """{"baseUrl":"https://e.invalid","embeddingDimensions":768}""", out var error);
+        Assert.Equal(ProviderUseFor.Embeddings, embeddings!.UseFor);
+        Assert.Equal("embeddings", JsonDocument.Parse(embeddings.ConfigurationJson).RootElement.GetProperty("useFor").GetString());
+        Assert.Equal(ProviderUseFor.Conversations, Normalize(llama, """{"baseUrl":"https://c.invalid"}""", out error)!.UseFor);
+        // Legacy projections (no configuration object) get the same rule.
+        Assert.True(ProviderConfig.TryNormalize("Legacy", "llama.cpp", "https://l.invalid", "model", 30, true, 0, 8, llama, out var legacy, out error), error);
+        Assert.Equal(ProviderUseFor.Embeddings, legacy!.UseFor);
+        foreach (var (value, expected) in new[] { ("conversations", ProviderUseFor.Conversations), ("embeddings", ProviderUseFor.Embeddings), ("both", ProviderUseFor.Both) })
+        {
+            var chosen = Normalize(VllmProviderAdapter.PluginDescriptor, $$"""{"baseUrl":"https://v.invalid","embeddingDimensions":8,"useFor":"{{value}}"}""", out error);
+            Assert.Equal(expected, chosen!.UseFor);
+            Assert.Equal(expected, ProviderUsage.Read(chosen.ConfigurationJson));
+        }
+        foreach (var invalid in new[] { "\"chat\"", "\"Both\"", "true", "1" })
+        {
+            Assert.Null(Normalize(llama, $$"""{"baseUrl":"https://i.invalid","useFor":{{invalid}}}""", out error));
+            Assert.Equal("Provider configuration field 'Use for' is invalid.", error);
+        }
+        // A type that serves only one family has no setting, so the field is unknown there.
+        Assert.Null(Normalize(TensorFoldProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid","useFor":"both"}""", out error));
+        Assert.Equal("Provider configuration field 'useFor' is not supported by this plugin.", error);
+        var tensorFold = Normalize(TensorFoldProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid"}""", out error);
+        Assert.DoesNotContain("useFor", tensorFold!.ConfigurationJson, StringComparison.Ordinal);
+        Assert.Equal(ProviderUseFor.Both, tensorFold.UseFor);
+    }
+
+    [Fact]
+    public void UseFor_IsLeftOutOfIdentityHashesByteForByte()
+    {
+        // PostgreSQL's jsonb text: the shortest key first, ", " and ": " separators.
+        Assert.Equal("""{"baseUrl": "https://e.invalid/"}""",
+            ProviderUsage.WithoutUseFor("""{"useFor": "embeddings", "baseUrl": "https://e.invalid/"}"""));
+        Assert.Equal("""{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""",
+            ProviderUsage.WithoutUseFor("""{"useFor": "both", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}"""));
+        Assert.Equal("""{"a": 1, "b": 2}""", ProviderUsage.WithoutUseFor("""{"a": 1, "useFor": "both", "b": 2}"""));
+        Assert.Equal("""{"a": {"useFor": 1}}""", ProviderUsage.WithoutUseFor("""{"a": {"useFor": 1}, "useFor": "both"}"""));
+        Assert.Equal("{}", ProviderUsage.WithoutUseFor("""{"useFor": "both"}"""));
+        Assert.Equal("""{"useFor":"x"}""".Replace("useFor", "useFor2"), ProviderUsage.WithoutUseFor("""{"useFor2":"x"}"""));
+        foreach (var unchanged in new[] { "{}", """{"baseUrl": "https://e.invalid/"}""", """{"thinkingOnValue": "\"useFor\": \"both\""}""" })
+            Assert.Same(unchanged, ProviderUsage.WithoutUseFor(unchanged));
+
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Embeddings", "llama.cpp", new Uri("https://e.invalid/"), "embed",
+            TimeSpan.FromSeconds(30), true, 0, 8, """{"baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""");
+        foreach (var useFor in new[] { "conversations", "embeddings", "both" })
+        {
+            var chosen = provider with { ConfigurationJson = $$"""{"useFor": "{{useFor}}", "baseUrl": "https://e.invalid/", "embeddingDimensions": 8}""" };
+            Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), EmbeddingIndexProfile.Fingerprint(chosen));
+            Assert.Equal(EmbeddingIndexProfile.AttemptFingerprint(provider), EmbeddingIndexProfile.AttemptFingerprint(chosen));
+            Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "system"),
+                HarnessToolCatalog.ContinuationFingerprint(chosen, "scope", "system"));
+            Assert.Equal(GoalGuidance.Key(provider, null, "instructions", null, null), GoalGuidance.Key(chosen, null, "instructions", null, null));
+            Assert.Equal(SkillContextSession.WindowKey(null, provider, null), SkillContextSession.WindowKey(null, chosen, null));
+        }
+        // Everything else still counts.
+        Assert.NotEqual(EmbeddingIndexProfile.Fingerprint(provider),
+            EmbeddingIndexProfile.Fingerprint(provider with { ConfigurationJson = """{"baseUrl": "https://e.invalid/", "embeddingDimensions": 9}""" }));
+    }
+
+    [PostgreSqlFact]
+    public async Task UseFor_IsStoredAndExposed_NarrowsEverySelection_AndGuardsDefaultRoles()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "use-for");
+        // The projects API needs a workspace root; no project here reaches git.
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-use-for-{Guid.NewGuid():N}");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, workspace);
+            using var client = factory.CreateClient();
+            Assert.Equal(ProviderUsage.SettingTypes.Order(StringComparer.Ordinal),
+                factory.Services.GetRequiredService<ProviderPluginDescriptorCatalog>().All
+                    .Where(descriptor => descriptor.OffersUseFor).Select(descriptor => descriptor.Type).Order(StringComparer.Ordinal));
+
+            // The imported chat provider was settled by the migration: nothing gives it dimensions.
+            var chat = Assert.Single(await ListSharedAsync(client));
+            Assert.Equal("conversations", chat.UseFor);
+            Assert.Equal("conversations", chat.Configuration.GetProperty("useFor").GetString());
+
+            async Task<ProviderResponse> CreateAsync(string name, object configuration)
+            {
+                using var response = await client.PostAsJsonAsync("/api/providers", Configured(name, "llama.cpp", configuration));
+                Assert.True(response.StatusCode == HttpStatusCode.Created, await response.Content.ReadAsStringAsync());
+                return (await response.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            }
+            var embeddings = await CreateAsync("Embeddings", new { baseUrl = "https://embed.invalid", embeddingDimensions = 8 });
+            Assert.Equal("embeddings", embeddings.UseFor);
+            var conversational = await CreateAsync("Conversational", new { baseUrl = "https://chat.invalid", embeddingDimensions = 8, useFor = "conversations" });
+            Assert.Equal("conversations", conversational.UseFor);
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PostAsJsonAsync("/api/providers",
+                Configured("Invalid", "llama.cpp", new { baseUrl = "https://invalid.invalid", useFor = "chat" })));
+            await AssertStatusAsync(HttpStatusCode.BadRequest, client.PostAsJsonAsync("/api/providers",
+                Configured("TensorFold", "tensorfold", new { baseUrl = "https://tf.invalid", useFor = "both" })));
+
+            // Every view reports it, the consumer's for shared rows whose configuration it hides; Chat options omit Embeddings.
+            Assert.Equal("embeddings", (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor);
+            var visible = (await ListVisibleAsync(client)).Single(p => p.Id == embeddings.Id);
+            Assert.Equal("embeddings", visible.UseFor);
+            Assert.Equal(JsonValueKind.Null, visible.Configuration.ValueKind);
+            using (var account = JsonDocument.Parse(await client.GetStringAsync("/api/account/providers")))
+            {
+                var options = account.RootElement.GetProperty("defaultChat").GetProperty("options").EnumerateArray()
+                    .Select(option => option.GetProperty("id").GetGuid()).ToArray();
+                Assert.DoesNotContain(embeddings.Id, options);
+                Assert.Contains(conversational.Id, options);
+            }
+
+            // A project pins only a provider that can chat, on create and when the pin changes.
+            using (var refusedProject = await client.PostAsJsonAsync("/api/projects", new { name = "Use for project", defaultProviderId = embeddings.Id }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, refusedProject.StatusCode);
+                Assert.Contains("does not support Harness chat orchestration", await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
+            var project = Guid.NewGuid();
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit)
+                    VALUES (@id, @owner, 'Use for project', 'main', 'ready', repeat('a', 40))
+                    """, connection);
+                insert.Parameters.AddWithValue("id", project);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/projects/{project}",
+                new { revision = 1, name = "Use for project", defaultProviderId = embeddings.Id }));
+            await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync($"/api/projects/{project}",
+                new { revision = 1, name = "Use for project", defaultProviderId = conversational.Id }));
+
+            using var agentResult = await client.PostAsJsonAsync("/api/agents", new { name = "Use for", systemPrompt = "" });
+            var agent = (await agentResult.Content.ReadFromJsonAsync<AgentResponse>())!;
+            using var conversationResult = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/conversations", new { title = "Use for" });
+            var conversation = (await conversationResult.Content.ReadFromJsonAsync<ProviderConversationResponse>())!;
+
+            // An Embeddings provider serves no conversation work, a Conversations one no embeddings.
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{embeddings.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/conversations/{conversation.Id}/provider-selection",
+                new { providerId = embeddings.Id, model = embeddings.Model, reasoningEffort = (string?)null }));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{embeddings.Id}", null));
+            foreach (var role in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+                await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync(
+                    role == "chat" ? $"/api/admin/providers/default-chat/{embeddings.Id}" : $"/api/providers/default-{role}/{embeddings.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-embedding/{conversational.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-embedding/{embeddings.Id}", null));
+
+            // Changing it away from a role the provider is a default for is refused, as disabling one is.
+            var before = await client.GetStringAsync("/api/admin/providers");
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "conversations" })));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{chat.Id}",
+                Configured(chat, new { baseUrl = chat.BaseUrl, useFor = "embeddings" })));
+            Assert.Equal(before, await client.GetStringAsync("/api/admin/providers"));
+
+            // Both keeps the embedding default and makes it selectable for conversations.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "both" })));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{embeddings.Id}", null));
+
+            // An update that does not choose keeps the setting: a client unaware of it cannot reroute the conversation.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8 })));
+            Assert.Equal("both", (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id).UseFor);
+
+            // Back to Embeddings while a conversation selects it: allowed, as disabling is, and its next turn is refused.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{embeddings.Id}",
+                Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "embeddings" })));
+            using var turn = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "hello" });
+            Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
+            Assert.Contains("does not support Harness chat orchestration", await turn.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            var stored = (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id);
+            Assert.Equal("embeddings", stored.UseFor);
+            Assert.True(stored.IsDefaultEmbedding);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task UseForBackfill_StartsExistingRowsFromTheirSelections_WithoutChangingEmbeddingFingerprints()
+    {
+        // A schema of its own: the shared ones migrate once, and this reruns the migration job.
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var connectionString = schema.ConnectionString;
+        var configuration = Configuration(connectionString, $"use-for-backfill-{Guid.NewGuid():N}", "use-for-backfill");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        {
+            // Rows as an older image left them: no useFor key.
+            var rows = new Dictionary<string, (string Type, int? Dimensions, string Configuration)>
+            {
+                ["unused-embeddings"] = ("llama.cpp", 8, """{"baseUrl": "https://a.invalid/", "embeddingDimensions": 8}"""),
+                ["chatting-embeddings"] = ("vllm", 8, """{"baseUrl": "https://b.invalid/", "embeddingDimensions": 8}"""),
+                ["unused-chat"] = ("llama.cpp", null, """{"baseUrl": "https://c.invalid/"}"""),
+                ["compaction-chat"] = ("llama.cpp", null, """{"baseUrl": "https://d.invalid/"}"""),
+                ["embedding-default"] = ("llama.cpp", null, """{"baseUrl": "https://g.invalid/"}"""),
+                ["tensorfold"] = ("tensorfold", null, """{"baseUrl": "https://e.invalid/"}"""),
+                ["chosen"] = ("llama.cpp", 8, """{"useFor": "conversations", "baseUrl": "https://f.invalid/", "embeddingDimensions": 8}"""),
+            };
+            var ids = rows.Keys.ToDictionary(name => name, _ => Guid.NewGuid());
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                var order = 10;
+                foreach (var (name, (type, dimensions, json)) in rows)
+                {
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled,
+                            display_order, embedding_dimensions, configuration)
+                        VALUES (@id, NULL, @name, @type, @configuration::jsonb->>'baseUrl', 'model', 30, TRUE, @order, @dimensions, @configuration::jsonb)
+                        """, connection);
+                    insert.Parameters.AddWithValue("id", ids[name]);
+                    insert.Parameters.AddWithValue("name", name);
+                    insert.Parameters.AddWithValue("type", type);
+                    insert.Parameters.AddWithValue("order", order++);
+                    insert.Parameters.Add("dimensions", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)dimensions ?? DBNull.Value;
+                    insert.Parameters.AddWithValue("configuration", json);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                // A personal Chat preference is a conversation-family selection, as a conversation or project is.
+                await using var references = new NpgsqlCommand("""
+                    INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @chatting)
+                    ON CONFLICT (owner_user_id) DO UPDATE SET default_chat_provider_id=EXCLUDED.default_chat_provider_id;
+                    UPDATE provider_defaults SET default_compaction_provider_id=@compaction, default_embedding_provider_id=@embedding
+                    WHERE owner_user_id IS NULL;
+                    """, connection);
+                references.Parameters.AddWithValue("owner", owner.Id);
+                references.Parameters.AddWithValue("chatting", ids["chatting-embeddings"]);
+                references.Parameters.AddWithValue("compaction", ids["compaction-chat"]);
+                references.Parameters.AddWithValue("embedding", ids["embedding-default"]);
+                await references.ExecuteNonQueryAsync();
+            }
+            var fingerprintsBefore = await EmbeddingFingerprintsAsync(connectionString, ids.Values);
+
+            await DatabaseInitializer.MigrateAsync(TestDatabase.WithoutProviderSections(configuration));
+
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                await using var read = new NpgsqlCommand("SELECT id, configuration->>'useFor' FROM providers WHERE id = ANY(@ids)", connection);
+                read.Parameters.AddWithValue("ids", ids.Values.ToArray());
+                var useFor = new Dictionary<Guid, string?>();
+                await using (var reader = await read.ExecuteReaderAsync())
+                    while (await reader.ReadAsync()) useFor[reader.GetGuid(0)] = reader.IsDBNull(1) ? null : reader.GetString(1);
+                Assert.Equal("embeddings", useFor[ids["unused-embeddings"]]);
+                Assert.Equal("both", useFor[ids["chatting-embeddings"]]);
+                Assert.Equal("conversations", useFor[ids["unused-chat"]]);
+                Assert.Equal("conversations", useFor[ids["compaction-chat"]]);
+                Assert.Equal("embeddings", useFor[ids["embedding-default"]]);
+                Assert.Null(useFor[ids["tensorfold"]]);
+                Assert.Equal("conversations", useFor[ids["chosen"]]);
+            }
+            // The setting changes no vector's identity, in SQL or in C#.
+            var fingerprintsAfter = await EmbeddingFingerprintsAsync(connectionString, ids.Values);
+            Assert.Equal(fingerprintsBefore, fingerprintsAfter);
+            var store = new ProviderRegistryStore(new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build());
+            foreach (var name in new[] { "unused-embeddings", "chatting-embeddings", "chosen" })
+            {
+                var provider = (await store.GetAsync(owner.Id, ids[name], CancellationToken.None))!;
+                Assert.Contains("useFor", provider.ConfigurationJson, StringComparison.Ordinal);
+                Assert.Equal(fingerprintsAfter[ids[name]], Convert.ToHexStringLower(EmbeddingIndexProfile.Fingerprint(provider))
+                    + "/" + Convert.ToHexStringLower(EmbeddingIndexProfile.AttemptFingerprint(provider)));
+            }
+            // Rerunning settles nothing again.
+            await DatabaseInitializer.MigrateAsync(TestDatabase.WithoutProviderSections(configuration));
+            Assert.Equal(fingerprintsAfter, await EmbeddingFingerprintsAsync(connectionString, ids.Values));
+        }
+    }
+
+    private static async Task<Dictionary<Guid, string>> EmbeddingFingerprintsAsync(string connectionString, IEnumerable<Guid> ids)
+    {
+        await using var connection = await OpenAsync(connectionString);
+        await using var command = new NpgsqlCommand("""
+            SELECT p.id, encode(harness_embedding_profile_fingerprint(p), 'hex') || '/' || encode(harness_embedding_attempt_fingerprint(p), 'hex')
+            FROM providers p WHERE p.id = ANY(@ids)
+            """, connection);
+        command.Parameters.AddWithValue("ids", ids.ToArray());
+        var fingerprints = new Dictionary<Guid, string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) fingerprints[reader.GetGuid(0)] = reader.GetString(1);
+        return fingerprints;
+    }
+
+    private static object Configured(string name, string type, object configuration) => new
+    {
+        name,
+        type,
+        model = $"{name.ToLowerInvariant()}-model",
+        requestTimeoutSeconds = 30,
+        enabled = true,
+        displayOrder = 99,
+        configuration
+    };
+
+    private static object Configured(ProviderResponse provider, object configuration) => new
+    {
+        name = provider.Name,
+        type = provider.Type,
+        model = provider.Model,
+        requestTimeoutSeconds = provider.RequestTimeoutSeconds,
+        enabled = provider.Enabled,
+        displayOrder = provider.DisplayOrder,
+        configuration
+    };
+
     [PostgreSqlFact]
     public async Task ProviderPurposeValidation_AcceptsCodexForChat_ButRejectsUnsupportedBackgroundPurposesWithoutMutation()
     {
@@ -2117,7 +2434,8 @@ public sealed class ProviderRegistryTests
         bool IsDefaultImageGeneration,
         bool IsDefaultSkillLearning,
         string? Scope = null,
-        bool IsPersonalDefaultChat = false);
+        bool IsPersonalDefaultChat = false,
+        string? UseFor = null);
 
     private sealed record SharedProvidersResponse(ProviderResponse[] Providers, string[] UnavailableDefaultRoles);
 

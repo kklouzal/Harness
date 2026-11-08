@@ -147,7 +147,7 @@ export function CronJobsView({
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
-    return provider.enabled && Boolean(plugin && providerSupportsPurpose(plugin, 'chat'))
+    return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
   }), [providerPlugins, providers])
   const selectedModel = catalog?.availability === 'available'
     ? catalog.models.find((model) => model.id === selection?.model) ?? null

@@ -45,7 +45,8 @@ internal sealed record ProviderConfig(
         int? embeddingDimensions,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         var supportsBaseUrl = descriptor.ConfigurationFields.Any(field =>
             field.Projection == ProviderConfigurationProjection.BaseUrl);
@@ -61,7 +62,7 @@ internal sealed record ProviderConfig(
         return TryNormalize(
             name, type, model, requestTimeoutSeconds, enabled, displayOrder,
             ProviderConfiguration.LegacyConfiguration(descriptor, baseUrlValue, embeddingDimensions),
-            descriptor, out input, out error);
+            descriptor, out input, out error, currentUseFor);
     }
 
     internal static bool TryNormalize(
@@ -74,7 +75,8 @@ internal sealed record ProviderConfig(
         JsonElement? configuration,
         ProviderPluginDescriptor descriptor,
         out ProviderConfigInput? input,
-        out string? error)
+        out string? error,
+        ProviderUseFor? currentUseFor = null)
     {
         if (!string.Equals(type, descriptor.Type, StringComparison.Ordinal))
         {
@@ -99,7 +101,7 @@ internal sealed record ProviderConfig(
             input = null; error = "Display order must be non-negative."; return false;
         }
         if (!ProviderConfiguration.TryNormalize(
-                descriptor, configuration, out var providerConfiguration, out error))
+                descriptor, configuration, out var providerConfiguration, out error, currentUseFor))
         {
             input = null;
             return false;
@@ -107,7 +109,7 @@ internal sealed record ProviderConfig(
         input = new(
             cleanName, type!, providerConfiguration!.BaseUrl?.AbsoluteUri, cleanModel,
             requestTimeoutSeconds, enabled, displayOrder,
-            providerConfiguration.EmbeddingDimensions, providerConfiguration.Json);
+            providerConfiguration.EmbeddingDimensions, providerConfiguration.Json, providerConfiguration.UseFor);
         error = null;
         return true;
     }
@@ -138,6 +140,9 @@ internal sealed record ProviderConfig(
 
     internal JsonElement Configuration => ProviderConfiguration.Parse(ConfigurationJson);
 
+    /// <summary>The Use for setting; judge a purpose with <see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>.</summary>
+    internal ProviderUseFor UseFor => ProviderUsage.Read(ConfigurationJson);
+
     internal static ProviderConfig Read(NpgsqlDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.IsDBNull(offset + 1) ? null : reader.GetGuid(offset + 1), reader.GetString(offset + 2),
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
@@ -154,7 +159,7 @@ internal sealed record ProviderConfig(
 internal sealed record ProviderConfigInput(
     string Name, string Type, string? BaseUrl, string Model,
     int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,
-    string ConfigurationJson);
+    string ConfigurationJson, ProviderUseFor UseFor = ProviderUseFor.Both);
 
 internal interface IProviderRegistryReader
 {
@@ -400,12 +405,13 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                         LIMIT 1
                     ) candidate ON TRUE
                 ), reusable_update AS (
+                    -- The reused row is a chat or compaction default, so it now serves both (ProviderUsage).
                     UPDATE providers p
                     SET embedding_dimensions = @dimensions,
                         configuration = p.configuration ||
-                            jsonb_build_object('embeddingDimensions', @dimensions)
+                            jsonb_build_object('embeddingDimensions', @dimensions, 'useFor', 'both')
                     FROM reusable r
-                    WHERE p.id = r.id AND p.embedding_dimensions IS NULL
+                    WHERE p.id = r.id
                     RETURNING p.id
                 ), embedding_insert AS (
                     INSERT INTO providers (
@@ -442,6 +448,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
             embeddingCommand.Parameters.AddWithValue("dimensions", embedding.Dimensions);
             await embeddingCommand.ExecuteNonQueryAsync(cancellationToken);
         }
+
+        // Last, so it settles the rows just imported too. Data only: the serving code treats a row without it as Both.
+        await using var useFor = new NpgsqlCommand(ProviderUsage.BackfillSql, connection, transaction);
+        useFor.Parameters.AddWithValue("types", ProviderUsage.SettingTypes);
+        await useFor.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy.

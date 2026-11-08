@@ -156,7 +156,8 @@ internal sealed class RunWorker(
                 var providerPlugin = providerAdapters.ResolvePlugin(claim.ProviderType);
                 var providerDescriptor = providerAdapters.GetDescriptor(claim.ProviderType);
                 providerDisplayName = providerDescriptor.DisplayName;
-                if (!providerDescriptor.Supports(ProviderPurpose.Chat))
+                // Admission judged the snapshot; like disabling, a later Use for change affects new admissions only.
+                if (!providerDescriptor.Supports(ProviderPurpose.Chat, ProviderUsage.Read(claim.ProviderConfigurationJson)))
                     throw new UnsupportedProviderCapabilityException(
                         claim.ProviderType, nameof(ProviderPurpose.Chat));
                 var providerTurnExecutor = providerAdapters
@@ -4270,8 +4271,10 @@ internal sealed class RunWorker(
                 context.Claim.OwnerUserId,
                 context.Provider.Id,
                 cancellationToken);
+            // The executing type chats; its Use for may have changed since admission (ProviderUsage).
             if (provider is null || !provider.Enabled
-                || !string.Equals(provider.Type, context.Provider.Type, StringComparison.Ordinal))
+                || !string.Equals(provider.Type, context.Provider.Type, StringComparison.Ordinal)
+                || !ProviderUsage.Allows(provider.UseFor, ProviderPurpose.Chat))
                 return Failure("The executing provider changed or was disabled; the scheduled job was not created.");
             var result = await context.CronJobStore.CreateAsync(
                 context.Claim.OwnerUserId,
@@ -4326,7 +4329,8 @@ internal sealed class RunWorker(
             context.Claim.OwnerUserId,
             current.ProviderId,
             cancellationToken);
-        if (selectedProvider is null || !selectedProvider.Enabled)
+        if (selectedProvider is null || !selectedProvider.Enabled
+            || !ProviderUsage.Allows(selectedProvider.UseFor, ProviderPurpose.Chat))
             return Failure("The scheduled job's provider is unavailable or disabled; edit it in the Cron interface.");
         var updated = await context.CronJobStore.UpdateAsync(
             context.Claim.OwnerUserId,

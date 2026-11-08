@@ -11,13 +11,13 @@ public sealed class OpenAiSpeechProviderAdapterTests
     [Fact]
     public void SpeechDescriptorsExposeOnlyTheirImplementedPurposes()
     {
-        Assert.True(OpenAiSpeechToTextProviderAdapter.PluginDescriptor.Supports(
+        Assert.True(OpenAiSpeechToTextProviderAdapter.PluginDescriptor.TypeSupports(
             ProviderPurpose.SpeechToText));
-        Assert.False(OpenAiSpeechToTextProviderAdapter.PluginDescriptor.Supports(
+        Assert.False(OpenAiSpeechToTextProviderAdapter.PluginDescriptor.TypeSupports(
             ProviderPurpose.TextToSpeech));
-        Assert.True(OpenAiTextToSpeechProviderAdapter.PluginDescriptor.Supports(
+        Assert.True(OpenAiTextToSpeechProviderAdapter.PluginDescriptor.TypeSupports(
             ProviderPurpose.TextToSpeech));
-        Assert.False(OpenAiTextToSpeechProviderAdapter.PluginDescriptor.Supports(
+        Assert.False(OpenAiTextToSpeechProviderAdapter.PluginDescriptor.TypeSupports(
             ProviderPurpose.SpeechToText));
 
         var catalog = new ProviderAdapterCatalog([

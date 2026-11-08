@@ -80,15 +80,28 @@ internal sealed record ProviderPluginDescriptor(
         .Select(capability => LowerCamel(capability.ToString()))
         .ToArray();
 
+    /// <summary>What the provider type can do. A configured provider can be narrower (<see cref="Supports(ProviderPurpose, ProviderUseFor)"/>).</summary>
     public IReadOnlyList<string> SupportedPurposes => Enum.GetValues<ProviderPurpose>()
-        .Where(Supports)
+        .Where(TypeSupports)
         .Select(purpose => LowerCamel(purpose.ToString()))
         .ToArray();
 
     internal bool Supports(ProviderCapabilities capability) =>
         (Capabilities & capability) == capability;
 
-    internal bool Supports(ProviderPurpose purpose) => purpose switch
+    /// <summary>
+    /// The one test of whether a configured provider serves a purpose: its type must support the purpose and its
+    /// Use for setting must include the purpose's family. A type without the setting reports <see cref="ProviderUseFor.Both"/>.
+    /// </summary>
+    internal bool Supports(ProviderPurpose purpose, ProviderUseFor useFor) =>
+        TypeSupports(purpose) && ProviderUsage.Allows(useFor, purpose);
+
+    /// <summary>Whether this type offers the Use for setting: it supports the conversation family and embeddings.</summary>
+    internal bool OffersUseFor => TypeSupports(ProviderPurpose.Embedding)
+        && ProviderUsage.ConversationPurposes.Any(TypeSupports);
+
+    /// <summary>The provider type's own purposes, before any provider's Use for setting narrows them.</summary>
+    internal bool TypeSupports(ProviderPurpose purpose) => purpose switch
     {
         ProviderPurpose.Chat =>
             Supports(ProviderCapabilities.Chat | ProviderCapabilities.Tools |
@@ -121,15 +134,20 @@ internal enum ProviderConfigurationFieldType
     String,
     HttpUrl,
     Integer,
-    Boolean
+    Boolean,
+    Choice
 }
 
 internal enum ProviderConfigurationProjection
 {
     None,
     BaseUrl,
-    EmbeddingDimensions
+    EmbeddingDimensions,
+    UseFor
 }
+
+/// <summary>One allowed value of a <see cref="ProviderConfigurationFieldType.Choice"/> field and its plain label.</summary>
+internal sealed record ProviderConfigurationOption(string Value, string Label);
 
 internal sealed record ProviderConfigurationFieldDescriptor(
     string Key,
@@ -140,7 +158,8 @@ internal sealed record ProviderConfigurationFieldDescriptor(
     int? Minimum = null,
     int? Maximum = null,
     int? MaximumLength = null,
-    ProviderConfigurationProjection Projection = ProviderConfigurationProjection.None)
+    ProviderConfigurationProjection Projection = ProviderConfigurationProjection.None,
+    IReadOnlyList<ProviderConfigurationOption>? Options = null)
 {
     public string Kind => char.ToLowerInvariant(Type.ToString()[0]) + Type.ToString()[1..];
     public string? ProjectionName => Projection == ProviderConfigurationProjection.None

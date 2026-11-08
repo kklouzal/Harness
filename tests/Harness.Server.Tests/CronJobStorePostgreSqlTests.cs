@@ -124,6 +124,68 @@ public sealed partial class CronJobStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // A provider whose Use for no longer includes conversations holds its jobs as a disabled one does: no occurrence is
+    // queued to fail, and the schedule does not report the owner due, so the scheduler does not spin on it.
+    [PostgreSqlFact]
+    public async Task AJobOnAProviderNoLongerForConversationsIsHeldNotQueued()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-use-for-{Guid.NewGuid():N}", "Cron Use For User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var token = TestContext.Current.CancellationToken;
+        var providerId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        async Task SetUseForAsync(string useFor)
+        {
+            await using var command = new NpgsqlCommand(
+                "UPDATE providers SET configuration = configuration || jsonb_build_object('useFor', @use_for) WHERE id=@id", connection);
+            command.Parameters.AddWithValue("id", providerId);
+            command.Parameters.AddWithValue("use_for", useFor);
+            await command.ExecuteNonQueryAsync(token);
+        }
+        try
+        {
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled,
+                    display_order, embedding_dimensions, configuration)
+                VALUES (@id, NULL, @name, 'llama.cpp', 'https://cron-use-for.invalid/', 'model', 30, TRUE,
+                    (SELECT count(*)::integer FROM providers WHERE owner_user_id IS NULL), 8,
+                    '{"baseUrl": "https://cron-use-for.invalid/", "embeddingDimensions": 8, "useFor": "both"}'::jsonb)
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("id", providerId);
+                insert.Parameters.AddWithValue("name", $"Cron use for {providerId:N}");
+                await insert.ExecuteNonQueryAsync(token);
+            }
+            var provider = await new ProviderRegistryStore(configuration).GetAsync(owner.Id, providerId, token);
+            var agentId = Guid.NewGuid();
+            await InsertAgent(connectionString, owner.Id, agentId);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new TestOwnerRuntimes(new NoopExecRuntime()), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var now = DateTime.UtcNow;
+            var created = await store.CreateAsync(owner.Id, agentId, new CronJobInput("Due now.", 60, 60, false, false, provider!, provider!.Model, null), now, token);
+            Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            await ForceDue(connectionString, created.Job!.Id, now.AddMinutes(-1));
+
+            await SetUseForAsync("embeddings");
+            Assert.DoesNotContain(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
+            Assert.Null((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
+            Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
+
+            // Back to a setting with conversations, the held occurrence is queued.
+            await SetUseForAsync("conversations");
+            Assert.Contains(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
+            Assert.NotNull((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            await using var delete = new NpgsqlCommand("DELETE FROM providers WHERE id=@id", connection);
+            delete.Parameters.AddWithValue("id", providerId);
+            await delete.ExecuteNonQueryAsync(token);
+        }
+    }
+
     // Agent deletion holds the schedule lock for its whole transaction. That serializes the same owner's cron mutations,
     // but another owner's schedule takes its own key and goes on (the key used to be one for every owner).
     [PostgreSqlFact]
