@@ -183,6 +183,7 @@ import { ChatComposer } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
 import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
+import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
@@ -543,7 +544,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const timerRun = activeRun ?? latestRun
   const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
     liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
-  const visiblePartialAssistant = visiblePartialText(partialAssistant, messages, runs)
+  // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
+  const pausedRun = activeRun?.providerWait ? activeRun : null
+  const visiblePartialAssistant = liveOrKeptPartial(partialAssistant, visiblePartialText(partialAssistant, messages, runs),
+    pausedRun?.id ?? null, pausedRun?.providerWait?.partialContent ?? null)
   const reasoningRunMessages = useMemo(
     () => reasoningMessages.map((message) => ({
       role: 'assistant' as const,
@@ -551,8 +555,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })),
     [reasoningMessages],
   )
-  const visiblePartialReasoning = visiblePartialText(
-    partialReasoning, reasoningRunMessages, runs)
+  const visiblePartialReasoning = liveOrKeptPartial(partialReasoning, visiblePartialText(
+    partialReasoning, reasoningRunMessages, runs), pausedRun?.id ?? null, pausedRun?.providerWait?.partialReasoning ?? null)
   const visibleToolCallStarts = useMemo(
     () => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs),
     [runs, toolCallStarts, toolExecutions],
@@ -565,7 +569,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive, providerProgress: visibleProviderProgress,
     otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
-      || Boolean(activeToolExecution) || Boolean(pendingCompaction) })
+      || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
@@ -3438,6 +3442,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               maintenanceFailures={maintenanceFailures}
               partialAssistant={visiblePartialAssistant}
               partialReasoning={visiblePartialReasoning}
+              pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
               toolCallStarts={visibleToolCallStarts}

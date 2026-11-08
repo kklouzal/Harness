@@ -65,9 +65,11 @@ import type {
   Agent,
   Conversation,
   Health,
+  ProviderOutage,
   ProviderStatus,
   RuntimeSettings,
 } from './appTypes.ts'
+import { decodeProviderOutages } from './providerWait.ts'
 import {
   acquireRequest,
   emptyErrors,
@@ -154,6 +156,7 @@ export function App({ session }: { session: AccountSession }) {
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
+  const [providerOutages, setProviderOutages] = useState<ProviderOutage[] | 'unavailable' | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
   const [activeView, setActiveView] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
     ? 'chat'
@@ -408,6 +411,17 @@ export function App({ session }: { session: AccountSession }) {
       .catch(() => !controller.signal.aborted && setProviderStatus(unavailableProviderStatus))
   }, [])
   useEffect(() => () => providerStatusReadRef.current?.abort(), [])
+  // Each opening of the status menu reads the current provider outages the same way.
+  const providerOutagesReadRef = useRef<AbortController | null>(null)
+  const refreshProviderOutages = useCallback(() => {
+    providerOutagesReadRef.current?.abort()
+    const controller = new AbortController()
+    providerOutagesReadRef.current = controller
+    api<unknown>('/api/provider-outages', { signal: controller.signal })
+      .then((value) => !controller.signal.aborted && setProviderOutages(decodeProviderOutages(value)))
+      .catch(() => !controller.signal.aborted && setProviderOutages('unavailable'))
+  }, [])
+  useEffect(() => () => providerOutagesReadRef.current?.abort(), [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -835,7 +849,9 @@ export function App({ session }: { session: AccountSession }) {
         currentUser={currentUser}
         databaseStatus={databaseStatus}
         attention={attentionNeeded}
+        providerOutages={providerOutages}
         providerStatus={providerStatus}
+        refreshProviderOutages={refreshProviderOutages}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
         views={views}

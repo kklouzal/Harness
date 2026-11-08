@@ -1067,6 +1067,33 @@ test('an accepted turn decodes its message and run separately and names the malf
     'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.')
 })
 
+test('a paused run carries a well-formed providerWait in snapshots, run lists and run reads; absence stays valid', async () => {
+  const { decodeConversationRuns } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const running = { ...state.runs[0], status: 'running', completedAt: null }
+  const paused = { ...running, providerWait: { since: '2026-11-08T10:00:05Z', resuming: false,
+    outageSince: '2026-11-08T10:00:00Z', nextAttemptAt: '2026-11-08T10:01:30Z', failure: 'HTTP 503',
+    partialContent: 'Partial reply', partialReasoning: null } }
+  const resuming = { ...running, id: 'run-b', providerWait: { since: '2026-11-08T10:00:05Z', resuming: true,
+    outageSince: null, nextAttemptAt: null, failure: null, partialContent: null, partialReasoning: 'Thinking' } }
+  assert.deepEqual(decodeConversationRuns([paused, resuming], 'conversation-a'), [paused, resuming])
+  assert.equal(isConversationState({ ...state, runs: [paused] }, 'conversation-a'), true)
+  // Older servers omit the field.
+  assert.equal(isConversationState({ ...state, runs: [running] }, 'conversation-a'), true)
+  const wait = paused.providerWait
+  for (const providerWait of [
+    null, 'paused', {},
+    { ...wait, since: null }, { ...wait, since: 'yesterday' }, { ...wait, resuming: 'false' },
+    { ...wait, outageSince: 'soon' }, { ...wait, nextAttemptAt: 0 }, { ...wait, failure: 503 },
+    { ...wait, partialContent: ['text'] }, { ...wait, partialReasoning: undefined },
+  ]) {
+    assert.equal(isConversationState({ ...state, runs: [{ ...running, providerWait }] }, 'conversation-a'), false,
+      JSON.stringify(providerWait))
+    assert.throws(() => decodeConversationRuns([{ ...running, providerWait }], 'conversation-a'),
+      /Conversation runs returned an invalid response/)
+  }
+})
+
 test('tool rows decode with inline output or, for succeeded rows only, with output sizes', async () => {
   const { decodeConversationToolExecutions } = await import('./appState.ts')
   const state = representativeConversationState()

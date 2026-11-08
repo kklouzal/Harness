@@ -315,6 +315,36 @@ export type Run = {
   providerName: string
   providerModel: string
   providerReasoningEffort: string | null
+  /** Present only while the run is paused for its provider (docs/providers.md#provider-outages); it stays `running`. */
+  providerWait?: RunProviderWait
+}
+
+/** A run paused for its provider: the outage's schedule and the reply received before the disconnect. */
+export type RunProviderWait = {
+  /** When this run paused. */
+  since: string
+  /** The provider answered; the run waits for a worker to continue. */
+  resuming: boolean
+  /** The provider outage's start; null once resuming. */
+  outageSince: string | null
+  /** The next probe; null once resuming. */
+  nextAttemptAt: string | null
+  /** The outage's failure, such as "HTTP 503" or "connection failure". */
+  failure: string | null
+  /** Reply text received before the disconnect, kept for the resumed call. */
+  partialContent: string | null
+  partialReasoning: string | null
+}
+
+/** GET /api/provider-outages: a shared provider that is down now and the caller's conversations waiting for it. */
+export type ProviderOutage = {
+  providerId: string
+  providerName: string
+  since: string
+  nextAttemptAt: string
+  failedAttempts: number
+  failure: string
+  pausedConversationIds: string[]
 }
 
 export type RegistryProviderStatus = {
