@@ -385,6 +385,42 @@ try {
         if (end !== 'up') await page.mouse.up()
       }
     })
+    // Windows click-to-toggle autoscroll: a middle click released in place keeps scrolling after the release, in steps too
+    // small to leave the bottom on their own, until a click, key, wheel or focus change ends it.
+    const middleClick = async (x, y) => { await page.mouse.move(x, y); await page.mouse.down({ button: 'middle' }); await page.mouse.up({ button: 'middle' }) }
+    await check(label('a middle click (click-to-toggle autoscroll) is the reader\'s until the click or key that ends it'), async () => {
+      await mount()
+      const box = await scroller.boundingBox()
+      await middleClick(box.x + box.width / 2, box.y + box.height / 2)
+      await page.waitForTimeout(600)
+      await harness('moveWhileGrowing', 300)
+      assert.ok(await gap() > 100, 'the autoscroll move was kept')
+      const reading = await harness('anchor')
+      await grow()
+      assert.deepEqual(await harness('anchor'), reading, 'the reading position stayed')
+      for (const end of ['click', 'Escape']) {
+        await mount()
+        await middleClick(box.x + box.width / 2, box.y + box.height / 2)
+        if (end === 'click') { await page.mouse.down(); await page.mouse.up() } else await page.keyboard.press('Escape')
+        await page.waitForTimeout(400)
+        await harness('moveWhileGrowing', 300)
+        locked(await gap(), `moved while growing after the ${end} that ends autoscroll`)
+      }
+    })
+    await check(label('a middle click on a link holds nothing after its release'), async () => {
+      await mount()
+      const link = await page.evaluate(() => {
+        const b = document.querySelector('.messages')
+        const row = [...b.querySelectorAll('[data-transcript-key]')].at(-1)
+        const a = document.createElement('a'); a.href = '#middle'; a.textContent = 'link'; a.id = 'middle-link'
+        a.addEventListener('auxclick', (event) => event.preventDefault()); row.append(a)
+        const r = a.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }
+      })
+      await middleClick(link.x, link.y)
+      await page.waitForTimeout(400)
+      await harness('moveWhileGrowing', 300)
+      locked(await gap(), 'moved while growing after a middle click on a link')
+    })
     await check(label('a press held while the transcript is switched away and back holds nothing after it'), async () => {
       await mount()
       const box = await scroller.boundingBox()
