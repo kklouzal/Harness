@@ -82,6 +82,20 @@ internal static partial class ActiveMemoryText
         return words;
     }
 
+    /// <summary>
+    /// memory_search's lexical words: the content words, or, when the query has none (only stop words, such as a person
+    /// named Will or May), every word as written, which <see cref="MemoryRecallSearch.Scope.LiteralWords"/> then matches.
+    /// </summary>
+    internal static (IReadOnlyList<string> Words, bool Literal) SearchWords(string query)
+    {
+        var words = ContentWords(query);
+        if (words.Count > 0) return (words, false);
+        var literal = new List<string>();
+        foreach (Match match in Alphanumeric().Matches(query.ToLowerInvariant()))
+            if (match.Value.Length >= 2 || char.IsDigit(match.Value[0])) literal.Add(match.Value);
+        return (literal, literal.Count > 0);
+    }
+
     /// <summary>Fewer than two content words, or a pure acknowledgement: no retrieval at all.</summary>
     internal static bool IsTrivial(string query)
     {

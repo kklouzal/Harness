@@ -346,7 +346,7 @@ public sealed class ActiveMemoryPostgreSqlTests
         summarizer.Reply = async (_, token) => { await Task.Delay(TimeSpan.FromSeconds(30), token); return "late"; };
         var watch = System.Diagnostics.Stopwatch.StartNew();
         Assert.NotNull(await scene.DeliverAsync("When exactly was Neo the beagle born in Lyon?"));
-        Assert.InRange(watch.Elapsed, TimeSpan.Zero, ActiveMemoryService.TextSummaryBudget + TimeSpan.FromSeconds(5));
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, ActiveMemoryService.TextBudget + TimeSpan.FromSeconds(5));
         summarizer.Reply = (_, _) => throw new HttpRequestException("refused", new System.Net.Sockets.SocketException(111));
         Assert.NotNull(await scene.DeliverAsync("Which city was Neo the beagle born in?"));
         Assert.Empty(tracker.Current());
@@ -355,6 +355,60 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.Null(await scene.DeliverAsync("What breed is Neo the dog?"));
         Assert.Equal(ActiveMemoryOutcomes.Unavailable, await scene.OutcomeAsync());
         Assert.Empty(tracker.Current());
+    }
+
+    // R12: embedding, search, rerank and summary share one deadline (3 s in text), so a slow embedding leaves the summary
+    // only what is left; before, each stage had its own budget and the two together took about 4.8 s.
+    [PostgreSqlFact]
+    public async Task TheStagesShareOneDeadlineSoTheFirstRequestWaitsAtMostTheBudget()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await Execute(scene.Cs, "UPDATE agents SET active_memory_summarize=TRUE WHERE id=@agent", ("agent", scene.Agent));
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02 in Lyon.");
+        await IndexPassagesAsync(scene.Services.Store);
+        scene.Services.Embedding.Delay = TimeSpan.FromMilliseconds(1_800);
+        var summaryBudget = TimeSpan.Zero;
+        scene.Services.Summarizer.Reply = async (_, token) =>
+        {
+            var waited = System.Diagnostics.Stopwatch.StartNew();
+            try { await Task.Delay(TimeSpan.FromSeconds(30), token); }
+            finally { summaryBudget = waited.Elapsed; }
+            return "late";
+        };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        // The strict no-model pick stands in for the summary that ran out of time.
+        Assert.Equal(ActiveMemoryService.Block("Pets › Neo: Neo the beagle was born on 2019-04-02 in Lyon."),
+            await scene.DeliverAsync("When was Neo the beagle born in Lyon?"));
+        Assert.InRange(watch.Elapsed, ActiveMemoryService.TextBudget, ActiveMemoryService.TextBudget + TimeSpan.FromSeconds(1));
+        Assert.InRange(summaryBudget, TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(1_250));
+
+        // A budget spent entirely on the embedding is an unavailable embedding: no note, the run goes on.
+        scene.Services.Embedding.Delay = TimeSpan.FromSeconds(30);
+        watch.Restart();
+        Assert.Null(await scene.DeliverAsync("Where was Neo the beagle born?"));
+        Assert.InRange(watch.Elapsed, ActiveMemoryService.EmbeddingBudget, ActiveMemoryService.EmbeddingBudget + TimeSpan.FromSeconds(1));
+        Assert.Equal(ActiveMemoryOutcomes.Unavailable, await scene.OutcomeAsync());
+        Assert.Equal("embedding", await Scalar<string>(scene.Cs, "SELECT scores->>'stage' FROM active_memory_notes ORDER BY created_at DESC LIMIT 1"));
+    }
+
+    // R10: English full text drops stop words at both ends, so a query of only stop words (a person named Will or May)
+    // matched nothing lexically; memory_search then matches its words as written.
+    [PostgreSqlFact]
+    public async Task MemorySearchMatchesAQueryOfOnlyStopWordsAsWritten()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var will = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "people/will", "Will", "## Phone\nHis number is 555-0100.");
+        var garden = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "garden", "Garden", "## Roses\nThe roses need water every week.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var recalled = Assert.Single(await MemoryRecallTestSupport.RecallAsync(scene.Cs, scene.Owner, scene.Agent, "Will?", 4, CancellationToken.None));
+        Assert.Equal((will.Id, "Page: Will › Phone\nHis number is 555-0100."), (recalled.Id, recalled.Content));
+        // A page whose passages are not built yet is matched whole, the same way.
+        var may = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "people/may", "May", "May lives in Lyon.");
+        Assert.Equal(may.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(scene.Cs, scene.Owner, scene.Agent, "may", 4, CancellationToken.None)).Id);
+        // Any content word keeps English full text, with its stemming.
+        Assert.Equal(garden.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(scene.Cs, scene.Owner, scene.Agent, "rose watering", 4, CancellationToken.None)).Id);
+        await Assert.ThrowsAsync<ArgumentException>(() => new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["will"], null,
+            new(true, null, false, false, LiteralWords: true), 20, CancellationToken.None));
     }
 
     [PostgreSqlFact]

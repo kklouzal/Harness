@@ -24,6 +24,36 @@ public sealed class ActiveMemoryUnitTests
         Assert.Equal(trivial, ActiveMemoryText.IsTrivial(ActiveMemoryText.Query(message)));
 
     [Fact]
+    public void MemorySearchFallsBackToTheWordsAsWrittenOnlyWhenNoContentWordIsLeft()
+    {
+        Assert.Equal("will|True", Show(ActiveMemoryText.SearchWords("Will?")));
+        Assert.Equal("who is may|True", Show(ActiveMemoryText.SearchWords("Who is May")));
+        Assert.Equal("phone number|False", Show(ActiveMemoryText.SearchWords("Will's phone number")));
+        Assert.Equal("|False", Show(ActiveMemoryText.SearchWords("! a _")));
+        static string Show((IReadOnlyList<string> Words, bool Literal) result) => string.Join(' ', result.Words) + "|" + result.Literal;
+    }
+
+    [Fact]
+    public void StagesShareOneDeadline()
+    {
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var deadline = new ActiveMemoryService.Deadline(clock, clock.GetTimestamp(), ActiveMemoryService.TextBudget);
+        Assert.Equal(ActiveMemoryService.EmbeddingBudget, deadline.Left(ActiveMemoryService.EmbeddingBudget));
+        Assert.Equal(ActiveMemoryService.TextBudget, deadline.Left(Timeout.InfiniteTimeSpan));
+        clock.Advance(TimeSpan.FromMilliseconds(1_800));
+        Assert.Equal(TimeSpan.FromMilliseconds(1_200), deadline.Left(ActiveMemoryService.RerankBudget));
+        clock.Advance(TimeSpan.FromSeconds(5));
+        Assert.Equal(TimeSpan.Zero, deadline.Left(ActiveMemoryService.RerankBudget));
+        using (var stage = deadline.Stage(ActiveMemoryService.RerankBudget, CancellationToken.None))
+            Assert.True(stage.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)));
+        var unbounded = ActiveMemoryService.Deadline.Unbounded(clock);
+        clock.Advance(TimeSpan.FromHours(1));
+        Assert.Equal(ActiveMemoryService.EmbeddingBudget, unbounded.Left(ActiveMemoryService.EmbeddingBudget));
+        using (var stage = unbounded.Stage(Timeout.InfiniteTimeSpan, CancellationToken.None))
+            Assert.False(stage.IsCancellationRequested);
+    }
+
+    [Fact]
     public void TheQueryDropsSpeakerPrefixesHeadersAndQuotes()
     {
         var query = ActiveMemoryText.Query("[Reply to a message from James]\n> the old quote\n[user: Ann]: What does Mochi eat?\n\n[User steering follow-up]\nand Neo?");

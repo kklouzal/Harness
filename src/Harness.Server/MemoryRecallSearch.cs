@@ -19,17 +19,27 @@ internal sealed class MemoryRecallSearch(string connectionString)
     // Full-text indexing of a transcript message stops here (agent_memories.search_vector); a vector covers the rest.
     internal const int MaximumIndexedTranscriptCharacters = 20_000;
 
-    internal sealed record Scope(bool Transcripts, Guid? ExcludeConversation, bool ExplicitRemembers, bool WholePageFallback);
+    /// <summary>
+    /// What one search reads. <paramref name="LiteralWords"/> matches the words as written (PostgreSQL's <c>simple</c>
+    /// configuration, computed per passage) instead of English full text: memory_search's query of only stop words, such as
+    /// a person named Will or May, which English full text cannot match at all. Saved memories only, never transcripts.
+    /// </summary>
+    internal sealed record Scope(bool Transcripts, Guid? ExcludeConversation, bool ExplicitRemembers, bool WholePageFallback,
+        bool LiteralWords = false);
 
     internal sealed record Result(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> VectorBackground);
 
     private sealed record Row(string Key, bool Wiki, Guid SourceId, string Title, string Header, string Content, DateTime Timestamp,
         double? Cosine, long? VectorRank, long? LexicalRank, bool LexicalMatch);
 
-    internal static string WikiSql => """
-        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery('english'::regconfig, @tsquery) END AS query),
+    private static string Configuration(bool literal) => literal ? "'simple'::regconfig" : "'english'::regconfig";
+
+    internal static string WikiSql(bool literal) => $"""
+        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery({Configuration(literal)}, @tsquery) END AS query),
         current_passages AS (
-            SELECT p.page_id, p.ordinal, p.header, p.content, p.search_vector, p.embedding, p.embedding_fingerprint,
+            SELECT p.page_id, p.ordinal, p.header, p.content,
+                   {(literal ? "to_tsvector('simple'::regconfig, p.header || E'\\n' || p.content)" : "p.search_vector")} AS search_vector,
+                   p.embedding, p.embedding_fingerprint,
                    p.embedding_dimensions, w.title, w.updated_at
             FROM memory_wiki_passages p
             JOIN agent_memory_wiki_pages w ON w.id = p.page_id AND w.revision = p.page_revision
@@ -47,7 +57,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
         ), lex AS (
             -- A passage whose page/section header names the subject ranks first, as the page's topic always did.
             SELECT page_id, ordinal, row_number() OVER (ORDER BY topic DESC, relevance DESC, page_id, ordinal) AS rank
-            FROM (SELECT c.page_id, c.ordinal, to_tsvector('english'::regconfig, c.header) @@ q.query AS topic,
+            FROM (SELECT c.page_id, c.ordinal, to_tsvector({Configuration(literal)}, c.header) @@ q.query AS topic,
                          ts_rank_cd(c.search_vector, q.query) AS relevance
                   FROM current_passages c CROSS JOIN q
                   WHERE q.query IS NOT NULL AND c.search_vector @@ q.query
@@ -65,21 +75,21 @@ internal sealed class MemoryRecallSearch(string connectionString)
 
     // memory_search only: a page whose passages are not yet built at its current revision is matched whole, lexically,
     // so an edit is never invisible while the indexer catches up; and explicit remembers still awaiting curation.
-    internal static string FallbackSql => """
-        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery('english'::regconfig, @tsquery) END AS query),
+    internal static string FallbackSql(bool literal) => $"""
+        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery({Configuration(literal)}, @tsquery) END AS query),
         pages AS (
             SELECT w.id, w.title, w.markdown, w.updated_at,
-                   (to_tsvector('english'::regconfig, w.title || ' ' || w.path) @@ q.query)::integer * 1000000
-                       + ts_rank_cd(to_tsvector('english'::regconfig, left(w.title || E'\n' || w.markdown, 200000)), q.query) AS relevance
+                   (to_tsvector({Configuration(literal)}, w.title || ' ' || w.path) @@ q.query)::integer * 1000000
+                       + ts_rank_cd(to_tsvector({Configuration(literal)}, left(w.title || E'\n' || w.markdown, 200000)), q.query) AS relevance
             FROM agent_memory_wiki_pages w CROSS JOIN q
             WHERE @fallback AND q.query IS NOT NULL AND w.owner_user_id = @owner AND w.agent_id = @agent
               AND NOT EXISTS (SELECT 1 FROM memory_wiki_passages p WHERE p.page_id = w.id AND p.page_revision = w.revision)
               AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
                   WHERE suppression.owner_user_id = @owner AND suppression.agent_id = @agent AND suppression.memory_id = w.id)
-              AND to_tsvector('english'::regconfig, left(w.title || ' ' || w.path || E'\n' || w.markdown, 200000)) @@ q.query
+              AND to_tsvector({Configuration(literal)}, left(w.title || ' ' || w.path || E'\n' || w.markdown, 200000)) @@ q.query
         ), remembers AS (
             SELECT stored.id, stored.content, stored.updated_at,
-                   ts_rank_cd(to_tsvector('english'::regconfig, stored.content), q.query) AS relevance
+                   ts_rank_cd(to_tsvector({Configuration(literal)}, stored.content), q.query) AS relevance
             FROM memory_write_candidates stored CROSS JOIN q
             WHERE @explicit AND q.query IS NOT NULL AND stored.owner_user_id = @owner AND stored.agent_id = @agent
               AND stored.origin = 'explicit' AND stored.action = 'remember'
@@ -87,7 +97,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
               AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
                   WHERE suppression.owner_user_id = stored.owner_user_id AND suppression.agent_id = stored.agent_id
                     AND suppression.memory_id = stored.id)
-              AND to_tsvector('english'::regconfig, stored.content) @@ q.query
+              AND to_tsvector({Configuration(literal)}, stored.content) @@ q.query
         )
         SELECT 'p:' || id, id, title, 'Page: ' || title, markdown, updated_at, relevance FROM pages
         UNION ALL
@@ -106,7 +116,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
                 WHERE sc.owner_user_id = @owner AND b.multi_user
             UNION SELECT task.child_conversation_id FROM subagent_tasks task WHERE task.owner_user_id = @owner
         ), eligible AS NOT MATERIALIZED (
-            -- Inlined into each list, so the vector scan and the full-text index scan each read only what they need.
+            -- Inlined where it is used: each list checks only its nearest rows, in order, until it is full.
             SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,
                    am.embedding_provider_fingerprint, am.embedding_dimensions, am.index_version, am.search_vector,
                    m.created_at, c.title
@@ -124,27 +134,40 @@ internal sealed class MemoryRecallSearch(string connectionString)
               AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
                   WHERE suppression.owner_user_id = am.owner_user_id AND suppression.agent_id = am.agent_id
                     AND suppression.memory_id IN (am.memory_id, am.source_message_id))
-        ), windows AS (
-            -- A long message's best window: its first vector and its extra windows as rows of one list, not a subquery per row.
-            SELECT e.memory_id, 1 - (e.embedding OPERATOR(public.<=>) @embedding::public.vector) AS cosine
-            FROM eligible e
-            WHERE @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
-              AND e.index_version = @index_version
-            UNION ALL
-            SELECT e.memory_id, 1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector)
-            FROM eligible e JOIN agent_memory_embedding_chunks chunk ON chunk.source_message_id = e.source_message_id
-            WHERE @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
-              AND e.index_version = @index_version
+        ), nearest AS MATERIALIZED (
+            -- Every current-profile vector of the agent, a long message by its best window, nearest first. Only the vectors
+            -- are read here; the eligibility joins run below for the nearest rows alone (review/active-memory/implementation.md,
+            -- "Recall latency"): exact, and 145 ms instead of 370 ms at 20,000 messages.
+            SELECT memory_id, max(cosine) AS cosine
+            FROM (SELECT am.memory_id, 1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector) AS cosine
+                  FROM agent_memories am
+                  WHERE @embedded AND am.owner_user_id = @owner AND am.agent_id = @agent
+                    AND am.embedding_provider_fingerprint = @fingerprint AND am.embedding_dimensions = @dimensions
+                    AND am.index_version = @index_version
+                  UNION ALL
+                  SELECT am.memory_id, 1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector)
+                  FROM agent_memory_embedding_chunks chunk
+                  JOIN agent_memories am ON am.source_message_id = chunk.source_message_id
+                  WHERE @embedded AND am.owner_user_id = @owner AND am.agent_id = @agent
+                    AND am.embedding_provider_fingerprint = @fingerprint AND am.embedding_dimensions = @dimensions
+                    AND am.index_version = @index_version) windows
+            GROUP BY memory_id
+            ORDER BY cosine DESC, memory_id
         ), vec AS (
             SELECT memory_id, cosine, row_number() OVER (ORDER BY cosine DESC, memory_id) AS rank
-            FROM (SELECT memory_id, max(cosine) AS cosine FROM windows GROUP BY memory_id
-                  ORDER BY cosine DESC, memory_id LIMIT @k) nearest
+            FROM (SELECT n.memory_id, n.cosine FROM nearest n
+                  WHERE EXISTS (SELECT 1 FROM eligible e WHERE e.memory_id = n.memory_id)
+                  ORDER BY n.cosine DESC, n.memory_id LIMIT @k) listed
+        ), matched AS MATERIALIZED (
+            SELECT am.memory_id, ts_rank_cd(am.search_vector, q.query) AS relevance
+            FROM agent_memories am CROSS JOIN q
+            WHERE q.query IS NOT NULL AND am.owner_user_id = @owner AND am.agent_id = @agent AND am.search_vector @@ q.query
+            ORDER BY relevance DESC, am.memory_id
         ), lex AS (
             SELECT memory_id, row_number() OVER (ORDER BY relevance DESC, memory_id) AS rank
-            FROM (SELECT e.memory_id, ts_rank_cd(e.search_vector, q.query) AS relevance
-                  FROM eligible e CROSS JOIN q
-                  WHERE q.query IS NOT NULL AND e.search_vector @@ q.query
-                  ORDER BY relevance DESC, e.memory_id LIMIT @k) matched
+            FROM (SELECT x.memory_id, x.relevance FROM matched x
+                  WHERE EXISTS (SELECT 1 FROM eligible e WHERE e.memory_id = x.memory_id)
+                  ORDER BY x.relevance DESC, x.memory_id LIMIT @k) listed
         ), chosen AS (
             SELECT memory_id FROM vec UNION SELECT memory_id FROM lex
         )
@@ -165,15 +188,17 @@ internal sealed class MemoryRecallSearch(string connectionString)
     internal async Task<Result> SearchAsync(Guid owner, Guid agent, IReadOnlyList<string> words, MemoryStore.QueryEmbedding? embedding,
         Scope scope, int limit, CancellationToken cancellationToken)
     {
+        if (scope.LiteralWords && scope.Transcripts)
+            throw new ArgumentException("Literal-word matching applies to saved memories only.", nameof(scope));
         var tsquery = ActiveMemoryText.TsQuery(words);
         var rows = new List<Row>();
         // One snapshot: curation replaces an explicit request with Wiki content atomically.
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
-        await using (var wiki = Command(WikiSql, ownerDb, owner, agent, tsquery, embedding))
+        await using (var wiki = Command(WikiSql(scope.LiteralWords), ownerDb, owner, agent, tsquery, embedding))
             await ReadAsync(wiki, rows, wiki: true, cancellationToken);
         if (scope.WholePageFallback || scope.ExplicitRemembers)
         {
-            await using var fallback = Command(FallbackSql, ownerDb, owner, agent, tsquery, embedding);
+            await using var fallback = Command(FallbackSql(scope.LiteralWords), ownerDb, owner, agent, tsquery, embedding);
             fallback.Parameters.AddWithValue("fallback", scope.WholePageFallback);
             fallback.Parameters.AddWithValue("explicit", scope.ExplicitRemembers);
             await using var reader = await fallback.ExecuteReaderAsync(cancellationToken);

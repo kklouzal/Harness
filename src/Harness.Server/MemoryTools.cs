@@ -17,6 +17,9 @@ internal static class MemoryTools
     internal const int MaxContentLength = 32_768;
     internal const int MaxSnippetLength = 500;
     internal const int MaxProviderResponseBytes = 1_048_576;
+    // memory_search waits this long for its query embedding: a hung embedding server then costs the call this much, not the
+    // provider timeout, and the Wiki is searched lexically with a coverage note (review/active-memory/implementation.md, R9).
+    internal static readonly TimeSpan SearchEmbeddingBudget = TimeSpan.FromSeconds(2);
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
@@ -505,42 +508,63 @@ internal sealed partial class MemoryStore
             ORDER BY term
             LIMIT 32
         ),
-        candidates AS (
-            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at, am.source_message_id,
-                   GREATEST(1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector),
-                       COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
-                           FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id=am.source_message_id),
-                           '-Infinity'::double precision)) AS semantic_score
-            FROM agent_memories am
-            JOIN messages m
-              ON m.id = am.source_message_id
-             AND m.owner_user_id = @owner_user_id
-             AND m.conversation_id = am.conversation_id
-             AND m.role IN ('user', 'assistant')
-             AND {TranscriptVisibility.MessageSql("m")}
-            JOIN conversations c
-              ON c.id = m.conversation_id
-             AND c.owner_user_id = @owner_user_id
-             AND c.agent_id = @agent_id
-            WHERE am.owner_user_id = @owner_user_id
-              AND am.agent_id = @agent_id
+        -- Every current-profile vector of the agent (a long message by its best window), nearest first, from the vectors
+        -- alone; the transcript joins then run for the nearest rows only, in this order, until the candidates are found
+        -- (review/active-memory/implementation.md, "Recall latency"). Exact: the index writer copies the message's
+        -- created_at into agent_memories, so the order equals the joined one.
+        nearest AS MATERIALIZED (
+            SELECT scored_window.memory_id, scored_window.source_message_id, scored_window.conversation_id,
+                   scored_window.created_at, max(scored_window.cosine) AS semantic_score
+            FROM (SELECT am.memory_id, am.source_message_id, am.conversation_id, am.created_at,
+                         1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector) AS cosine
+                  FROM agent_memories am
+                  WHERE am.owner_user_id = @owner_user_id AND am.agent_id = @agent_id
+                    AND am.embedding_provider = @embedding_provider AND am.embedding_model = @embedding_model
+                    AND am.embedding_dimensions = @embedding_dimensions AND am.index_version = @index_version
+                    AND am.embedding_provider_fingerprint = @provider_fingerprint
+                  UNION ALL
+                  SELECT am.memory_id, am.source_message_id, am.conversation_id, am.created_at,
+                         1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector)
+                  FROM agent_memory_embedding_chunks chunk
+                  JOIN agent_memories am ON am.source_message_id = chunk.source_message_id
+                  WHERE am.owner_user_id = @owner_user_id AND am.agent_id = @agent_id
+                    AND am.embedding_provider = @embedding_provider AND am.embedding_model = @embedding_model
+                    AND am.embedding_dimensions = @embedding_dimensions AND am.index_version = @index_version
+                    AND am.embedding_provider_fingerprint = @provider_fingerprint) scored_window
+            GROUP BY scored_window.memory_id, scored_window.source_message_id, scored_window.conversation_id, scored_window.created_at
+            ORDER BY semantic_score DESC, scored_window.created_at DESC, scored_window.memory_id
+        ),
+        listed AS (
+            SELECT n.memory_id, n.semantic_score FROM nearest n
+            WHERE EXISTS (
+                SELECT 1
+                FROM messages m
+                JOIN conversations c
+                  ON c.id = m.conversation_id
+                 AND c.owner_user_id = @owner_user_id
+                 AND c.agent_id = @agent_id
+                WHERE m.id = n.source_message_id
+                  AND m.owner_user_id = @owner_user_id
+                  AND m.conversation_id = n.conversation_id
+                  AND m.role IN ('user', 'assistant')
+                  AND {TranscriptVisibility.MessageSql("m")})
               AND NOT EXISTS (
                   SELECT 1 FROM memory_index_jobs job
-                  WHERE job.source_message_id = am.source_message_id)
+                  WHERE job.source_message_id = n.source_message_id)
               AND NOT EXISTS (
                   SELECT 1
                   FROM agent_memory_recall_suppressions suppression
-                  WHERE suppression.owner_user_id = am.owner_user_id
-                    AND suppression.agent_id = am.agent_id
-                    AND suppression.memory_id IN (am.memory_id, am.source_message_id))
-              AND am.embedding_provider = @embedding_provider
-              AND am.embedding_model = @embedding_model
-              AND am.embedding_dimensions = @embedding_dimensions
-              AND am.index_version = @index_version
-              AND am.embedding_provider_fingerprint=@provider_fingerprint
-            ORDER BY semantic_score DESC,
-                     m.created_at DESC, am.memory_id
+                  WHERE suppression.owner_user_id = @owner_user_id
+                    AND suppression.agent_id = @agent_id
+                    AND suppression.memory_id IN (n.memory_id, n.source_message_id))
+            ORDER BY n.semantic_score DESC, n.created_at DESC, n.memory_id
             LIMIT @candidate_limit
+        ),
+        candidates AS (
+            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at, am.source_message_id, listed.semantic_score
+            FROM listed
+            JOIN agent_memories am ON am.memory_id = listed.memory_id
+            JOIN messages m ON m.id = am.source_message_id
         ),
         scored AS (
             SELECT c.*,
@@ -656,6 +680,28 @@ internal sealed partial class MemoryStore
                 _indexWake?.Signal();
             }
             throw unavailable;
+        }
+    }
+
+    /// <summary>
+    /// <see cref="EmbedQueryAsync(Guid, string, CancellationToken)"/> waited for at most <paramref name="budget"/>, so a hung
+    /// embedding server cannot hold up the lexical results that need no vector. Running out of it is unavailability
+    /// ("unreachable or busy"), not cancellation: only <paramref name="cancellationToken"/> cancels.
+    /// </summary>
+    internal async Task<QueryEmbedding> EmbedQueryAsync(Guid ownerUserId, string query, TimeSpan budget, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(budget > TimeSpan.Zero ? budget : TimeSpan.Zero);
+        try
+        {
+            return await EmbedQueryAsync(ownerUserId, query, deadline.Token);
+        }
+        // Whatever the transport made of the cancellation (usually OperationCanceledException).
+        catch (Exception exception) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested
+            && exception is not ConversationRecallUnavailableException)
+        {
+            throw ConversationRecallUnavailableException.TryCreate(new TimeoutException(
+                $"The query embedding did not finish within {budget.TotalMilliseconds:0} ms.", exception))!;
         }
     }
 

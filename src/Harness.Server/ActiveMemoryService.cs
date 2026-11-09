@@ -27,10 +27,12 @@ internal sealed partial class ActiveMemoryService(
     internal const int RerankDepth = 4;
     internal const int SummarizerCompletionTokens = 120;
     private const int SummarizerResponseBytes = 16_384;
+    // Per-stage caps, each further bounded by what is left of the input's whole budget (TextBudget / VoiceBudget), so the
+    // stages share one deadline: active memory never holds the first provider call back longer than that.
     internal static readonly TimeSpan EmbeddingBudget = TimeSpan.FromSeconds(2);
     internal static readonly TimeSpan RerankBudget = TimeSpan.FromSeconds(2);
-    internal static readonly TimeSpan TextSummaryBudget = TimeSpan.FromSeconds(3);
-    internal static readonly TimeSpan VoiceSummaryBudget = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan TextBudget = TimeSpan.FromSeconds(3);
+    internal static readonly TimeSpan VoiceBudget = TimeSpan.FromSeconds(2);
 
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -42,6 +44,34 @@ internal sealed partial class ActiveMemoryService(
 
     internal sealed record Eligibility(bool Eligible, bool Summarize, bool PastConversations, bool Voice, bool Recorded,
         IReadOnlyList<string> PreviousSources, Guid AgentId);
+
+    /// <summary>
+    /// What is left of one input's time budget, counted from the start of its delivery. Each stage waits at most its own cap
+    /// and never past the deadline; an exhausted budget is a stage timing out (its fallback decides), never a failed run.
+    /// </summary>
+    internal readonly record struct Deadline(TimeProvider Clock, long Started, TimeSpan Budget)
+    {
+        /// <summary>Weekly calibration: only the per-stage caps apply.</summary>
+        internal static Deadline Unbounded(TimeProvider clock) => new(clock, clock.GetTimestamp(), Timeout.InfiniteTimeSpan);
+
+        /// <summary>The time a stage capped at <paramref name="cap"/> (infinite allowed) may take now.</summary>
+        internal TimeSpan Left(TimeSpan cap)
+        {
+            if (Budget == Timeout.InfiniteTimeSpan) return cap;
+            var left = Budget - Clock.GetElapsedTime(Started);
+            if (left < TimeSpan.Zero) left = TimeSpan.Zero;
+            return cap == Timeout.InfiniteTimeSpan || left < cap ? left : cap;
+        }
+
+        /// <summary>A token that cancels with <paramref name="cancellationToken"/> or when the stage's time is up.</summary>
+        internal CancellationTokenSource Stage(TimeSpan cap, CancellationToken cancellationToken)
+        {
+            var source = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var left = Left(cap);
+            if (left != Timeout.InfiniteTimeSpan) source.CancelAfter(left);
+            return source;
+        }
+    }
 
     /// <summary>The recorded block for this input (existing or new), or null when nothing is injected.</summary>
     internal async Task<string?> DeliverAsync(Input input, CancellationToken cancellationToken)
@@ -60,10 +90,11 @@ internal sealed partial class ActiveMemoryService(
         }
         if (!eligibility.Eligible) return null;
         if (eligibility.Recorded) return await ReadRecordedAsync(input, cancellationToken);
+        var deadline = new Deadline(clock, started, eligibility.Voice ? VoiceBudget : TextBudget);
         Decision decision;
         try
         {
-            decision = await DecideAsync(input, eligibility, cancellationToken);
+            decision = await DecideAsync(input, eligibility, deadline, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -94,7 +125,7 @@ internal sealed partial class ActiveMemoryService(
 
     internal sealed record Decision(string Outcome, string? Note, IReadOnlyList<string> Sources, string ScoresJson, string Mode);
 
-    private async Task<Decision> DecideAsync(Input input, Eligibility eligibility, CancellationToken cancellationToken)
+    private async Task<Decision> DecideAsync(Input input, Eligibility eligibility, Deadline deadline, CancellationToken cancellationToken)
     {
         var mode = eligibility.Summarize ? "summarize" : "strict";
         var owner = input.Claim.OwnerUserId;
@@ -111,8 +142,9 @@ internal sealed partial class ActiveMemoryService(
         thresholds ??= withoutReranker;
         if (thresholds is null) return new(ActiveMemoryOutcomes.Uncalibrated, null, [], "{}", mode);
         var retrieval = await RetrieveAsync(owner, eligibility.AgentId, input.Claim.ConversationId, query, eligibility.PastConversations,
-            reranker, cancellationToken);
-        if (retrieval is null) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"embedding"}""", mode);
+            reranker, deadline, cancellationToken);
+        if (retrieval.UnavailableStage is { } stage)
+            return new(ActiveMemoryOutcomes.Unavailable, null, [], $$"""{"stage":"{{stage}}"}""", mode);
         if (retrieval.Candidates.Count == 0) return new(ActiveMemoryOutcomes.NoCandidates, null, [], ActiveMemoryGate.ScoresJson(null, 0, false), mode);
         if (reranker is not null && !retrieval.Reranked)
         {
@@ -120,40 +152,59 @@ internal sealed partial class ActiveMemoryService(
             if (withoutReranker is null) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"rerank"}""", mode);
             thresholds = withoutReranker;
         }
-        return await ConcludeAsync(input, eligibility, query, retrieval.Candidates, retrieval.Background, retrieval.Reranked, thresholds, cancellationToken);
+        return await ConcludeAsync(input, eligibility, query, retrieval.Candidates, retrieval.Background, retrieval.Reranked, thresholds,
+            deadline, cancellationToken);
     }
 
-    /// <summary>Candidates for one query as the gate sees them; null when the query cannot be embedded.</summary>
-    internal sealed record Retrieval(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> Background, bool Reranked);
+    /// <summary>
+    /// Candidates for one query as the gate sees them, or the stage (<c>embedding</c>, <c>search</c>) that could not finish
+    /// within its time with no candidates.
+    /// </summary>
+    internal sealed record Retrieval(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> Background, bool Reranked,
+        string? UnavailableStage = null)
+    {
+        internal static Retrieval Unavailable(string stage) => new([], [], false, stage);
+    }
 
     /// <summary>
     /// Query embedding, hybrid search and, with a reranker, reranking of the top <see cref="RerankDepth"/> (which then become
     /// the candidate list). Shared by the per-message decision and weekly calibration, so both measure the same thing.
     /// </summary>
-    internal async Task<Retrieval?> RetrieveAsync(Guid owner, Guid agent, Guid? excludeConversation, string query, bool pastConversations,
-        (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker, CancellationToken cancellationToken)
+    internal async Task<Retrieval> RetrieveAsync(Guid owner, Guid agent, Guid? excludeConversation, string query, bool pastConversations,
+        (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker, Deadline deadline, CancellationToken cancellationToken)
     {
         MemoryStore.QueryEmbedding embedding;
-        using (var embed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+        try
         {
-            embed.CancelAfter(EmbeddingBudget);
-            try { embedding = await memoryStore.EmbedQueryAsync(owner, query, embed.Token); }
-            catch (ConversationRecallUnavailableException) when (!cancellationToken.IsCancellationRequested)
+            embedding = await memoryStore.EmbedQueryAsync(owner, query, deadline.Left(EmbeddingBudget), cancellationToken);
+        }
+        catch (ConversationRecallUnavailableException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return Retrieval.Unavailable("embedding");
+        }
+        MemoryRecallSearch.Result search;
+        using (var stage = deadline.Stage(Timeout.InfiniteTimeSpan, cancellationToken))
+        {
+            try
             {
-                return null;
+                search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, ActiveMemoryText.ContentWords(query), embedding,
+                    new(pastConversations, excludeConversation, ExplicitRemembers: false, WholePageFallback: false),
+                    MemoryRecallSearch.ListSize, stage.Token);
+            }
+            catch (Exception exception) when (stage.IsCancellationRequested && !cancellationToken.IsCancellationRequested
+                && exception is OperationCanceledException or NpgsqlException)
+            {
+                return Retrieval.Unavailable("search");
             }
         }
-        var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, ActiveMemoryText.ContentWords(query), embedding,
-            new(pastConversations, excludeConversation, ExplicitRemembers: false, WholePageFallback: false),
-            MemoryRecallSearch.ListSize, cancellationToken);
         if (search.Candidates.Count == 0 || reranker is not { } rerank) return new(search.Candidates, search.VectorBackground, false);
-        var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, search.Candidates, cancellationToken);
+        var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, search.Candidates, deadline, cancellationToken);
         return scored is null ? new(search.Candidates, search.VectorBackground, false) : new(scored, search.VectorBackground, true);
     }
 
     // Gate, repetition guards, note. Shared by DecideAsync and the calibration harness's offline replay.
     private async Task<Decision> ConcludeAsync(Input input, Eligibility eligibility, string query, IReadOnlyList<ActiveMemoryCandidate> candidates,
-        IReadOnlyList<double> background, bool reranked, ActiveMemoryThresholds thresholds, CancellationToken cancellationToken)
+        IReadOnlyList<double> background, bool reranked, ActiveMemoryThresholds thresholds, Deadline deadline, CancellationToken cancellationToken)
     {
         var mode = eligibility.Summarize ? "summarize" : "strict";
         var gate = ActiveMemoryGate.Evaluate(candidates, background, reranked, eligibility.Summarize ? thresholds.Summarize : thresholds.Strict, eligibility.Summarize);
@@ -163,7 +214,7 @@ internal sealed partial class ActiveMemoryService(
         if (selected.Count == 0) return new(ActiveMemoryOutcomes.Repeated, null, [], Scores(), mode);
         var sources = selected.Select(candidate => candidate.Key).ToArray();
         if (!eligibility.Summarize) return new(ActiveMemoryOutcomes.Injected, PassageNote(selected[0]), sources[..1], Scores(), mode);
-        var summary = await SummarizeAsync(input.Claim.OwnerUserId, query, selected, eligibility.Voice, cancellationToken);
+        var summary = await SummarizeAsync(input.Claim.OwnerUserId, query, selected, deadline, cancellationToken);
         if (summary.Outcome == SummaryOutcome.Note) return new(ActiveMemoryOutcomes.Injected, summary.Note, sources, Scores("note"), mode);
         if (summary.Outcome == SummaryOutcome.None) return new(ActiveMemoryOutcomes.ModelNone, null, [], Scores("none"), mode);
         // Timeout, error, outage or a rejected note: the no-model pick, only if it passes the strict gate.
@@ -230,14 +281,13 @@ internal sealed partial class ActiveMemoryService(
     }
 
     private async Task<IReadOnlyList<ActiveMemoryCandidate>?> TryRerankAsync(ProviderConfig provider, IProviderRerankingCapability capability,
-        string query, IReadOnlyList<ActiveMemoryCandidate> candidates, CancellationToken cancellationToken)
+        string query, IReadOnlyList<ActiveMemoryCandidate> candidates, Deadline deadline, CancellationToken cancellationToken)
     {
         var top = candidates.Take(RerankDepth).ToArray();
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(RerankBudget < provider.RequestTimeout ? RerankBudget : provider.RequestTimeout);
+        using var stage = deadline.Stage(RerankBudget < provider.RequestTimeout ? RerankBudget : provider.RequestTimeout, cancellationToken);
         try
         {
-            var scores = await capability.RerankAsync(provider, query, top.Select(RerankText).ToArray(), deadline.Token);
+            var scores = await capability.RerankAsync(provider, query, top.Select(RerankText).ToArray(), stage.Token);
             if (scores.Count != top.Length || scores.Any(score => !double.IsFinite(score)))
                 throw new ProviderProtocolException("The reranker returned an unusable score list.");
             return top.Select((candidate, index) => candidate with { Rerank = scores[index] }).ToArray();
@@ -282,21 +332,20 @@ internal sealed partial class ActiveMemoryService(
         return [HarnessMessage.Instruction(SummaryInstructions), HarnessMessage.User(builder.ToString())];
     }
 
-    private async Task<Summary> SummarizeAsync(Guid owner, string query, IReadOnlyList<ActiveMemoryCandidate> passages, bool voice,
+    private async Task<Summary> SummarizeAsync(Guid owner, string query, IReadOnlyList<ActiveMemoryCandidate> passages, Deadline deadline,
         CancellationToken cancellationToken)
     {
         var provider = await providerRegistry.GetDefaultCompactionAsync(owner, cancellationToken);
         if (provider is null || !provider.VisibleTo(owner) || !provider.Enabled || outages?.Get(provider.Id) is not null
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out var completion))
             return new(SummaryOutcome.Unavailable, null);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var budget = voice ? VoiceSummaryBudget : TextSummaryBudget;
-        deadline.CancelAfter(budget < provider.RequestTimeout ? budget : provider.RequestTimeout);
+        // Whatever the earlier stages left of the input's budget.
+        using var stage = deadline.Stage(provider.RequestTimeout, cancellationToken);
         try
         {
             var response = await completion!.CompleteNonStreamingAsync(provider, SummaryPrompt(query, passages),
                 SummarizerCompletionTokens, 0, SummarizerResponseBytes, HarnessPromptCaching.PreferReuse,
-                new HarnessTextCompletionOptions(EnableThinking: false), deadline.Token);
+                new HarnessTextCompletionOptions(EnableThinking: false), stage.Token);
             if (response.FinishReason != HarnessFinishReason.Completed || response.FunctionCall is not null)
                 return new(SummaryOutcome.Rejected, null);
             return Validate(response.Content, passages);

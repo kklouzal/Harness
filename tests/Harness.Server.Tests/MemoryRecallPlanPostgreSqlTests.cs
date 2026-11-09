@@ -11,7 +11,7 @@ namespace Harness.Server.Tests;
 public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
 {
     [PostgreSqlFact]
-    public async Task RecallPlanUsesBoundedChunkLookupsAndReturnsWholeSourceOnceAtNativeDimensions()
+    public async Task RecallPlanReadsEachChunkOnceWithoutSpillingAndReturnsWholeSourceOnceAtNativeDimensions()
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(120));
@@ -102,12 +102,12 @@ public sealed partial class MemoryStorePostgreSqlTests(ITestOutputHelper output)
                 .Where(node => node.TryGetProperty("Relation Name", out var relation)
                     && relation.GetString() == "agent_memory_embedding_chunks").ToArray();
             Assert.NotEmpty(chunkScans);
-            Assert.All(chunkScans, node =>
-            {
-                Assert.Contains(Walk(node), scan => scan.TryGetProperty("Index Cond", out var condition)
-                    && condition.GetString()!.Contains("source_message_id", StringComparison.Ordinal));
-                Assert.InRange(node.GetProperty("Actual Rows").GetDouble(), 0, HarnessProviderLimits.MaxEmbeddingChunks - 1);
-            });
+            // Each chunk is compared at most once per search, whether the plan reads the agent's chunks in one pass or looks
+            // them up by source (review/active-memory/implementation.md, "Recall latency"), and nothing spills to disk.
+            Assert.InRange(chunkScans.Sum(node => node.GetProperty("Actual Rows").GetDouble() * node.GetProperty("Actual Loops").GetDouble()),
+                0, sources + HarnessProviderLimits.MaxEmbeddingChunks - 2);
+            Assert.All(Walk(plan.RootElement[0].GetProperty("Plan")), node =>
+                Assert.Equal(0, node.TryGetProperty("Temp Written Blocks", out var spilled) ? spilled.GetDouble() : 0));
         }
 
         var handler = new EmbeddingHandler(_ => queryVector);
