@@ -137,8 +137,8 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'feedback' ? 'true' : undefined} onClick={() => openSettingsSection('feedback')} type="button">
-        <span><strong>Feedback</strong><small>Submissions to triage</small></span>
-        {newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} new feedback`} />}
+        <span><strong>Feedback</strong><small>Review and overview</small></span>
+        {newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} feedback awaiting review`} />}
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
     </nav>
@@ -172,6 +172,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
             {provider.isDefaultMusicGeneration && <span>Music default</span>}
             {provider.isDefaultSoundEffectGeneration && <span>Sound-effect default</span>}
             {provider.isDefaultReranking && <span>Reranking default</span>}
+            {provider.isDefaultFeedbackCuration && <span>Feedback curation</span>}
             {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
             {provider.isDefaultSkillLearning && <span>Skill learning</span>}
           </div>
@@ -381,6 +382,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const supportsMusicGeneration = supports('musicGeneration')
   const supportsSoundEffectGeneration = supports('soundEffectGeneration')
   const supportsReranking = supports('reranking')
+  const supportsFeedbackCuration = supports('feedbackCuration')
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader
@@ -399,6 +401,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {provider.isDefaultMusicGeneration && <span>Default music generation</span>}
       {provider.isDefaultSoundEffectGeneration && <span>Default sound effects</span>}
       {provider.isDefaultReranking && <span>Default reranking</span>}
+      {provider.isDefaultFeedbackCuration && <span>Feedback curation</span>}
       {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
       {provider.isDefaultSkillLearning && <span>Skill learning</span>}
     </div>
@@ -442,7 +445,14 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {supportsReranking && (provider.isDefaultReranking
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking'), 'DELETE', 'clear-reranking', 'Reranking default cleared.')} type="button">Clear reranking default</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking', provider.id), 'PUT', `default-reranking:${provider.id}`, 'Default reranking provider saved.')} type="button">Set reranking default</button>)}
+      {supportsFeedbackCuration && (provider.isDefaultFeedbackCuration
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation'), 'DELETE', 'clear-feedback-curation', 'Feedback curation provider cleared; curation stops until another is chosen.')} type="button">Clear feedback curation</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('feedback-curation', provider.id), 'PUT', `default-feedback-curation:${provider.id}`, 'Feedback curation provider saved.')} type="button">Set feedback curation</button>)}
     </div>
+    {supportsFeedbackCuration && provider.leavesNetwork && <p className="provider-network-warning" role="note">
+      <strong>Outside your network.</strong> {provider.isDefaultFeedbackCuration ? 'As the Feedback curation provider, it receives' : 'As the Feedback curation provider, it would receive'} the
+      text and screenshots of every feedback submission, so they leave this deployment.
+    </p>}
     <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
       <div>
         <div><strong>Remove provider</strong><p>Its conversations move to the chat default; history is kept.</p></div>

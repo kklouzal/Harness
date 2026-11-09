@@ -34,11 +34,18 @@ const messages = [
 ]
 const conversation = { id: conversationId, ownerUserId: fixtureUserId, agentId, title: 'Release check', providerId, providerName: 'Fixture provider',
   selectedModel: 'fixture-model', reasoningEffort: null, projectId: null, parentConversationId: null }
-const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [] }
-const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
-  enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true, isDefaultCompaction: false,
+const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'], supportedPurposes: ['chat', 'feedbackCuration'],
+  configurationFields: [{ key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null,
+    maximumLength: 2000, projectionName: 'baseUrl' }] }
+// Its address is a public host name, so Settings warns that feedback curation would send feedback outside the network.
+const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'https://fixture.example/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
+  enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'https://fixture.example/v1' }, isDefaultChat: true, isDefaultCompaction: false,
   isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false,
-  isDefaultGoalLedger: false, isDefaultSkillLearning: false, credential: { configured: false, kind: 'none', username: null } }
+  isDefaultGoalLedger: false, isDefaultSkillLearning: false, isDefaultFeedbackCuration: false, leavesNetwork: true,
+  credential: { configured: false, kind: 'none', username: null } }
+/** The Feedback curation role's selections, in order (PUT selects, DELETE clears). */
+export const curationRoleRequests = []
+export { providerId }
 const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
   archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
   compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
@@ -72,6 +79,12 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (url.origin !== origin) { errors.push('Unexpected external request ' + url.origin); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
+    if (pathname === `/api/providers/default-feedback-curation/${providerId}` && request.method() === 'PUT'
+      || pathname === '/api/providers/default-feedback-curation' && request.method() === 'DELETE') {
+      curationRoleRequests.push(`${request.method()} ${pathname}`)
+      provider.isDefaultFeedbackCuration = request.method() === 'PUT'
+      return route.fulfill({ status: 204 })
+    }
     if (pathname.startsWith('/api/feedback') || pathname.startsWith('/api/admin/feedback')) {
       const answer = await feedback(request, url)
       if (answer) return route.fulfill(answer)

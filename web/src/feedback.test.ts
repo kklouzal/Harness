@@ -104,16 +104,27 @@ test('the form sends the trimmed body, the context only when kept, and every scr
 
 test('responses are decoded strictly', () => {
   const id = '11111111-1111-4111-8111-111111111111', shot = '22222222-2222-4222-8222-222222222222'
-  const summary = { id, category: 'bug', excerpt: 'x', status: 'new', screenshotCount: 1, createdAt: '2026-11-09T12:00:00Z',
-    updatedAt: '2026-11-09T12:00:00Z', submitter: null, duplicateOf: null, revision: null }
-  assert.equal(decodeFeedbackPage({ items: [summary], nextBefore: null, newCount: null }).items[0]!.id, id)
-  assert.throws(() => decodeFeedbackPage({ items: [{ ...summary, status: 'closed' }], nextBefore: null, newCount: null }))
-  assert.throws(() => decodeFeedbackPage({ items: [{ ...summary, category: 'question' }], nextBefore: null, newCount: null }))
-  const detail = { summary, body: 'x', context: null, adminNote: null, statusChangedBy: null, statusChangedAt: null, own: true,
+  // A submitter's view: their status, no Administrator fields.
+  const summary = { id, category: 'bug', excerpt: 'x', status: 'received', screenshotCount: 1, createdAt: '2026-11-09T12:00:00Z',
+    updatedAt: '2026-11-09T12:00:00Z', submitter: null, reviewState: null, resolution: null, revision: null, curation: null, topicId: null }
+  assert.equal(decodeFeedbackPage({ items: [summary], nextBefore: null }).items[0]!.status, 'received')
+  for (const status of ['new', 'triaged', 'duplicate', 'closed'])
+    assert.throws(() => decodeFeedbackPage({ items: [{ ...summary, status }], nextBefore: null }), status)
+  assert.throws(() => decodeFeedbackPage({ items: [{ ...summary, category: 'question' }], nextBefore: null }))
+  // An Administrator's: the review state and the curator's brief.
+  const admin = { ...summary, status: 'under_review', reviewState: 'in_discussion', revision: 3, topicId: shot,
+    submitter: { id, displayName: 'Alice', username: 'alice' }, curation: { verdict: 'actionable', summary: 'S', jobKind: 'reply', jobState: 'pending' } }
+  const decoded = decodeFeedbackPage({ items: [admin], nextBefore: null }).items[0]!
+  assert.equal(decoded.reviewState, 'in_discussion')
+  assert.equal(decoded.curation?.jobState, 'pending')
+  assert.throws(() => decodeFeedbackPage({ items: [{ ...admin, reviewState: 'new' }], nextBefore: null }))
+  assert.throws(() => decodeFeedbackPage({ items: [{ ...admin, curation: { verdict: 1 } }], nextBefore: null }))
+  const detail = { summary, body: 'x', context: null, adminNote: null, stateChangedBy: null, stateChangedAt: null, own: true,
     screenshots: [{ id: shot, ordinal: 0, width: 1, height: 1, byteLength: 1, url: `/api/feedback/${id}/screenshots/${shot}` }] }
   assert.equal(decodeFeedbackDetail(detail).screenshots[0]!.url, `/api/feedback/${id}/screenshots/${shot}`)
   // A screenshot URL is only ever this feedback's own route.
   assert.throws(() => decodeFeedbackDetail({ ...detail, screenshots: [{ ...detail.screenshots[0], url: 'https://elsewhere.test/x.png' }] }))
-  assert.equal(feedbackPaths.all({ category: 'bug', status: null }, id), `/api/admin/feedback?category=bug&before=${id}`)
-  assert.equal(feedbackPaths.all({ category: null, status: null }, null), '/api/admin/feedback')
+  assert.equal(feedbackPaths.all({ category: 'bug', state: null }, id), `/api/admin/feedback?category=bug&before=${id}`)
+  assert.equal(feedbackPaths.all({ category: null, state: 'awaiting_review' }, null), '/api/admin/feedback?state=awaiting_review')
+  assert.equal(feedbackPaths.all({ category: null, state: null }, null), '/api/admin/feedback')
 })

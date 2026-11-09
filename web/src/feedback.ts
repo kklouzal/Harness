@@ -11,17 +11,43 @@ export type FeedbackCategory = typeof FEEDBACK_CATEGORIES[number]['value']
 const categoryValues: readonly FeedbackCategory[] = FEEDBACK_CATEGORIES.map((category) => category.value)
 export const feedbackCategoryLabel = (value: FeedbackCategory): string => FEEDBACK_CATEGORIES.find((category) => category.value === value)!.label
 
+/** What a submitter sees (FeedbackContract.SubmitterStatuses): Received, then Under review, then Planned, Done or Declined. */
 export const FEEDBACK_STATUSES = [
-  { value: 'new', label: 'New' },
-  { value: 'triaged', label: 'Triaged' },
+  { value: 'received', label: 'Received' },
+  { value: 'under_review', label: 'Under review' },
   { value: 'planned', label: 'Planned' },
   { value: 'done', label: 'Done' },
   { value: 'declined', label: 'Declined' },
-  { value: 'duplicate', label: 'Duplicate' },
 ] as const
 export type FeedbackStatus = typeof FEEDBACK_STATUSES[number]['value']
 const statusValues: readonly FeedbackStatus[] = FEEDBACK_STATUSES.map((status) => status.value)
 export const feedbackStatusLabel = (value: FeedbackStatus): string => FEEDBACK_STATUSES.find((status) => status.value === value)!.label
+
+/** The Administrators' workflow (FeedbackContract.ReviewStates), one tab each. */
+export const REVIEW_STATES = [
+  { value: 'awaiting_review', label: 'Awaiting review' },
+  { value: 'in_discussion', label: 'In discussion' },
+  { value: 'ready', label: 'Ready' },
+  { value: 'declined', label: 'Declined' },
+] as const
+export type ReviewState = typeof REVIEW_STATES[number]['value']
+const reviewStateValues: readonly ReviewState[] = REVIEW_STATES.map((state) => state.value)
+export const reviewStateLabel = (value: ReviewState): string => REVIEW_STATES.find((state) => state.value === value)!.label
+
+/** An overview topic's decision (FeedbackContract.TopicStatuses), copied onto its ready submissions. */
+export const TOPIC_STATUSES = [
+  { value: 'open', label: 'Open' },
+  { value: 'planned', label: 'Planned' },
+  { value: 'done', label: 'Done' },
+  { value: 'declined', label: 'Declined' },
+] as const
+export type TopicStatus = typeof TOPIC_STATUSES[number]['value']
+export const topicStatusValues: readonly TopicStatus[] = TOPIC_STATUSES.map((status) => status.value)
+export const topicStatusLabel = (value: TopicStatus): string => TOPIC_STATUSES.find((status) => status.value === value)!.label
+
+export const MAX_REVIEW_MESSAGE = 8_000
+export const MAX_DIRECTION = 4_000
+export const MAX_DECLINE_REASON = 2_000
 
 export const MAX_FEEDBACK_BODY = 20_000
 export const MAX_ADMIN_NOTE = 4_000
@@ -160,18 +186,24 @@ export function feedbackForm(draft: FeedbackDraft, context: FeedbackContext | nu
 // Responses.
 
 export type FeedbackSubmitter = Readonly<{ id: string; displayName: string; username: string }>
+/** The latest curator analysis's verdict and summary, and the submission's most relevant curation job. */
+export type FeedbackCurationBrief = Readonly<{ verdict: string | null; summary: string | null; jobKind: string | null; jobState: string | null }>
 export type FeedbackSummary = Readonly<{
   id: string
   category: FeedbackCategory
   excerpt: string
+  /** The submitter's status; an Administrator works from reviewState. */
   status: FeedbackStatus
   screenshotCount: number
   createdAt: string
   updatedAt: string
   /** Administrator fields: null in a submitter's own view. */
   submitter: FeedbackSubmitter | null
-  duplicateOf: string | null
+  reviewState: ReviewState | null
+  resolution: string | null
   revision: number | null
+  curation: FeedbackCurationBrief | null
+  topicId: string | null
 }>
 export type FeedbackScreenshotView = Readonly<{ id: string; ordinal: number; width: number; height: number; byteLength: number; url: string }>
 export type FeedbackDetail = Readonly<{
@@ -179,44 +211,57 @@ export type FeedbackDetail = Readonly<{
   body: string
   context: Record<string, unknown> | null
   adminNote: string | null
-  statusChangedBy: string | null
-  statusChangedAt: string | null
+  stateChangedBy: string | null
+  stateChangedAt: string | null
   own: boolean
   screenshots: readonly FeedbackScreenshotView[]
 }>
-export type FeedbackPage = Readonly<{ items: readonly FeedbackSummary[]; nextBefore: string | null; newCount: number | null }>
+export type FeedbackPage = Readonly<{ items: readonly FeedbackSummary[]; nextBefore: string | null }>
 
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const isId = (value: unknown): value is string => typeof value === 'string' && uuid.test(value)
-const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
-const isStamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
-const invalid = (what: string): never => { throw new Error(`The server's ${what} could not be read.`) }
+export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+export const isId = (value: unknown): value is string => typeof value === 'string' && uuid.test(value)
+export const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
+export const isStamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
+export const invalid = (what: string): never => { throw new Error(`The server's ${what} could not be read.`) }
+
+const optionalText = (value: unknown): value is string | null => value === null || typeof value === 'string'
+
+function decodeCurationBrief(value: unknown): FeedbackCurationBrief | null {
+  if (value === null || value === undefined) return null
+  if (!isRecord(value) || !optionalText(value.verdict) || !optionalText(value.summary) || !optionalText(value.jobKind) || !optionalText(value.jobState))
+    return invalid('feedback curation')
+  return { verdict: value.verdict, summary: value.summary, jobKind: value.jobKind, jobState: value.jobState }
+}
 
 export function decodeFeedbackSummary(value: unknown): FeedbackSummary {
   if (!isRecord(value) || !isId(value.id) || !isOneOf(categoryValues, value.category) || typeof value.excerpt !== 'string'
     || !isOneOf(statusValues, value.status) || !isCount(value.screenshotCount) || !isStamp(value.createdAt) || !isStamp(value.updatedAt)
-    || !(value.duplicateOf === null || isId(value.duplicateOf)) || !(value.revision === null || isCount(value.revision)))
+    || !(value.reviewState === null || value.reviewState === undefined || isOneOf(reviewStateValues, value.reviewState))
+    || !(value.resolution === null || value.resolution === undefined || typeof value.resolution === 'string')
+    || !(value.topicId === null || value.topicId === undefined || isId(value.topicId))
+    || !(value.revision === null || isCount(value.revision)))
     return invalid('feedback entry')
   const submitter = value.submitter
   if (!(submitter === null || isRecord(submitter) && isId(submitter.id) && typeof submitter.displayName === 'string' && typeof submitter.username === 'string'))
     return invalid('feedback submitter')
   return {
     id: value.id, category: value.category, excerpt: value.excerpt, status: value.status, screenshotCount: value.screenshotCount,
-    createdAt: value.createdAt, updatedAt: value.updatedAt, duplicateOf: value.duplicateOf, revision: value.revision,
+    createdAt: value.createdAt, updatedAt: value.updatedAt, revision: value.revision,
+    reviewState: (value.reviewState ?? null) as ReviewState | null, resolution: (value.resolution ?? null) as string | null,
+    curation: decodeCurationBrief(value.curation), topicId: (value.topicId ?? null) as string | null,
     submitter: submitter === null ? null : { id: submitter.id as string, displayName: submitter.displayName as string, username: submitter.username as string },
   }
 }
 
 export function decodeFeedbackPage(value: unknown): FeedbackPage {
-  if (!isRecord(value) || !Array.isArray(value.items) || !(value.nextBefore === null || isId(value.nextBefore))
-    || !(value.newCount === null || value.newCount === undefined || isCount(value.newCount))) return invalid('feedback list')
-  return { items: value.items.map(decodeFeedbackSummary), nextBefore: value.nextBefore, newCount: value.newCount ?? null }
+  if (!isRecord(value) || !Array.isArray(value.items) || !(value.nextBefore === null || isId(value.nextBefore))) return invalid('feedback list')
+  return { items: value.items.map(decodeFeedbackSummary), nextBefore: value.nextBefore }
 }
 
 export function decodeFeedbackDetail(value: unknown): FeedbackDetail {
   if (!isRecord(value) || typeof value.body !== 'string' || !(value.context === null || isRecord(value.context))
-    || !(value.adminNote === null || typeof value.adminNote === 'string') || !(value.statusChangedBy === null || typeof value.statusChangedBy === 'string')
-    || !(value.statusChangedAt === null || isStamp(value.statusChangedAt)) || typeof value.own !== 'boolean' || !Array.isArray(value.screenshots))
+    || !(value.adminNote === null || typeof value.adminNote === 'string') || !(value.stateChangedBy === null || typeof value.stateChangedBy === 'string')
+    || !(value.stateChangedAt === null || isStamp(value.stateChangedAt)) || typeof value.own !== 'boolean' || !Array.isArray(value.screenshots))
     return invalid('feedback')
   const summary = decodeFeedbackSummary(value.summary)
   const screenshots = value.screenshots.map((shot): FeedbackScreenshotView => {
@@ -224,30 +269,37 @@ export function decodeFeedbackDetail(value: unknown): FeedbackDetail {
       || shot.url !== `/api/feedback/${summary.id}/screenshots/${shot.id}`) return invalid('feedback screenshot')
     return { id: shot.id, ordinal: shot.ordinal, width: shot.width, height: shot.height, byteLength: shot.byteLength, url: shot.url }
   })
-  return { summary, body: value.body, context: value.context, adminNote: value.adminNote, statusChangedBy: value.statusChangedBy,
-    statusChangedAt: value.statusChangedAt, own: value.own, screenshots }
-}
-
-export function decodeFeedbackNewCount(value: unknown): number {
-  if (!isRecord(value) || !isCount(value.newCount)) return invalid('feedback summary')
-  return value.newCount
+  return { summary, body: value.body, context: value.context, adminNote: value.adminNote, stateChangedBy: value.stateChangedBy,
+    stateChangedAt: value.stateChangedAt, own: value.own, screenshots }
 }
 
 export const feedbackPaths = {
   submit: '/api/feedback',
   own: (before: string | null) => `/api/feedback${before ? `?before=${before}` : ''}`,
   detail: (id: string) => `/api/feedback/${id}`,
-  all: (filter: { category: FeedbackCategory | null; status: FeedbackStatus | null }, before: string | null) => {
+  all: (filter: { category: FeedbackCategory | null; state: ReviewState | null }, before: string | null) => {
     const query = new URLSearchParams()
     if (filter.category) query.set('category', filter.category)
-    if (filter.status) query.set('status', filter.status)
+    if (filter.state) query.set('state', filter.state)
     if (before) query.set('before', before)
     const text = query.toString()
     return `/api/admin/feedback${text ? `?${text}` : ''}`
   },
   summary: '/api/admin/feedback/summary',
-  update: (id: string) => `/api/admin/feedback/${id}`,
+  review: (id: string) => `/api/admin/feedback/${id}/review`,
+  note: (id: string) => `/api/admin/feedback/${id}/note`,
+  messages: (id: string) => `/api/admin/feedback/${id}/messages`,
+  ready: (id: string) => `/api/admin/feedback/${id}/ready`,
+  decline: (id: string) => `/api/admin/feedback/${id}/decline`,
+  reopen: (id: string) => `/api/admin/feedback/${id}/reopen`,
+  retry: (jobId: string) => `/api/admin/feedback/jobs/${jobId}/retry`,
+  topics: '/api/admin/feedback/topics',
+  topic: (id: string) => `/api/admin/feedback/topics/${id}`,
+  topicStatus: (id: string) => `/api/admin/feedback/topics/${id}/status`,
+  merge: (id: string) => `/api/admin/feedback/topics/${id}/merge`,
+  split: (id: string) => `/api/admin/feedback/topics/${id}/split`,
+  refresh: '/api/admin/feedback/overview/refresh',
 } as const
 
-/** How often an Administrator's count of new feedback is reread while the page is visible. */
+/** How often an Administrator's count of feedback awaiting review is reread while the page is visible. */
 export const FEEDBACK_COUNT_POLL_MS = 60_000

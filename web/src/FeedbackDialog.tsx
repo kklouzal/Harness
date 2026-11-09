@@ -1,22 +1,23 @@
 // The Feedback button and its dialog (docs/design/feedback.md section 3). The provider owns the draft for the page session:
 // closing the dialog keeps it, sending or an explicit Discard clears it, and signing out drops it with the App. It also
-// owns an Administrator's count of new feedback, polled while the page is visible, for the Settings badges.
+// owns an Administrator's count of feedback awaiting review, polled while the page is visible, for the Settings badges.
 import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type ReactNode } from 'react'
 import { ApiError, api, createRequestId, failureText } from './appApi.ts'
 import { ConfirmButton, Dialog } from './AppPrimitives.tsx'
 import {
-  admitScreenshots, decodeFeedbackDetail, decodeFeedbackNewCount, emptyFeedbackDraft, FEEDBACK_CATEGORIES, FEEDBACK_COUNT_POLL_MS,
+  admitScreenshots, decodeFeedbackDetail, emptyFeedbackDraft, FEEDBACK_CATEGORIES, FEEDBACK_COUNT_POLL_MS,
   feedbackBytes, feedbackContext, feedbackDraftHasContent, feedbackForm, feedbackPaths, formatMegabytes, MAX_FEEDBACK_BODY, MAX_SCREENSHOTS,
   PNG_HEADER_BYTES, validateFeedbackDraft, type FeedbackContext, type FeedbackDraft, type FeedbackFieldErrors, type FeedbackScreenshot,
   type FeedbackScreenshotSource, type ScreenshotCandidate,
 } from './feedback.ts'
+import { decodeFeedbackAdminSummary } from './feedbackCuration.ts'
 import { Icon } from './icons.tsx'
 import { pollWhileVisible } from './visiblePolling.ts'
 
 type FeedbackShell = Readonly<{
   open: () => void
   hasDraft: boolean
-  /** New feedback an Administrator has not triaged; null for a User or before the first read. */
+  /** Feedback awaiting an Administrator's review (the badge); null for a User or before the first read. */
   newCount: number | null
   refreshNewCount: () => void
 }>
@@ -36,7 +37,7 @@ export function FeedbackProvider({ administrator, children }: { administrator: b
     const controller = new AbortController()
     refreshing.current = controller
     void api<unknown>(feedbackPaths.summary, { signal: controller.signal })
-      .then((value) => { if (!controller.signal.aborted) setNewCount(decodeFeedbackNewCount(value)) })
+      .then((value) => { if (!controller.signal.aborted) setNewCount(decodeFeedbackAdminSummary(value).awaitingReview) })
       // The badge is advisory: a failed read keeps the last count, and the next poll tries again.
       .catch(() => undefined)
   }, [administrator])
@@ -44,7 +45,7 @@ export function FeedbackProvider({ administrator, children }: { administrator: b
     if (!administrator) { setNewCount(null); return }
     const controller = new AbortController()
     pollWhileVisible(async () => {
-      try { setNewCount(decodeFeedbackNewCount(await api<unknown>(feedbackPaths.summary, { signal: controller.signal }))) }
+      try { setNewCount(decodeFeedbackAdminSummary(await api<unknown>(feedbackPaths.summary, { signal: controller.signal })).awaitingReview) }
       catch { /* As above. */ }
     }, () => FEEDBACK_COUNT_POLL_MS, controller.signal)
     return () => { controller.abort(); refreshing.current?.abort() }

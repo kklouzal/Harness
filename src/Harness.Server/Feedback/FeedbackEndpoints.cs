@@ -289,6 +289,7 @@ internal static class FeedbackEndpoints
             direction = review.Direction,
             declineReason = review.DeclineReason,
             readySequence = review.ReadySequence,
+            revision = review.Revision,
         });
     }
 

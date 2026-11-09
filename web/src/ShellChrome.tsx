@@ -119,7 +119,7 @@ export const ShellHeader = memo(function ShellHeader({
             {viewId === 'chat' && attention.count > 0 &&
               <span className="nav-attention-count" aria-label={attention.label}>{attention.count}</span>}
             {viewId === 'settings' && newFeedback > 0 &&
-              <span className="nav-attention-count" aria-label={`${newFeedback} new feedback`}>{newFeedback}</span>}
+              <span className="nav-attention-count" aria-label={`${newFeedback} feedback awaiting review`}>{newFeedback}</span>}
           </button>
         ))}
       </nav>

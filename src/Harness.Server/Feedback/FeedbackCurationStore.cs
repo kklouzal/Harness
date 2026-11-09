@@ -334,14 +334,17 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
     private const string JobColumns = "j.id, j.kind, j.feedback_id, j.topic_id, j.state, j.attempts, j.available_at, j.last_error, j.lease_id, j.requested_by";
 
     internal sealed record Review(IReadOnlyList<FeedbackReviewMessage> Messages, IReadOnlyList<FeedbackCurationJob> Jobs, Guid? TopicId, string? TopicTitle,
-        string? Direction, string? DeclineReason, int? ReadySequence);
+        string? Direction, string? DeclineReason, int? ReadySequence, long Revision);
 
-    /// <summary>A submission's thread, its curation jobs and its topic; null when the caller cannot read it.</summary>
+    /// <summary>
+    /// A submission's thread, its curation jobs and its topic, with the revision they belong to (one snapshot, so an action
+    /// taken on what the Administrator read is refused if a reply landed since); null when the caller cannot read it.
+    /// </summary>
     internal async Task<Review?> ReviewAsync(Guid administrator, Guid id, CancellationToken cancellationToken)
     {
-        await using var scope = await OwnerDb.ScopeAsync(_connectionString, administrator, cancellationToken);
+        await using var scope = await OwnerDb.ScopeAsync(_connectionString, administrator, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
         await using var command = Command(scope, $"""
-            SELECT f.admin_direction, f.decline_reason, f.ready_sequence, tm.topic_id, v.content->>'title'
+            SELECT f.admin_direction, f.decline_reason, f.ready_sequence, tm.topic_id, v.content->>'title', f.revision
             FROM feedback f
             LEFT JOIN feedback_topic_members tm ON tm.feedback_id = f.id
             LEFT JOIN feedback_topics t ON t.id = tm.topic_id
@@ -358,13 +361,14 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         int? ready = reader.IsDBNull(2) ? null : reader.GetInt32(2);
         Guid? topic = reader.IsDBNull(3) ? null : reader.GetGuid(3);
         var title = reader.IsDBNull(4) ? null : reader.GetString(4);
+        var revision = reader.GetInt64(5);
         await reader.NextResultAsync(cancellationToken);
         var messages = new List<FeedbackReviewMessage>();
         while (await reader.ReadAsync(cancellationToken)) messages.Add(ReadMessage(reader));
         await reader.NextResultAsync(cancellationToken);
         var jobs = new List<FeedbackCurationJob>();
         while (await reader.ReadAsync(cancellationToken)) jobs.Add(ReadJob(reader));
-        return new(messages, jobs, topic, title, direction, reason, ready);
+        return new(messages, jobs, topic, title, direction, reason, ready, revision);
     }
 
     internal sealed record Counts(long AwaitingReview, long InDiscussion, long Ready, long Declined, long Topics, long FailedJobs, long PendingJobs);

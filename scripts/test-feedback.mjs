@@ -1,7 +1,9 @@
 // Feedback in the production App (docs/design/feedback.md), in isolated Chromium under the deployment's Content-Security-
 // Policy (deploy/nginx-security-headers.conf): the header button on several views and widths, the dialog's focus, draft
 // retention and validation, paste and file upload with refusals, "Take screenshot" (hidden dialog, captured image without
-// it), submission, Account → Feedback, Settings → Feedback triage and its badge, and a User without the administrator view.
+// it), submission, Account → Feedback, Settings → Feedback's review tabs and badge, the curator conversation, Mark ready,
+// the overview and a topic decision, the Feedback curation role in Settings → Providers, and a User without the
+// administrator view.
 // localhost-only fixtures; no persisted data. Run: npm --prefix web run test:feedback (nonzero on any failure).
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
@@ -11,7 +13,7 @@ import zlib from 'node:zlib'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { agentId, installAppFixture } from './feedback-app-fixture.mjs'
+import { agentId, curationRoleRequests, installAppFixture, providerId } from './feedback-app-fixture.mjs'
 import { fixtureUserId, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -42,25 +44,64 @@ function png(width, height, padding = 0) {
 }
 const pngSize = (bytes) => ({ width: bytes.readUInt32BE(16), height: bytes.readUInt32BE(20) })
 
-/** The server's feedback model, enough to drive the views: submissions, statuses and the admin routes. */
+const analysis = (summary) => ({ summary, verdict: 'actionable', verdictReason: 'Reproducible from the layout.', severity: 'medium', size: 'S',
+  areas: ['Chat'], analysis: 'The composer row cannot wrap.', sources: [{ path: 'web/src/Composer.tsx', startLine: 10, endLine: 20, note: 'Row' }],
+  links: [{ url: 'https://developer.mozilla.org/en-US/docs/Web/CSS/flex-wrap', title: 'flex-wrap' }, { url: 'javascript:alert(1)', title: 'Unsafe link' }],
+  related: [], relatedTopics: [] })
+
+/**
+ * The server's feedback model, enough to drive the views: submissions with the submitter's status, the review workflow
+ * (each submission gets a triage at once; an Administrator's message gets a curator reply on the next read, as the worker
+ * would), Mark ready into a topic, topic decisions, and the admin routes.
+ */
 function feedbackServer(role) {
-  const items = [], requests = []
-  const summary = (item, administrator) => ({ id: item.id, category: item.category, excerpt: item.body.slice(0, 280), status: item.status,
+  const items = [], requests = [], topics = []
+  const stamp = () => new Date().toISOString()
+  const status = (item) => item.reviewState === 'declined' ? 'declined' : item.resolution ?? (item.reviewState === 'awaiting_review' ? 'received' : 'under_review')
+  const summary = (item, administrator) => ({ id: item.id, category: item.category, excerpt: item.body.slice(0, 280), status: status(item),
     screenshotCount: item.screenshots.length, createdAt: item.createdAt, updatedAt: item.updatedAt,
     submitter: administrator ? { id: item.owner, displayName: item.owner === fixtureUserId ? 'Fixture user' : 'Other user', username: 'u' } : null,
-    duplicateOf: administrator ? item.duplicateOf : null, revision: administrator ? item.revision : null })
+    reviewState: administrator ? item.reviewState : null, resolution: administrator ? item.resolution : null, revision: administrator ? item.revision : null,
+    curation: administrator ? { verdict: item.messages.findLast((message) => message.analysis)?.analysis.verdict ?? null,
+      summary: item.messages.findLast((message) => message.analysis)?.analysis.summary ?? null, jobKind: item.job?.kind ?? null, jobState: item.job ? 'pending' : null } : null,
+    topicId: administrator ? item.topicId : null })
   const detail = (item, administrator) => ({ summary: summary(item, administrator), body: item.body, context: item.context,
-    adminNote: administrator ? item.adminNote : null, statusChangedBy: null, statusChangedAt: null, own: item.owner === fixtureUserId,
+    adminNote: administrator ? item.adminNote : null, stateChangedBy: null, stateChangedAt: null, own: item.owner === fixtureUserId,
     screenshots: item.screenshots.map((shot, ordinal) => ({ id: shot.id, ordinal, ...pngSize(shot.bytes), byteLength: shot.bytes.length,
       url: `/api/feedback/${item.id}/screenshots/${shot.id}` })) })
+  const message = (item, kind, body, extra = {}) => item.messages.push({ id: randomUUID(), sequence: item.messages.length + 1, kind, author: null, body,
+    analysis: null, provider: null, model: null, steps: null, promptTokens: null, completionTokens: null, createdAt: stamp(), ...extra })
   const administrator = role === 'Administrator'
-  const add = (owner, category, body, status = 'new') => {
-    const stamp = new Date(Date.UTC(2026, 10, 1 + items.length)).toISOString()
-    const item = { id: randomUUID(), owner, category, body, status, context: null, screenshots: [], createdAt: stamp, updatedAt: stamp,
-      revision: 1, adminNote: null, duplicateOf: null }
+  const add = (owner, category, body, reviewState = 'awaiting_review') => {
+    const created = new Date(Date.UTC(2026, 10, 1 + items.length)).toISOString()
+    const item = { id: randomUUID(), owner, category, body, reviewState, resolution: null, context: null, screenshots: [], createdAt: created, updatedAt: created,
+      revision: 1, adminNote: null, messages: [], job: null, direction: null, topicId: null }
+    message(item, 'triage', `Actionable: ${body}`, { analysis: analysis(body), provider: 'Fixture curator', model: 'fixture-model', steps: 3 })
     items.unshift(item)
     return item
   }
+  const review = (item) => {
+    // The curator answers an Administrator's message by the next read, as the worker would.
+    if (item.job?.kind === 'reply') {
+      message(item, 'curator', 'Checked: it also happens in landscape.', { analysis: analysis('Hidden in landscape too.'), provider: 'Fixture curator', model: 'fixture-model', steps: 2 })
+      item.job = null
+      item.revision++
+    }
+    return { messages: item.messages, jobs: item.job ? [{ id: item.job.id, kind: item.job.kind, state: 'pending', attempts: 0, availableAt: stamp(), lastError: null }] : [],
+      topic: item.topicId ? { id: item.topicId, title: topics.find((topic) => topic.id === item.topicId)?.content.title ?? null } : null,
+      direction: item.direction, declineReason: null, readySequence: item.readySequence ?? null, revision: item.revision }
+  }
+  const topicView = (topic) => {
+    const members = items.filter((item) => item.topicId === topic.id)
+    return { ...topic, reports: members.length, priority: 50 + members.length * 10, firstReport: members.at(-1)?.createdAt ?? null, lastReport: members[0]?.createdAt ?? null,
+      stale: false, createdAt: stamp(), updatedAt: stamp(),
+      members: members.map((item) => ({ feedbackId: item.id, category: item.category, excerpt: item.body.slice(0, 280), direction: item.direction,
+        contribution: 'The first report.', submitter: 'Fixture user', screenshotCount: item.screenshots.length, createdAt: item.createdAt, joinedAt: stamp() })) }
+  }
+  const counts = () => ({ awaitingReview: items.filter((item) => item.reviewState === 'awaiting_review').length,
+    inDiscussion: items.filter((item) => item.reviewState === 'in_discussion').length, ready: items.filter((item) => item.reviewState === 'ready').length,
+    declined: items.filter((item) => item.reviewState === 'declined').length, topics: topics.length, failedJobs: 0, pendingJobs: items.filter((item) => item.job).length,
+    curation: { configured: true, paused: false, reason: null, provider: { id: providerId, name: 'Fixture provider', model: 'fixture-model', leavesNetwork: true } } })
   const handle = async (request, url) => {
     const method = request.method(), p = url.pathname
     requests.push(`${method} ${p}${url.search}`)
@@ -73,7 +114,7 @@ function feedbackServer(role) {
       for (const file of form.getAll('screenshots')) item.screenshots.push({ id: randomUUID(), bytes: Buffer.from(await file.arrayBuffer()), name: file.name })
       return { status: 201, json: detail(item, administrator) }
     }
-    if (p === '/api/feedback' && method === 'GET') return { json: { items: items.filter((item) => item.owner === fixtureUserId).map((item) => summary(item, false)), nextBefore: null, newCount: null } }
+    if (p === '/api/feedback' && method === 'GET') return { json: { items: items.filter((item) => item.owner === fixtureUserId).map((item) => summary(item, false)), nextBefore: null } }
     const shot = /^\/api\/feedback\/([^/]+)\/screenshots\/([^/]+)$/.exec(p)
     if (shot) {
       const found = items.find((item) => item.id === shot[1])?.screenshots.find((item) => item.id === shot[2])
@@ -85,23 +126,59 @@ function feedbackServer(role) {
       const item = items.find((value) => value.id === one[1])
       return item ? { json: detail(item, administrator) } : { status: 404, json: { error: 'That feedback does not exist.' } }
     }
-    if (p === '/api/admin/feedback/summary') return { json: { newCount: items.filter((item) => item.status === 'new').length } }
+    if (p === '/api/admin/feedback/summary') return { json: counts() }
     if (p === '/api/admin/feedback') {
-      const category = url.searchParams.get('category'), status = url.searchParams.get('status')
-      return { json: { items: items.filter((item) => (!category || item.category === category) && (!status || item.status === status)).map((item) => summary(item, true)),
-        nextBefore: null, newCount: items.filter((item) => item.status === 'new').length } }
+      const category = url.searchParams.get('category'), state = url.searchParams.get('state')
+      return { json: { items: items.filter((item) => (!category || item.category === category) && (!state || item.reviewState === state)).map((item) => summary(item, true)),
+        nextBefore: null } }
     }
-    const update = /^\/api\/admin\/feedback\/([^/]+)$/.exec(p)
-    if (update && method === 'PUT') {
-      const item = items.find((value) => value.id === update[1]), body = request.postDataJSON()
-      assert.deepEqual(Object.keys(body).sort(), ['adminNote', 'duplicateOf', 'expectedRevision', 'status'])
-      if (body.expectedRevision !== item.revision) return { status: 409, json: { error: 'Someone else changed this feedback.', code: 'revision_conflict' } }
-      Object.assign(item, { status: body.status, duplicateOf: body.duplicateOf, adminNote: body.adminNote || null, revision: item.revision + 1 })
-      return { json: detail(item, true) }
+    if (p === '/api/admin/feedback/topics') return { json: { topics: topics.map(topicView) } }
+    if (p === '/api/admin/feedback/overview/refresh' && method === 'POST') return { status: 202, body: '' }
+    const topicStatus = /^\/api\/admin\/feedback\/topics\/([^/]+)\/status$/.exec(p)
+    if (topicStatus && method === 'PUT') {
+      const topic = topics.find((value) => value.id === topicStatus[1]), body = request.postDataJSON()
+      assert.equal(body.expectedRevision, topic.revision)
+      topic.status = body.status
+      topic.revision++
+      for (const item of items.filter((value) => value.topicId === topic.id && value.reviewState === 'ready')) item.resolution = body.status === 'open' ? null : body.status
+      return { status: 204 }
+    }
+    const action = /^\/api\/admin\/feedback\/([^/]+)\/(review|note|messages|ready|decline|reopen)$/.exec(p)
+    if (action) {
+      const item = items.find((value) => value.id === action[1])
+      if (!item) return { status: 404, json: { error: 'That feedback does not exist.', code: 'not_found' } }
+      if (action[2] === 'review') return { json: review(item) }
+      const body = request.postDataJSON()
+      if (body.expectedRevision !== item.revision) return { status: 409, json: { error: 'This feedback changed after you opened it.', code: 'revision_conflict' } }
+      item.revision++
+      switch (action[2]) {
+        case 'note': item.adminNote = body.adminNote || null; break
+        case 'messages':
+          assert.deepEqual(Object.keys(body).sort(), ['expectedRevision', 'text'])
+          message(item, 'administrator', body.text, { author: { id: fixtureUserId, displayName: 'Fixture user' } })
+          item.reviewState = 'in_discussion'
+          item.job = { id: randomUUID(), kind: 'reply' }
+          break
+        case 'ready': {
+          message(item, 'ready', body.direction, { author: { id: fixtureUserId, displayName: 'Fixture user' } })
+          item.readySequence = item.messages.findLast((value) => value.analysis).sequence
+          Object.assign(item, { reviewState: 'ready', direction: body.direction })
+          // The overview step, at once: a new topic from this submission.
+          const topic = { id: randomUUID(), status: 'open', version: 1, revision: 1, content: { title: 'Composer hidden on phones', description: 'The send button is out of reach.',
+            category: 'bug', areas: ['Chat'], severity: 'medium', impact: 'high', size: 'S',
+            findings: [{ text: 'Hidden behind the keyboard.', feedbackIds: [item.id], sources: [{ path: 'web/src/Composer.tsx', startLine: 10, endLine: 20, note: '' }], links: [] }] } }
+          topics.push(topic)
+          item.topicId = topic.id
+          break
+        }
+        case 'decline': Object.assign(item, { reviewState: 'declined', direction: null }); message(item, 'declined', body.reason || null); break
+        case 'reopen': Object.assign(item, { reviewState: 'in_discussion', direction: null, resolution: null }); message(item, 'reopened', null); break
+      }
+      return { json: { revision: item.revision } }
     }
     return null
   }
-  return { items, requests, add, handle }
+  return { items, requests, topics, add, handle }
 }
 
 async function check(name, action) {
@@ -336,7 +413,7 @@ try {
   await check('Account → Feedback lists what this account sent and opens it with its screenshots', async () => {
     await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Account/ }).click()
     await page.getByRole('button', { name: /^Feedback What you sent/ }).click()
-    const row = page.getByRole('button', { name: /Bug · .*3 screenshots New The send button hides/ })
+    const row = page.getByRole('button', { name: /Bug · .*3 screenshots Received The send button hides/ })
     await row.click()
     await page.getByText('The send button hides behind the keyboard on phones.', { exact: true }).waitFor()
     const images = page.locator('.feedback-gallery img')
@@ -346,39 +423,105 @@ try {
     assert.equal(await images.first().evaluate((image) => image.naturalWidth), 64)
   })
 
-  await check('Settings → Feedback lists, filters, opens a lightbox and changes a status; the badges follow', async () => {
+  await check('Settings → Feedback has a tab per review state with the awaiting-review badge, and opens the curator’s triage', async () => {
     admin.server.add('00000000-0000-4000-8000-0000000000aa', 'enhancement', 'Please add a light theme.')
-    admin.server.add('00000000-0000-4000-8000-0000000000ab', 'other', 'Already handled.', 'done')
+    admin.server.add('00000000-0000-4000-8000-0000000000ab', 'other', 'Already handled.', 'declined')
     await page.reload()
     const settingsNav = page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Settings/ })
-    await settingsNav.getByLabel('2 new feedback').waitFor()
+    await settingsNav.getByLabel('2 feedback awaiting review').waitFor()
     await settingsNav.click()
-    await page.getByRole('button', { name: /^Feedback Submissions to triage/ }).click()
+    await page.getByRole('button', { name: /^Feedback Review and overview/ }).click()
+    const tabs = page.getByRole('tablist', { name: 'Feedback by review state' })
+    assert.deepEqual(await tabs.getByRole('tab').allTextContents(), ['Awaiting review22 awaiting review', 'In discussion (0)', 'Ready (0)', 'Declined (1)', 'Overview (0)'])
+    assert.equal(await tabs.getByRole('tab', { name: /Awaiting review/ }).getAttribute('aria-selected'), 'true')
+    // The curation state is said up front, with the outside-network warning.
+    await page.getByRole('note').getByText(/Curated by Fixture provider/).waitFor()
+    await page.getByRole('note').getByText(/outside your network/).waitFor()
     const table = page.locator('.feedback-table')
     await table.waitFor()
-    assert.equal(await table.locator('tbody tr').count(), 3)
-    await page.locator('.feedback-filters').getByLabel('Status').selectOption('new')
+    assert.equal(await table.locator('tbody tr').count(), 2)
+    assert.ok(admin.server.requests.includes('GET /api/admin/feedback?state=awaiting_review'))
+    // Arrow keys move between tabs.
+    await tabs.getByRole('tab', { name: /Awaiting review/ }).focus()
+    await page.keyboard.press('ArrowRight')
+    assert.equal(await tabs.getByRole('tab', { name: /In discussion/ }).getAttribute('aria-selected'), 'true')
+    await page.keyboard.press('End')
+    await page.keyboard.press('ArrowLeft')
+    await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
+    await page.keyboard.press('Home')
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 2)
-    assert.ok(admin.server.requests.includes('GET /api/admin/feedback?status=new'))
     await page.locator('.feedback-filters').getByLabel('Category').selectOption('bug')
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await table.getByRole('button', { name: /The send button hides/ }).click()
-    await page.getByRole('button', { name: 'Open screenshot 1 of 3' }).click()
+    const review = page.getByRole('region', { name: /^Bug from Fixture user/ })
+    const thread = review.getByRole('list', { name: 'Review thread' })
+    await thread.getByText('Curator triage').waitFor()
+    await thread.getByText('Actionable', { exact: true }).waitFor()
+    await thread.getByText('web/src/Composer.tsx:10-20').waitFor()
+    // Model output: an http(s) link is a link, anything else is only text.
+    assert.equal(await thread.getByRole('link', { name: 'flex-wrap' }).getAttribute('rel'), 'noreferrer noopener')
+    assert.equal(await thread.getByRole('link', { name: 'Unsafe link' }).count(), 0)
+    await thread.getByText('Unsafe link').waitFor()
+    await review.getByRole('button', { name: 'Open screenshot 1 of 3' }).click()
     const lightbox = page.getByRole('dialog', { name: 'Screenshot 1 of 3' })
     await lightbox.getByRole('img').evaluate((image) => image.decode())
-    await lightbox.getByRole('button', { name: 'Next' }).click()
-    await page.getByRole('dialog', { name: 'Screenshot 2 of 3' }).waitFor()
     await page.keyboard.press('Escape')
-    const triage = page.locator('form.feedback-triage')
-    await triage.getByLabel('Status').selectOption('duplicate')
-    assert.equal(await triage.getByRole('button', { name: 'Save' }).isDisabled(), true, 'a duplicate needs its original')
-    await triage.getByLabel('Status').selectOption('triaged')
-    await triage.getByLabel('Note for Administrators').fill('Reproduced on Android.')
-    await triage.getByRole('button', { name: 'Save' }).click()
-    await page.waitForFunction(() => document.querySelector('.feedback-table tbody tr .status-chip')?.textContent === 'Triaged')
-    assert.equal(admin.server.items.find((item) => item.body.startsWith('The send')).status, 'triaged')
-    await settingsNav.getByLabel('1 new feedback').waitFor()
-    await page.getByRole('navigation', { name: 'Settings sections' }).getByText('1 new feedback').waitFor()
+  })
+
+  await check('a message to the curator gets its reply in the thread, and Mark ready carries the direction', async () => {
+    const review = page.getByRole('region', { name: /^Bug from Fixture user/ })
+    const composer = review.getByLabel('Message to the curator')
+    assert.equal(await review.getByRole('button', { name: 'Send', exact: true }).isDisabled(), true, 'an empty message is not sent')
+    await composer.fill('Does it happen in landscape too?')
+    await review.getByRole('button', { name: 'Send', exact: true }).click()
+    await review.getByRole('list', { name: 'Review thread' }).getByText('Checked: it also happens in landscape.').waitFor()
+    await review.getByRole('list', { name: 'Review thread' }).getByText('Does it happen in landscape too?').waitFor()
+    const sent = admin.server.items.find((item) => item.body.startsWith('The send'))
+    assert.equal(sent.reviewState, 'in_discussion')
+    assert.ok(admin.server.requests.some((request) => request === `POST /api/admin/feedback/${sent.id}/messages`))
+    assert.equal(await review.getByRole('button', { name: 'Mark ready' }).isDisabled(), true, 'a direction is required')
+    await review.getByLabel(/Your direction/).fill('Fix in the next release; keep the desktop layout.')
+    await review.getByRole('button', { name: 'Mark ready' }).click()
+    await review.getByText('Marked ready; it goes into the overview.').waitFor()
+    assert.equal(sent.reviewState, 'ready')
+    assert.equal(sent.direction, 'Fix in the next release; keep the desktop layout.')
+    await review.getByRole('button', { name: 'Reopen' }).waitFor()
+    assert.equal(await review.getByLabel('Message to the curator').count(), 0, 'a ready review takes no messages')
+    await page.getByRole('tablist', { name: 'Feedback by review state' }).getByRole('tab', { name: /^Ready/ }).click()
+    await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
+    const settingsNav = page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Settings/ })
+    await settingsNav.getByLabel('1 feedback awaiting review').waitFor()
+  })
+
+  await check('the overview shows the topic with its attribution and the direction verbatim; a decision reaches the submitter', async () => {
+    await page.getByRole('tablist', { name: 'Feedback by review state' }).getByRole('tab', { name: /^Overview/ }).click()
+    const card = page.getByRole('article', { name: 'Composer hidden on phones' })
+    await card.waitFor()
+    await card.getByText('Fix in the next release; keep the desktop layout.').waitFor()
+    await card.getByRole('button', { name: /Fixture user \(/ }).first().waitFor()
+    await card.getByText('web/src/Composer.tsx:10-20').waitFor()
+    await card.getByText('Priority 60 (High)').waitFor()
+    await page.getByLabel('Sort by').selectOption('reports')
+    await card.getByLabel('Decision').selectOption('planned')
+    await card.getByRole('button', { name: 'Save decision' }).click()
+    await page.getByText(/is Planned; its submissions show it/).waitFor()
+    assert.equal(admin.server.topics[0].status, 'planned')
+    await page.getByRole('article', { name: 'Composer hidden on phones' }).getByText('Planned', { exact: true }).first().waitFor()
+    // The submitter sees Planned in Account → Feedback.
+    await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Account/ }).click()
+    await page.getByRole('button', { name: /^Feedback What you sent/ }).click()
+    await page.getByRole('button', { name: /Bug · .*Planned The send button hides/ }).waitFor()
+  })
+
+  await check('Settings → Providers offers the Feedback curation role and warns that this provider is outside the network', async () => {
+    await page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: /^Settings/ }).click()
+    await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
+    const warning = page.getByRole('note').filter({ hasText: 'Outside your network.' })
+    await warning.getByText(/it would receive/).waitFor()
+    await page.getByRole('button', { name: 'Set feedback curation' }).click()
+    await page.getByRole('button', { name: 'Clear feedback curation' }).waitFor()
+    await warning.getByText(/it receives/).waitFor()
+    assert.deepEqual(curationRoleRequests, [`PUT /api/providers/default-feedback-curation/${providerId}`])
   })
 
   await check('the administrator session met no CSP violation but html2canvas’s two known ones, no page error or unexpected request', async () => {

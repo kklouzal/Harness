@@ -31,6 +31,10 @@ export type ProviderRecord = {
   isDefaultMusicGeneration: boolean
   isDefaultSoundEffectGeneration: boolean
   isDefaultReranking: boolean
+  /** The instance's Feedback curation provider (an Administrator's shared view only). */
+  isDefaultFeedbackCuration: boolean
+  /** Whether its address is outside the local network (the server's FeedbackCurationProvider.LeavesNetwork); shared view only. */
+  leavesNetwork: boolean
   isDefaultGoalLedger: boolean
   isDefaultSkillLearning: boolean
   /** The shared catalog's credential view; null in the consumer view (GET /api/providers), which does not report it. */
@@ -102,7 +106,7 @@ const baseUseForValues = ['conversations', 'embeddings', 'both'] as const
 /** A provider's Use for setting (the server's ProviderUsage). */
 export type ProviderUseFor = typeof providerUseForValues[number]
 /** The conversation family: chat and the background work that runs on a chat model. */
-const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning']
+const conversationPurposes: readonly ProviderPurpose[] = ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning', 'feedbackCuration']
 
 export type ProviderPluginDescriptor = {
   type: string
@@ -115,6 +119,7 @@ export type ProviderPluginDescriptor = {
 
 type ProviderPurpose = 'chat' | 'goalLedger' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
   | 'speechToText' | 'textToSpeech' | 'imageGeneration' | 'musicGeneration' | 'soundEffectGeneration' | 'reranking'
+  | 'feedbackCuration'
 type ProviderCapabilityName =
   | 'health'
   | 'authentication'
@@ -316,7 +321,7 @@ export function providerStatusRequestIsCurrent(
  * `/api/providers/default-<role>` clears roles that have no implicit fallback requirement. */
 export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-ledger' | 'image-generation'
   | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech' | 'music-generation' | 'sound-effect-generation'
-  | 'reranking'
+  | 'reranking' | 'feedback-curation'
 
 export function defaultProviderPath(role: DefaultProviderRole, providerId?: string): string {
   // The instance's Chat default; a person's own preference is a separate route (Account).
@@ -451,6 +456,8 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       isDefaultMusicGeneration: false,
       isDefaultSoundEffectGeneration: false,
       isDefaultReranking: false,
+      isDefaultFeedbackCuration: false,
+      leavesNetwork: false,
       isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
       isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
       credential: null,
@@ -504,6 +511,8 @@ export function decodeProviders(
     const isDefaultMusicGeneration = record.isDefaultMusicGeneration ?? false
     const isDefaultSoundEffectGeneration = record.isDefaultSoundEffectGeneration ?? false
     const isDefaultReranking = record.isDefaultReranking ?? false
+    const isDefaultFeedbackCuration = record.isDefaultFeedbackCuration ?? false
+    const leavesNetwork = record.leavesNetwork ?? false
     const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
     const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
@@ -534,6 +543,8 @@ export function decodeProviders(
         || typeof isDefaultMusicGeneration !== 'boolean'
         || typeof isDefaultSoundEffectGeneration !== 'boolean'
         || typeof isDefaultReranking !== 'boolean'
+        || typeof isDefaultFeedbackCuration !== 'boolean'
+        || typeof leavesNetwork !== 'boolean'
         || typeof isDefaultGoalLedger !== 'boolean'
         || typeof isDefaultSkillLearning !== 'boolean') {
       throw new Error('Provider state is invalid.')
@@ -561,6 +572,8 @@ export function decodeProviders(
       isDefaultMusicGeneration,
       isDefaultSoundEffectGeneration,
       isDefaultReranking,
+      isDefaultFeedbackCuration,
+      leavesNetwork,
       isDefaultGoalLedger,
       isDefaultSkillLearning,
       credential: decodeProviderCredential(record.credential, plugin),
@@ -807,7 +820,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
     'chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
-    'imageGeneration', 'musicGeneration', 'soundEffectGeneration', 'reranking',
+    'imageGeneration', 'musicGeneration', 'soundEffectGeneration', 'reranking', 'feedbackCuration',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')
   if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {
