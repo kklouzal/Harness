@@ -137,6 +137,7 @@ public sealed class EndpointClassificationTests
         "GET /api/projects/{projectId}/upstream",
         "GET /api/provider-plugins",
         "GET /api/provider/status",
+        "GET /api/provider-outages",
         "GET /api/providers",
         "GET /api/providers/{providerId}/capabilities",
         "GET /api/providers/{providerId}/models",
