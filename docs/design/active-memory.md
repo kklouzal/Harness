@@ -89,7 +89,9 @@ model card; Google's guide places it at "first-stage shortlisting … before re-
 
 - Model: **Qwen3-Reranker-0.6B** (Apache 2.0) on llama.cpp's rerank endpoint (`--reranking`, `/v1/rerank`), in a new
   container on dev-01 beside the embedding server, mirroring `~/services/embeddinggemma-2`.
-- Harness: a new **reranking** purpose and provider type, with a default in Settings like the other roles.
+- Harness: a new **reranking** purpose with a default in Settings like the other roles. Shipped first as its own provider type
+  (`llama.cpp-reranker`, schema 8); since schema 9 (owner, 2026-11-09) it is the **Reranking** value of a llama.cpp provider's
+  Use for setting, exclusive of every other purpose.
 - Without a configured reranker, the gate uses the hybrid score with the margin and lexical checks below.
 
 ## 7. Relevance gate

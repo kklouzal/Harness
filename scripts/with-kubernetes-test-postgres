@@ -113,8 +113,9 @@ unset secret_json key
 # Npgsql is the authority for its connection-string grammar, including aliases,
 # quoted semicolons, and duplicate/conflicting selectors. Both secrets stay on
 # standard input; neither is exposed in a process argument or environment value.
+# No shared compiler server: it would outlive this script holding any inherited descriptor (such as a caller's flock).
 if ! printf '%s\0%s' "$password" "$connection_string" | dotnet run \
-  --project "$VALIDATOR_PROJECT" -- \
+  --project "$VALIDATOR_PROJECT" -p:UseSharedCompilation=false -- \
   "$external_host" "$port" "$username" "$database"; then
   unset external_host port database username password connection_string
   die 'refusing connection string that failed Npgsql safety validation'
