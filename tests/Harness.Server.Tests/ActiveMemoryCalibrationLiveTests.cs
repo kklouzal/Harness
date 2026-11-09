@@ -131,21 +131,12 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
             Report($"Profile reranker={name}:");
             foreach (var (mode, fit, target, isSummarize) in new[] { ("strict", strict.Value, ActiveMemoryCalibration.StrictTarget, false),
                          ("summarize", summarize.Value, ActiveMemoryCalibration.SummarizeTarget, true) })
-            {
-                var positives = samples.Count(sample => sample.Labels.Values.Any(value => value));
-                var hits = samples.Count(sample =>
-                {
-                    var gate = ActiveMemoryGate.Evaluate(sample.Candidates, sample.Background, sample.Reranked, fit.Thresholds, isSummarize);
-                    return gate.Passed && gate.Selected.Any(candidate => sample.Labels.GetValueOrDefault(candidate.Key));
-                });
-                var negativesFired = samples.Count(sample => !sample.Labels.Values.Any(value => value)
-                    && ActiveMemoryGate.Evaluate(sample.Candidates, sample.Background, sample.Reranked, fit.Thresholds, isSummarize).Passed);
-                var cross = CrossValidate(samples, isSummarize, target);
-                Report($"  {mode}: thresholds minScore={F(fit.Thresholds.MinScore)} minMargin={F(fit.Thresholds.MinMargin)} semanticBypass={F(fit.Thresholds.SemanticBypass)}; "
-                    + $"in-sample precision {F(fit.Evaluation.Precision)} ({fit.Evaluation.Relevant}/{fit.Evaluation.Passages} passages), fired on {fit.Evaluation.Fired}/{samples.Count} messages, "
-                    + $"recall of messages with a relevant page {hits}/{positives}, fired on {negativesFired} of {samples.Count - positives} unrelated messages; "
-                    + $"two-fold held-out precision {F(cross.Precision)} ({cross.Relevant}/{cross.Passages}), held-out fired {cross.Fired}/{samples.Count}.");
-            }
+                Report($"  {mode}: {Describe(samples, fit.Thresholds, fit.Evaluation, isSummarize, target)}");
+            // Stricter strict-gate targets than the design's ~90 %: what fewer false triggers would cost in recall.
+            foreach (var target in new[] { 0.95, 0.98, 1.0 })
+                Report(ActiveMemoryCalibration.Fit(samples, false, target) is { } tight
+                    ? $"  strict at target {F(target)}: {Describe(samples, tight.Thresholds, tight.Evaluation, false, target)}"
+                    : $"  strict at target {F(target)}: no feasible thresholds");
         }
         await File.WriteAllTextAsync(Path.Combine(outputDirectory, "thresholds.json"), JsonSerializer.Serialize(fitted, ActiveMemoryThresholds.Json), token);
 
@@ -213,6 +204,24 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         Report($"Message vector rebuild: {indexed} index jobs ({RebuildMessages} messages of 90-540 characters) in {watch.Elapsed.TotalSeconds:F1} s "
             + $"({indexed / Math.Max(0.001, watch.Elapsed.TotalSeconds):F1} messages/s, one at a time as the index worker runs them).");
         await File.WriteAllTextAsync(Path.Combine(outputDirectory, "report.md"), report.ToString(), token);
+    }
+
+    private static string Describe(IReadOnlyList<ActiveMemoryCalibration.Sample> samples, ActiveMemoryGateThresholds thresholds,
+        ActiveMemoryCalibration.Evaluation evaluation, bool summarize, double target)
+    {
+        var positives = samples.Count(sample => sample.Labels.Values.Any(value => value));
+        var hits = samples.Count(sample =>
+        {
+            var gate = ActiveMemoryGate.Evaluate(sample.Candidates, sample.Background, sample.Reranked, thresholds, summarize);
+            return gate.Passed && gate.Selected.Any(candidate => sample.Labels.GetValueOrDefault(candidate.Key));
+        });
+        var negativesFired = samples.Count(sample => !sample.Labels.Values.Any(value => value)
+            && ActiveMemoryGate.Evaluate(sample.Candidates, sample.Background, sample.Reranked, thresholds, summarize).Passed);
+        var cross = CrossValidate(samples, summarize, target);
+        return $"thresholds minScore={F(thresholds.MinScore)} minMargin={F(thresholds.MinMargin)} semanticBypass={F(thresholds.SemanticBypass)}; "
+            + $"in-sample precision {F(evaluation.Precision)} ({evaluation.Relevant}/{evaluation.Passages} passages), fired on {evaluation.Fired}/{samples.Count} messages, "
+            + $"recall of messages with a relevant page {hits}/{positives}, fired on {negativesFired} of {samples.Count - positives} unrelated messages; "
+            + $"two-fold held-out precision {F(cross.Precision)} ({cross.Relevant}/{cross.Passages}), held-out fired {cross.Fired}/{samples.Count}.";
     }
 
     private static (double Precision, int Relevant, int Passages, int Fired) CrossValidate(IReadOnlyList<ActiveMemoryCalibration.Sample> samples,
