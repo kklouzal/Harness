@@ -434,8 +434,13 @@ public sealed class ActiveMemoryPostgreSqlTests
             ("owner", scene.Owner), ("agent", scene.Agent), ("page", pages[0]));
         await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "notes/1", "Notes edited", "## Neo\nNeo the beagle moved.");
         Assert.True(await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages WHERE embedding IS NOT NULL") >= 100);
+        // Current passages without a vector, or with one from another embedding space, have no distance and rank only by words.
+        await Execute(scene.Cs, """
+            UPDATE memory_wiki_passages SET embedding=NULL, embedding_fingerprint=NULL, embedding_dimensions=NULL WHERE page_id=@unembedded;
+            UPDATE memory_wiki_passages SET embedding_fingerprint=sha256(embedding_fingerprint) WHERE page_id=@foreign;
+            """, ("unembedded", pages[2]), ("foreign", pages[3]));
 
-        var compared = 0;
+        int compared = 0, withoutDistance = 0;
         foreach (var (query, literal) in new[] { ("neo beagle birthday", false), ("roses water garden", false), ("ticket", false),
                      ("will may", true), ("will", true), ("unmatched words zzz", false) })
         {
@@ -447,9 +452,13 @@ public sealed class ActiveMemoryPostgreSqlTests
                 var actual = await WikiRowsAsync(scene, MemoryRecallSearch.WikiSql(literal), words, embedded);
                 Assert.Equal(expected, actual);
                 compared += expected.Count;
+                if (embedded is not null)
+                    withoutDistance += expected.Count(row => row.StartsWith($"w:{pages[2]}:", StringComparison.Ordinal)
+                        || row.StartsWith($"w:{pages[3]}:", StringComparison.Ordinal));
             }
         }
         Assert.True(compared > 100, $"Only {compared} rows were compared.");
+        Assert.True(withoutDistance > 0, "No passage without a comparable vector was returned.");
     }
 
     private static async Task<List<string>> WikiRowsAsync(Scene scene, string sql, IReadOnlyList<string> words, MemoryStore.QueryEmbedding? embedding)
@@ -576,9 +585,13 @@ public sealed class ActiveMemoryPostgreSqlTests
 
         // A message the reranker fails on has cosine scores, so it is no sample of the reranker profile.
         scene.Services.Reranker.Failure = new HttpRequestException("reranker down");
+        var reranks = scene.Services.Reranker.Calls;
         Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
         Assert.Equal(0, await Scalar<int>(scene.Cs,
             "SELECT (report->>'sampleSize')::integer FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        // Each skipped message counts against the minimum: of 65 messages, retrieval stops once fewer than 40 remain, so
+        // exactly 65 - 40 + 1 are tried (the 26th still could have made 40 with all the rest).
+        Assert.Equal(reranks + 65 - ActiveMemoryCalibration.MinimumMessages + 1, scene.Services.Reranker.Calls);
         scene.Services.Reranker.Failure = null;
         // A run ends within its lease: past its budget it fails, to be retried a day later.
         var clock = new TensorFoldServerStatsTests.ManualClock();
