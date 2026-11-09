@@ -8,8 +8,13 @@ internal sealed record FeedbackCuratorAccounting(string ProviderName, string Mod
 /// <summary>The bounds of one curation call (docs/design/feedback.md section 7.4).</summary>
 internal sealed record FeedbackCuratorBudget(int Steps, TimeSpan WallTime, long CompletionTokens, int ToolOutputBytes)
 {
-    /// <summary>Per model request: room for a thinking model's reasoning and a complete structured result.</summary>
-    internal const int CompletionTokensPerCall = 16_384;
+    /// <summary>
+    /// Per model request: a bounded reasoning budget plus room for a complete structured result (an analysis at its bounds is
+    /// about 6,000 tokens). At GB10's average decode rate (about 38 tokens/s over its lifetime totals) 16,384 tokens would be
+    /// about seven minutes for one step; the bounds keep a step to about five.
+    /// </summary>
+    internal const int CompletionTokensPerCall = 12_288;
+    internal const int ThinkingTokensPerCall = 4_096;
     internal const int MaximumScreenshotsViewed = 4;
     internal static readonly TimeSpan Wall = TimeSpan.FromMinutes(20);
     internal static readonly FeedbackCuratorBudget Triage = new(24, Wall, 160_000, 256 * 1024);
@@ -538,7 +543,7 @@ internal sealed class FeedbackCurator(
                         MaxCompletionTokens: FeedbackCuratorBudget.CompletionTokensPerCall,
                         ToolChoice: descriptor.Supports(ProviderCapabilities.RequiredToolChoice) ? HarnessToolChoice.Required : HarnessToolChoice.Auto,
                         ReasoningEffort: thinking,
-                        ThinkingTokenBudget: -1,
+                        ThinkingTokenBudget: thinking is null ? -1 : FeedbackCuratorBudget.ThinkingTokensPerCall,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
                         RequestLane: HarnessProviderRequestLane.BackgroundMaintenance), deadline.Token);
                     RunWorker.ValidateProviderTurnResult(result, call.Provider.Name, allowDeferredToolCalls: true, allowNativeIds: false, allowOrderedOutput: false);

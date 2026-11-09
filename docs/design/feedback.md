@@ -178,14 +178,16 @@ argument parsers, limits, caches and public-address policy; `web_search` only wh
 executor sends image tool results and the model reports image input; at most 4 per call, 8,192 px per side and 16 MP, within the media
 transport budget; otherwise the task says the screenshots were not viewed), and the stage's submit tool.
 
-Bounds per call: steps (triage 24, reply 16, overview 12, rewrite 8), 20 minutes of wall time (the job lease is 30), 16,384
-completion tokens per request, a completion-token budget (160k, 120k, 96k, 64k) and a tool-output budget (256, 192, 128, 96 KiB); when
+Bounds per call: steps (triage 24, reply 16, overview 12, rewrite 8), 20 minutes of wall time (the job lease is 30), the
+per-request bounds below, a completion-token budget (160k, 120k, 96k, 64k) and a tool-output budget (256, 192, 128, 96 KiB); when
 a budget is used up, or on the last step, only the submit tool is offered. Thinking is on when the model's catalog offers it (`on`,
 else `high`, else `medium`); reasoning is replayed only where the model's template requires it. Tool choice is `required` where the
 provider supports it. A model that answers in text is reminded (at most three times); a call that never submits a valid result fails.
 
 **Structured output** (`FeedbackCurationOutput`): every field of each submit schema is required (absent values are `none` or an empty
-list), so a decoder that enforces the schema can; the server validates every bound again, rejects unknown fields, accepts a source
+list). The submit tools are not decoder-constrained (`RequiresStrictArguments: false`, like the web tools): on GB10 the constrained
+submit call ran into the request timeout in every live attempt while the unconstrained one completed (implementation record 7.5).
+Per request: 12,288 completion tokens and, when thinking is on, a 4,096-token thinking budget. The server validates every bound, rejects unknown fields, accepts a source
 path only if it is in the snapshot, a link only if it is an absolute http(s) URL, and a submission or topic id only if this call was
 given it or looked it up; a topic finding may cite only that topic's members (and the submission being placed), and a placement must
 cite the submission. A refused result goes back to the model with every problem. The analysis holds summary, verdict

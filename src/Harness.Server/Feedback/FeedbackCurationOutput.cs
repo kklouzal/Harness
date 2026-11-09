@@ -5,8 +5,10 @@ using System.Text.Json.Nodes;
 /// The curator's structured results (docs/design/feedback.md section 7.4). The model ends every call by calling one
 /// submit tool whose arguments are validated here; anything else is refused back to the model with the reasons, so it can
 /// correct itself within its step budget, and a call that never submits a valid result fails. Every field is required by
-/// the schema (absent values have an explicit "none" or an empty list), so a decoder that enforces the schema can, and
-/// the server checks every bound again regardless. Identifiers are accepted only when the curator was given or looked up
+/// the schema (absent values have an explicit "none" or an empty list). The submit tools opt out of decoder enforcement
+/// (RequiresStrictArguments: false), like the web tools: on GB10 (TensorFold, gemma4-26b-a4b) the schema-constrained submit
+/// call ran into the 10-minute request timeout in three live triages (research steps took seconds), and without the constraint
+/// the triage completed (review/feedback/implementation.md section 7.5). The server validates every field anyway. Identifiers are accepted only when the curator was given or looked up
 /// that submission or topic in this call, so a result cannot point at something it never saw.
 /// </summary>
 internal static class FeedbackCurationOutput
@@ -141,7 +143,7 @@ internal static class FeedbackCurationOutput
             },
             required = new[] { "reply", "summary", "verdict", "verdictReason", "severity", "size", "areas", "analysis", "sources", "links", "related", "relatedTopics" },
             additionalProperties = false,
-        }));
+        }), RequiresStrictArguments: false);
 
     private static readonly object TopicSchema = new
     {
@@ -195,7 +197,7 @@ internal static class FeedbackCurationOutput
             },
             required = new[] { "decision", "topicId", "contribution", "topic" },
             additionalProperties = false,
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TopicDefinition = new(TopicTool,
         "Submit the rewritten topic. Call it exactly once; refused results come back with the reasons.",
@@ -205,7 +207,7 @@ internal static class FeedbackCurationOutput
             properties = new { topic = TopicSchema },
             required = new[] { "topic" },
             additionalProperties = false,
-        }));
+        }), RequiresStrictArguments: false);
 
     internal sealed record Analysis(JsonObject Value, string Reply);
     internal sealed record Overview(bool Join, Guid? TopicId, string Contribution, JsonObject Topic);
