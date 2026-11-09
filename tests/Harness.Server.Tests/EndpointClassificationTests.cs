@@ -126,6 +126,9 @@ public sealed class EndpointClassificationTests
         "GET /api/devices/installers/{platform}/{architecture}",
         "GET /api/devices/support",
         "GET /api/devices/{id}/approved-folders",
+        "GET /api/feedback",
+        "GET /api/feedback/{feedbackId}",
+        "GET /api/feedback/{feedbackId}/screenshots/{screenshotId}",
         "GET /api/me",
         "GET /api/nodes",
         "GET /api/notifications/events/v2",
@@ -199,6 +202,7 @@ public sealed class EndpointClassificationTests
         "POST /api/devices/ssh/hosts",
         "POST /api/devices/ssh/hosts/{id}/test",
         "POST /api/devices/ssh/keys",
+        "POST /api/feedback",
         "PATCH /api/devices/ssh/keys/{id}",
         "PUT /api/agents/{agentId}/active-memory",
         "PUT /api/agents/{agentId}/active-memory/override",
@@ -284,6 +288,8 @@ public sealed class EndpointClassificationTests
         "GET /api/admin/accounts",
         "GET /api/admin/accounts/{accountId}/remote-roots",
         "GET /api/admin/audit",
+        "GET /api/admin/feedback",
+        "GET /api/admin/feedback/summary",
         "GET /api/admin/mail-settings",
         "GET /api/admin/providers",
         "GET /api/channel-plugins",
@@ -301,6 +307,7 @@ public sealed class EndpointClassificationTests
         "POST /api/rules",
         "POST /api/rules/evaluate",
         "POST /api/web-search/test",
+        "PUT /api/admin/feedback/{feedbackId}",
         "PUT /api/admin/providers/default-chat/{providerId}",
         "PUT /api/command-templates/{templateId}",
         "PUT /api/providers/default-compaction/{providerId}",
@@ -455,7 +462,7 @@ public sealed class EndpointClassificationTests
         foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
         {
             var parts = route.Split(' ');
-            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId)}", Guid.NewGuid().ToString());
+            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId|feedbackId)}", Guid.NewGuid().ToString());
             path = path.Replace("{toolName}", "tool", StringComparison.Ordinal);
             // Language packs are named; an MCP server is a GUID, and the wrong shape would miss the route altogether.
             path = path.Replace("{id}", path.StartsWith("/api/mcp/", StringComparison.Ordinal) ? Guid.NewGuid().ToString() : "python", StringComparison.Ordinal);
