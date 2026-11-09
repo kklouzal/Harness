@@ -155,6 +155,7 @@ builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();
 builder.Services.AddSingleton<Automatic1111Transport>();
 builder.Services.AddSingleton<GradioAudioTransport>();
+builder.Services.AddSingleton<LlamaCppRerankTransport>();
 // Native providers run only in each owner's Pod. These reach them through its typed bridge.
 builder.Services.AddSingleton<INativeProviderMetadata, NativeProviderMetadataStore>();
 builder.Services.AddSingleton<NativeLoginRegistry>();
@@ -174,6 +175,7 @@ builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter
 builder.Services.AddSingleton<IProviderPlugin, Automatic1111ProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioMusicProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioSoundEffectsProviderAdapter>();
+builder.Services.AddSingleton<IProviderPlugin, LlamaCppRerankerProviderAdapter>();
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();

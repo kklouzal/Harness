@@ -639,6 +639,7 @@ internal sealed class ProviderAdapterCatalog
             plugin, descriptor, ProviderCapabilities.TextToSpeech);
         ValidateCapability<IProviderImageGenerationCapability>(
             plugin, descriptor, ProviderCapabilities.ImageGeneration);
+        ValidateCapability<IProviderRerankingCapability>(plugin, descriptor, ProviderCapabilities.Reranking);
         // One capability serves both audio purposes; the flags say which kinds the type makes.
         if (plugin is IProviderAudioGenerationCapability
             != (descriptor.Supports(ProviderCapabilities.MusicGeneration) || descriptor.Supports(ProviderCapabilities.SoundEffectGeneration)))
