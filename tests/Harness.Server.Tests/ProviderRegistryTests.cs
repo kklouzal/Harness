@@ -1791,6 +1791,118 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task RerankingDefault_IsOptionalInstanceWideAndCapabilityChecked()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "rerank-default-owner");
+        CurrentUser? otherOwner = null;
+        try
+        {
+            otherOwner = await InitializeConfiguredAsync(connectionString, "rerank-default-other");
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, otherOwner);
+            using var otherClient = otherFactory.CreateClient();
+            await using var plainFactory = new DatabaseApplicationFactory(connectionString,
+                new CurrentUser(otherOwner.Id, otherOwner.DisplayName, AccountRoles.User));
+            using var plainClient = plainFactory.CreateClient();
+            IProviderRegistryReader reader = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
+            Assert.Null(await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None));
+            // A chat type cannot rerank.
+            var chat = Assert.Single(await ListVisibleAsync(client));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-reranking/{chat.Id}", null));
+
+            var reranker = await CreateProviderAsync(client, "Reranker", "http://reranker.invalid:18082",
+                "qwen3-reranker", true, 1, type: ProviderTypes.LlamaCppReranker);
+            Assert.Equal(ProviderTypes.LlamaCppReranker, reranker.Type);
+            Assert.Null(reranker.OwnerUserId);
+            // A personal provider is not a shared service: not found by the route, refused by the schema.
+            var native = await CreateProviderAsync(otherClient, "Native", null, "native", true, 0, type: "codex");
+            await AssertStatusAsync(HttpStatusCode.NotFound,
+                otherClient.PutAsync($"/api/providers/default-reranking/{native.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Forbidden,
+                plainClient.PutAsync($"/api/providers/default-reranking/{reranker.Id}", null));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using (var shared = new NpgsqlCommand(
+                    "UPDATE provider_defaults SET default_reranking_provider_id=@provider WHERE owner_user_id IS NULL", connection))
+                {
+                    shared.Parameters.AddWithValue("provider", native.Id);
+                    var failure = await Assert.ThrowsAsync<PostgresException>(async () => await shared.ExecuteNonQueryAsync());
+                    Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, failure.SqlState);
+                }
+                await using var personal = new NpgsqlCommand("""
+                    INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id, default_reranking_provider_id)
+                    VALUES (@owner, @chat, @provider)
+                    ON CONFLICT (owner_user_id) DO UPDATE SET default_reranking_provider_id=EXCLUDED.default_reranking_provider_id
+                    """, connection);
+                personal.Parameters.AddWithValue("provider", reranker.Id);
+                personal.Parameters.AddWithValue("chat", chat.Id);
+                personal.Parameters.AddWithValue("owner", otherOwner.Id);
+                var privateRow = await Assert.ThrowsAsync<PostgresException>(async () => await personal.ExecuteNonQueryAsync());
+                Assert.Equal("provider_defaults_private_no_reranking", privateRow.ConstraintName);
+                // Choosing a default ends an explicit unavailable state for its role.
+                await using var unavailable = new NpgsqlCommand(
+                    "UPDATE provider_defaults SET unavailable_default_roles=ARRAY['reranking'] WHERE owner_user_id IS NULL", connection);
+                await unavailable.ExecuteNonQueryAsync();
+            }
+            // A reranker serves no other role.
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-embedding/{reranker.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-chat/{reranker.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-reranking/{reranker.Id}", null));
+            Assert.Equal(reranker.Id, (await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(reranker.Id, (await reader.GetDefaultRerankingAsync(otherOwner.Id, CancellationToken.None))!.Id);
+            using (var catalog = await client.GetAsync("/api/admin/providers"))
+            {
+                Assert.Equal(HttpStatusCode.OK, catalog.StatusCode);
+                var shared = (await catalog.Content.ReadFromJsonAsync<SharedProvidersResponse>())!;
+                Assert.Empty(shared.UnavailableDefaultRoles);
+                Assert.True(shared.Providers.Single(provider => provider.Id == reranker.Id).IsDefaultReranking);
+                Assert.False(shared.Providers.Single(provider => provider.Id == chat.Id).IsDefaultReranking);
+            }
+            // The default cannot be disabled, change type or be removed.
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsJsonAsync($"/api/providers/{reranker.Id}", Mutation(reranker, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsJsonAsync($"/api/providers/{reranker.Id}", new
+                {
+                    name = "Reranker",
+                    type = ProviderTypes.LlamaCpp,
+                    baseUrl = "http://reranker.invalid:18082",
+                    model = "qwen3-reranker",
+                    requestTimeoutSeconds = 30,
+                    enabled = true,
+                    displayOrder = 1
+                }));
+            using (var preview = await client.GetAsync($"/api/providers/{reranker.Id}/deletion-preview"))
+            {
+                Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+                Assert.Contains("Reranking", await preview.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{reranker.Id}"));
+            await AssertStatusAsync(HttpStatusCode.Forbidden, plainClient.DeleteAsync("/api/providers/default-reranking"));
+            Assert.Equal(reranker.Id, (await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None))!.Id);
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-reranking"));
+            Assert.Null(await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsJsonAsync($"/api/providers/{reranker.Id}", Mutation(reranker, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-reranking/{reranker.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{reranker.Id}"));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString,
+                otherOwner is null ? [owner.Id] : [owner.Id, otherOwner.Id]);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
     {
         var connectionString = InstanceScope.ConnectionString!;
@@ -2435,7 +2547,8 @@ public sealed class ProviderRegistryTests
         bool IsDefaultSkillLearning,
         string? Scope = null,
         bool IsPersonalDefaultChat = false,
-        string? UseFor = null);
+        string? UseFor = null,
+        bool IsDefaultReranking = false);
 
     private sealed record SharedProvidersResponse(ProviderResponse[] Providers, string[] UnavailableDefaultRoles);
 
