@@ -1,6 +1,7 @@
 // What a browser fixture with no devices serves for the routes the App reads on every page since the
-// companion: the shapes of docs/api.md (#nodes and GET /api/https), for a Harness with nothing enrolled
-// and HTTPS not managed. A fixture that tests these features serves its own.
+// companion: the shapes of docs/api.md (#nodes, GET /api/https, the binding tool list and an agent's active memory
+// settings), for a Harness with nothing enrolled, HTTPS not managed and active memory at its defaults. A fixture that
+// tests these features serves its own.
 const harnessNode = {
   id: null, kind: 'harness', label: 'Harness', state: 'active', online: true, agentStopped: false, updating: false, removed: false,
   lastSeenAt: null, platform: null, capabilities: [], desktop: null,
@@ -22,12 +23,18 @@ export const bindingToolCatalog = { tools: [
   { name: 'ssh', group: 'Devices', label: 'SSH hosts' },
 ] }
 
+/** An agent's active memory settings read (GET /api/agents/{id}/active-memory) with the defaults, no embedding provider and
+ * no history: what the Agents view's Active memory section reads for every agent it shows. */
+export const defaultActiveMemoryView = { enabled: false, summarize: true, pastConversations: false, profile: null,
+  usage: { since: '2026-11-02T00:00:00Z', evaluated: 0, injected: 0, outcomes: {} }, calibrations: [] }
+
 /** The response body for one of these reads, or null when `pathname` is none of them. */
 export function companionFixtureBody(pathname, method = 'GET') {
   if (method !== 'GET') return null
   if (pathname === '/api/nodes') return { nodes: [harnessNode], hasActiveDevice: false }
   if (pathname === '/api/https') return unmanagedHttps
   if (pathname === '/api/channel-bindings/tools') return bindingToolCatalog
+  if (/^\/api\/agents\/[^/]+\/active-memory$/.test(pathname)) return defaultActiveMemoryView
   const selection = /^\/api\/conversations\/([^/]+)\/node-selection$/.exec(pathname)
   return selection && {
     conversationId: decodeURIComponent(selection[1]), source: 'web', editable: true, reason: null, hidden: true, scope: 'any_device',

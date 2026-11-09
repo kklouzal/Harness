@@ -1,4 +1,5 @@
-import { isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord } from './jsonValues.ts'
+import { BINDING_SUMMARIZE_VALUES, bindingActiveMemoryAvailability, type BindingSummarize } from './activeMemory.ts'
 import { decodeNodeAssignment, type NodeAssignment } from './nodes.ts'
 export type ChannelConfigurationField = {
   key: string
@@ -155,6 +156,10 @@ export type ChannelBinding = NodeAssignment & {
   allowedUsers: ChannelAllowedUser[]
   /** Built-in tools an Administrator switched off for this binding; every other tool is on. */
   disabledTools: string[]
+  /** Active memory for this binding; never on for a multi-user binding or one without memory_search. */
+  activeMemory: boolean
+  /** Summarize with the model: the agent's setting, or this binding's override. */
+  activeMemorySummarize: BindingSummarize
 }
 
 /**
@@ -447,7 +452,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || item.nativeObservedAt !== null && !timestamp(item.nativeObservedAt)
         || !integer(item.revision) || !timestamp(item.createdAt)
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)
-        || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))) {
+        || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))
+        || typeof item.activeMemory !== 'boolean' || !isOneOf(BINDING_SUMMARIZE_VALUES, item.activeMemorySummarize)
+        || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, disabledTools: item.disabledTools as string[] }).available) {
       throw new Error('Channel bindings response is invalid.')
     }
     const userIds = new Set<string>()
@@ -508,6 +515,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       updatedAt: item.updatedAt,
       allowedUsers,
       disabledTools: item.disabledTools as string[],
+      activeMemory: item.activeMemory,
+      activeMemorySummarize: item.activeMemorySummarize,
     }
   })
 }

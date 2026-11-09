@@ -45,7 +45,7 @@ const initialBinding = { id: ids.binding, accountId: ids.account, accountName: '
   conversationKind: 'group', nativeScopeId: 'server-1', nativeConversationId: 'channel-1', nativeThreadId: null,
   routingMode: 'single', channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, projectId: null, projectName: null, attachDiff: false,
   showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1,
-  createdAt: stamp, updatedAt: stamp, disabledTools: [], allowedUsers: [{ id: 'access-entry-1', nativeUserId: 'user-1', displayName: null,
+  createdAt: stamp, updatedAt: stamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowedUsers: [{ id: 'access-entry-1', nativeUserId: 'user-1', displayName: null,
     enabled: true, createdAt: stamp, updatedAt: stamp }] }
 const initialCron = { id: ids.cron, ownerUserId: 'fixture-user', agentId: ids.agent, prompt: 'Original cron prompt',
   intervalSeconds: 3600, maxRunDurationSeconds: 600, isolated: false, oneShot: false, nextRunAt: stamp,

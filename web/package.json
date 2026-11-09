@@ -21,6 +21,7 @@
     "test:views": "node ../scripts/test-views.mjs",
     "test:shell": "node ../scripts/test-app-shell.mjs",
     "test:agent-editor": "node ../scripts/test-agent-editor.mjs",
+    "test:active-memory": "node ../scripts/test-active-memory.mjs",
     "test:editor-writes": "node ../scripts/test-editor-writes.mjs",
     "test:live-snapshots": "node ../scripts/test-live-snapshots.mjs",
     "test:coding": "node ../scripts/test-coding-ui.mjs",
