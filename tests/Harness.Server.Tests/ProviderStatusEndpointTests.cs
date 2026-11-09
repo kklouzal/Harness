@@ -447,6 +447,9 @@ public sealed class ProviderStatusEndpointTests
     {
         await using var factory = new ProviderFactory(handler);
         using var client = factory.CreateClient();
+        // Start the test host and its request pipeline first (an unrouted request touches no provider), so only the status
+        // request is timed: under a loaded full-suite run, first-request startup alone came within 0.1 s of the bound.
+        using (await client.GetAsync("/api/status-probe-warmup-unrouted")) { }
         var request = System.Diagnostics.Stopwatch.StartNew();
         using var response = await client.GetAsync("/api/provider/status");
         var elapsed = request.Elapsed;
