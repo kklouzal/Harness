@@ -49,4 +49,4 @@ The database enforces the access, not only the page: a submitter's own database 
 
 ## Account deletion
 
-Deleting an account deletes its feedback, screenshots and review threads with the rest of its data ([Accounts](accounts.md)), and takes its submissions out of their topics (the topics are rewritten from what remains). Earlier versions of a topic keep what they said. An Administrator's past decisions survive the Administrator's own deletion, without their name.
+Deleting an account deletes its feedback, screenshots and review threads with the rest of its data ([Accounts](accounts.md)), and takes its submissions out of their topics (the topics are rewritten from what remains). Text derived from them is removed from every version of a topic, earlier ones included: a version written from a deleted submission loses its title, description and the findings attributed to it, and a topic left with no submissions leaves the overview. An Administrator's past decisions survive the Administrator's own deletion, without their name.

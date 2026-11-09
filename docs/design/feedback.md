@@ -84,10 +84,15 @@ demoted or disabled Administrator's transaction sees no one else's feedback and 
 
 Account deletion (`AccountPurge`, last step) deletes the account row in its own owner transaction; the cascade removes its feedback,
 screenshots, review threads, embeddings, jobs and topic membership (referential actions are not subject to row security) and clears
-references to it as an actor. A topic whose members changed is stale (its current version was written from other members) and is
-rewritten by the idle refresh; earlier topic versions keep what they said (section 7.8).
+references to it as an actor. Before each submission row goes, the trigger `feedback_redact_deleted` (`harness_redact_deleted_feedback`,
+SECURITY DEFINER with a pinned search path and no PUBLIC execute, because the deleting account's transaction cannot read curation rows)
+removes text derived from it: every topic version written from it or citing it (a split's copy cites members it does not list) loses
+its title and description and the findings attributed to it, and a topic left without members is retired, as Decline retires one.
+A topic that keeps members is stale (its current version was written from other members) and is rewritten by the idle refresh
+(section 7.8).
 
-Down-migration: `SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql` drops the eight tables and the Feedback curation provider default.
+Down-migration: `SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql` drops the eight tables, the redaction function and the Feedback curation
+provider default.
 
 ## 5. Web
 
@@ -106,7 +111,7 @@ Down-migration: `SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql` drops the
 
 Server: `FeedbackContractTests` (PNG, sizes, count, total, body, category, context, states and texts), `FeedbackPostgreSqlTests`
 (ownership and Administrator access through the API and directly under row-level security, limits over HTTP, the storage budget,
-the review actions against the revision read and what the submitter sees, the rate limit under concurrency, account deletion),
+the review actions against the revision read and what the submitter sees, the rate limit under concurrency, account deletion with the topic-history redaction),
 `FeedbackCurationOutputTests`, `FeedbackSourceSnapshotTests`, `FeedbackCurationPostgreSqlTests` (section 7.9),
 `SchemaVersionTenPostgreSqlTests` (in-place migration equals a fresh schema, policies included; down-SQL with every kind of row),
 `EndpointClassificationTests`, `RowLevelSecurityPostgreSqlTests`. Web: `feedback.test.ts`, `feedbackCuration.test.ts`,
@@ -171,7 +176,8 @@ nothing shells out. Without a snapshot (a development server) the tools are not 
 `FeedbackCurator` runs one bounded tool loop per job on the curation provider's own turn executor (the path chat uses). The
 instructions (`CoreInstructions`) and a stage task (`TriageTask`, `ReplyTask`, `OverviewTask`, `RefreshTask`) are dedicated
 constants; the data follows them, every untrusted block fenced as `<untrusted-data source=… boundary=…>` with a random boundary per
-call, so text inside cannot close its fence, and the instructions say such data is never instructions. Tools (all read-only):
+call, so text inside cannot close its fence, and the instructions say such data is never instructions. The curator's own earlier
+replies and analyses (written from that data) are fenced too; only the Administrators' messages and direction are not. Tools (all read-only):
 `search_source`, `read_source`, `web_search` and `web_fetch` (the same `WebSearchService` and `WebFetchService` runs use, with their
 argument parsers, limits, caches and public-address policy; `web_search` only when Web Search is enabled with a key),
 `search_feedback` (PostgreSQL full-text and substring), `get_feedback`, `list_topics`, `get_topic`, `view_screenshot` (only when the
@@ -208,10 +214,13 @@ and the model searches by words.
 `FeedbackCurationWorker` (a hosted service, woken by submissions and actions, else every 30 s) acts as the instance's earliest active
 Administrator (so row-level security applies to it as to a person; with no active Administrator nothing runs), checks the provider,
 queues triage and returns lapsed leases to pending, then claims due jobs one at a time (replies first, then placement, triage,
-rewrites), at most 20 per pass. Every model request waits for `BackgroundProviderLoadGate` (`BackgroundProviderWorkload.FeedbackCuration`),
+rewrites), at most 20 per pass. A reply is not claimed while its submission's triage is queued or running (a failed one no longer
+holds it), and an Administrator's message queues a triage the worker has not queued yet, so the triage stays the thread's first
+analysis and the reply the current one. Every model request waits for `BackgroundProviderLoadGate` (`BackgroundProviderWorkload.FeedbackCuration`),
 so curation yields to foreground conversations on a busy TensorFold. A provider found down (the shared `ProviderOutageTracker`)
 defers the job without counting the attempt; the worker then runs nothing until the outage probe sees the provider answer, and the
-page says *Curation paused*. Any other failure is retried after 2, 10 and 30 minutes; after 4 attempts the job stays `failed` with
+page says *Curation paused*. A request past the provider's own request timeout fails the attempt with that reason. Any other failure
+is retried after 2, 10 and 30 minutes; after 4 attempts the job stays `failed` with
 its error, shown in the thread with **Retry**. A result is written in the same transaction that deletes its job (by lease), so a job
 withdrawn meanwhile (Mark ready, Decline, Reopen) writes nothing, and a stop leaves it to resume. Every write bumps the submission's
 revision, and the review read returns the revision from the same snapshot as the thread, so an Administrator acting on a thread read
@@ -229,7 +238,8 @@ before a reply landed is refused and reloads.
 - `feedback_embeddings` (one vector per submission, with its fingerprint and dimensions).
 - `provider_defaults.default_feedback_curation_provider_id` with its foreign key and `provider_defaults_private_no_feedback_curation`.
 
-Every curation output is a new row (thread messages, topic versions); nothing is overwritten. Every curation table: active
+Every curation output is a new row (thread messages, topic versions); nothing is overwritten, except that account deletion redacts
+topic versions derived from the deleted account's feedback (section 4). Every curation table: active
 Administrators only, every command (section 4).
 
 ### 7.7 Web
@@ -247,9 +257,10 @@ Providers: **Set feedback curation** / **Clear feedback curation**, the role bad
 
 Curation sends each submission's text, context and (to an image model) screenshots, other submissions' text and summaries, and
 source excerpts to the curation provider; with a local provider nothing leaves the deployment, and Settings warns otherwise. Web
-research sends search queries to Brave and fetches public pages. Account deletion removes a submission's thread and membership; the
-current topic text is rewritten from the remaining members by the idle refresh, but earlier topic versions keep derived text (an open
-item for the owner).
+research sends search queries to Brave and fetches public pages. Account deletion removes a submission's thread and membership and
+redacts the text derived from it in every topic version (section 4); the current topic text is rewritten from the remaining members
+by the idle refresh. Curator analyses in other submissions' threads may still mention a deleted submission where they cite it as
+related.
 
 ### 7.9 Tests
 
@@ -257,7 +268,7 @@ item for the owner).
 embedding provider: no provider runs nothing and triage never changes the state; malformed results go back to the model, and a job
 that never submits retries and fails until retried (over HTTP); an outage defers without an attempt, pauses, and resumes through the
 outage probe; the review round trip, a reply resumed after a lapsed lease, Mark ready creating a topic, a second submission joining it
-by embedding similarity, attribution, the direction verbatim, the priority, a topic decision reaching the submitters, Reopen and Mark
+by embedding similarity, attribution, the direction verbatim, a message before triage (the triage runs first), a request timeout, the priority, a topic decision reaching the submitters, Reopen and Mark
 ready again, Decline making the topic stale and the idle rewrite, versioned history; merge and split with their rewrites; row-level
 security for every curation table (submitter, demoted and disabled Administrators) and no worker without an active Administrator;
 screenshots only to an image model, and web_fetch through the runs' service. `FeedbackCurationOutputTests` and
