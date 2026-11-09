@@ -282,7 +282,7 @@ public sealed class GeneratedImageSanitizerTests
     private static ProviderGeneratedImage Image(byte[] bytes, string media) => new(bytes, media, 1024, 1024, 42);
     private static void Reject(byte[] bytes, string media) => Assert.Throws<ProviderProtocolException>(() => GeneratedImageSanitizer.Sanitize(Image(bytes, media)));
 
-    private static byte[] PngChunk(string type, byte[] data)
+    internal static byte[] PngChunk(string type, byte[] data)
     {
         var result = new byte[data.Length + 12];
         BinaryPrimitives.WriteUInt32BigEndian(result, (uint)data.Length);

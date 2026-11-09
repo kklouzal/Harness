@@ -13,7 +13,8 @@ internal enum ProviderPurpose
     ImageGeneration,
     MusicGeneration,
     SoundEffectGeneration,
-    Reranking
+    Reranking,
+    FeedbackCuration
 }
 
 [Flags]
@@ -138,6 +139,9 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.MusicGeneration => Supports(ProviderCapabilities.MusicGeneration),
         ProviderPurpose.SoundEffectGeneration => Supports(ProviderCapabilities.SoundEffectGeneration),
         ProviderPurpose.Reranking => Supports(ProviderCapabilities.Reranking),
+        // A bounded tool loop the server runs itself: chat with tools whose calls come back to Harness.
+        ProviderPurpose.FeedbackCuration =>
+            Supports(ProviderCapabilities.Chat | ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution),
         _ => false
     };
 

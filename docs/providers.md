@@ -43,6 +43,7 @@ A base URL is the server address without `/v1`: Harness appends `/v1/...` itself
 | Music generation | Explicit music default only. |
 | Sound-effect generation | Explicit sound-effect default, otherwise the music default when its type can make sound effects (Stable Audio music can); a sound-effect default that is set but disabled is an error, not a reason to fall back. |
 | Reranking | Explicit reranking default only; without one, active memory's relevance gate decides on its embedding-only thresholds ([Reranking](#reranking)). |
+| Feedback curation | Explicit feedback-curation default only; unset, no curation runs ([Feedback](feedback.md#curation-administrators)). It needs a type whose tool calls Harness runs itself (llama.cpp, vLLM, TensorFold; not native Codex or Claude Code) and Use for Conversations or Both. Settings warns when the provider's address is outside the local network, since every submission's text and screenshots are sent to it. Set with `PUT /api/providers/default-feedback-curation/{id}`, cleared with `DELETE /api/providers/default-feedback-curation`. |
 
 There is one instance row of these defaults, and it names shared services only, with the capability its role needs. The only per-account row is the Chat preference, which may name any enabled service in the account's union. Native sign-in implies no embedding, speech, image, compaction or goal capability: those remain the instance's. Converting a single-owner database moves its shared defaults to the instance row and keeps a native Chat default as that owner's preference. A role whose old default was a native provider becomes explicitly unavailable, reported as `unavailableDefaultRoles`, with no fallback until an Administrator chooses one.
 
@@ -401,8 +402,9 @@ provider and rereads provider status each time the menu opens, with the time of 
 
 Autonomous background work checks its TensorFold provider's load just before it dispatches:
 skill learning (each stage job), goal observation of idle conversations, memory curation
-(each claimed batch), and memory maintenance (each Dreaming or consolidation quantum,
-including a consolidation's embedding refresh). Work that a run or a person is waiting for
+(each claimed batch), memory maintenance (each Dreaming or consolidation quantum,
+including a consolidation's embedding refresh), and feedback curation (each model request of a
+curation job; a provider found down defers the whole job, which then starts again). Work that a run or a person is waiting for
 is never gated: conversation turns, subagent turns, goal observation and compaction inside a
 run, and manual compaction.
 

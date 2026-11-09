@@ -88,6 +88,7 @@ import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, r
 import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
 import { RootTransitionBanner } from './RootTransitionBanner.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
+import { FeedbackProvider } from './FeedbackDialog.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
 import { LazyView } from './ViewLoading.tsx'
@@ -838,6 +839,7 @@ export function App({ session }: { session: AccountSession }) {
     stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
+    <FeedbackProvider administrator={administrator}>
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
       {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&
@@ -979,5 +981,6 @@ export function App({ session }: { session: AccountSession }) {
       )}
       </main>
     </div>
+    </FeedbackProvider>
   )
 }

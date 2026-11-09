@@ -35,7 +35,7 @@ internal static class ProviderUsage
     internal static readonly IReadOnlyList<ProviderPurpose> ConversationPurposes =
     [
         ProviderPurpose.Chat, ProviderPurpose.Compaction, ProviderPurpose.MemoryCurator,
-        ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning
+        ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning, ProviderPurpose.FeedbackCuration
     ];
 
     /// <summary>The setting on a type that serves conversations and embeddings.</summary>

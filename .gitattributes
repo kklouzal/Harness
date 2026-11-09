@@ -1,0 +1,2 @@
+# git archive writes the commit into the feedback curator's source snapshot (src/Harness.Server/Dockerfile).
+src/Harness.Server/Feedback/source-commit export-subst

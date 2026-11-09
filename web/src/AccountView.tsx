@@ -14,6 +14,7 @@ import {
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
+import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
@@ -23,6 +24,7 @@ const accountPanels = [
   { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
   { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
   { id: 'usage', label: 'Usage', detail: 'What your work stores' },
+  { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status' },
 ] as const
 
 type AccountPanelId = typeof accountPanels[number]['id']
@@ -55,6 +57,7 @@ export function AccountView({ active }: { active: boolean }) {
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
         {showing('notifications') && <DesktopNotificationsCard />}
         {showing('usage') && <UsagePanel />}
+        {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
   </WorkspaceFrame>

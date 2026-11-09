@@ -84,6 +84,8 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/default-sound-effect-generation", ClearDefaultSoundEffectGenerationProviderAsync).RequireAdministrator();
         app.MapPut("/api/providers/default-reranking/{providerId:guid}", SetDefaultRerankingProviderAsync).RequireAdministrator();
         app.MapDelete("/api/providers/default-reranking", ClearDefaultRerankingProviderAsync).RequireAdministrator();
+        app.MapPut("/api/providers/default-feedback-curation/{providerId:guid}", SetDefaultFeedbackCurationProviderAsync).RequireAdministrator();
+        app.MapDelete("/api/providers/default-feedback-curation", ClearDefaultFeedbackCurationProviderAsync).RequireAdministrator();
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
@@ -157,7 +159,8 @@ internal static class FeatureEndpoints
                    p.retiring_at IS NOT NULL, p.credential_kind, p.credential_ciphertext,
                    COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE),
-                   COALESCE(p.id = d.default_reranking_provider_id, FALSE)
+                   COALESCE(p.id = d.default_reranking_provider_id, FALSE),
+                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE)
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id IS NULL
             WHERE p.owner_user_id IS NULL ORDER BY p.display_order, p.id;
             """;
@@ -314,7 +317,8 @@ internal static class FeatureEndpoints
                    p.retiring_at IS NOT NULL, p.credential_kind, p.base_url, p.configuration->>'useFor',
                    COALESCE(p.id = d.default_music_generation_provider_id, FALSE),
                    COALESCE(p.id = d.default_sound_effect_generation_provider_id, FALSE),
-                   COALESCE(p.id = d.default_reranking_provider_id, FALSE)
+                   COALESCE(p.id = d.default_reranking_provider_id, FALSE),
+                   COALESCE(p.id = d.default_feedback_curation_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id IS NOT DISTINCT FROM p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id IS NOT DISTINCT FROM @owner;
@@ -333,6 +337,7 @@ internal static class FeatureEndpoints
         bool isDefaultMusicGeneration;
         bool isDefaultSoundEffectGeneration;
         bool isDefaultReranking;
+        bool isDefaultFeedbackCuration;
         string credentialKind;
         Uri? currentBaseUrl;
         ProviderUseFor currentUseFor;
@@ -361,6 +366,7 @@ internal static class FeatureEndpoints
             isDefaultMusicGeneration = reader.GetBoolean(15);
             isDefaultSoundEffectGeneration = reader.GetBoolean(16);
             isDefaultReranking = reader.GetBoolean(17);
+            isDefaultFeedbackCuration = reader.GetBoolean(18);
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -375,7 +381,7 @@ internal static class FeatureEndpoints
             || isDefaultMemoryCurator || isDefaultEmbedding
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
             || isDefaultImageGeneration || isDefaultSkillLearning
-            || isDefaultMusicGeneration || isDefaultSoundEffectGeneration || isDefaultReranking;
+            || isDefaultMusicGeneration || isDefaultSoundEffectGeneration || isDefaultReranking || isDefaultFeedbackCuration;
         if (!input!.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
@@ -419,6 +425,7 @@ internal static class FeatureEndpoints
             || (isDefaultMusicGeneration && !descriptor.Supports(ProviderPurpose.MusicGeneration, useFor))
             || (isDefaultSoundEffectGeneration && !descriptor.Supports(ProviderPurpose.SoundEffectGeneration, useFor))
             || (isDefaultReranking && !descriptor.Supports(ProviderPurpose.Reranking, useFor))
+            || (isDefaultFeedbackCuration && !descriptor.Supports(ProviderPurpose.FeedbackCuration, useFor))
             || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
             || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
             return Results.Conflict(new
@@ -544,6 +551,7 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultMusicGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MusicGeneration, c, p, a, t);
     private static Task<IResult> SetDefaultSoundEffectGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SoundEffectGeneration, c, p, a, t);
     private static Task<IResult> SetDefaultRerankingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Reranking, c, p, a, t);
+    private static Task<IResult> SetDefaultFeedbackCurationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, FeedbackCurationWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.FeedbackCuration, c, p, a, t, w.Signal);
 
     // The instance defaults name shared services with the required capability only (spec 9.2.1). Choosing one
     // also ends an explicit unavailable state for that role.
@@ -608,6 +616,7 @@ internal static class FeatureEndpoints
         ProviderPurpose.MusicGeneration => ("default_music_generation_provider_id", "music_generation"),
         ProviderPurpose.SoundEffectGeneration => ("default_sound_effect_generation_provider_id", "sound_effect_generation"),
         ProviderPurpose.Reranking => ("default_reranking_provider_id", "reranking"),
+        ProviderPurpose.FeedbackCuration => ("default_feedback_curation_provider_id", "feedback_curation"),
         _ => throw new ArgumentOutOfRangeException(nameof(purpose))
     };
 
@@ -622,6 +631,7 @@ internal static class FeatureEndpoints
     private static Task<IResult> ClearDefaultMusicGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.MusicGeneration, c, t);
     private static Task<IResult> ClearDefaultSoundEffectGenerationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.SoundEffectGeneration, c, t);
     private static Task<IResult> ClearDefaultRerankingProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.Reranking, c, t);
+    private static Task<IResult> ClearDefaultFeedbackCurationProviderAsync(IConfiguration c, CancellationToken t) => ClearDefaultAsync(ProviderPurpose.FeedbackCuration, c, t);
 
     private static async Task<IResult> ClearDefaultAsync(ProviderPurpose purpose, IConfiguration configuration, CancellationToken cancellationToken)
     {
@@ -1176,7 +1186,8 @@ internal static class FeatureEndpoints
             r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
             r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18), r.GetBoolean(19), r.GetBoolean(20),
             credentials.Summarize(r.GetGuid(0), r.GetString(21), r.IsDBNull(22) ? null : r.GetFieldValue<byte[]>(22)),
-            ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25));
+            ProviderUsage.ApiValue(descriptor, r.GetString(10)), r.GetBoolean(23), r.GetBoolean(24), r.GetBoolean(25), r.GetBoolean(26),
+            FeedbackCurationProvider.LeavesNetwork(r.IsDBNull(4) ? null : r.GetString(4)));
     }
 
     private static async Task<IResult> ListAgentsAsync(
@@ -3268,7 +3279,10 @@ internal static class FeatureEndpoints
         bool Retiring, ProviderCredentialSummary Credential,
         // The Use for setting (ProviderUsage), or null for a type without it; also in Configuration.
         string? UseFor = null, bool IsDefaultMusicGeneration = false, bool IsDefaultSoundEffectGeneration = false,
-        bool IsDefaultReranking = false);
+        bool IsDefaultReranking = false, bool IsDefaultFeedbackCuration = false,
+        // Feedback curation sends feedback text and screenshots to the provider: true when its address is outside the
+        // local network (FeedbackCurationProvider.LeavesNetwork), so Settings warns before it is chosen.
+        bool LeavesNetwork = false);
     private sealed record SharedProvidersResponse(IReadOnlyList<ProviderResponse> Providers, IReadOnlyList<string> UnavailableDefaultRoles);
     // What a consumer sees: no endpoint, no raw configuration of a shared service, no credential. Configuration appears
     // only on the caller's own native rows, where it is limited to the plugin's supported fields.

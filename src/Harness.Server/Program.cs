@@ -316,6 +316,12 @@ builder.Services.AddSingleton(sp => new SshStore(ConfigurationValue.Required(
 builder.Services.AddSingleton<SshProxyRelay>();
 builder.Services.AddSingleton<SshSessions>();
 builder.Services.AddSingleton<SshService>();
+builder.Services.AddSingleton<FeedbackStore>();
+builder.Services.AddSingleton<FeedbackCurationStore>();
+builder.Services.AddSingleton(services => new FeedbackSourceSnapshot(services.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<FeedbackCurator>();
+builder.Services.AddSingleton<FeedbackCurationWakeSignal>();
+builder.Services.AddHostedService<FeedbackCurationWorker>();
 builder.Services.AddHostedService<MediaRetentionService>();
 builder.Services.AddSingleton(sp => new CompanionTrustBundleClient(
     sp.GetRequiredService<HttpsAutomationSettings>().Namespace, sp.GetRequiredService<KubernetesApiClient>()));
@@ -740,6 +746,7 @@ app.MapCompanion();
 app.MapCompanionOwner();
 app.MapDeviceProtections();
 app.MapSshEndpoints();
+app.MapFeedback();
 app.MapNodes();
 app.MapLanguagePacks();
 app.MapMcp();

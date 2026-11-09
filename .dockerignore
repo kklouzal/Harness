@@ -4,7 +4,6 @@
 .idea
 .vscode
 artifacts
-docs
 tests
 **/bin
 **/obj

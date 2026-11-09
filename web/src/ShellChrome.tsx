@@ -6,6 +6,7 @@ import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shell
 import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
+import { FeedbackButton, useFeedbackShell } from './FeedbackDialog.tsx'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
 type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removalWarning: string | null }
@@ -45,7 +46,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
   details.querySelector('summary')?.focus()
 }
 
-/** Brand, primary navigation and the system status menu. On phones the navigation
+/** Brand, primary navigation, the system status menu and, right-most, the Feedback button. On phones the navigation
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
@@ -53,6 +54,8 @@ export const ShellHeader = memo(function ShellHeader({
   refreshProviderStatus, refreshProviderOutages,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
+  // An Administrator's untriaged feedback, on the Settings entry that leads to it.
+  const newFeedback = useFeedbackShell()?.newCount ?? 0
   // A view change from any route (a menu choice, Back/Forward, a notification) closes the menu.
   const [menuView, setMenuView] = useState(activeView)
   if (menuView !== activeView) {
@@ -115,6 +118,8 @@ export const ShellHeader = memo(function ShellHeader({
             <span className="nav-label">{workspaceViews[viewId].label}</span>
             {viewId === 'chat' && attention.count > 0 &&
               <span className="nav-attention-count" aria-label={attention.label}>{attention.count}</span>}
+            {viewId === 'settings' && newFeedback > 0 &&
+              <span className="nav-attention-count" aria-label={`${newFeedback} feedback awaiting review`}>{newFeedback}</span>}
           </button>
         ))}
       </nav>
@@ -157,6 +162,7 @@ export const ShellHeader = memo(function ShellHeader({
           <div><dt>User</dt><dd>{currentUser.displayName}</dd></div>
         </dl>
       </details>
+      <FeedbackButton />
     </header>
   )
 })

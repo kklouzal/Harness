@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionNinePostgreSqlTests
 {
-    internal const string RestoreSchemaEightSql = """
+    internal const string RestoreSchemaEightSql = SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql + """
         UPDATE harness_schema_version SET version = 8;
         UPDATE providers
         SET type = 'llama.cpp-reranker', embedding_dimensions = NULL,
@@ -52,7 +52,6 @@ public sealed class SchemaVersionNinePostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(9, DatabaseInitializer.SchemaVersion);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM providers WHERE type='llama.cpp-reranker'"));
         Assert.True(await ScalarAsync<bool>(cs, """

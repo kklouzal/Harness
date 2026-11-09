@@ -914,3 +914,24 @@ test('only a provider that takes chat prompts reports prompt-template compatibil
   assert.equal(providerServesConversations('embeddings'), false)
   assert.equal(providerServesConversations('reranking'), false)
 })
+
+test('feedback curation is an instance role for conversation providers, with its route and an outside-network flag', () => {
+  const [llama] = useForPlugins
+  const [curating] = decodeProviderPlugins([{ type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['health'],
+    supportedPurposes: ['chat', 'compaction', 'embedding', 'feedbackCuration'],
+    configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), useForField] }])
+  // Like every conversation purpose: on Conversations or Both, never on an embeddings-only server.
+  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'conversations'), true)
+  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'both'), true)
+  assert.equal(providerSupportsPurpose(curating, 'feedbackCuration', 'embeddings'), false)
+  assert.equal(providerSupportsPurpose(llama, 'feedbackCuration', 'both'), false)
+  assert.equal(defaultProviderPath('feedback-curation', 'p-1'), '/api/providers/default-feedback-curation/p-1')
+  assert.equal(defaultProviderPath('feedback-curation'), '/api/providers/default-feedback-curation')
+  const [record] = decodeProviders([rawProvider({ isDefaultFeedbackCuration: true, leavesNetwork: true })])
+  assert.equal(record.isDefaultFeedbackCuration, true)
+  assert.equal(record.leavesNetwork, true)
+  // Older responses read as neither; malformed flags are refused.
+  assert.deepEqual([decodeProviders([rawProvider()])[0].isDefaultFeedbackCuration, decodeProviders([rawProvider()])[0].leavesNetwork], [false, false])
+  assert.throws(() => decodeProviders([rawProvider({ leavesNetwork: 'yes' })]), /state is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultFeedbackCuration: 1 })]), /state is invalid/)
+})
