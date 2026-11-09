@@ -878,7 +878,10 @@ internal static class FeatureEndpoints
                 }
             }
 
-            if (plugin is IProviderPromptMetricsCapability promptMetrics)
+            // A provider for embeddings or reranking only takes no chat prompts, so it has no prompt metrics to probe.
+            if (plugin is IProviderPromptMetricsCapability && !ProviderUsage.ServesConversations(provider.UseFor))
+                notes.Add("Prompt metrics: not checked; this provider is not used for conversations.");
+            else if (plugin is IProviderPromptMetricsCapability promptMetrics)
             {
                 try
                 {
