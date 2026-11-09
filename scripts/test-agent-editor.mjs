@@ -5,6 +5,7 @@ import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { defaultActiveMemoryView } from './companion-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -19,8 +20,6 @@ const initialAgents = [
   { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null },
   { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null },
 ]
-const activeMemoryView = { enabled: false, summarize: true, pastConversations: false, profile: null,
-  usage: { since: '2026-11-02T00:00:00Z', evaluated: 0, injected: 0, outcomes: {} }, calibrations: [] }
 const agentWrite = pathname => pathname.startsWith('/api/agents') && !pathname.endsWith('/active-memory')
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
@@ -93,7 +92,7 @@ async function scenario(name, body) {
     // The editor's Active memory section reads its own settings (scripts/test-active-memory.mjs covers it); these
     // scenarios count only agent writes.
     if (/^\/api\/agents\/[^/]+\/active-memory$/.test(url.pathname) && request.method() === 'GET')
-      return route.fulfill({ json: activeMemoryView })
+      return route.fulfill({ json: defaultActiveMemoryView })
     const write = { path: url.pathname, method: request.method(), body: request.postDataJSON() }
     writes.push(write)
     const pending = held

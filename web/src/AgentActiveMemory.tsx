@@ -52,7 +52,11 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   const [status, setStatus] = useState<string | null>(null)
   const [draft, setDraft] = useState<ThresholdDraft>(() => thresholdDraft(null))
   const mountedRef = useRef(true)
-  useEffect(() => () => { mountedRef.current = false }, [])
+  // Set on every mount: StrictMode's simulated unmount must not leave the section believing it is gone.
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   function publish(next: ActiveMemoryView) {
     setView(next)
@@ -69,9 +73,12 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   }, [agentId, attempt])
 
   /** One write at a time; its response is the whole view again. */
-  async function mutate(path: string, init: RequestInit, done: string) {
-    if (busyRef.current) return
+  async function mutate(path: string, init: RequestInit, done: string, optimistic?: ActiveMemoryView) {
+    if (busyRef.current || !view) return
+    const previous = view
     busyRef.current = true
+    // A toggle shows its new value while the save runs; a refusal puts the server's value back.
+    if (optimistic) setView(optimistic)
     setBusy(true)
     setError(null)
     setStatus(null)
@@ -81,7 +88,9 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
       publish(next)
       setStatus(done)
     } catch (reason) {
-      if (mountedRef.current) setError(failureText(reason, 'Could not change the active memory settings.'))
+      if (!mountedRef.current) return
+      if (optimistic) setView(previous)
+      setError(failureText(reason, 'Could not change the active memory settings.'))
     } finally {
       busyRef.current = false
       if (mountedRef.current) setBusy(false)
@@ -91,7 +100,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   const saveSetting = (key: keyof ActiveMemorySettingsValues, value: boolean) => {
     if (!view) return
     const body = { enabled: view.enabled, summarize: view.summarize, pastConversations: view.pastConversations, [key]: value }
-    void mutate('', jsonRequest(body, 'PUT'), 'Saved.')
+    void mutate('', jsonRequest(body, 'PUT'), 'Saved.', { ...view, [key]: value })
   }
   const parsedDraft = parseThresholdDraft(draft)
   // The section sits inside the agent form, so Enter in an override field saves the override, never the agent, and the
