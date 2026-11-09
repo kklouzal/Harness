@@ -96,7 +96,9 @@ type ProviderConfigurationFieldDescriptor = {
   options: ProviderConfigurationOption[] | null
 }
 
-const providerUseForValues = ['conversations', 'embeddings', 'both'] as const
+const providerUseForValues = ['conversations', 'embeddings', 'both', 'reranking'] as const
+/** The choices every type with the setting offers; a type that reranks (llama.cpp) adds the exclusive 'reranking'. */
+const baseUseForValues = ['conversations', 'embeddings', 'both'] as const
 /** A provider's Use for setting (the server's ProviderUsage). */
 export type ProviderUseFor = typeof providerUseForValues[number]
 /** The conversation family: chat and the background work that runs on a chat model. */
@@ -180,8 +182,8 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
         || projectionName === 'baseUrl' && kind !== 'httpUrl'
         || projectionName === 'embeddingDimensions' && kind !== 'integer'
         || projectionName === 'useFor' && (kind !== 'choice' || options === null
-          || options.length !== providerUseForValues.length
-          || !providerUseForValues.every((value) => options.some((option) => option.value === value)))) {
+          || !baseUseForValues.every((value) => options.some((option) => option.value === value))
+          || !options.every((option) => isOneOf(providerUseForValues, option.value)))) {
       throw new Error('Provider plugin configuration bounds are invalid.')
     }
     if (projectionName !== null && projections.has(projectionName)) {
@@ -215,7 +217,7 @@ export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[
         || !Array.isArray(record.configurationFields)) {
       throw new Error('Provider plugin catalog returned an invalid descriptor.')
     }
-    return {
+    const plugin: ProviderPluginDescriptor = {
       type: requireBoundedString(record.type, 'plugin type', 100),
       displayName: requireBoundedString(record.displayName, 'plugin display name', 100),
       capabilities: record.capabilities as number,
@@ -223,6 +225,12 @@ export function decodeProviderPlugins(value: unknown): ProviderPluginDescriptor[
       supportedPurposes: decodePurposes(record.supportedPurposes),
       configurationFields: decodeConfigurationFields(record.configurationFields),
     }
+    // Use for offers Reranking exactly where the type reranks, as the server's descriptor validation requires.
+    const options = useForField(plugin)?.options
+    if (options && options.some((option) => option.value === 'reranking') !== plugin.supportedPurposes.includes('reranking')) {
+      throw new Error('Provider plugin configuration bounds are invalid.')
+    }
+    return plugin
   })
   if (new Set(plugins.map((plugin) => plugin.type)).size !== plugins.length) {
     throw new Error('Provider plugin catalog returned duplicate types.')
@@ -239,8 +247,9 @@ export function providerSupports(
 
 /**
  * Whether a provider serves a purpose, as the server's ProviderPluginDescriptor.Supports(purpose, useFor) decides: its
- * type must support the purpose and its Use for setting must include the purpose's family. Pass the provider's `useFor`;
- * null (a type without the setting, or no provider yet) imposes nothing.
+ * type must support the purpose and its Use for setting must include the purpose's family. Reranking is exclusive: it
+ * serves reranking alone, and no other setting includes it. Pass the provider's `useFor`; null (a type without the
+ * setting, or no provider yet) imposes nothing.
  */
 export function providerSupportsPurpose(
   plugin: ProviderPluginDescriptor | undefined,
@@ -248,6 +257,8 @@ export function providerSupportsPurpose(
   useFor: ProviderUseFor | null,
 ): boolean {
   if (!(plugin?.supportedPurposes.includes(purpose) ?? false)) return false
+  if (useFor === 'reranking') return purpose === 'reranking'
+  if (useFor !== null && purpose === 'reranking') return false
   if (useFor === 'conversations') return purpose !== 'embedding'
   if (useFor === 'embeddings') return !conversationPurposes.includes(purpose)
   return true
@@ -256,13 +267,16 @@ export function providerSupportsPurpose(
 const useForField = (plugin: ProviderPluginDescriptor | undefined) =>
   plugin?.configurationFields.find((field) => field.projectionName === 'useFor')
 
-/** A record's `useFor`: one of the three values where its type offers the setting, null otherwise. */
+/** A record's `useFor`: one of its type's Use for choices where the type offers the setting, null otherwise. */
 function decodeUseFor(value: unknown, plugin: ProviderPluginDescriptor): ProviderUseFor | null {
-  if (!useForField(plugin)) {
+  const field = useForField(plugin)
+  if (!field) {
     if (value !== null && value !== undefined) throw new Error('Provider Use for setting is invalid.')
     return null
   }
-  if (!isOneOf(providerUseForValues, value)) throw new Error('Provider Use for setting is invalid.')
+  if (!isOneOf(providerUseForValues, value) || !field.options?.some((option) => option.value === value)) {
+    throw new Error('Provider Use for setting is invalid.')
+  }
   return value
 }
 
