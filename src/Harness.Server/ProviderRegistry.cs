@@ -196,6 +196,11 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultRerankingAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+
+    /// <summary>The instance's Feedback curation provider; null when none is set (then no curation runs).</summary>
+    Task<ProviderConfig?> GetDefaultFeedbackCurationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -211,6 +216,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultMusicGenerationSelector = "d.default_music_generation_provider_id";
     private const string DefaultSoundEffectGenerationSelector = "d.default_sound_effect_generation_provider_id";
     private const string DefaultRerankingSelector = "d.default_reranking_provider_id";
+    private const string DefaultFeedbackCurationSelector = "d.default_feedback_curation_provider_id";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -317,6 +323,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultRerankingSelector, ownerUserId, cancellationToken);
+
+    public Task<ProviderConfig?> GetDefaultFeedbackCurationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultFeedbackCurationSelector, ownerUserId, cancellationToken);
 
     private async Task<ProviderConfig?> GetDefaultAsync(
         string providerIdSelector,

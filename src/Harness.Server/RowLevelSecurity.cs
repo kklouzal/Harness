@@ -124,7 +124,7 @@ internal static class RowLevelSecurity
 
     /// <summary>
     /// Feedback (docs/design/feedback.md): a submitter creates and reads their own; an active Administrator reads all and
-    /// changes status and note. No owner transaction deletes any: the submitter's account deletion cascades.
+    /// changes its review state and note. No owner transaction deletes any: the submitter's account deletion cascades.
     /// Screenshots are read through their feedback's visibility and added only to the caller's own feedback.
     /// </summary>
     internal static readonly (string Table, PolicyDefinition[] Policies)[] FeedbackTables =
@@ -140,6 +140,10 @@ internal static class RowLevelSecurity
                 "EXISTS (SELECT 1 FROM feedback harness_parent WHERE harness_parent.id = feedback_screenshots.feedback_id "
                 + "AND harness_parent.owner_user_id = harness_current_owner())"),
         ]),
+        // Curation (docs/design/feedback.md section 7): the review threads, jobs, topics and embeddings are an active
+        // Administrator's alone, for every command. The submitter never reads them; the worker acts as an Administrator.
+        .. new[] { "feedback_review_messages", "feedback_curation_jobs", "feedback_topics", "feedback_topic_versions", "feedback_topic_members", "feedback_embeddings" }
+            .Select(table => (table, new PolicyDefinition[] { new("harness_administrator", '*', AdministratorPredicate, AdministratorPredicate) })),
     ];
 
     private static PolicyDefinition[] Owned(string predicate) => [new("harness_owner", '*', predicate, predicate)];

@@ -423,6 +423,27 @@ USER $APP_UID
 ENV DOTNET_EnableDiagnostics=0
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-native-worker"]
 
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS source-snapshot
+# The feedback curator's read-only copy of Harness's own source (docs/design/feedback.md section 7.3): the text files of
+# the server, the web client, the Cloak adapter and the documentation, as built. The commit comes from git archive, which
+# writes it into source-commit (export-subst in .gitattributes); a build from a working tree records none.
+COPY src/Harness.Server/ /snapshot/src/Harness.Server/
+COPY web/src/ /snapshot/web/src/
+COPY src/Harness.CloakAdapter/ /snapshot/src/Harness.CloakAdapter/
+COPY docs/ /snapshot/docs/
+RUN cd /snapshot \
+    && commit="$(tr -d '[:space:]' < src/Harness.Server/Feedback/source-commit)" \
+    && rm src/Harness.Server/Feedback/source-commit \
+    && find . -type d -name node_modules -prune -exec rm -rf {} + \
+    && find . -type f ! \( -name '*.cs' -o -name '*.csproj' -o -name '*.json' -o -name '*.ts' -o -name '*.tsx' -o -name '*.css' \
+        -o -name '*.mjs' -o -name '*.js' -o -name '*.cjs' -o -name '*.md' -o -name '*.c' -o -name '*.h' -o -name '*.html' \
+        -o -name '*.sql' -o -name '*.yaml' -o -name '*.yml' -o -name '*.txt' -o -name '*.sh' -o -name 'Dockerfile' \) -delete \
+    && find . -type f -size +2M -delete \
+    && find . -type l -delete \
+    && case "$commit" in ([0-9a-f]*) [ "${#commit}" -eq 40 ] || commit= ;; (*) commit= ;; esac \
+    && printf 'commit=%s\nfiles=%s\n' "$commit" "$(find . -type f | wc -l)" > .harness-source-snapshot \
+    && chmod -R a=rX /snapshot
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
@@ -449,6 +470,7 @@ COPY --from=cloak-adapter /cloak /app/CloakAdapter
 COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
 COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
 COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion
+COPY --from=source-snapshot /snapshot /usr/share/harness/source
 RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
     && mkdir -p /var/lib/harness/workspaces /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \

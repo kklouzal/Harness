@@ -4,14 +4,18 @@ using NpgsqlTypes;
 
 internal sealed record FeedbackScreenshotRecord(Guid Id, int Ordinal, int Width, int Height, int ByteLength);
 
-/// <summary>One submission as a list shows it: the body only as an excerpt.</summary>
+/// <summary>
+/// One submission as a list shows it: the body only as an excerpt. The curation fields (the latest analysis's verdict and
+/// summary, the pending or failed job) are read under row-level security, so they are null in a submitter's transaction.
+/// </summary>
 internal sealed record FeedbackSummaryRecord(
-    Guid Id, Guid OwnerUserId, string SubmitterName, string SubmitterUsername, string Category, string Excerpt, string Status,
-    Guid? DuplicateOf, int ScreenshotCount, long Revision, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
+    Guid Id, Guid OwnerUserId, string SubmitterName, string SubmitterUsername, string Category, string Excerpt, string ReviewState,
+    string? Resolution, string SubmitterStatus, int ScreenshotCount, long Revision, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
+    string? Verdict, string? CurationSummary, string? JobKind, string? JobState, Guid? TopicId);
 
 internal sealed record FeedbackDetailRecord(
-    FeedbackSummaryRecord Summary, string Body, string? ContextJson, string? AdminNote, string? StatusChangedByName,
-    DateTimeOffset? StatusChangedAt, IReadOnlyList<FeedbackScreenshotRecord> Screenshots);
+    FeedbackSummaryRecord Summary, string Body, string? ContextJson, string? AdminNote, string? StateChangedByName,
+    DateTimeOffset? StateChangedAt, IReadOnlyList<FeedbackScreenshotRecord> Screenshots);
 
 internal sealed record FeedbackPage(IReadOnlyList<FeedbackSummaryRecord> Items, Guid? NextBefore);
 
@@ -21,40 +25,50 @@ internal abstract record FeedbackSubmission
 {
     internal sealed record Created(FeedbackDetailRecord Feedback) : FeedbackSubmission;
     internal sealed record RateLimited(TimeSpan RetryAfter) : FeedbackSubmission;
-}
-
-internal abstract record FeedbackUpdate
-{
-    internal sealed record Updated(FeedbackDetailRecord Feedback) : FeedbackUpdate;
-    internal sealed record NotFound : FeedbackUpdate;
-    internal sealed record Conflict(long CurrentRevision) : FeedbackUpdate;
+    /// <summary>The account's stored screenshots plus these would pass <see cref="FeedbackContract.ScreenshotBudgetBytes"/>.</summary>
+    internal sealed record OverBudget(long StoredBytes) : FeedbackSubmission;
 }
 
 /// <summary>
 /// Feedback rows (docs/design/feedback.md). Every statement runs in the caller's own owner transaction, so row-level
-/// security decides what a User or an Administrator sees; the admin routes add the role gate in front of it.
+/// security decides what a User or an Administrator sees; the admin routes add the role gate in front of it. The review
+/// workflow and curation are <see cref="FeedbackCurationStore"/>'s.
 /// </summary>
 internal sealed class FeedbackStore(IConfiguration configuration)
 {
     private const int ExcerptLength = 280;
-    // Serializes Administrators' status changes, so two concurrent duplicate links cannot form a cycle.
-    private const long UpdateLockKey = 0x48524E5346454544; // "HRNSFEED"
 
     private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
     private static readonly string SummaryColumns = $"""
-        f.id, f.owner_user_id, u.display_name, u.username, f.category, left(f.body, {ExcerptLength}), f.status, f.duplicate_of,
-        (SELECT count(*)::integer FROM feedback_screenshots s WHERE s.feedback_id = f.id), f.revision, f.created_at, f.updated_at
+        f.id, f.owner_user_id, u.display_name, u.username, f.category, left(f.body, {ExcerptLength}), f.review_state, f.resolution,
+        {FeedbackContract.SubmitterStatusSql("f")},
+        (SELECT count(*)::integer FROM feedback_screenshots s WHERE s.feedback_id = f.id), f.revision, f.created_at, f.updated_at,
+        latest.analysis->>'verdict', left(latest.analysis->>'summary', 400), job.kind, job.state,
+        (SELECT tm.topic_id FROM feedback_topic_members tm WHERE tm.feedback_id = f.id)
         """;
+
+    // The latest curator analysis and the submission's most relevant job (failed first, then running, then pending).
+    private const string CurationJoins = """
+        LEFT JOIN LATERAL (SELECT m.analysis FROM feedback_review_messages m WHERE m.feedback_id = f.id AND m.analysis IS NOT NULL
+            ORDER BY m.sequence DESC LIMIT 1) latest ON TRUE
+        LEFT JOIN LATERAL (SELECT j.kind, j.state FROM feedback_curation_jobs j WHERE j.feedback_id = f.id
+            ORDER BY CASE j.state WHEN 'failed' THEN 0 WHEN 'running' THEN 1 ELSE 2 END, j.created_at LIMIT 1) job ON TRUE
+        """;
+
+    private const int ReaderColumns = 18;
 
     private static FeedbackSummaryRecord ReadSummary(DbDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetString(5),
-        reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetGuid(7), reader.GetInt32(8), reader.GetInt64(9),
-        reader.GetFieldValue<DateTimeOffset>(10), reader.GetFieldValue<DateTimeOffset>(11));
+        reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetString(8), reader.GetInt32(9), reader.GetInt64(10),
+        reader.GetFieldValue<DateTimeOffset>(11), reader.GetFieldValue<DateTimeOffset>(12),
+        reader.IsDBNull(13) ? null : reader.GetString(13), reader.IsDBNull(14) ? null : reader.GetString(14),
+        reader.IsDBNull(15) ? null : reader.GetString(15), reader.IsDBNull(16) ? null : reader.GetString(16),
+        reader.IsDBNull(17) ? null : reader.GetGuid(17));
 
     internal async Task<FeedbackSubmission> SubmitAsync(
         Guid owner, string category, string body, string? contextJson, IReadOnlyList<FeedbackScreenshotUpload> screenshots,
-        CancellationToken cancellationToken)
+        bool administrator, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
@@ -79,6 +93,18 @@ internal sealed class FeedbackStore(IConfiguration configuration)
                 var wait = reader.GetFieldValue<TimeSpan>(1);
                 return new FeedbackSubmission.RateLimited(wait > TimeSpan.Zero ? wait : TimeSpan.FromSeconds(1));
             }
+        }
+        // The storage budget, under the same lock: a non-Administrator's screenshots across all their feedback.
+        if (!administrator && screenshots.Count > 0)
+        {
+            await using var stored = new NpgsqlCommand("""
+                SELECT coalesce(sum(s.byte_length), 0)::bigint FROM feedback_screenshots s JOIN feedback f ON f.id = s.feedback_id
+                WHERE f.owner_user_id = @owner
+                """, connection);
+            stored.Parameters.AddWithValue("owner", owner);
+            var used = (long)(await stored.ExecuteScalarAsync(cancellationToken))!;
+            if (used + screenshots.Sum(screenshot => (long)screenshot.Content.Length) > FeedbackContract.ScreenshotBudgetBytes)
+                return new FeedbackSubmission.OverBudget(used);
         }
         var id = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand("""
@@ -119,19 +145,20 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         ListAsync(owner, ownOnly: true, null, null, before, limit, cancellationToken);
 
     /// <summary>Every account's feedback the caller can read (all of it for an Administrator), newest first.</summary>
-    internal Task<FeedbackPage> ListAllAsync(Guid viewer, string? category, string? status, Guid? before, int limit, CancellationToken cancellationToken) =>
-        ListAsync(viewer, ownOnly: false, category, status, before, limit, cancellationToken);
+    internal Task<FeedbackPage> ListAllAsync(Guid viewer, string? category, string? state, Guid? before, int limit, CancellationToken cancellationToken) =>
+        ListAsync(viewer, ownOnly: false, category, state, before, limit, cancellationToken);
 
     private async Task<FeedbackPage> ListAsync(
-        Guid viewer, bool ownOnly, string? category, string? status, Guid? before, int limit, CancellationToken cancellationToken)
+        Guid viewer, bool ownOnly, string? category, string? state, Guid? before, int limit, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, viewer, cancellationToken);
         await using var command = new NpgsqlCommand($"""
             SELECT {SummaryColumns}
             FROM feedback f JOIN users u ON u.id = f.owner_user_id
+            {CurationJoins}
             WHERE (NOT @own OR f.owner_user_id = @viewer)
               AND (@category::text IS NULL OR f.category = @category)
-              AND (@status::text IS NULL OR f.status = @status)
+              AND (@state::text IS NULL OR f.review_state = @state)
               AND (@before::uuid IS NULL OR (f.created_at, f.id) < (SELECT b.created_at, b.id FROM feedback b WHERE b.id = @before))
             ORDER BY f.created_at DESC, f.id DESC
             LIMIT @limit
@@ -139,7 +166,7 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         command.Parameters.AddWithValue("own", ownOnly);
         command.Parameters.AddWithValue("viewer", viewer);
         command.Parameters.Add("category", NpgsqlDbType.Text).Value = (object?)category ?? DBNull.Value;
-        command.Parameters.Add("status", NpgsqlDbType.Text).Value = (object?)status ?? DBNull.Value;
+        command.Parameters.Add("state", NpgsqlDbType.Text).Value = (object?)state ?? DBNull.Value;
         command.Parameters.Add("before", NpgsqlDbType.Uuid).Value = (object?)before ?? DBNull.Value;
         command.Parameters.AddWithValue("limit", limit + 1);
         var items = new List<FeedbackSummaryRecord>();
@@ -150,11 +177,11 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         return new FeedbackPage(items, more ? items[^1].Id : null);
     }
 
-    /// <summary>How many submissions still have status new, of those the caller can read.</summary>
-    internal async Task<long> CountNewAsync(Guid viewer, CancellationToken cancellationToken)
+    /// <summary>How many submissions await review, of those the caller can read (the Administrators' badge).</summary>
+    internal async Task<long> CountAwaitingReviewAsync(Guid viewer, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, viewer, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM feedback WHERE status = 'new'", ownerDb.Connection);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM feedback WHERE review_state = 'awaiting_review'", ownerDb.Connection);
         return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
@@ -167,8 +194,9 @@ internal sealed class FeedbackStore(IConfiguration configuration)
     private static async Task<FeedbackDetailRecord?> ReadDetailAsync(NpgsqlConnection connection, Guid id, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT {SummaryColumns}, f.body, f.context::text, f.admin_note, c.display_name, f.status_changed_at
-            FROM feedback f JOIN users u ON u.id = f.owner_user_id LEFT JOIN users c ON c.id = f.status_changed_by
+            SELECT {SummaryColumns}, f.body, f.context::text, f.admin_note, c.display_name, f.state_changed_at
+            FROM feedback f JOIN users u ON u.id = f.owner_user_id LEFT JOIN users c ON c.id = f.state_changed_by
+            {CurationJoins}
             WHERE f.id = @id;
             SELECT id, ordinal, width, height, byte_length FROM feedback_screenshots WHERE feedback_id = @id ORDER BY ordinal;
             """, connection);
@@ -176,11 +204,11 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var summary = ReadSummary(reader);
-        var body = reader.GetString(12);
-        var context = reader.IsDBNull(13) ? null : reader.GetString(13);
-        var note = reader.IsDBNull(14) ? null : reader.GetString(14);
-        var changedBy = reader.IsDBNull(15) ? null : reader.GetString(15);
-        DateTimeOffset? changedAt = reader.IsDBNull(16) ? null : reader.GetFieldValue<DateTimeOffset>(16);
+        var body = reader.GetString(ReaderColumns);
+        var context = reader.IsDBNull(ReaderColumns + 1) ? null : reader.GetString(ReaderColumns + 1);
+        var note = reader.IsDBNull(ReaderColumns + 2) ? null : reader.GetString(ReaderColumns + 2);
+        var changedBy = reader.IsDBNull(ReaderColumns + 3) ? null : reader.GetString(ReaderColumns + 3);
+        DateTimeOffset? changedAt = reader.IsDBNull(ReaderColumns + 4) ? null : reader.GetFieldValue<DateTimeOffset>(ReaderColumns + 4);
         await reader.NextResultAsync(cancellationToken);
         var screenshots = new List<FeedbackScreenshotRecord>();
         while (await reader.ReadAsync(cancellationToken))
@@ -197,83 +225,5 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         command.Parameters.AddWithValue("id", screenshotId);
         command.Parameters.AddWithValue("feedback", feedbackId);
         return await command.ExecuteScalarAsync(cancellationToken) as byte[];
-    }
-
-    /// <summary>
-    /// An Administrator's change of status, duplicate link and note, against the revision they read. A duplicate names
-    /// another submission that is not itself a duplicate (so links never form a chain or a cycle); any other status
-    /// clears the link. The change is audited with the account audit events.
-    /// </summary>
-    internal async Task<FeedbackUpdate> UpdateAsync(
-        Guid administrator, Guid id, string status, Guid? duplicateOf, string? adminNote, long expectedRevision, CancellationToken cancellationToken)
-    {
-        await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, administrator, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection))
-        {
-            guard.Parameters.AddWithValue("key", UpdateLockKey);
-            await guard.ExecuteNonQueryAsync(cancellationToken);
-        }
-        string previousStatus;
-        Guid? previousDuplicate;
-        Guid submitter;
-        string? previousNote;
-        await using (var current = new NpgsqlCommand(
-            "SELECT status, duplicate_of, revision, owner_user_id, admin_note FROM feedback WHERE id = @id FOR UPDATE", connection))
-        {
-            current.Parameters.AddWithValue("id", id);
-            await using var reader = await current.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return new FeedbackUpdate.NotFound();
-            previousStatus = reader.GetString(0);
-            previousDuplicate = reader.IsDBNull(1) ? null : reader.GetGuid(1);
-            var revision = reader.GetInt64(2);
-            submitter = reader.GetGuid(3);
-            previousNote = reader.IsDBNull(4) ? null : reader.GetString(4);
-            if (revision != expectedRevision) return new FeedbackUpdate.Conflict(revision);
-        }
-        if (status == "duplicate")
-        {
-            // A duplicate whose original was deleted keeps its status without a link until it is changed.
-            var keepsOrphan = duplicateOf is null && previousStatus == "duplicate" && previousDuplicate is null;
-            if (duplicateOf is null && !keepsOrphan)
-                throw new FeedbackValidationException("duplicate_target_required", "Choose the submission this one duplicates.", "duplicateOf");
-            if (duplicateOf == id)
-                throw new FeedbackValidationException("duplicate_target_self", "A submission cannot duplicate itself.", "duplicateOf");
-            if (duplicateOf is { } target)
-            {
-                await using var lookup = new NpgsqlCommand("SELECT status FROM feedback WHERE id = @target", connection);
-                lookup.Parameters.AddWithValue("target", target);
-                var targetStatus = await lookup.ExecuteScalarAsync(cancellationToken) as string;
-                if (targetStatus is null)
-                    throw new FeedbackValidationException("duplicate_target_missing", "The submission it duplicates does not exist.", "duplicateOf");
-                if (targetStatus == "duplicate")
-                    throw new FeedbackValidationException("duplicate_target_is_duplicate",
-                        "That submission is itself a duplicate; link to the original instead.", "duplicateOf");
-            }
-        }
-        else if (duplicateOf is not null)
-            throw new FeedbackValidationException("duplicate_target_unexpected", "Only a duplicate links to another submission.", "duplicateOf");
-
-        await using (var update = new NpgsqlCommand("""
-            UPDATE feedback SET status = @status, duplicate_of = @duplicate, admin_note = @note,
-                status_changed_by = CASE WHEN status <> @status THEN @administrator ELSE status_changed_by END,
-                status_changed_at = CASE WHEN status <> @status THEN clock_timestamp() ELSE status_changed_at END,
-                revision = revision + 1, updated_at = clock_timestamp()
-            WHERE id = @id
-            """, connection))
-        {
-            update.Parameters.AddWithValue("id", id);
-            update.Parameters.AddWithValue("status", status);
-            update.Parameters.Add("duplicate", NpgsqlDbType.Uuid).Value = (object?)duplicateOf ?? DBNull.Value;
-            update.Parameters.Add("note", NpgsqlDbType.Text).Value = (object?)adminNote ?? DBNull.Value;
-            update.Parameters.AddWithValue("administrator", administrator);
-            await update.ExecuteNonQueryAsync(cancellationToken);
-        }
-        await AccountStore.AuditAsync(connection, ownerDb.Transaction, administrator, "feedback.update", submitter, "feedback", "success",
-            new { feedbackId = id, previousStatus, status, duplicateOf, noteChanged = previousNote != adminNote }, cancellationToken);
-        var updated = await ReadDetailAsync(connection, id, cancellationToken)
-            ?? throw new InvalidOperationException("The updated feedback is not visible to its Administrator.");
-        await ownerDb.CommitAsync(cancellationToken);
-        return new FeedbackUpdate.Updated(updated);
     }
 }

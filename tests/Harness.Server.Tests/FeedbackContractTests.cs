@@ -106,7 +106,12 @@ public sealed class FeedbackContractTests
         Assert.Equal("invalid_body", Refused(() => FeedbackContract.Body("a\0b")).Code);
         Assert.Null(FeedbackContract.AdminNote("   "));
         Assert.Equal("note_too_long", Refused(() => FeedbackContract.AdminNote(new string('n', 4_001))).Code);
-        Assert.Equal("invalid_status", Refused(() => FeedbackContract.Status("closed")).Code);
+        Assert.Equal("invalid_state", Refused(() => FeedbackContract.ReviewState("new")).Code);
+        Assert.Equal("ready", FeedbackContract.ReviewState("ready"));
+        Assert.Equal("invalid_status", Refused(() => FeedbackContract.TopicStatus("duplicate")).Code);
+        Assert.Equal("direction_required", Refused(() => FeedbackContract.RequiredText(" ", 10, "direction", "direction", "direction")).Code);
+        Assert.Equal("message_too_long", Refused(() => FeedbackContract.RequiredText(new string('m', 11), 10, "text", "message", "message")).Code);
+        Assert.Null(FeedbackContract.OptionalText("  ", 10, "reason", "reason", "reason"));
     }
 
     [Fact]

@@ -17,11 +17,45 @@ internal static class FeedbackContract
     /// <summary>Stable lowercase codes, in the order the form offers them.</summary>
     internal static readonly string[] Categories = ["bug", "enhancement", "other"];
 
-    internal static readonly string[] Statuses = ["new", "triaged", "planned", "done", "declined", "duplicate"];
+    /// <summary>
+    /// The Administrators' workflow (docs/design/feedback.md section 7): a new submission awaits review; an Administrator's
+    /// first message opens the discussion; Mark ready freezes the agreed result into the overview; Decline keeps it out.
+    /// Only an Administrator's action changes it.
+    /// </summary>
+    internal static readonly string[] ReviewStates = ["awaiting_review", "in_discussion", "ready", "declined"];
+
+    /// <summary>An overview topic's decision. Set on a topic by an Administrator, it is copied onto every ready member.</summary>
+    internal static readonly string[] TopicStatuses = ["open", "planned", "done", "declined"];
+    internal static readonly string[] Resolutions = ["planned", "done", "declined"];
+
+    /// <summary>What a submitter sees: Received, then Under review, then Planned, Done or Declined.</summary>
+    internal static readonly string[] SubmitterStatuses = ["received", "under_review", "planned", "done", "declined"];
+
+    internal static readonly string[] MessageKinds = ["triage", "administrator", "curator", "ready", "declined", "reopened"];
+    internal static readonly string[] JobKinds = ["triage", "reply", "overview", "refresh"];
+
+    /// <summary>The submitter's status, from the review state and the topic's decision (SQL over feedback <paramref name="f"/>).</summary>
+    internal static string SubmitterStatusSql(string f) =>
+        $"CASE WHEN {f}.review_state = 'declined' THEN 'declined' WHEN {f}.resolution IS NOT NULL THEN {f}.resolution "
+        + $"WHEN {f}.review_state = 'awaiting_review' THEN 'received' ELSE 'under_review' END";
 
     /// <summary>UTF-16 code units after trimming: a long, detailed report with logs pasted in, not a document.</summary>
     internal const int MaximumBodyLength = 20_000;
     internal const int MaximumAdminNoteLength = 4_000;
+    /// <summary>An Administrator's message in a review thread: a direction or question, not a document.</summary>
+    internal const int MaximumMessageLength = 8_000;
+    /// <summary>The direction frozen at Mark ready, carried verbatim onto the topic card.</summary>
+    internal const int MaximumDirectionLength = 4_000;
+    internal const int MaximumDeclineReasonLength = 2_000;
+    /// <summary>A review thread's messages, events included: far beyond any real discussion, a bound on a runaway one.</summary>
+    internal const int MaximumThreadMessages = 400;
+    /// <summary>
+    /// A non-Administrator's stored screenshots across all their feedback (owner decision 2026-11-09). 256 MiB is sixteen
+    /// submissions at the 16 MB maximum, or several hundred typical half-megabyte captures: room for every genuine report,
+    /// while one account cannot fill the database (the rate limit alone allows 160 MB per ten minutes). Administrators are
+    /// exempt; deleting feedback is not possible, so the budget is lifetime unless an account is deleted.
+    /// </summary>
+    internal const long ScreenshotBudgetBytes = 256L * 1024 * 1024;
     internal const int MaximumScreenshotBytes = 1_048_576;
     internal const int MaximumTotalScreenshotBytes = 16_777_216;
     /// <summary>The total divided by the per-file limit: the count the owner's limits imply.</summary>
@@ -51,9 +85,36 @@ internal static class FeedbackContract
         value is not null && Categories.Contains(value, StringComparer.Ordinal) ? value
             : throw new FeedbackValidationException("invalid_category", "Choose a category: Bug, Enhancement or Other.", "category");
 
-    internal static string Status(string? value) =>
-        value is not null && Statuses.Contains(value, StringComparer.Ordinal) ? value
-            : throw new FeedbackValidationException("invalid_status", $"Status must be one of: {string.Join(", ", Statuses)}.", "status");
+    internal static string ReviewState(string? value) =>
+        value is not null && ReviewStates.Contains(value, StringComparer.Ordinal) ? value
+            : throw new FeedbackValidationException("invalid_state", $"State must be one of: {string.Join(", ", ReviewStates)}.", "state");
+
+    internal static string TopicStatus(string? value) =>
+        value is not null && TopicStatuses.Contains(value, StringComparer.Ordinal) ? value
+            : throw new FeedbackValidationException("invalid_status", $"Status must be one of: {string.Join(", ", TopicStatuses)}.", "status");
+
+    /// <summary>Required text an Administrator writes (a message or a direction): trimmed, bounded, no NUL.</summary>
+    internal static string RequiredText(string? value, int maximum, string field, string code, string what)
+    {
+        var text = value?.Trim() ?? "";
+        if (text.Length == 0) throw new FeedbackValidationException($"{code}_required", $"Write the {what}.", field);
+        return BoundedText(text, maximum, field, code, what);
+    }
+
+    /// <summary>Optional text: empty is none.</summary>
+    internal static string? OptionalText(string? value, int maximum, string field, string code, string what)
+    {
+        var text = value?.Trim();
+        return string.IsNullOrEmpty(text) ? null : BoundedText(text, maximum, field, code, what);
+    }
+
+    private static string BoundedText(string text, int maximum, string field, string code, string what)
+    {
+        if (text.Length > maximum)
+            throw new FeedbackValidationException($"{code}_too_long", $"The {what} may be at most {maximum:N0} characters.", field);
+        if (text.Contains('\0')) throw new FeedbackValidationException($"invalid_{code}", $"The {what} cannot contain NUL characters.", field);
+        return text;
+    }
 
     internal static string Body(string? value)
     {
@@ -66,15 +127,7 @@ internal static class FeedbackContract
     }
 
     /// <summary>An empty note clears it.</summary>
-    internal static string? AdminNote(string? value)
-    {
-        var note = value?.Trim();
-        if (string.IsNullOrEmpty(note)) return null;
-        if (note.Length > MaximumAdminNoteLength)
-            throw new FeedbackValidationException("note_too_long", $"The note may be at most {MaximumAdminNoteLength:N0} characters.", "adminNote");
-        if (note.Contains('\0')) throw new FeedbackValidationException("invalid_note", "The note cannot contain NUL characters.", "adminNote");
-        return note;
-    }
+    internal static string? AdminNote(string? value) => OptionalText(value, MaximumAdminNoteLength, "adminNote", "note", "note");
 
     /// <summary>
     /// One screenshot as uploaded: a static PNG within the size and dimension limits, returned without its ancillary

@@ -280,6 +280,7 @@ public sealed class EndpointClassificationTests
         "DELETE /api/providers/default-music-generation",
         "DELETE /api/providers/default-sound-effect-generation",
         "DELETE /api/providers/default-reranking",
+        "DELETE /api/providers/default-feedback-curation",
         "DELETE /api/providers/default-memory-curator",
         "DELETE /api/providers/default-skill-learning",
         "DELETE /api/providers/default-speech-to-text",
@@ -290,6 +291,9 @@ public sealed class EndpointClassificationTests
         "GET /api/admin/audit",
         "GET /api/admin/feedback",
         "GET /api/admin/feedback/summary",
+        "GET /api/admin/feedback/topics",
+        "GET /api/admin/feedback/topics/{topicId}",
+        "GET /api/admin/feedback/{feedbackId}/review",
         "GET /api/admin/mail-settings",
         "GET /api/admin/providers",
         "GET /api/channel-plugins",
@@ -302,12 +306,21 @@ public sealed class EndpointClassificationTests
         "GET /api/runtime",
         "GET /api/settings",
         "GET /api/web-search/settings",
+        "POST /api/admin/feedback/jobs/{jobId}/retry",
+        "POST /api/admin/feedback/overview/refresh",
+        "POST /api/admin/feedback/topics/{topicId}/merge",
+        "POST /api/admin/feedback/topics/{topicId}/split",
+        "POST /api/admin/feedback/{feedbackId}/decline",
+        "POST /api/admin/feedback/{feedbackId}/messages",
+        "POST /api/admin/feedback/{feedbackId}/ready",
+        "POST /api/admin/feedback/{feedbackId}/reopen",
         "POST /api/command-templates",
         "POST /api/language-packs/{id}/install",
         "POST /api/rules",
         "POST /api/rules/evaluate",
         "POST /api/web-search/test",
-        "PUT /api/admin/feedback/{feedbackId}",
+        "PUT /api/admin/feedback/topics/{topicId}/status",
+        "PUT /api/admin/feedback/{feedbackId}/note",
         "PUT /api/admin/providers/default-chat/{providerId}",
         "PUT /api/command-templates/{templateId}",
         "PUT /api/providers/default-compaction/{providerId}",
@@ -317,6 +330,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/providers/default-music-generation/{providerId}",
         "PUT /api/providers/default-sound-effect-generation/{providerId}",
         "PUT /api/providers/default-reranking/{providerId}",
+        "PUT /api/providers/default-feedback-curation/{providerId}",
         "PUT /api/providers/default-memory-curator/{providerId}",
         "PUT /api/providers/default-skill-learning/{providerId}",
         "PUT /api/providers/default-speech-to-text/{providerId}",
@@ -462,7 +476,7 @@ public sealed class EndpointClassificationTests
         foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
         {
             var parts = route.Split(' ');
-            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId|feedbackId)}", Guid.NewGuid().ToString());
+            var path = System.Text.RegularExpressions.Regex.Replace(parts[1], "{(providerId|ruleId|templateId|accountId|bindingId|feedbackId|topicId|jobId)}", Guid.NewGuid().ToString());
             path = path.Replace("{toolName}", "tool", StringComparison.Ordinal);
             // Language packs are named; an MCP server is a GUID, and the wrong shape would miss the route altogether.
             path = path.Replace("{id}", path.StartsWith("/api/mcp/", StringComparison.Ordinal) ? Guid.NewGuid().ToString() : "python", StringComparison.Ordinal);

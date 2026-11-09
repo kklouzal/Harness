@@ -10,7 +10,8 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 // Feedback through the API and the database (docs/design/feedback.md): ownership and Administrator access under row-level
-// security, the submission limits, status changes and duplicate links, the per-account rate limit and account deletion.
+// security, the submission limits and the screenshot storage budget, the review actions against the revision read, the
+// per-account rate limit and account deletion. Curation itself is FeedbackCurationPostgreSqlTests'.
 // Each test has its own schema, because an Administrator reads every account's feedback.
 public sealed class FeedbackPostgreSqlTests
 {
@@ -98,7 +99,8 @@ public sealed class FeedbackPostgreSqlTests
         var id = created.GetProperty("summary").GetProperty("id").GetGuid();
         Assert.Equal($"/api/feedback/{id}", submitted.Headers.Location!.OriginalString);
         Assert.Equal("Please add dark mode toggles.", created.GetProperty("body").GetString());
-        Assert.Equal("new", created.GetProperty("summary").GetProperty("status").GetString());
+        Assert.Equal("received", created.GetProperty("summary").GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, created.GetProperty("summary").GetProperty("reviewState").ValueKind);
         Assert.Equal(JsonValueKind.Null, created.GetProperty("summary").GetProperty("submitter").ValueKind);
         Assert.Equal(2, created.GetProperty("context").GetProperty("devicePixelRatio").GetInt32());
         var shots = created.GetProperty("screenshots").EnumerateArray().ToArray();
@@ -126,9 +128,9 @@ public sealed class FeedbackPostgreSqlTests
         using (var refused = await bobClient.GetAsync("/api/admin/feedback/summary", token)) Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
         Assert.Equal(0L, await CountAsAsync(cs, bob.Id, "SELECT count(*) FROM feedback"));
         Assert.Equal(0L, await CountAsAsync(cs, bob.Id, "SELECT count(*) FROM feedback_screenshots"));
-        // Nobody but an Administrator changes a status, not even the submitter; and no owner deletes a row.
-        Assert.Equal(0, await ExecuteAsAsync(cs, bob.Id, "UPDATE feedback SET status='done'"));
-        Assert.Equal(0, await ExecuteAsAsync(cs, alice.Id, "UPDATE feedback SET status='done'"));
+        // Nobody but an Administrator changes a review state, not even the submitter; and no owner deletes a row.
+        Assert.Equal(0, await ExecuteAsAsync(cs, bob.Id, "UPDATE feedback SET review_state='declined'"));
+        Assert.Equal(0, await ExecuteAsAsync(cs, alice.Id, "UPDATE feedback SET review_state='declined'"));
         Assert.Equal(0, await ExecuteAsAsync(cs, alice.Id, "DELETE FROM feedback"));
         Assert.Equal(0, await ExecuteAsAsync(cs, admin.Id, "DELETE FROM feedback_screenshots"));
         // Nor adds a screenshot to someone else's feedback, or feedback in someone else's name.
@@ -147,8 +149,12 @@ public sealed class FeedbackPostgreSqlTests
         var all = await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback", token);
         var listed = Assert.Single(all.GetProperty("items").EnumerateArray());
         Assert.Equal("Alice", listed.GetProperty("submitter").GetProperty("displayName").GetString());
-        Assert.Equal(1, all.GetProperty("newCount").GetInt32());
-        Assert.Equal(1, (await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback/summary", token)).GetProperty("newCount").GetInt32());
+        Assert.Equal("awaiting_review", listed.GetProperty("reviewState").GetString());
+        var summary = await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback/summary", token);
+        Assert.Equal(1, summary.GetProperty("awaitingReview").GetInt32());
+        // No provider is set: curation is not configured, and the page says so.
+        Assert.False(summary.GetProperty("curation").GetProperty("configured").GetBoolean());
+        Assert.StartsWith("Curation not configured", summary.GetProperty("curation").GetProperty("reason").GetString(), StringComparison.Ordinal);
         var detail = await adminClient.GetFromJsonAsync<JsonElement>($"/api/feedback/{id}", token);
         Assert.False(detail.GetProperty("own").GetBoolean());
         Assert.Equal(1L, detail.GetProperty("summary").GetProperty("revision").GetInt64());
@@ -170,9 +176,9 @@ public sealed class FeedbackPostgreSqlTests
         var rest = await adminClient.GetFromJsonAsync<JsonElement>($"/api/admin/feedback?category=bug&limit=1&before={next}", token);
         Assert.Equal("Second", Assert.Single(rest.GetProperty("items").EnumerateArray()).GetProperty("excerpt").GetString());
         Assert.Equal(JsonValueKind.Null, rest.GetProperty("nextBefore").ValueKind);
-        Assert.Single((await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback?category=enhancement&status=new", token))
+        Assert.Single((await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback?category=enhancement&state=awaiting_review", token))
             .GetProperty("items").EnumerateArray());
-        using (var invalid = await adminClient.GetAsync("/api/admin/feedback?status=closed", token))
+        using (var invalid = await adminClient.GetAsync("/api/admin/feedback?state=closed", token))
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
         using (var invalid = await adminClient.GetAsync("/api/admin/feedback?limit=101", token))
             Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
@@ -222,73 +228,131 @@ public sealed class FeedbackPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task AnAdministratorChangesStatusAndLinksDuplicatesAgainstTheRevisionTheyRead()
+    public async Task AnAdministratorReviewsAgainstTheRevisionTheyReadAndTheSubmitterSeesOnlyTheStatus()
     {
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
-        var (cs, alice, bob, admin) = await AccountsAsync(schema);
+        var (cs, alice, _, admin) = await AccountsAsync(schema);
         await using var aliceApp = new DatabaseApplicationFactory(cs, alice);
-        await using var bobApp = new DatabaseApplicationFactory(cs, bob);
         await using var adminApp = new DatabaseApplicationFactory(cs, admin);
         using var aliceClient = aliceApp.CreateClient();
-        using var bobClient = bobApp.CreateClient();
         using var adminClient = adminApp.CreateClient();
-        var (original, _) = await SubmitAsync(aliceClient, "The send button is hidden on phones.");
-        var (copy, _) = await SubmitAsync(bobClient, "Can't find send on mobile.");
-        var (third, _) = await SubmitAsync(bobClient, "Also this.");
+        var (id, _) = await SubmitAsync(aliceClient, "The send button is hidden on phones.");
 
-        async Task<(HttpStatusCode Status, JsonElement Body)> Put(HttpClient client, Guid id, object request)
+        async Task<(HttpStatusCode Status, JsonElement Body)> Send(HttpMethod method, string path, object request)
         {
-            using var response = await client.PutAsJsonAsync($"/api/admin/feedback/{id}", request, token);
-            return (response.StatusCode, await JsonAsync(response));
+            using var response = await adminClient.SendAsync(new HttpRequestMessage(method, path) { Content = JsonContent.Create(request) }, token);
+            return (response.StatusCode, response.StatusCode == HttpStatusCode.NoContent ? default : await JsonAsync(response));
         }
         void Code((HttpStatusCode Status, JsonElement Body) result, HttpStatusCode status, string code)
         {
             Assert.Equal(status, result.Status);
             Assert.Equal(code, result.Body.GetProperty("code").GetString());
         }
+        async Task<string> SubmitterStatus() =>
+            (await aliceClient.GetFromJsonAsync<JsonElement>($"/api/feedback/{id}", token)).GetProperty("summary").GetProperty("status").GetString()!;
 
-        // A User, even the submitter, cannot reach the route.
-        using (var refused = await aliceClient.PutAsJsonAsync($"/api/admin/feedback/{original}",
-            new { status = "done", expectedRevision = 1 }, token))
+        // A User, even the submitter, cannot reach the review routes.
+        using (var refused = await aliceClient.PostAsJsonAsync($"/api/admin/feedback/{id}/ready", new { direction = "Do it", expectedRevision = 1 }, token))
             Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
 
-        var triaged = await Put(adminClient, original, new { status = "triaged", adminNote = "  Reproduced on Android.  ", expectedRevision = 1 });
-        Assert.Equal(HttpStatusCode.OK, triaged.Status);
-        Assert.Equal("Reproduced on Android.", triaged.Body.GetProperty("adminNote").GetString());
-        Assert.Equal("Ada Admin", triaged.Body.GetProperty("statusChangedBy").GetString());
-        Assert.Equal(2L, triaged.Body.GetProperty("summary").GetProperty("revision").GetInt64());
-        Code(await Put(adminClient, original, new { status = "planned", expectedRevision = 1 }), HttpStatusCode.Conflict, "revision_conflict");
-        Code(await Put(adminClient, original, new { status = "closed", expectedRevision = 2 }), HttpStatusCode.BadRequest, "invalid_status");
-        Code(await Put(adminClient, Guid.NewGuid(), new { status = "done", expectedRevision = 1 }), HttpStatusCode.NotFound, "not_found");
+        var noted = await Send(HttpMethod.Put, $"/api/admin/feedback/{id}/note", new { adminNote = "  Reproduced on Android.  ", expectedRevision = 1 });
+        Assert.Equal(HttpStatusCode.OK, noted.Status);
+        Assert.Equal(2L, noted.Body.GetProperty("revision").GetInt64());
+        Code(await Send(HttpMethod.Put, $"/api/admin/feedback/{id}/note", new { adminNote = "Stale", expectedRevision = 1 }), HttpStatusCode.Conflict, "revision_conflict");
+        Code(await Send(HttpMethod.Put, $"/api/admin/feedback/{Guid.NewGuid()}/note", new { adminNote = "x", expectedRevision = 1 }), HttpStatusCode.NotFound, "not_found");
+        // Without a provider, a message (which asks the curator) is refused; Mark ready and Decline are not.
+        Code(await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/messages", new { text = "Look at this", expectedRevision = 2 }), HttpStatusCode.Conflict, "curation_not_configured");
+        Code(await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/ready", new { direction = "   ", expectedRevision = 2 }), HttpStatusCode.BadRequest, "direction_required");
+        Assert.Equal("received", await SubmitterStatus());
 
-        Code(await Put(adminClient, copy, new { status = "duplicate", expectedRevision = 1 }), HttpStatusCode.BadRequest, "duplicate_target_required");
-        Code(await Put(adminClient, copy, new { status = "duplicate", duplicateOf = copy, expectedRevision = 1 }), HttpStatusCode.BadRequest, "duplicate_target_self");
-        Code(await Put(adminClient, copy, new { status = "duplicate", duplicateOf = Guid.NewGuid(), expectedRevision = 1 }), HttpStatusCode.BadRequest, "duplicate_target_missing");
-        Code(await Put(adminClient, copy, new { status = "triaged", duplicateOf = original, expectedRevision = 1 }), HttpStatusCode.BadRequest, "duplicate_target_unexpected");
-        var linked = await Put(adminClient, copy, new { status = "duplicate", duplicateOf = original, expectedRevision = 1 });
-        Assert.Equal(HttpStatusCode.OK, linked.Status);
-        Assert.Equal(original, linked.Body.GetProperty("summary").GetProperty("duplicateOf").GetGuid());
-        // No chains, so no cycles: the original cannot now point at its duplicate, nor a third at the duplicate.
-        Code(await Put(adminClient, third, new { status = "duplicate", duplicateOf = copy, expectedRevision = 1 }), HttpStatusCode.BadRequest, "duplicate_target_is_duplicate");
-        Code(await Put(adminClient, original, new { status = "duplicate", duplicateOf = copy, expectedRevision = 2 }), HttpStatusCode.BadRequest, "duplicate_target_is_duplicate");
+        var ready = await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/ready", new { direction = "Fix the mobile layout first.", expectedRevision = 2 });
+        Assert.Equal(HttpStatusCode.OK, ready.Status);
+        Assert.Equal("under_review", await SubmitterStatus());
+        Code(await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/ready", new { direction = "Again", expectedRevision = 3 }), HttpStatusCode.Conflict, "review_closed");
+        Code(await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/messages", new { text = "More", expectedRevision = 3 }), HttpStatusCode.Conflict, "curation_not_configured");
+        var reopened = await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/reopen", new { expectedRevision = 3 });
+        Assert.Equal(HttpStatusCode.OK, reopened.Status);
+        Code(await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/reopen", new { expectedRevision = 4 }), HttpStatusCode.Conflict, "not_closed");
+        var declined = await Send(HttpMethod.Post, $"/api/admin/feedback/{id}/decline", new { reason = "Works as designed.", expectedRevision = 4 });
+        Assert.Equal(HttpStatusCode.OK, declined.Status);
+        Assert.Equal("declined", await SubmitterStatus());
 
-        // The submitter sees the status, not the note, the link or who changed it.
-        var seen = await bobClient.GetFromJsonAsync<JsonElement>($"/api/feedback/{copy}", token);
-        Assert.Equal("duplicate", seen.GetProperty("summary").GetProperty("status").GetString());
-        Assert.Equal(JsonValueKind.Null, seen.GetProperty("summary").GetProperty("duplicateOf").ValueKind);
+        // The submitter sees the status, never the note, the direction, the reason or who acted; the thread is not theirs.
+        var seen = await aliceClient.GetFromJsonAsync<JsonElement>($"/api/feedback/{id}", token);
         Assert.Equal(JsonValueKind.Null, seen.GetProperty("adminNote").ValueKind);
-        Assert.Equal(JsonValueKind.Null, seen.GetProperty("statusChangedBy").ValueKind);
-        // Leaving duplicate clears the link; the change is audited.
-        var reopened = await Put(adminClient, copy, new { status = "new", expectedRevision = 2 });
-        Assert.Equal(JsonValueKind.Null, reopened.Body.GetProperty("summary").GetProperty("duplicateOf").ValueKind);
+        Assert.Equal(JsonValueKind.Null, seen.GetProperty("stateChangedBy").ValueKind);
+        Assert.Equal(JsonValueKind.Null, seen.GetProperty("summary").GetProperty("curation").ValueKind);
+        Assert.DoesNotContain("Works as designed", seen.ToString(), StringComparison.Ordinal);
+        using (var hidden = await aliceClient.GetAsync($"/api/admin/feedback/{id}/review", token)) Assert.Equal(HttpStatusCode.Forbidden, hidden.StatusCode);
+
+        // The Administrator's thread records every event in order; each state change is audited.
+        var review = await adminClient.GetFromJsonAsync<JsonElement>($"/api/admin/feedback/{id}/review", token);
+        Assert.Equal(["ready", "reopened", "declined"], review.GetProperty("messages").EnumerateArray().Select(message => message.GetProperty("kind").GetString()));
+        Assert.Equal("Works as designed.", review.GetProperty("declineReason").GetString());
         Assert.Equal(3L, await ScalarAsync<long>(cs,
-            "SELECT count(*) FROM account_audit_events WHERE action='feedback.update' AND actor_user_id=@admin", ("admin", admin.Id)));
-        // The database holds the link rule on its own.
-        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs, "UPDATE feedback SET duplicate_of=@id WHERE id=@id", ("id", third)));
-        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,
-            "UPDATE feedback SET status='done', duplicate_of=@original WHERE id=@id", ("id", third), ("original", original)));
+            "SELECT count(*) FROM account_audit_events WHERE action='feedback.review' AND actor_user_id=@admin", ("admin", admin.Id)));
+        Assert.Equal(1L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM account_audit_events WHERE action='feedback.note' AND actor_user_id=@admin", ("admin", admin.Id)));
+        // The database holds the workflow's invariants on its own.
+        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs, "UPDATE feedback SET review_state='ready' WHERE id=@id", ("id", id)));
+        await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs, "UPDATE feedback SET resolution='done' WHERE id=@id", ("id", id)));
+    }
+
+    [PostgreSqlFact]
+    public async Task ANonAdministratorsStoredScreenshotsAreBudgeted()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var (cs, alice, _, admin) = await AccountsAsync(schema);
+        await using var aliceApp = new DatabaseApplicationFactory(cs, alice);
+        await using var adminApp = new DatabaseApplicationFactory(cs, admin);
+        using var aliceClient = aliceApp.CreateClient();
+        using var adminClient = adminApp.CreateClient();
+        var png = Png(4, 4);
+        // The budget counts each row's recorded length. So that this test does not write 256 MB, this private schema drops the
+        // check that the recorded length equals the content's, and records full-size rows holding one byte.
+        await ExecuteAsync(cs, """
+            DO $drop$ DECLARE name text; BEGIN
+                SELECT conname INTO name FROM pg_constraint WHERE conrelid = 'feedback_screenshots'::regclass AND contype = 'c'
+                    AND pg_get_constraintdef(oid) LIKE '%octet_length(content)%';
+                EXECUTE format('ALTER TABLE feedback_screenshots DROP CONSTRAINT %I', name);
+            END $drop$;
+            """);
+        async Task Store(long total)
+        {
+            var rows = (int)Math.Ceiling(total / (double)FeedbackContract.MaximumScreenshotBytes);
+            for (var start = 0; start < rows; start += 16)
+                await ExecuteAsync(cs, """
+                    INSERT INTO feedback (id, owner_user_id, category, body, created_at)
+                    VALUES (@id, @alice, 'bug', 'Stored', clock_timestamp() - interval '1 day');
+                    INSERT INTO feedback_screenshots (id, feedback_id, ordinal, width, height, byte_length, content)
+                    SELECT gen_random_uuid(), @id, n, 1, 1,
+                        least(@length, @total - (@start + n)::bigint * @length)::integer, '\x00' FROM generate_series(0, least(15, @rows - @start - 1)) n;
+                    """, ("id", Guid.NewGuid()), ("alice", alice.Id), ("length", (long)FeedbackContract.MaximumScreenshotBytes),
+                    ("total", total), ("start", start), ("rows", rows));
+        }
+        // Exactly the budget, with this screenshot: accepted.
+        await Store(FeedbackContract.ScreenshotBudgetBytes - png.Length);
+        var (accepted, _) = await SubmitAsync(aliceClient, "At the budget", png);
+        Assert.Equal(FeedbackContract.ScreenshotBudgetBytes, await ScalarAsync<long>(cs,
+            "SELECT sum(s.byte_length) FROM feedback_screenshots s JOIN feedback f ON f.id=s.feedback_id WHERE f.owner_user_id=@alice", ("alice", alice.Id)));
+        // One byte more is refused with its reason, and nothing is stored.
+        using (var response = await aliceClient.PostAsync("/api/feedback", Form("bug", "Over the budget", null, png), token))
+        {
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+            var refused = await JsonAsync(response);
+            Assert.Equal("screenshot_storage_full", refused.GetProperty("code").GetString());
+            Assert.Contains("256 MB", refused.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback WHERE body = 'Over the budget'"));
+        // Text alone still goes through, and an Administrator is exempt.
+        await SubmitAsync(aliceClient, "Without screenshots");
+        await ExecuteAsync(cs, "UPDATE feedback SET owner_user_id=@admin WHERE owner_user_id=@alice AND body = 'Stored'", ("admin", admin.Id), ("alice", alice.Id));
+        await SubmitAsync(adminClient, "An Administrator's own", png);
+        Assert.NotEqual(Guid.Empty, accepted);
     }
 
     [PostgreSqlFact]
@@ -341,7 +405,7 @@ public sealed class FeedbackPostgreSqlTests
         """;
 
     [PostgreSqlFact]
-    public async Task DeletingAnAccountDeletesItsFeedbackAndUnlinksDuplicatesOfIt()
+    public async Task DeletingAnAccountDeletesItsFeedbackAndItsPlaceInTheOverview()
     {
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
@@ -354,10 +418,17 @@ public sealed class FeedbackPostgreSqlTests
         using var bobClient = bobApp.CreateClient();
         using var adminClient = adminApp.CreateClient();
         var (original, _) = await SubmitAsync(aliceClient, "Original", Png(), Png(2, 2));
-        var (copy, _) = await SubmitAsync(bobClient, "Copy");
-        using (var linked = await adminClient.PutAsJsonAsync($"/api/admin/feedback/{copy}",
-            new { status = "duplicate", duplicateOf = original, expectedRevision = 1 }, token))
-            Assert.Equal(HttpStatusCode.OK, linked.StatusCode);
+        var (other, _) = await SubmitAsync(bobClient, "Other");
+        using (var ready = await adminClient.PostAsJsonAsync($"/api/admin/feedback/{other}/ready", new { direction = "Plan it.", expectedRevision = 1 }, token))
+            Assert.Equal(HttpStatusCode.OK, ready.StatusCode);
+        // Both in one topic, as the curator would place them.
+        var topic = Guid.NewGuid();
+        await ExecuteAsync(cs, """
+            INSERT INTO feedback_topics (id) VALUES (@topic);
+            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin) VALUES (@topic, 1, '{"title":"T"}', ARRAY[@a, @b], 'created');
+            INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@a, @topic), (@b, @topic);
+            INSERT INTO feedback_review_messages (id, feedback_id, sequence, kind, body) VALUES (gen_random_uuid(), @a, 1, 'administrator', 'Hi');
+            """, ("topic", topic), ("a", original), ("b", other));
 
         await ExecuteAsync(cs, "UPDATE users SET state='deleting' WHERE id=@id", ("id", alice.Id));
         await ExecuteAsAsync(schema.RuntimeConnectionString, alice.Id,
@@ -365,18 +436,18 @@ public sealed class FeedbackPostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM users WHERE id=@id", ("id", alice.Id)));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback WHERE owner_user_id=@id", ("id", alice.Id)));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_screenshots"));
-        Assert.True(await ScalarAsync<bool>(cs,
-            "SELECT status='duplicate' AND duplicate_of IS NULL AND status_changed_by=@admin FROM feedback WHERE id=@copy",
-            ("copy", copy), ("admin", admin.Id)));
-        // The orphaned duplicate's note can still be edited without choosing a new original.
-        using (var noted = await adminClient.PutAsJsonAsync($"/api/admin/feedback/{copy}",
-            new { status = "duplicate", adminNote = "Original was deleted.", expectedRevision = 2 }, token))
-            Assert.Equal(HttpStatusCode.OK, noted.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id", ("id", original)));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id", ("id", other)));
+        // The topic keeps the other member, and is stale (its version was written from both) until it is rewritten.
+        var overview = await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback/topics", token);
+        var listed = Assert.Single(overview.GetProperty("topics").EnumerateArray());
+        Assert.Equal(other, Assert.Single(listed.GetProperty("members").EnumerateArray()).GetProperty("feedbackId").GetGuid());
+        Assert.True(listed.GetProperty("stale").GetBoolean());
 
         await ExecuteAsync(cs, "UPDATE users SET state='deleting' WHERE id=@id", ("id", admin.Id));
         await ExecuteAsAsync(schema.RuntimeConnectionString, admin.Id,
             PurgeAccountRowSql, ("owner", admin.Id));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM users WHERE id=@id", ("id", admin.Id)));
-        Assert.True(await ScalarAsync<bool>(cs, "SELECT status_changed_by IS NULL AND status='duplicate' FROM feedback WHERE id=@copy", ("copy", copy)));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT state_changed_by IS NULL AND review_state='ready' FROM feedback WHERE id=@id", ("id", other)));
     }
 }
