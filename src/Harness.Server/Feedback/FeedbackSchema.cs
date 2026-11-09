@@ -163,6 +163,49 @@ internal static class FeedbackSchema
             created_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
 
+        -- Account deletion is the only way a submission is deleted (no role has a delete policy on feedback; the account row
+        -- cascades). Feedback goes with the account, so text derived from it goes too: every topic version written from it
+        -- (or citing it, such as a split's copy) loses its title, description and the findings citing it, and a topic left
+        -- without members is retired as Decline retires one. This is the one change to written history. SECURITY DEFINER:
+        -- the deleting account's own transaction cannot read the curation tables (Administrators only). BEFORE DELETE, so the
+        -- membership is still there; an earlier row of the same cascading statement is already invisible, so a topic whose
+        -- members all go with one account is retired too.
+        CREATE OR REPLACE FUNCTION harness_redact_deleted_feedback()
+        RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $redact$
+        DECLARE
+            cited jsonb := jsonb_build_array(jsonb_build_object('feedbackIds', jsonb_build_array(OLD.id::text)));
+        BEGIN
+            UPDATE feedback_topic_versions v SET content = v.content
+                || jsonb_build_object(
+                    'title', 'Redacted: a submission it was written from was deleted with its account',
+                    'description', 'This version''s title and description were removed with a deleted account''s feedback. '
+                        || 'Findings attributed only to other submissions are kept.',
+                    'findings', COALESCE((SELECT jsonb_agg(kept.finding ORDER BY kept.position)
+                        FROM jsonb_array_elements(v.content->'findings') WITH ORDINALITY AS kept(finding, position)
+                        WHERE NOT (kept.finding->'feedbackIds') ? OLD.id::text), '[]'::jsonb))
+            WHERE OLD.id = ANY(v.member_ids) OR v.content->'findings' @> cited;
+            UPDATE feedback_topics t SET retired_at = clock_timestamp(), revision = t.revision + 1, updated_at = clock_timestamp()
+            FROM feedback_topic_members m
+            WHERE m.feedback_id = OLD.id AND t.id = m.topic_id AND t.retired_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM feedback_topic_members other JOIN feedback f ON f.id = other.feedback_id
+                    WHERE other.topic_id = t.id AND other.feedback_id <> OLD.id);
+            RETURN OLD;
+        END $redact$;
+        -- Pinned to the migrating schema and not callable by anyone: only the trigger runs it.
+        DO $feedback_definers$
+        DECLARE definer regprocedure;
+        BEGIN
+            FOR definer IN SELECT p.oid::regprocedure FROM pg_proc p
+                WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef AND p.proname = 'harness_redact_deleted_feedback'
+            LOOP
+                EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
+                EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
+            END LOOP;
+        END $feedback_definers$;
+        DROP TRIGGER IF EXISTS feedback_redact_deleted ON feedback;
+        CREATE TRIGGER feedback_redact_deleted BEFORE DELETE ON feedback
+            FOR EACH ROW EXECUTE FUNCTION harness_redact_deleted_feedback();
+
         -- The instance's Feedback curation provider (unset: no curation runs), a shared service like every auxiliary default.
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_feedback_curation_provider_id uuid;
         DO $feedback_curation_default$ BEGIN

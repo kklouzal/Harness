@@ -6,8 +6,8 @@ namespace Harness.Server.Tests;
 /// <summary>
 /// Schema 10 (docs/design/feedback.md sections 4 and 7.6): user feedback and its curation. A schema-9 database migrates in
 /// place and ends with the catalog and policies a fresh schema-10 database has. RestoreSchemaNineSql is also the release's
-/// down-SQL; it deletes every submission, screenshot, review thread, topic and curation job and the Feedback curation
-/// provider default, so take the dump first if they matter.
+/// down-SQL; it deletes every submission, screenshot, review thread, topic and curation job, the account-deletion redaction
+/// trigger's function and the Feedback curation provider default, so take the dump first if they matter.
 /// </summary>
 public sealed class SchemaVersionTenPostgreSqlTests
 {
@@ -16,6 +16,7 @@ public sealed class SchemaVersionTenPostgreSqlTests
         UPDATE harness_schema_version SET version = 9;
         DROP TABLE IF EXISTS feedback_curation_jobs, feedback_embeddings, feedback_topic_members, feedback_topic_versions,
             feedback_review_messages, feedback_topics, feedback_screenshots, feedback;
+        DROP FUNCTION IF EXISTS harness_redact_deleted_feedback();
         ALTER TABLE provider_defaults DROP CONSTRAINT IF EXISTS provider_defaults_feedback_curation_fkey,
             DROP CONSTRAINT IF EXISTS provider_defaults_private_no_feedback_curation,
             DROP COLUMN IF EXISTS default_feedback_curation_provider_id;
@@ -48,6 +49,7 @@ public sealed class SchemaVersionTenPostgreSqlTests
         await ExecuteAsync(cs, RestoreSchemaNineSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname LIKE 'feedback%'"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'provider_defaults' AND column_name = 'default_feedback_curation_provider_id')"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace AND proname = 'harness_redact_deleted_feedback'"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {
             await connection.OpenAsync(token);
@@ -64,6 +66,7 @@ public sealed class SchemaVersionTenPostgreSqlTests
         Assert.Equal("e", await ScalarAsync<string>(cs,
             "SELECT attstorage::text FROM pg_attribute WHERE attrelid='feedback_screenshots'::regclass AND attname='content'"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT relrowsecurity FROM pg_class WHERE oid='feedback'::regclass"));
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT p.prosecdef FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid WHERE t.tgrelid = 'feedback'::regclass AND t.tgname = 'feedback_redact_deleted'"));
         Assert.Equal(8L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relkind = 'r' AND relname LIKE 'feedback%' AND relrowsecurity"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'provider_defaults' AND column_name = 'default_feedback_curation_provider_id')"));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));

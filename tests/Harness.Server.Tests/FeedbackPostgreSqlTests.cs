@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
 using Xunit;
 using static Harness.Server.Tests.FeedbackContractTests;
@@ -418,17 +419,42 @@ public sealed class FeedbackPostgreSqlTests
         using var bobClient = bobApp.CreateClient();
         using var adminClient = adminApp.CreateClient();
         var (original, _) = await SubmitAsync(aliceClient, "Original", Png(), Png(2, 2));
+        var (second, _) = await SubmitAsync(aliceClient, "Second");
         var (other, _) = await SubmitAsync(bobClient, "Other");
         using (var ready = await adminClient.PostAsJsonAsync($"/api/admin/feedback/{other}/ready", new { direction = "Plan it.", expectedRevision = 1 }, token))
             Assert.Equal(HttpStatusCode.OK, ready.StatusCode);
-        // Both in one topic, as the curator would place them.
-        var topic = Guid.NewGuid();
+        // Alice's and Bob's in one topic, as the curator would place them, with a history: version 1 written from Bob's alone,
+        // version 2 from both (one finding each and one shared). Alice's second is alone in another topic with a split's copy
+        // of it in a third (whose members do not include it, but whose findings cite it).
+        static string Content(string title, params (string Text, Guid[] Ids)[] findings) => new JsonObject
+        {
+            ["title"] = title,
+            ["description"] = title + " described",
+            ["category"] = "bug",
+            ["areas"] = new JsonArray("Chat"),
+            ["severity"] = "medium",
+            ["impact"] = "high",
+            ["size"] = "S",
+            ["findings"] = new JsonArray(findings.Select(finding => (JsonNode)new JsonObject
+            {
+                ["text"] = finding.Text,
+                ["feedbackIds"] = new JsonArray(finding.Ids.Select(id => (JsonNode)id.ToString()).ToArray()),
+                ["sources"] = new JsonArray(),
+                ["links"] = new JsonArray(),
+            }).ToArray()),
+        }.ToJsonString();
+        var (topic, alone, copy) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
         await ExecuteAsync(cs, """
-            INSERT INTO feedback_topics (id) VALUES (@topic);
-            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin) VALUES (@topic, 1, '{"title":"T"}', ARRAY[@a, @b], 'created');
-            INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@a, @topic), (@b, @topic);
+            INSERT INTO feedback_topics (id, current_version) VALUES (@topic, 2), (@alone, 1), (@copy, 1);
+            INSERT INTO feedback_topic_versions (topic_id, version, content, member_ids, origin) VALUES
+                (@topic, 1, @v1::jsonb, ARRAY[@b], 'created'), (@topic, 2, @v2::jsonb, ARRAY[@a, @b], 'joined'),
+                (@alone, 1, @v3::jsonb, ARRAY[@s], 'created'), (@copy, 1, @v3::jsonb, ARRAY[]::uuid[], 'split');
+            INSERT INTO feedback_topic_members (feedback_id, topic_id) VALUES (@a, @topic), (@b, @topic), (@s, @alone);
             INSERT INTO feedback_review_messages (id, feedback_id, sequence, kind, body) VALUES (gen_random_uuid(), @a, 1, 'administrator', 'Hi');
-            """, ("topic", topic), ("a", original), ("b", other));
+            """, ("topic", topic), ("alone", alone), ("copy", copy), ("a", original), ("b", other), ("s", second),
+            ("v1", Content("Bob's", ("Bob saw it", [other]))),
+            ("v2", Content("Alice's and Bob's", ("Alice's secret detail", [original]), ("Bob saw it", [other]), ("Both saw it", [original, other]))),
+            ("v3", Content("Alice's second", ("Alice's second detail", [second]))));
 
         await ExecuteAsync(cs, "UPDATE users SET state='deleting' WHERE id=@id", ("id", alice.Id));
         await ExecuteAsAsync(schema.RuntimeConnectionString, alice.Id,
@@ -438,9 +464,25 @@ public sealed class FeedbackPostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_screenshots"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id", ("id", original)));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_review_messages WHERE feedback_id=@id", ("id", other)));
-        // The topic keeps the other member, and is stale (its version was written from both) until it is rewritten.
+        // Text derived from Alice's feedback is gone from every topic version, also from earlier ones and from a split's copy;
+        // what is attributed to Bob alone stays, and a version Bob's feedback alone wrote is untouched.
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback_topic_versions WHERE content::text LIKE '%Alice%'"));
+        Assert.True(JsonNode.DeepEquals(JsonNode.Parse(Content("Bob's", ("Bob saw it", [other]))), JsonNode.Parse(
+            await ScalarAsync<string>(cs, "SELECT content::text FROM feedback_topic_versions WHERE topic_id=@topic AND version=1", ("topic", topic)))));
+        var redacted = JsonNode.Parse(
+            await ScalarAsync<string>(cs, "SELECT content::text FROM feedback_topic_versions WHERE topic_id=@topic AND version=2", ("topic", topic)))!;
+        Assert.StartsWith("Redacted:", redacted["title"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.Equal("Bob saw it", Assert.Single(redacted["findings"]!.AsArray())!["text"]!.GetValue<string>());
+        Assert.Equal("medium", redacted["severity"]!.GetValue<string>());
+        Assert.Equal(2L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM feedback_topic_versions WHERE topic_id IN (@alone, @copy) AND content->>'title' LIKE 'Redacted:%' AND content->'findings' = '[]'::jsonb",
+            ("alone", alone), ("copy", copy)));
+        // The topic keeps the other member, and is stale (its version was written from both) until it is rewritten; the
+        // topic left without members is retired, as Decline retires one.
+        Assert.True(await ScalarAsync<bool>(cs, "SELECT retired_at IS NOT NULL FROM feedback_topics WHERE id=@id", ("id", alone)));
         var overview = await adminClient.GetFromJsonAsync<JsonElement>("/api/admin/feedback/topics", token);
-        var listed = Assert.Single(overview.GetProperty("topics").EnumerateArray());
+        Assert.Equal(new[] { topic, copy }.Order(), overview.GetProperty("topics").EnumerateArray().Select(item => item.GetProperty("id").GetGuid()).Order());
+        var listed = Assert.Single(overview.GetProperty("topics").EnumerateArray(), item => item.GetProperty("id").GetGuid() == topic);
         Assert.Equal(other, Assert.Single(listed.GetProperty("members").EnumerateArray()).GetProperty("feedbackId").GetGuid());
         Assert.True(listed.GetProperty("stale").GetBoolean());
 
