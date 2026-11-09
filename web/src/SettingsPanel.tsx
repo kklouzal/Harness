@@ -47,6 +47,8 @@ import {
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { AccountsSettings } from './AccountsSettings.tsx'
+import { FeedbackAdmin } from './FeedbackViews.tsx'
+import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { rootCertificatePath } from './devices.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
@@ -88,6 +90,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
   const { openProviderForm, openSettingsRegistry, openSettingsSection, providerFormMode, providerMutation,
     providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
+  const newFeedback = useFeedbackShell()?.newCount ?? 0
   return (
       <WorkspaceRail label="Settings navigation">
     <WorkspaceHeader
@@ -131,6 +134,11 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
         <span><strong>Storage</strong><small>Durability and housekeeping</small></span>
+        <span className="row-arrow" aria-hidden="true">›</span>
+      </button>
+      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'feedback' ? 'true' : undefined} onClick={() => openSettingsSection('feedback')} type="button">
+        <span><strong>Feedback</strong><small>Submissions to triage</small></span>
+        {newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} new feedback`} />}
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
     </nav>
@@ -236,6 +244,7 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <RuntimeSettingsForm settings={settings} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'storage' && <StorageGovernanceCard settings={settings} />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'feedback' && <FeedbackAdmin />}
       </WorkspaceBody>
     </WorkspaceContent>
   )

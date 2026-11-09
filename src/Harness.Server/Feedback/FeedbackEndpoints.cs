@@ -50,15 +50,14 @@ internal static class FeedbackEndpoints
     /// <summary>The submitter sees what they sent and its status; the note and the status history are the Administrators'.</summary>
     private static object DetailView(FeedbackDetailRecord detail, Guid viewer, bool administrator)
     {
-        var full = administrator;
         return new
         {
-            summary = SummaryView(detail.Summary, full),
+            summary = SummaryView(detail.Summary, administrator),
             body = detail.Body,
             context = detail.ContextJson is null ? null : System.Text.Json.Nodes.JsonNode.Parse(detail.ContextJson),
-            adminNote = full ? detail.AdminNote : null,
-            statusChangedBy = full ? detail.StatusChangedByName : null,
-            statusChangedAt = full ? detail.StatusChangedAt : null,
+            adminNote = administrator ? detail.AdminNote : null,
+            statusChangedBy = administrator ? detail.StatusChangedByName : null,
+            statusChangedAt = administrator ? detail.StatusChangedAt : null,
             own = detail.Summary.OwnerUserId == viewer,
             screenshots = detail.Screenshots.Select(shot => new
             {
@@ -210,7 +209,8 @@ internal static class FeedbackEndpoints
                 FeedbackUpdate.Conflict conflict => Results.Json(new
                 {
                     error = "Someone else changed this feedback after you opened it. Reload it and apply your change again.",
-                    code = "revision_conflict", currentRevision = conflict.CurrentRevision,
+                    code = "revision_conflict",
+                    currentRevision = conflict.CurrentRevision,
                 }, statusCode: StatusCodes.Status409Conflict),
                 _ => throw new InvalidOperationException("Unknown feedback update result."),
             };

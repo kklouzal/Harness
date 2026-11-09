@@ -88,6 +88,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Rules',
     description: 'Deny rules for tools, shell commands and paths, by scope.',
   },
+  feedback: {
+    title: 'Feedback',
+    description: 'What every account sent with the Feedback button, to triage.',
+  },
 }
 
 export type SettingsWorkspaceHandle = {
