@@ -50,7 +50,7 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         await Execute(cs, """
             INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, embedding_dimensions, configuration)
             VALUES (@embedding, NULL, 'EmbeddingGemma 2', 'llama.cpp', @embedding_url, 'embeddinggemma2', 120, TRUE, 90, 768, '{"useFor":"embeddings"}'),
-                   (@reranker, NULL, 'Qwen3 reranker', 'llama.cpp-reranker', @reranker_url, 'qwen3-reranker', 30, TRUE, 91, NULL, '{}');
+                   (@reranker, NULL, 'Qwen3 reranker', 'llama.cpp', @reranker_url, 'qwen3-reranker', 30, TRUE, 91, NULL, '{"useFor":"reranking"}');
             INSERT INTO provider_defaults (owner_user_id) VALUES (NULL) ON CONFLICT DO NOTHING;
             UPDATE provider_defaults SET default_embedding_provider_id=@embedding, default_reranking_provider_id=@reranker WHERE owner_user_id IS NULL;
             INSERT INTO agents (id, owner_user_id, name, system_prompt, active_memory, active_memory_summarize)
@@ -62,8 +62,7 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         var context = new OpenAiCompatibleContextService(factory, discovery);
         var catalog = new ProviderAdapterCatalog([
-            new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
-            new LlamaCppRerankerProviderAdapter(new LlamaCppRerankTransport(factory), context, new ProviderStatusProbe(factory))]);
+            new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))]);
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build();
         var registry = new ProviderRegistryStore(configuration);
         var store = new MemoryStore(cs, registry, catalog);

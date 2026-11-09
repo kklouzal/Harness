@@ -1190,6 +1190,10 @@ public sealed class ProviderRegistryTests
             Assert.Equal(expected, chosen!.UseFor);
             Assert.Equal(expected, ProviderUsage.Read(chosen.ConfigurationJson));
         }
+        // Reranking is offered where the type reranks (llama.cpp), and nowhere else.
+        Assert.Equal(ProviderUseFor.Reranking, Normalize(llama, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error)!.UseFor);
+        Assert.Null(Normalize(VllmProviderAdapter.PluginDescriptor, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error));
+        Assert.Equal("Provider configuration field 'Use for' is invalid.", error);
         foreach (var invalid in new[] { "\"chat\"", "\"Both\"", "true", "1" })
         {
             Assert.Null(Normalize(llama, $$"""{"baseUrl":"https://i.invalid","useFor":{{invalid}}}""", out error));
@@ -1320,6 +1324,20 @@ public sealed class ProviderRegistryTests
                     role == "chat" ? $"/api/admin/providers/default-chat/{embeddings.Id}" : $"/api/providers/default-{role}/{embeddings.Id}", null));
             await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-embedding/{conversational.Id}", null));
             await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-embedding/{embeddings.Id}", null));
+            // A Reranking provider serves nothing but reranking; no other setting reranks.
+            var reranking = await CreateAsync("Reranking", new { baseUrl = "https://rerank.invalid", useFor = "reranking" });
+            Assert.Equal("reranking", reranking.UseFor);
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/conversations/{conversation.Id}/provider/{reranking.Id}", null));
+            foreach (var role in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning", "embedding" })
+                await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync(
+                    role == "chat" ? $"/api/admin/providers/default-chat/{reranking.Id}" : $"/api/providers/default-{role}/{reranking.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-chat/{reranking.Id}", null));
+            foreach (var other in new[] { embeddings, conversational, chat })
+                await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-reranking/{other.Id}", null));
+            using (var account = JsonDocument.Parse(await client.GetStringAsync("/api/account/providers")))
+                Assert.DoesNotContain(reranking.Id, account.RootElement.GetProperty("defaultChat").GetProperty("options").EnumerateArray()
+                    .Select(option => option.GetProperty("id").GetGuid()));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{reranking.Id}"));
 
             // Changing it away from a role the provider is a default for is refused, as disabling one is.
             var before = await client.GetStringAsync("/api/admin/providers");
@@ -1808,14 +1826,28 @@ public sealed class ProviderRegistryTests
             using var plainClient = plainFactory.CreateClient();
             IProviderRegistryReader reader = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
             Assert.Null(await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None));
-            // A chat type cannot rerank.
+            // A llama.cpp provider that is not for Reranking cannot rerank.
             var chat = Assert.Single(await ListVisibleAsync(client));
             await AssertStatusAsync(HttpStatusCode.Conflict,
                 client.PutAsync($"/api/providers/default-reranking/{chat.Id}", null));
 
-            var reranker = await CreateProviderAsync(client, "Reranker", "http://reranker.invalid:18082",
-                "qwen3-reranker", true, 1, type: ProviderTypes.LlamaCppReranker);
-            Assert.Equal(ProviderTypes.LlamaCppReranker, reranker.Type);
+            ProviderResponse reranker;
+            using (var created = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = "Reranker",
+                type = ProviderTypes.LlamaCpp,
+                model = "qwen3-reranker",
+                requestTimeoutSeconds = 30,
+                enabled = true,
+                displayOrder = 1,
+                configuration = new { baseUrl = "http://reranker.invalid:18082", useFor = "reranking" }
+            }))
+            {
+                Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                reranker = (await created.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            }
+            Assert.Equal(ProviderTypes.LlamaCpp, reranker.Type);
+            Assert.Equal("reranking", reranker.UseFor);
             Assert.Null(reranker.OwnerUserId);
             // A personal provider is not a shared service: not found by the route, refused by the schema.
             var native = await CreateProviderAsync(otherClient, "Native", null, "native", true, 0, type: "codex");
@@ -1865,20 +1897,25 @@ public sealed class ProviderRegistryTests
                 Assert.True(shared.Providers.Single(provider => provider.Id == reranker.Id).IsDefaultReranking);
                 Assert.False(shared.Providers.Single(provider => provider.Id == chat.Id).IsDefaultReranking);
             }
-            // The default cannot be disabled, change type or be removed.
+            // The default cannot be disabled, stop being for Reranking or be removed; an edit that does not choose
+            // Use for keeps it.
             await AssertStatusAsync(HttpStatusCode.Conflict,
                 client.PutAsJsonAsync($"/api/providers/{reranker.Id}", Mutation(reranker, enabled: false)));
-            await AssertStatusAsync(HttpStatusCode.Conflict,
-                client.PutAsJsonAsync($"/api/providers/{reranker.Id}", new
-                {
-                    name = "Reranker",
-                    type = ProviderTypes.LlamaCpp,
-                    baseUrl = "http://reranker.invalid:18082",
-                    model = "qwen3-reranker",
-                    requestTimeoutSeconds = 30,
-                    enabled = true,
-                    displayOrder = 1
-                }));
+            foreach (var useFor in new[] { "conversations", "embeddings", "both" })
+                await AssertStatusAsync(HttpStatusCode.Conflict,
+                    client.PutAsJsonAsync($"/api/providers/{reranker.Id}", new
+                    {
+                        name = "Reranker",
+                        type = ProviderTypes.LlamaCpp,
+                        model = "qwen3-reranker",
+                        requestTimeoutSeconds = 30,
+                        enabled = true,
+                        displayOrder = 1,
+                        configuration = new { baseUrl = "http://reranker.invalid:18082", useFor }
+                    }));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsJsonAsync($"/api/providers/{reranker.Id}", Mutation(reranker, name: "Qwen3 reranker")));
+            Assert.Equal(ProviderUseFor.Reranking, (await reader.GetDefaultRerankingAsync(owner.Id, CancellationToken.None))!.UseFor);
             using (var preview = await client.GetAsync($"/api/providers/{reranker.Id}/deletion-preview"))
             {
                 Assert.Equal(HttpStatusCode.OK, preview.StatusCode);

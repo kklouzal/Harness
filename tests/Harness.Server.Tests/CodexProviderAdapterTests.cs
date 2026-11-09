@@ -144,7 +144,7 @@ public sealed class CodexProviderAdapterTests
         var embeddingTransport = new OpenAiEmbeddingTransport(httpFactory);
         var llamaCpp = new LlamaCppProviderAdapter(
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
-            embeddingTransport);
+            embeddingTransport, new LlamaCppRerankTransport(httpFactory));
         var vllm = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
             embeddingTransport);

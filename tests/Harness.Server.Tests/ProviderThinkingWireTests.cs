@@ -261,7 +261,7 @@ public sealed class ProviderThinkingWireTests
         var transport = new OpenAiChatTransport(factory);
         IProviderPromptMetricsCapability adapter = providerType switch
         {
-            ProviderTypes.LlamaCpp => new LlamaCppProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory)),
+            ProviderTypes.LlamaCpp => new LlamaCppProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)),
             ProviderTypes.Vllm => new VllmProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory)),
             _ => new TensorFoldProviderAdapter(new(context, new(factory)), status, transport)
         };

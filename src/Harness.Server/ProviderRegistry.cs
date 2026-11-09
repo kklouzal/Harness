@@ -13,8 +13,6 @@ internal static class ProviderTypes
     internal const string Automatic1111 = "automatic1111";
     internal const string StableAudioMusic = "stable-audio-music";
     internal const string StableAudioSoundEffects = "stable-audio-sound-effects";
-    // llama.cpp's rerank endpoint: the llama.cpp server family, named for its one purpose as the speech types are.
-    internal const string LlamaCppReranker = "llama.cpp-reranker";
 }
 
 internal sealed record ProviderConfig(

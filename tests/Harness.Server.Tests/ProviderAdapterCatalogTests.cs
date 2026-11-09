@@ -17,7 +17,7 @@ public sealed class ProviderAdapterCatalogTests
             contextService,
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var catalog = new ProviderAdapterCatalog([adapter, CreateVllmAdapter()]);
 
         Assert.Same(adapter, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));
@@ -36,7 +36,7 @@ public sealed class ProviderAdapterCatalogTests
             contextService,
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory),
-            new OpenAiEmbeddingTransport(factory)), CreateVllmAdapter()]);
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory)), CreateVllmAdapter()]);
 
         Assert.Throws<UnsupportedProviderTypeException>(() => catalog.ResolvePlugin(providerType));
         Assert.False(catalog.TryResolveCapability<IProviderHealthCapability>(providerType, out _));
@@ -67,7 +67,7 @@ public sealed class ProviderAdapterCatalogTests
             CreateContextService(),
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -117,7 +117,7 @@ public sealed class ProviderAdapterCatalogTests
             CreateContextService(),
             new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var vllm = CreateVllmAdapter();
         var catalog = new ProviderAdapterCatalog([llamaCpp, vllm]);
 
@@ -292,7 +292,7 @@ public sealed class ProviderAdapterCatalogTests
         var contextService = new OpenAiCompatibleContextService(factory);
         var adapter = new LlamaCppProviderAdapter(
             contextService, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
-            new OpenAiEmbeddingTransport(factory));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Selected llama.cpp", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/selected/"), "selected-model",
@@ -332,7 +332,7 @@ public sealed class ProviderAdapterCatalogTests
                 new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory))
             : new LlamaCppProviderAdapter(
                 CreateContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), useVllm ? "vLLM" : "llama.cpp",
             useVllm ? ProviderTypes.Vllm : ProviderTypes.LlamaCpp,
@@ -375,7 +375,7 @@ public sealed class ProviderAdapterCatalogTests
         var context = new OpenAiCompatibleContextService(factory);
         var adapter = new LlamaCppProviderAdapter(
             context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -478,7 +478,7 @@ public sealed class ProviderAdapterCatalogTests
         var context = new OpenAiCompatibleContextService(factory);
         var adapter = new LlamaCppProviderAdapter(
             context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
-            new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
@@ -521,7 +521,7 @@ public sealed class ProviderAdapterCatalogTests
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.LlamaCpp
             ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
-                new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context))
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context))
             : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
                 new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(
@@ -575,7 +575,7 @@ public sealed class ProviderAdapterCatalogTests
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.LlamaCpp
             ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
-                new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context))
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory), new LlamaCppRequestSlotResolver(context))
             : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
                 new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(

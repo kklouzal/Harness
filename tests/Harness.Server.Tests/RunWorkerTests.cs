@@ -2329,7 +2329,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ? new VllmProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
                         new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
                     : new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory));
+                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
                 var metrics = new StaticRunProviderAdapter(providerType,
                     new OpenAiChatStreamParser.ProviderTurn(response, null, [], HarnessFinishReason.Completed, null));
 
@@ -6877,7 +6877,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
                 : new LlamaCppProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory));
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
             descriptor = adapter.Descriptor;
             providerTurnExecutor = adapter.TurnExecutor;
             providerPromptMetrics = adapter;
@@ -7051,7 +7051,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             configuration,
             new ProviderRegistryStore(configuration),
             new ProviderAdapterCatalog([
-                new LlamaCppProviderAdapter(context, status, transport, embeddings),
+                new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
                 new VllmProviderAdapter(context, status, transport, embeddings)]));
     }
 

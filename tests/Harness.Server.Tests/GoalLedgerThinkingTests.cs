@@ -61,7 +61,7 @@ public sealed class GoalLedgerThinkingTests
         var chat = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
-            new LlamaCppProviderAdapter(context, probe, chat, embeddings),
+            new LlamaCppProviderAdapter(context, probe, chat, embeddings, new LlamaCppRerankTransport(factory)),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
             new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: type == ProviderTypes.Vllm ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
@@ -116,7 +116,7 @@ public sealed class GoalLedgerThinkingTests
         var probe = new ProviderStatusProbe(factory);
         var chat = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
-        var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(context, probe, chat, embeddings),
+        var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(context, probe, chat, embeddings, new LlamaCppRerankTransport(factory)),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Test", type, new Uri("http://private.invalid/"),
             "model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: type == ProviderTypes.Vllm ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);

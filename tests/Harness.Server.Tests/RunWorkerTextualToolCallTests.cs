@@ -62,7 +62,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
             ProviderTypes.TensorFold => CreateTensorFoldTransportAdapter(factory),
             _ => new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory))
         };
         // Generation uses the real adapter and its wire translation; exact counting
         // is a separate, already-covered provider contract.

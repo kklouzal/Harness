@@ -323,7 +323,7 @@ public sealed class MemoryIndexWorkerWakeTests
         var token = TestContext.Current.CancellationToken;
         var http = new NoHttp();
         var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(new OpenAiCompatibleContextService(http),
-            new ProviderStatusProbe(http), new OpenAiChatTransport(http), new OpenAiEmbeddingTransport(http))]);
+            new ProviderStatusProbe(http), new OpenAiChatTransport(http), new OpenAiEmbeddingTransport(http), new LlamaCppRerankTransport(http))]);
         var store = new MemoryStore(configuration, new ProviderRegistryStore(configuration), adapters);
         var guard = new EmbeddingSpaceGuard(schema.ConnectionString, adapters, NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System);
         var readiness = new DatabaseInitializationReadiness(); readiness.MarkReady();

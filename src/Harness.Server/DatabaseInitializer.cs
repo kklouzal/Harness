@@ -3594,7 +3594,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 8;
+    internal const int SchemaVersion = 9;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3695,6 +3695,16 @@ internal sealed class DatabaseInitializer(
                         AND default_sound_effect_generation_provider_id IS NULL));
             END IF;
         END $audio_defaults$;
+        """;
+
+    // Schema 9: the llama.cpp reranker is a llama.cpp provider with Use for Reranking (ProviderUsage), not a type of its own.
+    // A provider of the removed type keeps its row (id, name, base URL, model, credential, enabled state and therefore any
+    // default naming it) and gains the setting; nothing else changes. The serving code knows neither the old type nor, in
+    // a schema-8 build, the new setting value, hence the version.
+    internal const string RerankerUseForSql = """
+        UPDATE providers
+        SET type = 'llama.cpp', configuration = configuration || jsonb_build_object('useFor', 'reranking')
+        WHERE type = 'llama.cpp-reranker';
         """;
 
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
@@ -3811,6 +3821,9 @@ internal sealed class DatabaseInitializer(
         // Schema 8: active memory (ActiveMemorySchema), after schema 7's step for the same reason.
         await using (var activeMemory = new NpgsqlCommand(ActiveMemorySchema.Sql + ActiveMemorySchema.OwnersWithPassageJobsSql, connection, transaction))
             await activeMemory.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 9: before the instance import, whose Use for backfill then finds the converted rows already set.
+        await using (var rerankerUseFor = new NpgsqlCommand(RerankerUseForSql, connection, transaction))
+            await rerankerUseFor.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

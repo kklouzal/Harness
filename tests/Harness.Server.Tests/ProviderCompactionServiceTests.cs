@@ -942,7 +942,7 @@ public sealed class ProviderCompactionServiceTests
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         return new ProviderAdapterCatalog([
-            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
             new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
     }
 

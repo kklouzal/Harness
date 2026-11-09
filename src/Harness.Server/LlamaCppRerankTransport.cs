@@ -1,45 +1,6 @@
 using System.Text.Json;
 
 /// <summary>
-/// A llama.cpp server started with <c>--reranking</c> (docs/providers.md#reranking): a cross-encoder behind
-/// <c>POST /v1/rerank</c>. Its model catalog is the server's <c>/v1/models</c> and its health the server's
-/// <c>/health</c>, as for the llama.cpp chat type; it serves no other purpose.
-/// </summary>
-internal sealed class LlamaCppRerankerProviderAdapter(
-    LlamaCppRerankTransport transport,
-    OpenAiCompatibleContextService contextService,
-    ProviderStatusProbe statusProbe) : IProviderPlugin, IProviderRerankingCapability,
-    IProviderModelCatalogCapability, IProviderHealthCapability
-{
-    internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
-        ProviderTypes.LlamaCppReranker, "llama.cpp reranker",
-        ProviderCapabilities.Reranking | ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health,
-        [
-            new("baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl, Required: true,
-                HelpText: "The llama.cpp server started with --reranking, without /v1, for example http://192.168.1.250:18082/.",
-                MaximumLength: ProviderConfig.MaxBaseUrlLength, Projection: ProviderConfigurationProjection.BaseUrl)
-        ]);
-
-    public ProviderPluginDescriptor Descriptor => PluginDescriptor;
-
-    public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents,
-        CancellationToken cancellationToken) =>
-        OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => transport.RerankAsync(provider, query, documents, cancellationToken),
-            "Reranking provider is unavailable.", cancellationToken);
-
-    public Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        OpenAiCompatibleFailureBoundary.InvokeAsync(
-            async () => (IReadOnlyList<ProviderModel>)(await contextService.ListModelsAsync(
-                    provider, cancellationToken, PluginDescriptor.DisplayName))
-                .Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray(),
-            "Reranking provider model catalog is unavailable.", cancellationToken);
-
-    public async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-        new(await statusProbe.GetStatusAsync(provider, cancellationToken));
-}
-
-/// <summary>
 /// llama.cpp's rerank endpoint (server README, "POST /reranking"; <c>format_response_rerank</c>): the request names the
 /// model, the query, the documents and <c>top_n</c>; the response's <c>results</c> are <c>{index, relevance_score}</c>
 /// sorted by descending score and cut to <c>top_n</c>. Harness asks for every document and maps each score back by its
