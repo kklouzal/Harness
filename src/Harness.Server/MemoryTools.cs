@@ -714,23 +714,19 @@ internal sealed partial class MemoryStore
         QueryEmbedding? embedding = null)
     {
         embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
-        var provider = embedding;
-        var vector = ToVectorLiteral(embedding.Vector);
         var candidateLimit = Math.Max(40, limit * 8);
-        var sql = SearchSql;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(SearchSql, ownerDb.Connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("query", query);
-        command.Parameters.AddWithValue("embedding_provider", provider.Provider.Id.ToString("D"));
-        command.Parameters.AddWithValue("embedding_model", provider.Provider.Model);
-        command.Parameters.AddWithValue("embedding_dimensions", provider.Dimensions);
-        command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, provider.Fingerprint);
+        command.Parameters.AddWithValue("embedding_provider", embedding.Provider.Id.ToString("D"));
+        command.Parameters.AddWithValue("embedding_model", embedding.Provider.Model);
+        command.Parameters.AddWithValue("embedding_dimensions", embedding.Dimensions);
+        command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, embedding.Fingerprint);
         command.Parameters.AddWithValue("index_version", IndexVersion);
-        command.Parameters.AddWithValue("embedding", vector);
+        command.Parameters.AddWithValue("embedding", ToVectorLiteral(embedding.Vector));
         command.Parameters.AddWithValue("candidate_limit", candidateLimit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var candidates = new List<MemorySearchResult>();
