@@ -196,7 +196,8 @@ public sealed class ConversationReadModelsTests
     {
         var id = Guid.NewGuid();
         var kind = mediaType == "image/png" ? "image" : "file";
-        object?[] row = [id, "image.png", kind, mediaType, 12L, "source-hash", "incoming/image.png", Created];
+        var tool = offset == 2 ? Guid.NewGuid() : (Guid?)null;
+        object?[] row = [id, "image.png", kind, mediaType, 12L, "source-hash", "incoming/image.png", Created, tool];
         WithRow(Enumerable.Repeat<object?>("unused", offset).Concat(row).ToArray(), reader =>
         {
             var attachment = AttachmentMetadata.Read(reader, offset);
@@ -207,8 +208,9 @@ public sealed class ConversationReadModelsTests
             Assert.Equal("source-hash", attachment.Sha256);
             Assert.Equal("incoming/image.png", attachment.WorkspacePath);
             Assert.Equal(Created, attachment.CreatedAt);
+            Assert.Equal(tool, attachment.SourceToolExecutionId);
             Fields(attachment, "id", "fileName", "kind", "mediaType", "previewable", "byteLength",
-                "sha256", "workspacePath", "createdAt");
+                "sha256", "workspacePath", "createdAt", "sourceToolExecutionId");
         });
     }
 
@@ -218,10 +220,10 @@ public sealed class ConversationReadModelsTests
         var firstMessage = Guid.NewGuid(); var secondMessage = Guid.NewGuid();
         var first = Guid.NewGuid(); var second = Guid.NewGuid(); var third = Guid.NewGuid();
         using var table = new DataTable();
-        for (var index = 0; index < 9; index++) table.Columns.Add($"column{index}", typeof(object));
-        table.Rows.Add(firstMessage, first, "one.png", "file", "image/png", 1L, "hash1", "one.png", Created);
-        table.Rows.Add(secondMessage, second, "two.bin", "file", DBNull.Value, 2L, "hash2", "two.bin", Created);
-        table.Rows.Add(firstMessage, third, "three.txt", "file", "text/plain", 3L, "hash3", "three.txt", Created);
+        for (var index = 0; index < 10; index++) table.Columns.Add($"column{index}", typeof(object));
+        table.Rows.Add(firstMessage, first, "one.png", "file", "image/png", 1L, "hash1", "one.png", Created, DBNull.Value);
+        table.Rows.Add(secondMessage, second, "two.bin", "file", DBNull.Value, 2L, "hash2", "two.bin", Created, DBNull.Value);
+        table.Rows.Add(firstMessage, third, "three.txt", "file", "text/plain", 3L, "hash3", "three.txt", Created, DBNull.Value);
         using var following = new DataTable(); following.Columns.Add("marker", typeof(string));
         following.Rows.Add("caller-owned next result");
         using var reader = new DataTableReader([table, following]);

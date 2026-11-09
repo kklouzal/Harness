@@ -264,6 +264,8 @@ export type Attachment = {
   sha256: string
   workspacePath: string
   createdAt: string
+  /** The tool call that made the file; null for uploads. A generate_audio clip is shown at that call, not on its message. */
+  sourceToolExecutionId?: string | null
 }
 
 export type Message = {

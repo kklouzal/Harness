@@ -9,6 +9,7 @@ import {
 import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { userQuestionAnswer } from './askUser.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
+import { GeneratedToolAudio } from './generatedToolImage.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { useStableCallback } from './workspaceControls.ts'
@@ -952,6 +953,8 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           </div>}
         </article>
       )}
+      {/* A generate_audio clip plays at its call, between the text before and after it, outside the collapsible group. */}
+      {regularTools.filter((tool) => tool.providerToolName === 'generate_audio').map((tool) => <GeneratedToolAudio key={tool.id} tool={tool} />)}
       {/* MCP requests for input and device approvals sit right after the tool call that asked, outside its collapsible group. */}
       {tools.map(tool => <McpToolElicitations key={tool.id} toolExecutionId={tool.id} />)}
       {tools.map(tool => <DeviceToolConfirmations key={tool.id} toolExecutionId={tool.id} />)}

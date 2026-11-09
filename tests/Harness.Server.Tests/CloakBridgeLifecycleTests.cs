@@ -442,6 +442,44 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    // A generated clip leads the message it is published with (docs/channels.md#generated-audio): the send command marks it
+    // so the bridge sends it first, as its own message; every other file is not marked.
+    [Fact]
+    public async Task ASendMarksOnlyItsLeadingFilesForTheBridge()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-leading-file-").FullName;
+        var sent = System.Threading.Channels.Channel.CreateUnbounded<string>();
+        const string script = """
+            const readline=require('node:readline');const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop')process.exit(0);
+              if(c.type==='send'){
+                emit({type:'test_sent',files:JSON.stringify(c.attachments.map(a=>[a.fileName,a.leading]))});
+                emit({type:'send_result',deliveryId:c.deliveryId,outcome:'sent',externalMessageId:'accepted'});}
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "test_sent") sent.Writer.TryWrite(value.GetProperty("files").GetString()!);
+            return Task.CompletedTask;
+        }, new MediaMemoryGate(budgetBytes: 100));
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            static Task<Stream> Bytes(CancellationToken _) => Task.FromResult<Stream>(new MemoryStream(new byte[3], writable: false));
+            var result = await bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "Trumpets!",
+                Attachments: [new("notes.txt", "file", "text/plain", 3, Bytes), new("music.ogg", "audio", "audio/ogg", 3, Bytes, Leading: true)]),
+                deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Sent, result.Outcome);
+            Assert.Equal("""[["notes.txt",false],["music.ogg",true]]""", await sent.Reader.ReadAsync(deadline.Token));
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     // A send waits up to 30 seconds for the media budget after the bridge took it among its pending sends, which a stopping
     // bridge settles as dispatched. One that stops or exits during the wait sent nothing: the send stays retryable, never
     // indeterminate (no retry) or failed.

@@ -900,7 +900,8 @@ function validOutboundAttachments(attachments) {
         || !['file', 'image', 'video', 'audio'].includes(attachment.kind)
         || attachment.mediaType != null && !validString(attachment.mediaType, 200)
         || !Number.isSafeInteger(attachment.byteLength)
-        || attachment.byteLength < 0 || attachment.byteLength > limits.maxFileBytes)
+        || attachment.byteLength < 0 || attachment.byteLength > limits.maxFileBytes
+        || attachment.leading != null && typeof attachment.leading !== 'boolean')
       return false
     total += attachment.byteLength
   }
@@ -4508,35 +4509,48 @@ export async function executeSend(command, activeClient, readAttachment = readOu
     const skipped = [...(command.skippedAttachments ?? [])]
     let chunks = splitForSend(withSkippedAttachmentNote(native.content, skipped))
     let index = 0
-    if (attachments.length > 0) {
-      const files = []
-      for (const attachment of attachments) files.push(await readAttachment(attachment))
+    // One files message: with text, it is the reply's first message and carries its reply reference and mentions.
+    // Returns false when the owner's tier refused an upload as too large: nothing was sent, and the text names the files.
+    const sendFileMessage = async (list, files, text) => {
       // SDK 0.7.1's signal still bounds uploads, not the subsequent queued send. Keep
       // time for its receipt; never race an un-cancellable send then retry it.
       const signal = AbortSignal.timeout(Math.max(1, Math.floor(deadline - performance.now()) - 15_000))
+      const first = text === undefined ? null : native
+      const caption = text === undefined ? {} : { text }
+      const dispatchedBefore = dispatched
       remoteAttempted = true
       try {
         if (command.conversationKind === 'direct') {
           accept(await activeClient.sendFilesDM(command.targetUserId, files, {
-            ...acknowledgement(), signal, text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+            ...acknowledgement(), signal, ...caption, ...(first?.replyTo ? { replyTo: first.replyTo } : {}),
           }))
         } else {
           accept(await activeClient.sendFiles(command.scopeId, command.conversationId, files, {
             ...acknowledgement(), signal,
-            ...(groupSendOptions(command, native, subconversationKind) ?? {}), text: chunks[0],
+            ...(groupSendOptions(command, first, subconversationKind) ?? {}), ...caption,
           }))
         }
-        index = 1
+        return true
       } catch (reason) {
-        // The owner's tier refused an upload: deliver the text and name every file left out.
-        if (dispatched || !uploadRefusedAsTooLarge(reason)) throw reason
+        if (dispatched !== dispatchedBefore || !uploadRefusedAsTooLarge(reason)) throw reason
         const errorCode = /^[a-z][a-z0-9_]{0,63}$/.test(reason.errorCode ?? '') ? reason.errorCode : null
-        for (const attachment of attachments)
+        for (const attachment of list)
           skipped.push({ fileName: attachment.fileName, byteLength: attachment.byteLength,
             reason: 'rejected', errorCode })
         chunks = splitForSend(withSkippedAttachmentNote(native.content, skipped))
+        return false
       }
     }
+    // A clip generate_audio made sits at its call, before the text it is published with: it goes first, as its own
+    // message (docs/channels.md#generated-audio). The text keeps the reply reference and mentions.
+    // Every file is read before anything is sent, so a local spool failure stays definitely unsent.
+    const leading = attachments.filter((attachment) => attachment.leading === true)
+    const trailing = attachments.filter((attachment) => attachment.leading !== true)
+    const read = async (list) => { const files = []; for (const item of list) files.push(await readAttachment(item)); return files }
+    const leadingFiles = await read(leading)
+    const trailingFiles = await read(trailing)
+    if (leading.length > 0) await sendFileMessage(leading, leadingFiles, undefined)
+    if (trailing.length > 0 && await sendFileMessage(trailing, trailingFiles, chunks[0])) index = 1
     for (; index < chunks.length; index++) {
       const chunk = chunks[index]
       const first = index === 0 ? native : null

@@ -20,12 +20,71 @@ const root=createRoot(document.getElementById('root'));let expanded=false;let id
 function render(){root.render(createElement(ToolMediaPreview,{tool:{id,providerToolName:id==='audio'?'cloak_capture':'media_view',status:'succeeded'},expanded}));}
 document.getElementById('toggle').onclick=()=>{expanded=!expanded;render()};for(const name of ['image','video','audio','old','broken','slow','slow-switch'])document.getElementById(name).onclick=()=>{id=name;render()};render();window.ready=true;
 </script></body></html>`
-let server, browser, ownsHtml = false
+// A generate_audio clip in the transcript: inline right after its call, between the text before and after it, not repeated
+// on the message it is published with, and started by itself only when the transcript saw the call finish while visible.
+const transcriptName = `.media-transcript-check-${randomUUID()}.html`
+const transcriptPath = root + '/web/' + transcriptName
+const transcriptHtml = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body><main id="root"></main>
+<script type="module">
+import { sessionTransport } from '/src/sessionTransport.ts'
+sessionTransport.bind({ sessionContext: 'fixture-context', userId: 'fixture-user' })
+import { createElement } from 'react'; import { createRoot } from 'react-dom/client'
+import { ChatTranscript } from '/src/ChatTranscript.tsx'; import { prepareTranscript } from '/src/transcriptView.ts'
+// Headless Chromium has no audio output to play through: play() records the start and the clip plays until finish(name).
+window.plays = []; window.overlaps = []
+const state = (element, paused, ended) => {
+  Object.defineProperty(element, 'paused', { configurable: true, get: () => paused })
+  Object.defineProperty(element, 'ended', { configurable: true, get: () => ended })
+}
+HTMLMediaElement.prototype.play = function () {
+  window.plays.push(this.getAttribute('src'))
+  window.overlaps.push([...document.querySelectorAll('audio')].filter((other) => other !== this && !other.paused && !other.ended).length)
+  state(this, false, false)
+  return Promise.resolve()
+}
+window.finish = (name) => {
+  const element = [...document.querySelectorAll('audio')].find((audio) => audio.getAttribute('src').includes('/' + name + '/'))
+  state(element, true, true)
+  element.dispatchEvent(new Event('ended'))
+}
+const at = '2026-11-08T00:00:00.000Z', run = 'run-1', conversation = 'conversation-1'
+const message = (id, runSequence, content, attachments = []) => ({ id, conversationId: conversation, runId: run, runSequence,
+  role: 'assistant', content, createdAt: at, attachments })
+const file = (id, fileName, kind, mediaType, sourceToolExecutionId) => ({ id, fileName, kind, mediaType, previewable: false,
+  byteLength: 3, sha256: 'a'.repeat(64), workspacePath: 'outbox/' + fileName, createdAt: at, sourceToolExecutionId })
+const tool = (status, completedAt = at, id = 'clip-tool', runSequence = 2) => ({ id, ownerUserId: 'owner', agentId: 'agent',
+  conversationId: conversation, runId: run, sequence: 1, runSequence, providerCallId: 'call-' + id, providerTurnId: 'turn-' + id,
+  providerToolName: 'generate_audio', command: null, status, error: null, exitCode: status === 'succeeded' ? 0 : null, requestedAt: at,
+  startedAt: at, completedAt: status === 'succeeded' ? completedAt : null, question: null, stdout: '', stderr: '' })
+const before = message('before', 1, 'The bard lifts her lute.')
+const after = message('after', 3, 'The tavern falls silent.', [file('clip', 'music.ogg', 'audio', 'audio/ogg', 'clip-tool'),
+  file('notes', 'notes.txt', 'file', 'text/plain', 'other-tool')])
+const none = new Set(), noop = () => false
+const root = createRoot(document.getElementById('root'))
+const transcript = (key, rows) => root.render(createElement(ChatTranscript, { key, rows, runs: [],
+  questionByTerminalMessageId: new Map(), activeQuestionId: null, queuedQuestionIds: none, deferredQuestionIds: none,
+  presentedQuestionIds: none, expandReasoningBlocks: false, reasoningContent: null, toolOutput: null, answerQuestion: noop,
+  dismissQuestion: () => {}, questionAction: null, assistantName: 'Nova', editTurn: null, subagentLinks: null, mcpResourceLinks: null }))
+window.show = (status, withTool = true, key = 'a', completedAt = at) =>
+  transcript(key, prepareTranscript(withTool ? [before, after] : [after], withTool ? [tool(status, completedAt)] : []))
+// Two clips of one turn whose calls finish together.
+window.showPair = (status, key, completedAt) => transcript(key, prepareTranscript([
+  message('pair-before', 1, 'Fanfare, then a drumroll.'),
+  message('pair-after', 4, 'The crowd cheers.', [file('fanfare', 'fanfare.ogg', 'audio', 'audio/ogg', 'fanfare-tool'),
+    file('drum', 'drum.ogg', 'audio', 'audio/ogg', 'drum-tool')])],
+  [tool(status, completedAt, 'fanfare-tool', 2), tool(status, completedAt, 'drum-tool', 3)]))
+window.order = () => [...document.querySelectorAll('[data-transcript-history] article[data-role] p, [data-transcript-history] audio, .message-attachments strong')]
+  .map((node) => node.tagName === 'AUDIO' ? 'clip' : node.tagName === 'STRONG' ? 'file:' + node.textContent : node.textContent)
+window.ready = true
+</script></body></html>`
+let server, browser, ownsHtml = false, ownsTranscript = false
 const failuresToReport = []
 const gates = new Map()
 try {
   await fs.writeFile(htmlPath, html, { flag: 'wx' })
   ownsHtml = true
+  await fs.writeFile(transcriptPath, transcriptHtml, { flag: 'wx' })
+  ownsTranscript = true
   const png = spawnSync('ffmpeg', ['-nostdin','-v','error','-i',root+'/tests/Harness.Server.Tests/Fixtures/video-view.mp4','-frames:v','1','-f','image2pipe','-vcodec','png','pipe:1'], { maxBuffer: 1024*1024, timeout: 10_000, killSignal: 'SIGKILL' })
   if (png.error) throw png.error
   assert.equal(png.status, 0, png.stderr.toString())
@@ -50,6 +109,7 @@ try {
     }
     if (!url.pathname.startsWith('/api/tool-executions/')) return route.continue()
     requests.push(url.pathname)
+    if (url.pathname.endsWith('/audio')) return route.fulfill({contentType:'audio/wav',body:wav.stdout})
     const id=url.pathname.split('/')[3]
     if(!url.pathname.endsWith('/content')) {
       if(id.startsWith('slow')) await gates.get(id).promise
@@ -105,7 +165,51 @@ try {
   await page.waitForFunction(()=>document.querySelector('img')?.naturalWidth===64)
   assert.equal(await page.locator('img').getAttribute('src'), '/api/tool-executions/image/media/content?sessionContext=fixture-context')
   assert.deepEqual(errors,[])
-  console.log('Chromium preview smoke passed: collapsed lazy loading; exact image; playable WebM video and captured WAV without autoplay; old snapshot state; decode fallback; cancellation on collapse and keyed switch.')
+
+  await page.goto(origin + '/' + transcriptName)
+  await page.waitForFunction(()=>window.ready)
+  const clipOrder = ['The bard lifts her lute.', 'clip', 'The tavern falls silent.', 'file:notes.txt']
+  // History: the clip sits at its call, its message does not repeat it, and nothing plays by itself.
+  await page.evaluate(()=>window.show('succeeded'))
+  await page.waitForFunction(()=>document.querySelector('audio')?.readyState>=1)
+  assert.deepEqual(await page.evaluate(()=>window.order()), clipOrder)
+  assert.equal(await page.locator('audio').evaluate(audio=>audio.controls&&!audio.autoplay&&audio.getAttribute('src')), '/api/tool-executions/clip-tool/audio?sessionContext=fixture-context')
+  assert.deepEqual(await page.evaluate(()=>window.plays), [])
+  // A live run: the call finishes while the transcript is shown, and the clip starts at that point.
+  await page.evaluate(()=>window.show('running', true, 'live'))
+  assert.equal(await page.locator('audio').count(), 0)
+  assert.deepEqual(await page.evaluate(()=>window.order()), ['The bard lifts her lute.', 'The tavern falls silent.', 'file:music.ogg', 'file:notes.txt'])
+  await page.evaluate(()=>window.show('succeeded', true, 'live', new Date().toISOString()))
+  await page.waitForFunction(()=>window.plays.length===1)
+  assert.deepEqual(await page.evaluate(()=>window.order()), clipOrder)
+  assert.deepEqual(await page.evaluate(()=>window.plays), ['/api/tool-executions/clip-tool/audio?sessionContext=fixture-context'])
+  // A reconnect: the snapshot reports a call that finished while the page was away. Shown, not started.
+  await page.evaluate(()=>window.show('running', true, 'reconnect'))
+  await page.evaluate(()=>window.show('succeeded', true, 'reconnect'))
+  await page.locator('audio').waitFor()
+  await page.waitForTimeout(200)
+  assert.equal(await page.evaluate(()=>window.plays.length), 1)
+  // Two clips whose calls finish together play one after the other, in call order, never over each other.
+  await page.evaluate(()=>window.showPair('running', 'pair'))
+  await page.evaluate(()=>window.showPair('succeeded', 'pair', new Date().toISOString()))
+  await page.waitForFunction(()=>window.plays.length>=2)
+  await page.waitForTimeout(100)
+  assert.equal(await page.evaluate(()=>window.plays.length), 2)
+  await page.evaluate(()=>window.finish('fanfare-tool'))
+  await page.waitForFunction(()=>window.plays.length===3)
+  assert.deepEqual(await page.evaluate(()=>window.plays.slice(1)), ['/api/tool-executions/fanfare-tool/audio?sessionContext=fixture-context',
+    '/api/tool-executions/drum-tool/audio?sessionContext=fixture-context'])
+  assert.deepEqual(await page.evaluate(()=>window.overlaps), [0, 0, 0])
+  // The same while the page is hidden: shown, not started.
+  await page.evaluate(()=>{ Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); window.show('running', true, 'hidden') })
+  await page.evaluate(()=>window.show('succeeded', true, 'hidden', new Date().toISOString()))
+  await page.locator('audio').waitFor()
+  assert.equal(await page.evaluate(()=>window.plays.length), 3)
+  // A window that no longer holds the call shows the clip with its message instead.
+  await page.evaluate(()=>window.show('succeeded', false, 'window'))
+  assert.deepEqual(await page.evaluate(()=>window.order()), ['The tavern falls silent.', 'file:music.ogg', 'file:notes.txt'])
+  assert.deepEqual(errors,[])
+  console.log('Chromium preview smoke passed: collapsed lazy loading; exact image; playable WebM video and captured WAV without autoplay; old snapshot state; decode fallback; cancellation on collapse and keyed switch; a generated clip inline at its call, not repeated on its message, started only when a visible live run finished it (not on a reconnect), one clip after another.')
 } catch (error) {
   failuresToReport.push(error)
 } finally {
@@ -115,6 +219,7 @@ try {
     browser?.close(),
     server?.close(),
     ownsHtml ? fs.unlink(htmlPath) : undefined,
+    ownsTranscript ? fs.unlink(transcriptPath) : undefined,
   ])
   for (const result of cleanup) if (result.status === 'rejected') failuresToReport.push(result.reason)
 }

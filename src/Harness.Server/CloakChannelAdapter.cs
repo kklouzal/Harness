@@ -1388,7 +1388,8 @@ internal sealed partial class CloakBridgeProcess(
                     fileName = attachment.FileName,
                     kind = attachment.Kind,
                     mediaType = attachment.MediaType,
-                    byteLength = attachment.ByteLength
+                    byteLength = attachment.ByteLength,
+                    leading = attachment.Leading
                 });
             }
             await WriteAsync(new

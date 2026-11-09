@@ -561,7 +561,7 @@ internal static class ConversationEvents
             SELECT attachment.message_id, attachment.id, attachment.original_file_name,
                    attachment.kind, attachment.media_type, attachment.byte_length,
                    encode(attachment.sha256, 'hex'), attachment.workspace_relative_path,
-                   attachment.created_at
+                   attachment.created_at, attachment.source_tool_execution_id
             FROM message_attachments attachment
             WHERE attachment.owner_user_id=@owner_user_id
               AND attachment.conversation_id=@conversation_id

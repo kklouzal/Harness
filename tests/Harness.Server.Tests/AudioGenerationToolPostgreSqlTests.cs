@@ -8,7 +8,7 @@ namespace Harness.Server.Tests;
 public sealed partial class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
-    public Task AudioGenerationAttachesTheClipOnceAndOffersItToTheVoiceReply() => VerifyAudioGenerationAsync(true);
+    public Task AudioGenerationAttachesTheClipOnceAndPlaysItAtItsCall() => VerifyAudioGenerationAsync(true);
 
     [PostgreSqlFact]
     public Task AudioGenerationWithoutAnAudioDefaultIsNotOffered() => VerifyAudioGenerationAsync(false);
@@ -46,25 +46,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             var service = new AssistantAttachmentService(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
                 new ProviderSpeechService(registry, adapters), audio: new ProviderAudioGenerationService(registry, adapters));
-            var calls = new[]
-            {
-                new
-                {
-                    index = 0, id = "generate-audio", type = "function",
-                    function = new
-                    {
-                        name = GenerateAudioTool.Name,
-                        arguments = """{"prompt":"Short marimba jingle","kind":"sound_effect","duration_seconds":2.5,"seed":11}"""
-                    }
-                }
-            };
             var requests = new List<JsonDocument>();
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
-                return ++providerCalls == 1 ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
-                    : Sse(HttpStatusCode.OK, TextStream("Here is your jingle."));
+                // The lead-in and the call in one turn, then the text after the clip.
+                return ++providerCalls == 1 ? Sse(HttpStatusCode.OK, ToolStream("generate-audio", GenerateAudioTool.Name,
+                        """{"prompt":"Short marimba jingle","kind":"sound_effect","duration_seconds":2.5,"seed":11}""",
+                        assistantContent: "The bard lifts her marimba."))
+                    : Sse(HttpStatusCode.OK, TextStream("The tavern cheers."));
             }));
             var workspace = Workspace(fixture);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -95,7 +86,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     Assert.Equal("succeeded", reader.GetString(0));
                     using var result = JsonDocument.Parse(reader.GetString(1));
-                    Assert.Equal("next_assistant_message", result.RootElement.GetProperty("delivery").GetString());
+                    // The model is told the clip plays at its call, so it carries on without announcing it.
+                    Assert.Equal("here", result.RootElement.GetProperty("delivery").GetString());
+                    Assert.Equal("It has just played for the listener, right after what you wrote before this call (you have not "
+                        + "heard it). They already have that text: write only what comes next, as if the sound just happened; "
+                        + "never refer to, announce or describe it.",
+                        result.RootElement.GetProperty("playback").GetString());
                     var generation = result.RootElement.GetProperty("generation");
                     Assert.Equal("sound_effect", generation.GetProperty("kind").GetString());
                     Assert.Equal(2.5, generation.GetProperty("duration_seconds").GetDouble());
@@ -104,7 +100,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal("audio", reader.GetString(3));
                     Assert.Equal("audio/ogg", reader.GetString(4));
                     Assert.True(reader.GetFieldValue<byte[]>(5).AsSpan().StartsWith("OggS"u8));
-                    Assert.Equal("Here is your jingle.", reader.GetString(6));
+                    Assert.Equal("The tavern cheers.", reader.GetString(6));
                     Assert.Equal(new ProviderAudioGenerationRequest("Short marimba jingle", AudioGenerationKind.SoundEffect, 2.5, 11),
                         Assert.Single(capability.Requests));
                 }
@@ -118,17 +114,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False(await reader.ReadAsync());
             }
 
-            // The voice reply of this run plays the published clip after its speech.
+            // The voice reply of this run: the lead-in, the clip at its call, then the text after it.
             var store = new ChannelVoiceOutboxStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
             var item = new ChannelVoiceOutboxItem(Guid.NewGuid(), fixture.UserId, Guid.NewGuid(), 1, new("scope", "room"),
-                "Here is your jingle.", true, fixture.RunId);
-            var clips = await store.ReadGeneratedClipsAsync(item, CancellationToken.None);
-            Assert.Equal(configured ? 1 : 0, clips.Count);
-            if (configured)
+                "The tavern cheers.", true, fixture.RunId);
+            var playback = await store.ReadPlaybackAsync(item, CancellationToken.None);
+            if (!configured) Assert.Equal([new ChannelVoiceSegment("The tavern cheers.", null)], playback);
+            else
             {
-                Assert.True((await store.ReadClipAsync(item, clips[0], CancellationToken.None))!.AsSpan().StartsWith("OggS"u8));
-                Assert.Null(await store.ReadClipAsync(item with { OwnerUserId = Guid.NewGuid() }, clips[0], CancellationToken.None));
-                Assert.Empty(await store.ReadGeneratedClipsAsync(item with { SourceRunId = null }, CancellationToken.None));
+                Assert.Equal(3, playback.Count);
+                Assert.Equal(new ChannelVoiceSegment("The bard lifts her marimba.", null), playback[0]);
+                var clip = Assert.NotNull(playback[1].Clip);
+                Assert.Null(playback[1].Text);
+                Assert.Equal(new ChannelVoiceSegment("The tavern cheers.", null), playback[2]);
+                Assert.True((await store.ReadClipAsync(item, clip, CancellationToken.None))!.AsSpan().StartsWith("OggS"u8));
+                Assert.Null(await store.ReadClipAsync(item with { OwnerUserId = Guid.NewGuid() }, clip, CancellationToken.None));
+                Assert.Equal([new ChannelVoiceSegment("The tavern cheers.", null)],
+                    await store.ReadPlaybackAsync(item with { SourceRunId = null }, CancellationToken.None));
+                Assert.Equal([new ChannelVoiceSegment("The tavern cheers.", null)],
+                    await store.ReadPlaybackAsync(item with { OwnerUserId = Guid.NewGuid() }, CancellationToken.None));
 
                 await using var toolIdQuery = new NpgsqlCommand(
                     "SELECT id FROM tool_executions WHERE run_id=@run AND provider_tool_name='generate_audio'", connection);

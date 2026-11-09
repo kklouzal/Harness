@@ -127,7 +127,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
                 VALUES (@id, @owner, @agent, @conversation, @name, @kind, @media,
                         @length, @sha256, @content, @path)
                 RETURNING id, original_file_name, kind, media_type, byte_length,
-                          encode(sha256, 'hex'), workspace_relative_path, created_at;
+                          encode(sha256, 'hex'), workspace_relative_path, created_at, source_tool_execution_id;
                 """;
             await using var insert = new NpgsqlCommand(insertSql, connection, transaction);
             insert.Parameters.AddWithValue("id", id);

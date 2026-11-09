@@ -12,7 +12,9 @@ internal sealed record AttachmentMetadata(
     long ByteLength,
     string Sha256,
     string WorkspacePath,
-    DateTime CreatedAt)
+    DateTime CreatedAt,
+    // The tool call that made the file (null for uploads): the web places a generate_audio clip at that call.
+    Guid? SourceToolExecutionId)
 {
     internal static AttachmentMetadata Read(DbDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset), reader.GetString(offset + 1), reader.GetString(offset + 2),
@@ -20,7 +22,8 @@ internal sealed record AttachmentMetadata(
         AttachmentMedia.CanPreview(reader.GetString(offset + 2),
             reader.IsDBNull(offset + 3) ? null : reader.GetString(offset + 3)),
         reader.GetInt64(offset + 4), reader.GetString(offset + 5),
-        reader.GetString(offset + 6), reader.GetDateTime(offset + 7));
+        reader.GetString(offset + 6), reader.GetDateTime(offset + 7),
+        reader.IsDBNull(offset + 8) ? null : reader.GetGuid(offset + 8));
 
     // The result set is already ordered and scoped by its caller. Consume only
     // that set; advancing/disposing the reader remains the query owner's job.
@@ -151,7 +154,7 @@ internal static class AttachmentEndpoints
         const string sql = $"""
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
             SELECT id, original_file_name, kind, media_type, byte_length,
-                   encode(sha256, 'hex'), workspace_relative_path, created_at
+                   encode(sha256, 'hex'), workspace_relative_path, created_at, source_tool_execution_id
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND message_id IS NULL AND {AttachmentProvenance.WebStaged}

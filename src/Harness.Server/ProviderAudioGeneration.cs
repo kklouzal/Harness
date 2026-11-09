@@ -140,12 +140,14 @@ internal static class GenerateAudioTool
     internal const string Name = "generate_audio";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Make sound you can't make with speech: music (a song, jingle or soundtrack), humming, singing or whistling a tune, " +
-        "a beat, ambience or background sound, or a sound effect or imitation. Use it whenever a request needs real sound, " +
-        "even if the user never says 'generate'; don't describe the sound, write notation or fake it with text. Your speech " +
-        "is words only. Clips attach to your next message and play in chat, and in a Cloak voice channel after your spoken " +
-        "reply. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to minutes; cancelled work may " +
-        "run; no blind retry.",
+        "Play a real sound only when the person asks to hear one, or a scene or game you are running reaches one: music (a " +
+        "song, jingle, soundtrack, fanfare or lullaby), humming or whistling, a beat, ambience, or a sound effect or imitation, " +
+        "e.g. 'it's too quiet in here, put something on', 'what does X sound like?', 'set the scene', the bard picks up her lute. " +
+        "Everything else is words, never sound: jokes, puns, stories, poems, songs or tributes in your own words, praise, " +
+        "speech, recommendations, describing a sound, figures of speech. When in doubt, use words. The clip plays exactly where " +
+        "you call this, in chat and voice: write up to the moment, call it where the sound belongs, then carry on; never " +
+        "announce, point to or describe it. music: 1–380 s; sound_effect: 1–30 s; instrumental, no lyrics. Takes seconds to " +
+        "minutes; cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -2406,11 +2406,13 @@ internal sealed class ChannelOutboxStore(
         Guid messageId,
         CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT id, original_file_name, kind, media_type, byte_length
-            FROM message_attachments
-            WHERE owner_user_id=@owner AND message_id=@message
-            ORDER BY ordinal, id;
+        const string sql = $$"""
+            SELECT a.id, a.original_file_name, a.kind, a.media_type, a.byte_length,
+                   COALESCE(t.provider_tool_name='{{GenerateAudioTool.Name}}' AND a.kind='audio', FALSE)
+            FROM message_attachments a
+            LEFT JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
+            WHERE a.owner_user_id=@owner AND a.message_id=@message
+            ORDER BY a.ordinal, a.id;
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -2431,7 +2433,8 @@ internal sealed class ChannelOutboxStore(
             result.Add(new(
                 fileName, reader.GetString(2),
                 reader.IsDBNull(3) ? null : reader.GetString(3), byteLength,
-                token => OpenStoredFileAsync(AttachmentContentSql, ownerUserId, attachmentId, messageId, fileName, token)));
+                token => OpenStoredFileAsync(AttachmentContentSql, ownerUserId, attachmentId, messageId, fileName, token),
+                reader.GetBoolean(5)));
         }
         return result.AsReadOnly();
     }

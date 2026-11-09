@@ -202,12 +202,15 @@ internal sealed record ChannelAttachmentReference(
 // sends, once it has reserved the memory to send them, and disposes each stream when done. A file Core can no longer
 // read (a storage failure, or the message was deleted since the claim) throws a retryable
 // ChannelAttachmentUnavailableException: nothing has been sent, and the next claim reads the delivery again.
+// Leading: the file belongs before the message's text, as its own message (a clip generate_audio made sits at its call,
+// which precedes the text it is published with: docs/channels.md#generated-audio).
 internal sealed record ChannelAttachmentUpload(
     string FileName,
     string Kind,
     string? MediaType,
     long ByteLength,
-    Func<CancellationToken, Task<Stream>> OpenReadAsync);
+    Func<CancellationToken, Task<Stream>> OpenReadAsync,
+    bool Leading = false);
 
 internal interface IChannelInboundAttachmentsCapability
 {
