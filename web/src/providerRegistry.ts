@@ -30,6 +30,7 @@ export type ProviderRecord = {
   isDefaultImageGeneration: boolean
   isDefaultMusicGeneration: boolean
   isDefaultSoundEffectGeneration: boolean
+  isDefaultReranking: boolean
   isDefaultGoalLedger: boolean
   isDefaultSkillLearning: boolean
   /** The shared catalog's credential view; null in the consumer view (GET /api/providers), which does not report it. */
@@ -111,7 +112,7 @@ export type ProviderPluginDescriptor = {
 }
 
 type ProviderPurpose = 'chat' | 'goalLedger' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
-  | 'speechToText' | 'textToSpeech' | 'imageGeneration' | 'musicGeneration' | 'soundEffectGeneration'
+  | 'speechToText' | 'textToSpeech' | 'imageGeneration' | 'musicGeneration' | 'soundEffectGeneration' | 'reranking'
 type ProviderCapabilityName =
   | 'health'
   | 'authentication'
@@ -293,6 +294,7 @@ export function providerStatusRequestIsCurrent(
  * `/api/providers/default-<role>` clears roles that have no implicit fallback requirement. */
 export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-ledger' | 'image-generation'
   | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech' | 'music-generation' | 'sound-effect-generation'
+  | 'reranking'
 
 export function defaultProviderPath(role: DefaultProviderRole, providerId?: string): string {
   // The instance's Chat default; a person's own preference is a separate route (Account).
@@ -426,6 +428,7 @@ export function decodeVisibleProviders(value: unknown, plugins: ProviderPluginDe
       isDefaultImageGeneration: record.isDefaultImageGeneration as boolean,
       isDefaultMusicGeneration: false,
       isDefaultSoundEffectGeneration: false,
+      isDefaultReranking: false,
       isDefaultGoalLedger: record.isDefaultGoalLedger as boolean,
       isDefaultSkillLearning: record.isDefaultSkillLearning as boolean,
       credential: null,
@@ -478,6 +481,7 @@ export function decodeProviders(
     const isDefaultImageGeneration = record.isDefaultImageGeneration ?? false
     const isDefaultMusicGeneration = record.isDefaultMusicGeneration ?? false
     const isDefaultSoundEffectGeneration = record.isDefaultSoundEffectGeneration ?? false
+    const isDefaultReranking = record.isDefaultReranking ?? false
     const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
     const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
@@ -507,6 +511,7 @@ export function decodeProviders(
         || typeof isDefaultImageGeneration !== 'boolean'
         || typeof isDefaultMusicGeneration !== 'boolean'
         || typeof isDefaultSoundEffectGeneration !== 'boolean'
+        || typeof isDefaultReranking !== 'boolean'
         || typeof isDefaultGoalLedger !== 'boolean'
         || typeof isDefaultSkillLearning !== 'boolean') {
       throw new Error('Provider state is invalid.')
@@ -533,6 +538,7 @@ export function decodeProviders(
       isDefaultImageGeneration,
       isDefaultMusicGeneration,
       isDefaultSoundEffectGeneration,
+      isDefaultReranking,
       isDefaultGoalLedger,
       isDefaultSkillLearning,
       credential: decodeProviderCredential(record.credential, plugin),
@@ -779,7 +785,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
     'chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
-    'imageGeneration', 'musicGeneration', 'soundEffectGeneration',
+    'imageGeneration', 'musicGeneration', 'soundEffectGeneration', 'reranking',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')
   if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {

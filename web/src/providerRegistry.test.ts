@@ -860,3 +860,27 @@ test('music and sound-effect generation are separate default roles with fixed se
   assert.equal(defaultProviderPath('music-generation', 'p 1'), '/api/providers/default-music-generation/p%201')
   assert.equal(defaultProviderPath('sound-effect-generation'), '/api/providers/default-sound-effect-generation')
 })
+
+test('reranking is its own default role on a type with a typed, discoverable model', () => {
+  const rerankPlugins = decodeProviderPlugins([
+    { type: 'llama.cpp-reranker', displayName: 'llama.cpp reranker', capabilities: 0, capabilityNames: ['reranking', 'modelCatalog', 'health'],
+      supportedPurposes: ['reranking'], configurationFields: [httpConfigurationFields[0]] },
+  ])
+  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'reranking', null), true)
+  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'embedding', null), false)
+  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'chat', null), false)
+  const [reranker] = decodeProviderRecords([
+    rawProvider({ type: 'llama.cpp-reranker', model: 'qwen3-reranker', isDefaultChat: false, isDefaultReranking: true }),
+  ], rerankPlugins)
+  assert.equal(reranker.isDefaultReranking, true)
+  // Older responses without the flag read as not a default; a malformed flag is refused.
+  assert.equal(decodeProviders([rawProvider()])[0].isDefaultReranking, false)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultReranking: 'yes' })]), /state is invalid/)
+  // The model is the server's alias, typed or discovered: no fixed model.
+  const draft = { ...makeProviderDraft(undefined, rerankPlugins), name: 'Reranker', model: ' qwen3-reranker ',
+    configuration: { baseUrl: 'http://192.168.1.250:18082/' } }
+  assert.deepEqual(validateDraft(draft, rerankPlugins), {})
+  assert.equal(makeProviderRequest(draft, 0, rerankPlugins).model, 'qwen3-reranker')
+  assert.equal(defaultProviderPath('reranking', 'p 1'), '/api/providers/default-reranking/p%201')
+  assert.equal(defaultProviderPath('reranking'), '/api/providers/default-reranking')
+})
