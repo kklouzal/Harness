@@ -403,10 +403,9 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
         if (response.Content.Headers.ContentLength > maximumBytes)
             throw new ProviderProtocolException("Audio provider response exceeded the size limit.");
         await using var source = await response.Content.ReadAsStreamAsync(token);
-        await using var bounded = new BoundedReadStream(source, maximumBytes,
-            () => new ProviderProtocolException("Audio provider response exceeded the size limit."), leaveOpen: true);
-        try { return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = maxDepth }, token); }
-        catch (JsonException exception) { throw new ProviderProtocolException("Audio provider returned invalid JSON.", exception); }
+        return await ProviderHttp.ReadBoundedJsonAsync(source, maximumBytes,
+            static () => new ProviderProtocolException("Audio provider response exceeded the size limit."),
+            "Audio provider returned invalid JSON.", new JsonDocumentOptions { MaxDepth = maxDepth }, token);
     }
 
     [GeneratedRegex(@"\bSeed: (\d{1,10})\b", RegexOptions.CultureInvariant)]

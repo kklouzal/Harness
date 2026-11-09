@@ -89,7 +89,7 @@ public sealed class LlamaCppRerankingTests
             declared.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
         Assert.Contains("64 KiB", error.Message, StringComparison.Ordinal);
         var streamed = new FakeLlamaCpp(_ => new HttpResponseMessage(HttpStatusCode.OK)
-        { Content = new StreamContent(new MemoryStream(Encoding.UTF8.GetBytes(valid + padding))) });
+        { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(valid + padding))) });
         error = await Assert.ThrowsAsync<ProviderProtocolException>(() =>
             streamed.Adapter.RerankAsync(Provider(), "query", ["a"], CancellationToken.None));
         Assert.Contains("64 KiB", error.Message, StringComparison.Ordinal);

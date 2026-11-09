@@ -335,6 +335,32 @@ public sealed class OpenAiSpeechProviderAdapterTests
             new("hello"), destination, CancellationToken.None));
     }
 
+    // The transcription bound (64 KiB) holds when the body only streams past it; a body cut short is invalid JSON.
+    [Fact]
+    public async Task TranscriptionsOverTheBoundOrCutShortAreProtocolFailures()
+    {
+        var valid = "{\"text\":\"hello\"}";
+        async Task<ProviderProtocolException> Fails(string body)
+        {
+            var adapter = SpeechToText(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(body))) })));
+            await using var audio = new MemoryStream([1, 2, 3]);
+            return await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.TranscribeAsync(
+                SpeechProvider(ProviderTypes.OpenAiSpeechToText), new(audio, "audio/wav"), CancellationToken.None));
+        }
+        Assert.Contains("64 KiB", (await Fails(valid + new string(' ', ProviderSpeechContract.MaxTranscriptionBytes))).Message,
+            StringComparison.Ordinal);
+        Assert.Contains("invalid JSON", (await Fails(valid[..^2])).Message, StringComparison.Ordinal);
+        var inside = SpeechToText(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(
+                valid + new string(' ', ProviderSpeechContract.MaxTranscriptionBytes - valid.Length))))
+        })));
+        await using var exact = new MemoryStream([1, 2, 3]);
+        Assert.Equal("hello", (await inside.TranscribeAsync(SpeechProvider(ProviderTypes.OpenAiSpeechToText),
+            new(exact, "audio/wav"), CancellationToken.None)).Text);
+    }
+
     [Theory]
     [InlineData("{\"text\":\"before\\u0000after\"}")]
     [InlineData("{\"text\":\"\\uD800\"}")]

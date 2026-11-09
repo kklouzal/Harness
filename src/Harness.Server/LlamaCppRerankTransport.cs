@@ -44,23 +44,15 @@ internal sealed class LlamaCppRerankTransport(IHttpClientFactory httpClientFacto
                 $"Reranking provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
         if (response.Content.Headers.ContentLength > MaxResponseBytes) throw TooLarge();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        await using var bounded = new BoundedReadStream(stream, MaxResponseBytes, TooLarge, leaveOpen: true);
-        JsonDocument document;
-        try
-        {
-            document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+        using var document = await ProviderHttp.ReadBoundedJsonAsync(stream, MaxResponseBytes, TooLarge,
+            "Reranking provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
                 AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 8
             }, timeout.Token);
-        }
-        catch (JsonException exception)
-        {
-            throw new ProviderProtocolException("Reranking provider returned invalid JSON.", exception);
-        }
-        using (document) return ParseScores(document.RootElement, documents.Count);
+        return ParseScores(document.RootElement, documents.Count);
     }
 
     private static ProviderProtocolException TooLarge() => new("Reranking provider response exceeded the 64 KiB limit.");
