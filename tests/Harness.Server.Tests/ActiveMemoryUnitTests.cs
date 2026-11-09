@@ -90,14 +90,17 @@ public sealed class ActiveMemoryUnitTests
     [Fact]
     public void TheGateNeedsScoreMarginAndAnAnchor()
     {
-        double[] background = [0.7, 0.4, 0.38, 0.35, 0.3];
+        // The vector top 20 of a query: a clear match and an unrelated rest.
+        double[] background = [0.7, .. Enumerable.Repeat(0.38, 19)];
         // Passes: high, stands out from the background (median 0.38), shares a word.
         var pass = ActiveMemoryGate.Evaluate([Candidate("a", 0.7, true), Candidate("b", 0.4, false)], background, false, Thresholds, false);
         Assert.True(pass.Passed);
         Assert.Equal("a", Assert.Single(pass.Selected).Key);
         Assert.Equal(0.38, pass.Background, 6);
         // A generic message lifts everything together: no margin.
-        var generic = ActiveMemoryGate.Evaluate([Candidate("a", 0.7, true)], [0.7, 0.69, 0.68, 0.66], false, Thresholds, false);
+        var generic = ActiveMemoryGate.Evaluate([Candidate("a", 0.7, true)], [0.7, .. Enumerable.Repeat(0.68, 19)], false, Thresholds, false);
+        // A small index counts its missing ranks as unrelated (zero).
+        Assert.Equal(0, ActiveMemoryGate.Evaluate([Candidate("a", 0.7, true)], [0.7, 0.69], false, Thresholds, false).Background);
         Assert.Equal("margin", generic.Reason);
         // No shared content word and not a near paraphrase.
         Assert.Equal("anchor", ActiveMemoryGate.Evaluate([Candidate("a", 0.7, false)], background, false, Thresholds, false).Reason);
@@ -194,7 +197,7 @@ public sealed class ActiveMemoryUnitTests
             [new(anchor, false, "n", RuntimeFrameKind.ActiveMemory, Offset: 99)]));
 
         // Show Injections gives each note its own card, the steering one too.
-        var injections = ContextInjectionExtractor.Extract([HarnessMessage.User(rendered).WithSource(anchor)],
+        var injections = ContextInjectionExtractor.Extract([HarnessMessage.User(rendered!).WithSource(anchor)],
             new Dictionary<Guid, string> { [anchor] = appended }, new Dictionary<Guid, string>(), anchor);
         Assert.Equal(2, injections.Count(item => item.Label == "Harness active memory"));
         Assert.Single(injections, item => item.Label == "Harness nodes");
@@ -222,7 +225,7 @@ public sealed class ActiveMemoryUnitTests
         var guarded = ActiveMemoryCalibration.Guard(samples, new(0.95, 0.5, 1.01), summarize: false, ActiveMemoryCalibration.StrictTarget);
         Assert.Equal("bounded_step", guarded.Reason);
         Assert.Equal(0.85, guarded.Thresholds.MinScore, 6);
-        Assert.Equal(0.4, guarded.Thresholds.MinMargin, 6);
+        Assert.Equal(0.5, guarded.Thresholds.MinMargin, 6);
         Assert.True(guarded.Evaluation.Fired == 0 || guarded.Evaluation.Precision >= ActiveMemoryCalibration.StrictTarget);
         // No threshold separates labels that are pure noise: current ones below the target give way to the strictest.
         var noise = samples.Select((sample, index) => sample with { Labels = sample.Labels.ToDictionary(pair => pair.Key, _ => index % 3 == 0) }).ToList();

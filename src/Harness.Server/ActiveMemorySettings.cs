@@ -158,7 +158,7 @@ internal static class ActiveMemoryEndpoints
             IConfiguration configuration, IProviderRegistryReader registry, CurrentIdentity identity, CancellationToken token) =>
         {
             if (request.Thresholds is not { IsValid: true })
-                return Results.BadRequest(new { error = "Thresholds must be finite: minScore and semanticBypass from -1 to 1, minMargin from 0 to 2." });
+                return Results.BadRequest(new { error = "Thresholds must be finite: minScore from -1 to 1, minMargin from 0 to 2, semanticBypass from -1 to 1.01 (above 1: never bypass the shared-word check)." });
             return await AppendForCurrentProfileAsync(configuration, registry, identity.User.Id, agentId, "override", true,
                 _ => request.Thresholds, token);
         });

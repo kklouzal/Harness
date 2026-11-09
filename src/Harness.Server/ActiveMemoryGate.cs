@@ -137,7 +137,10 @@ internal sealed record ActiveMemoryGateThresholds(
     [property: JsonPropertyName("semanticBypass")] double SemanticBypass)
 {
     internal bool IsValid => double.IsFinite(MinScore) && double.IsFinite(MinMargin) && double.IsFinite(SemanticBypass)
-        && MinScore is >= -1 and <= 1 && MinMargin is >= 0 and <= 2 && SemanticBypass is >= -1 and <= 1.0001;
+        && MinScore is >= -1 and <= 1 && MinMargin is >= 0 and <= 2 && SemanticBypass is >= -1 and <= MaximumBypass;
+
+    // Above any cosine: the lexical anchor is never bypassed.
+    internal const double MaximumBypass = 1.01;
 }
 
 /// <summary>Both gates of one profile: summarize on (recall-leaning) and summarize off (strict).</summary>
@@ -221,7 +224,8 @@ internal sealed record ActiveMemoryGateResult(bool Passed, IReadOnlyList<ActiveM
 
 /// <summary>
 /// The relevance gate (section 7). The top candidate's score (reranker when present, else cosine) must reach the
-/// threshold and exceed the query's own background by the margin: the median cosine of its vector top 20, or, reranked,
+/// threshold and exceed the query's own background by the margin: the median cosine of its vector top 20 (a small index
+/// counting its missing ranks as zero, unrelated), or, reranked,
 /// the median of the reranked top <see cref="ActiveMemoryService.RerankDepth"/> (missing ranks counted as zero), and either share a content word with the query (a full-text match) or be semantically very
 /// close (a paraphrase). The summarize gate passes up to four candidates that clear it; the strict gate passes one.
 /// </summary>
@@ -241,7 +245,7 @@ internal static class ActiveMemoryGate
         var background = reranked
             ? Median(ordered.Take(ActiveMemoryService.RerankDepth).Select(Score)
                 .Concat(Enumerable.Repeat(0.0, Math.Max(0, ActiveMemoryService.RerankDepth - ordered.Length))))
-            : Median(vectorBackground.Take(BackgroundSize));
+            : Median(vectorBackground.Take(BackgroundSize).Concat(Enumerable.Repeat(0.0, Math.Max(0, BackgroundSize - vectorBackground.Count))));
         bool Clears(ActiveMemoryCandidate candidate) => Score(candidate) >= thresholds.MinScore
             && Score(candidate) - background >= thresholds.MinMargin
             && (candidate.LexicalMatch || (candidate.Cosine ?? -1) >= thresholds.SemanticBypass);

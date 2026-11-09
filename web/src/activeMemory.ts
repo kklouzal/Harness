@@ -65,7 +65,7 @@ const finite = (value: unknown): number | null => typeof value === 'number' && N
 export function gateThresholdsValid(value: GateThresholds): boolean {
   const { minScore, minMargin, semanticBypass } = value
   return [minScore, minMargin, semanticBypass].every(Number.isFinite)
-    && minScore >= -1 && minScore <= 1 && minMargin >= 0 && minMargin <= 2 && semanticBypass >= -1 && semanticBypass <= 1.0001
+    && minScore >= -1 && minScore <= 1 && minMargin >= 0 && minMargin <= 2 && semanticBypass >= -1 && semanticBypass <= 1.01
 }
 
 function decodeGate(value: unknown): GateThresholds {
@@ -212,7 +212,7 @@ export function parseThresholdDraft(draft: ThresholdDraft): { thresholds: Active
   }
   const strict = gate('strict'), summarize = gate('summarize')
   if (!strict || !summarize)
-    return { error: 'Enter all six numbers: minimum score and semantic bypass from −1 to 1, minimum margin from 0 to 2.' }
+    return { error: 'Enter all six numbers: minimum score from −1 to 1, minimum margin from 0 to 2, semantic bypass from −1 to 1.01 (above 1: never bypass).' }
   return { thresholds: { strict, summarize } }
 }
 

@@ -54,7 +54,7 @@ internal static class ActiveMemoryCalibration
     internal static readonly double[] MarginGrid = [0, 0.02, 0.04, 0.06, 0.08, 0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5];
 
     // 1.01: never bypass the lexical anchor.
-    internal static readonly double[] BypassGrid = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, 1.01];
+    internal static readonly double[] BypassGrid = [0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95, ActiveMemoryGateThresholds.MaximumBypass];
 
     /// <summary>The thresholds that fire most often with precision at or above <paramref name="target"/>; null if none does.</summary>
     internal static (ActiveMemoryGateThresholds Thresholds, Evaluation Evaluation)? Fit(IReadOnlyList<Sample> samples, bool summarize, double target)
@@ -329,8 +329,12 @@ internal sealed class ActiveMemoryCalibrationWorker(
         {
             await FinishAsync(id, owner, "insufficient", new
             {
-                sampleSize = samples.Count, judged, positives, reason = "too_few_samples",
-                minimumMessages = ActiveMemoryCalibration.MinimumMessages, minimumPositives = ActiveMemoryCalibration.MinimumPositives
+                sampleSize = samples.Count,
+                judged,
+                positives,
+                reason = "too_few_samples",
+                minimumMessages = ActiveMemoryCalibration.MinimumMessages,
+                minimumPositives = ActiveMemoryCalibration.MinimumPositives
             }, null, cancellationToken);
             return "insufficient";
         }
@@ -348,7 +352,10 @@ internal sealed class ActiveMemoryCalibrationWorker(
         var changed = proposed != current && !pinned;
         var report = new
         {
-            sampleSize = samples.Count, judged, positives, reranked,
+            sampleSize = samples.Count,
+            judged,
+            positives,
+            reranked,
             estimatedPrecision = new { strict = Math.Round(strict.Evaluation.Precision, 4), summarize = Math.Round(summarize.Evaluation.Precision, 4) },
             firedRate = new { strict = Math.Round(strict.Evaluation.FiredRate, 4), summarize = Math.Round(summarize.Evaluation.FiredRate, 4) },
             targets = new { strict = ActiveMemoryCalibration.StrictTarget, summarize = ActiveMemoryCalibration.SummarizeTarget },
