@@ -103,7 +103,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             // A different window renders none of the earlier frames, and recording
             // the new one retires them (a changed effort already rebuilds the prefix).
             var frame = Assert.Single(observed[2].Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
-            Assert.Contains("thinking=provider-default", frame.Content, StringComparison.Ordinal);
+            // The block no longer names the effort (owner review); the new window is what records it.
+            Assert.StartsWith("[Harness context status]\nSnapshot: ", frame.Content, StringComparison.Ordinal);
+            Assert.DoesNotContain("thinking=", frame.Content, StringComparison.Ordinal);
             var remaining = Assert.Single(await ReadStatusFramesAsync(fixture));
             Assert.Equal(nextRun, remaining.RunId);
             Assert.NotEqual(firstWindow, remaining.Window);
