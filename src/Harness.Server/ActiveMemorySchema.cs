@@ -76,8 +76,10 @@ internal static class ActiveMemorySchema
         BEGIN
             INSERT INTO memory_wiki_passage_jobs (page_id, owner_user_id, agent_id)
             VALUES (NEW.id, NEW.owner_user_id, NEW.agent_id)
+            -- A write during a build re-arms the job and revokes its lease: the running build's lease-fenced writes and its
+            -- final delete then change nothing, so the newer revision is built next instead of being lost.
             ON CONFLICT (page_id) DO UPDATE
-                SET available_at = clock_timestamp(), attempts = 0, last_error = NULL;
+                SET available_at = clock_timestamp(), attempts = 0, last_error = NULL, lease_id = NULL, locked_at = NULL;
             RETURN NULL;
         END $function$;
         DROP TRIGGER IF EXISTS agent_memory_wiki_pages_enqueue_passages ON agent_memory_wiki_pages;

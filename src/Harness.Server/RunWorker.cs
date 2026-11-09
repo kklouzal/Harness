@@ -5810,16 +5810,15 @@ internal sealed class RunWorker(
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
             offset = await ActiveMemoryService.AppendOffsetAsync(ownerDb.Connection, context.StatusAnchor, steered.FirstReceipt, cancellationToken);
         if (offset is not > 0) return null;
-        var recent = live.Where(message => message.Kind is HarnessMessageKind.User or HarnessMessageKind.Assistant
-                && message.Content is { Length: > 0 }).TakeLast(6).Select(message => message.Content!).Reverse().ToArray();
-        return await activeMemory.DeliverAsync(new(claim, context.ScopeId, context.StatusAnchor, offset.Value, steered.Content, recent),
-            cancellationToken);
+        return await activeMemory.DeliverAsync(new(claim, context.ScopeId, context.StatusAnchor, offset.Value, steered.Content,
+            RecentTurns(live, null)), cancellationToken);
     }
 
-    // The last few user and assistant turns before an input, for active memory's repetition guard.
-    private static IReadOnlyList<string> RecentTurns(IReadOnlyList<HarnessMessage> messages, Guid anchor)
+    // The last few user and assistant turns before an input (the end of the list without an anchor), newest first, for active
+    // memory's repetition guard.
+    private static IReadOnlyList<string> RecentTurns(IReadOnlyList<HarnessMessage> messages, Guid? anchor)
     {
-        var index = messages.ToList().FindIndex(message => message.SourceMessageId == anchor);
+        var index = anchor is null ? -1 : messages.ToList().FindIndex(message => message.SourceMessageId == anchor);
         var end = index < 0 ? messages.Count : index;
         var turns = new List<string>();
         for (var at = end - 1; at >= 0 && turns.Count < 6; at--)

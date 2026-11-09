@@ -94,6 +94,14 @@ public sealed class SchemaVersionEightPostgreSqlTests
         await ExecuteAsync(cs, "DELETE FROM memory_wiki_passage_jobs");
         await ExecuteAsync(cs, "UPDATE agent_memory_wiki_pages SET markdown='Mochi is a grey cat.' WHERE id=@page", ("page", page));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM memory_wiki_passage_jobs WHERE page_id=@page", ("page", page)));
+        // An edit while the job is being built revokes that build's lease, so its lease-fenced finish cannot drop the newer revision.
+        var lease = Guid.NewGuid();
+        await ExecuteAsync(cs, "UPDATE memory_wiki_passage_jobs SET lease_id=@lease, locked_at=clock_timestamp() WHERE page_id=@page",
+            ("lease", lease), ("page", page));
+        await ExecuteAsync(cs, "UPDATE agent_memory_wiki_pages SET markdown='Mochi is a grey cat who sleeps a lot.' WHERE id=@page", ("page", page));
+        await ExecuteAsync(cs, "DELETE FROM memory_wiki_passage_jobs WHERE page_id=@page AND lease_id=@lease", ("page", page), ("lease", lease));
+        Assert.True(await ScalarAsync<bool>(cs,
+            "SELECT lease_id IS NULL AND locked_at IS NULL FROM memory_wiki_passage_jobs WHERE page_id=@page", ("page", page)));
         await ExecuteAsync(cs, """
             INSERT INTO memory_wiki_passages (page_id, owner_user_id, agent_id, page_revision, ordinal, header, content)
             SELECT id, owner_user_id, agent_id, revision, 0, 'Page: Mochi', markdown FROM agent_memory_wiki_pages WHERE id=@page

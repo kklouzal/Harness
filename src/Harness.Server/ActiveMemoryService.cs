@@ -124,8 +124,7 @@ internal sealed partial class ActiveMemoryService(
     }
 
     /// <summary>Candidates for one query as the gate sees them; null when the query cannot be embedded.</summary>
-    internal sealed record Retrieval(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> Background, bool Reranked,
-        ProviderConfig Embedding);
+    internal sealed record Retrieval(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> Background, bool Reranked);
 
     /// <summary>
     /// Query embedding, hybrid search and, with a reranker, reranking of the top <see cref="RerankDepth"/> (which then become
@@ -147,10 +146,9 @@ internal sealed partial class ActiveMemoryService(
         var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, ActiveMemoryText.ContentWords(query), embedding,
             new(pastConversations, excludeConversation, ExplicitRemembers: false, WholePageFallback: false),
             MemoryRecallSearch.ListSize, cancellationToken);
-        if (search.Candidates.Count == 0 || reranker is not { } rerank) return new(search.Candidates, search.VectorBackground, false, embedding.Provider);
+        if (search.Candidates.Count == 0 || reranker is not { } rerank) return new(search.Candidates, search.VectorBackground, false);
         var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, search.Candidates, cancellationToken);
-        return scored is null ? new(search.Candidates, search.VectorBackground, false, embedding.Provider)
-            : new(scored, search.VectorBackground, true, embedding.Provider);
+        return scored is null ? new(search.Candidates, search.VectorBackground, false) : new(scored, search.VectorBackground, true);
     }
 
     // Gate, repetition guards, note. Shared by DecideAsync and the calibration harness's offline replay.
@@ -186,12 +184,12 @@ internal sealed partial class ActiveMemoryService(
         IReadOnlyList<string> previousSources)
     {
         var recent = recentTurns.SelectMany(ActiveMemoryText.ContentWords).ToHashSet(StringComparer.Ordinal);
-        var normalizedRecent = recentTurns.Select(Normalize).ToArray();
+        var normalizedRecent = recentTurns.Select(MemoryRecallSearch.NormalizeBody).ToArray();
         var kept = new List<ActiveMemoryCandidate>();
         foreach (var candidate in selected)
         {
             if (previousSources.Contains(candidate.Key, StringComparer.Ordinal)) continue;
-            var normalized = Normalize(candidate.Content);
+            var normalized = MemoryRecallSearch.NormalizeBody(candidate.Content);
             if (normalized.Length > 0 && normalizedRecent.Any(turn => turn.Contains(normalized, StringComparison.Ordinal))) continue;
             var words = ActiveMemoryText.ContentWords(candidate.Content);
             if (words.Count > 0 && ActiveMemoryText.Coverage(words, recent) >= 0.9) continue;
@@ -199,8 +197,6 @@ internal sealed partial class ActiveMemoryService(
         }
         return kept;
     }
-
-    private static string Normalize(string text) => string.Join(' ', text.ToLowerInvariant().Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
 
     /// <summary>The single best passage as a note: its source, then its text, cut at a word boundary to fit.</summary>
     internal static string PassageNote(ActiveMemoryCandidate candidate)

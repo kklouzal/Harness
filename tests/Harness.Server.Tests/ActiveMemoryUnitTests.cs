@@ -79,6 +79,15 @@ public sealed class ActiveMemoryUnitTests
         Assert.NotEqual(Convert.ToHexString(EmbeddingIndexProfile.Fingerprint(provider)), Convert.ToHexString(EmbeddingIndexProfile.Fingerprint(custom with { Id = provider.Id })));
         Assert.NotEqual(ActiveMemoryProfile.Key(provider, null), ActiveMemoryProfile.Key(custom, null));
         Assert.Contains(ActiveMemoryProfile.Key(provider, null), ActiveMemoryProfile.Calibrated.Keys);
+        // The built-ins name the deployed models as their providers are configured: embedding model "embeddinggemma2" with
+        // blank formats, reranker model "qwen3-reranker" (the servers' aliases). Any other name is another, uncalibrated profile.
+        var reranker = new ProviderConfig(Guid.NewGuid(), null, "Reranker", ProviderTypes.LlamaCppReranker, new Uri("http://rerank.test"),
+            "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0);
+        Assert.Contains(ActiveMemoryProfile.Key(provider, reranker), ActiveMemoryProfile.Calibrated.Keys);
+        Assert.Contains(ActiveMemoryProfile.Key(Embedding("""{"embeddingQueryFormat":"","embeddingDocumentFormat":""}"""), reranker),
+            ActiveMemoryProfile.Calibrated.Keys);
+        Assert.DoesNotContain(ActiveMemoryProfile.Key(provider with { Model = "/models/embeddinggemma2.gguf" }, reranker),
+            ActiveMemoryProfile.Calibrated.Keys);
     }
 
     [Fact]

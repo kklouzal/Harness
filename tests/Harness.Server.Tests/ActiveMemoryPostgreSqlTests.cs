@@ -410,6 +410,28 @@ public sealed class ActiveMemoryPostgreSqlTests
         var outcome = await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None);
         Assert.Contains(outcome, new[] { "applied", "unchanged" });
         Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations WHERE status='running'"));
+
+        // A message the reranker fails on has cosine scores, so it is no sample of the reranker profile.
+        scene.Services.Reranker.Failure = new HttpRequestException("reranker down");
+        Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(0, await Scalar<int>(scene.Cs,
+            "SELECT (report->>'sampleSize')::integer FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        scene.Services.Reranker.Failure = null;
+        // A run ends within its lease: past its budget it fails, to be retried a day later.
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var bounded = new ActiveMemoryCalibrationWorker(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.ActiveMemory,
+            scene.Services.Registry, new ProviderAdapterCatalog([scene.Services.Embedding, scene.Services.Reranker, scene.Services.Summarizer]),
+            gate, new DatabaseInitializationReadiness(), NullLogger<ActiveMemoryCalibrationWorker>.Instance, clock);
+        scene.Services.Summarizer.Reply = (_, _) =>
+        {
+            clock.Advance(ActiveMemoryCalibrationWorker.RunBudget);
+            return Task.FromResult("YES");
+        };
+        var judged = scene.Services.Summarizer.Calls.Count;
+        Assert.Equal("failed", await bounded.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(nameof(TimeoutException), await Scalar<string>(scene.Cs,
+            "SELECT error FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        Assert.Equal(judged + 1, scene.Services.Summarizer.Calls.Count);
     }
 
     // ---- helpers ----

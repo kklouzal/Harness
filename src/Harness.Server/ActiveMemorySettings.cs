@@ -92,7 +92,22 @@ internal static class ActiveMemoryThresholdStore
         return versions;
     }
 
-    /// <summary>Appends a version under the agent's row lock; the caller's transaction commits it.</summary>
+    /// <summary>
+    /// Locks the agent row for the caller's transaction, before it reads the history it appends to: the reads that follow
+    /// (each statement its own snapshot) then see every earlier append, so the next version number and a concurrent pinned
+    /// override are never missed. False when the agent does not exist.
+    /// </summary>
+    internal static async Task<bool> LockAgentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid agent,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR UPDATE",
+            connection, transaction);
+        command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    /// <summary>Appends a version under the agent's row lock (<see cref="LockAgentAsync"/> first); the caller's transaction commits it.</summary>
     internal static async Task<int> AppendAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid agent,
         string profileKey, string source, bool pinned, ActiveMemoryThresholds thresholds, Guid? calibration, CancellationToken cancellationToken)
     {
@@ -196,6 +211,7 @@ internal static class ActiveMemoryEndpoints
             return Results.Conflict(new { error = "No embedding provider is configured, so there are no thresholds to change." });
         await using (var ownerDb = await OwnerDb.BeginAsync(Connection(configuration), owner, token))
         {
+            if (!await ActiveMemoryThresholdStore.LockAgentAsync(ownerDb.Connection, ownerDb.Transaction, owner, agent, token)) return NotFound();
             var history = await ActiveMemoryThresholdStore.HistoryAsync(ownerDb.Connection, ownerDb.Transaction, owner, agent, profile, int.MaxValue, token);
             var thresholds = select(history) ?? (builtIn ? ActiveMemoryProfile.Calibrated.GetValueOrDefault(profile) : null);
             if (thresholds is null)

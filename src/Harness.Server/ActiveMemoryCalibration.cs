@@ -132,6 +132,8 @@ internal sealed class ActiveMemoryCalibrationWorker(
     internal static readonly TimeSpan FailedRetry = TimeSpan.FromDays(1);
     internal static readonly TimeSpan Pass = TimeSpan.FromHours(1);
     internal static readonly TimeSpan Lease = TimeSpan.FromHours(3);
+    // Collection stops this long into a run, so a run never outlives its lease (a judgement can take its request timeout).
+    internal static readonly TimeSpan RunBudget = Lease - TimeSpan.FromMinutes(15);
     internal const int SampleMessages = 100;
     private const int JudgeTokens = 4;
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
@@ -242,6 +244,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
         ProviderConfig judge, IProviderTextCompletionCapability completion, (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker,
         CancellationToken cancellationToken)
     {
+        var started = clock.GetTimestamp();
         var past = false;
         var messages = new List<(Guid Conversation, string Content)>();
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
@@ -273,14 +276,22 @@ internal sealed class ActiveMemoryCalibrationWorker(
             var query = ActiveMemoryText.Query(content);
             if (ActiveMemoryText.IsTrivial(query)) continue;
             var retrieval = await activeMemory.RetrieveAsync(owner, agent, conversation, query, past, reranker, cancellationToken);
-            if (retrieval is null || retrieval.Candidates.Count == 0) continue;
+            // A message the reranker failed on has cosine scores, not the profile's reranker scores: it cannot calibrate it.
+            if (retrieval is null || retrieval.Candidates.Count == 0 || retrieval.Reranked != reranker.HasValue) continue;
             var top = retrieval.Candidates.OrderByDescending(candidate => retrieval.Reranked ? candidate.Rerank ?? 0 : candidate.Cosine ?? -1)
                 .Take(ActiveMemoryCalibration.JudgedPerMessage).ToArray();
             var labels = new Dictionary<string, bool>(StringComparer.Ordinal);
             foreach (var candidate in top)
             {
-                if (!await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken))
+                // Every judgement waits for the load gate (bounded under load, unbounded while the judge is down), and the
+                // whole run ends within its lease: past the deadline it fails and is retried a day later.
+                while (true)
+                {
+                    if (clock.GetElapsedTime(started) >= RunBudget)
+                        throw new TimeoutException("Active memory calibration ran out of its time budget.");
+                    if (await loadGate.TryAdmitAsync(judge, BackgroundProviderWorkload.ActiveMemoryCalibration, cancellationToken)) break;
                     await Task.Delay(BackgroundProviderLoadGate.RecheckDelay, clock, cancellationToken);
+                }
                 if (await JudgeAsync(judge, completion, query, candidate, cancellationToken) is not { } relevant) continue;
                 labels[candidate.Key] = relevant;
                 judged++;
@@ -339,6 +350,9 @@ internal sealed class ActiveMemoryCalibrationWorker(
             return "insufficient";
         }
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken);
+        // Under the agent's lock, so an override saved meanwhile is seen (and kept) rather than superseded.
+        if (!await ActiveMemoryThresholdStore.LockAgentAsync(ownerDb.Connection, ownerDb.Transaction, owner, agent, cancellationToken))
+            throw new KeyNotFoundException("Agent not found.");
         var latest = await ActiveMemoryThresholdStore.LatestAsync(ownerDb.Connection, ownerDb.Transaction, owner, agent, profile, cancellationToken);
         var current = latest?.Thresholds ?? ActiveMemoryProfile.Calibrated.GetValueOrDefault(profile);
         var reranked = samples[0].Reranked;
