@@ -878,7 +878,8 @@ try {
       // An in-page fragment (skip link target) is not a route and keeps the view.
       await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
       await page.keyboard.press('Tab'); await page.keyboard.press('Enter')
-      assert.equal(new URL(page.url()).hash, '#workspace')
+      // page.url() follows the browser's navigation events, which can arrive after the key press resolves: wait for them.
+      await page.waitForURL((url) => url.hash === '#workspace')
       await page.goBack()
       assert.equal(await page.locator('[data-view="cron"]').count(), 1)
       await page.reload()
