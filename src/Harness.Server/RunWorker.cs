@@ -4104,7 +4104,7 @@ internal sealed class RunWorker(
                         embeddingUnavailable = unavailable;
                     }
                 }
-                var storedRecall = await new MemoryRecallSearch(context.ConnectionString).SearchAsync(
+                var storedRecall = await context.MemoryWikiStore.Recall.SearchAsync(
                     context.Claim.OwnerUserId,
                     context.AgentId,
                     ActiveMemoryText.ContentWords(call.Search.Query),

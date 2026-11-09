@@ -10,6 +10,9 @@ namespace Harness.Server.Tests;
 
 public sealed partial class MemoryStorePostgreSqlTests
 {
+    // EmbeddingGemma's document prefix for a document without a title (EmbeddingTaskFormats defaults).
+    private const string DocumentPrefix = "title: none | text: ";
+
     [PostgreSqlFact]
     public async Task UnchangedServedSpaceKeepsGenerationAndVectors()
     {
@@ -89,7 +92,8 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
         Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
         // Only the space probe was embedded; the split memory was not sampled.
-        Assert.Equal([EmbeddingSpaceGuard.ProbeInput], handler.Inputs.Skip(indexed));
+        // The probe is embedded as a document, as stored vectors are (EmbeddingTaskFormats).
+        Assert.Equal([DocumentPrefix + EmbeddingSpaceGuard.ProbeInput], handler.Inputs.Skip(indexed));
     }
 
     [PostgreSqlFact]
@@ -153,7 +157,7 @@ public sealed partial class MemoryStorePostgreSqlTests
 
         Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
 
-        Assert.Equal([EmbeddingSpaceGuard.ProbeInput], handler.Inputs);
+        Assert.Equal([DocumentPrefix + EmbeddingSpaceGuard.ProbeInput], handler.Inputs);
         Assert.Equal((1, 2, "2"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
     }
 

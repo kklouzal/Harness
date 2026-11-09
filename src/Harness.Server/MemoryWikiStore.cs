@@ -15,6 +15,9 @@ internal sealed partial class MemoryWikiStore
 
     internal MemoryWikiStore(string connectionString) => _connectionString = connectionString;
 
+    /// <summary>Saved-memory recall (<see cref="MemoryRecallSearch"/>) over this store's database.</summary>
+    internal MemoryRecallSearch Recall => new(_connectionString);
+
     internal async Task<IReadOnlyList<WikiPage>> SearchPagesAsync(
         Guid ownerUserId,
         Guid agentId,

@@ -33,6 +33,9 @@ internal static class EmbeddingTaskFormats
         HelpText: "How stored memories are embedded; {text} is the memory and {title} its Wiki page title (\"none\" without one). Blank: EmbeddingGemma's \"title: {title} | text: {text}\". Changing it rebuilds every memory vector.",
         MaximumLength: MaximumLength);
 
+    /// <summary>The two fields, on the provider types that embed (llama.cpp, vLLM).</summary>
+    internal static readonly ProviderConfigurationFieldDescriptor[] Fields = [QueryField, DocumentField];
+
     /// <summary>A configured format must contain {text} exactly once; only a document format may contain {title}, once.</summary>
     internal static bool Validate(JsonElement configuration, out string? error)
     {

@@ -117,17 +117,17 @@ public sealed class ActiveMemoryUnitTests
             new(0.9, 0.3, 0.99), false);
         Assert.True(reranked.Passed);
         Assert.Equal("a", Assert.Single(reranked.Selected).Key);
-        Assert.Equal(0, reranked.Background);
+        // The reranked top 4, missing ranks zero: median of [0.95, 0.02, 0, 0].
+        Assert.Equal(0.01, reranked.Background, 6);
         // Summarize mode passes every candidate that clears it, at most four, best first; candidates all equally high
         // are their own background, so a margin keeps a generic query out.
-        var many = Enumerable.Range(0, 6).Select(index => Candidate($"c{index}", 0.5, true, 0.99 - index * 0.01)).ToArray();
+        var many = Enumerable.Range(0, ActiveMemoryService.RerankDepth).Select(index => Candidate($"c{index}", 0.5, true, 0.99 - index * 0.01)).ToArray();
         Assert.Empty(ActiveMemoryGate.Evaluate(many, [], true, new(0.5, 0.1, 0.99), true).Selected);
         var summarize = ActiveMemoryGate.Evaluate(many, [], true, new(0.5, 0, 0.99), true);
-        Assert.Equal(["c0", "c1", "c2", "c3"], summarize.Selected.Select(candidate => candidate.Key));
-        Assert.Equal(0.955, summarize.Background, 6);
-        var five = Enumerable.Range(0, 6).Select(index => Candidate($"d{index}", 0.5, true, index < 5 ? 0.9 : 0)).ToArray();
-        Assert.Equal(4, ActiveMemoryGate.Evaluate([.. five, .. new[] { Candidate("z1", 0.5, true, 0), Candidate("z2", 0.5, true, 0) }], [], true,
-            new(0.5, 0, 0.99), true).Selected.Count);
+        Assert.Equal(["c0", "c1"], summarize.Selected.Select(candidate => candidate.Key));
+        Assert.Equal(0.975, summarize.Background, 6);
+        var five = Enumerable.Range(0, 5).Select(index => Candidate($"d{index}", 0.5, true, 0.9)).ToArray();
+        Assert.Equal(ActiveMemoryGate.SummarizePassages, ActiveMemoryGate.Evaluate(five, [], true, new(0.5, 0, 0.99), true).Selected.Count);
     }
 
     [Fact]
