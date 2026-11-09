@@ -34,40 +34,46 @@ internal sealed class MemoryRecallSearch(string connectionString)
 
     private static string Configuration(bool literal) => literal ? "'simple'::regconfig" : "'english'::regconfig";
 
+    // The passage's full-text vector: stored for English, computed once per passage (WikiSql's lateral) for literal words.
+    private static string TextVector(bool literal) => literal ? "text_search.vector" : "p.search_vector";
+
+    // current_passages is read three times, so PostgreSQL materializes it: it carries each passage's cosine distance, match
+    // and rank (computed once, as before) rather than its vector and tsvector, which at 10,000 passages spilled about 16 MB
+    // to disk and was read back twice (review/whole-audit-20261106/delta-memory-web.md, F7). The literal configuration's
+    // vector is computed once per passage (OFFSET 0 keeps it from being inlined into each use).
     internal static string WikiSql(bool literal) => $"""
         WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery({Configuration(literal)}, @tsquery) END AS query),
         current_passages AS (
-            SELECT p.page_id, p.ordinal, p.header, p.content,
-                   {(literal ? "to_tsvector('simple'::regconfig, p.header || E'\\n' || p.content)" : "p.search_vector")} AS search_vector,
-                   p.embedding, p.embedding_fingerprint,
-                   p.embedding_dimensions, w.title, w.updated_at
+            SELECT p.page_id, p.ordinal, p.header, p.content, w.title, w.updated_at,
+                   CASE WHEN @embedded AND p.embedding_fingerprint = @fingerprint AND p.embedding_dimensions = @dimensions
+                       THEN p.embedding OPERATOR(public.<=>) @embedding::public.vector END AS distance,
+                   COALESCE({TextVector(literal)} @@ q.query, FALSE) AS matched,
+                   CASE WHEN {TextVector(literal)} @@ q.query THEN ts_rank_cd({TextVector(literal)}, q.query) END AS relevance
             FROM memory_wiki_passages p
             JOIN agent_memory_wiki_pages w ON w.id = p.page_id AND w.revision = p.page_revision
                 AND w.owner_user_id = @owner AND w.agent_id = @agent
+            CROSS JOIN q
+            {(literal ? "CROSS JOIN LATERAL (SELECT to_tsvector('simple'::regconfig, p.header || E'\\n' || p.content) AS vector OFFSET 0) text_search" : "")}
             WHERE p.owner_user_id = @owner AND p.agent_id = @agent
               AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
                   WHERE suppression.owner_user_id = @owner AND suppression.agent_id = @agent
                     AND suppression.memory_id = p.page_id)
         ), vec AS (
             SELECT page_id, ordinal, row_number() OVER (ORDER BY distance, page_id, ordinal) AS rank
-            FROM (SELECT page_id, ordinal, embedding OPERATOR(public.<=>) @embedding::public.vector AS distance
-                  FROM current_passages
-                  WHERE @embedded AND embedding_fingerprint = @fingerprint AND embedding_dimensions = @dimensions
+            FROM (SELECT page_id, ordinal, distance FROM current_passages
+                  WHERE distance IS NOT NULL
                   ORDER BY distance, page_id, ordinal LIMIT @k) nearest
         ), lex AS (
             -- A passage whose page/section header names the subject ranks first, as the page's topic always did.
             SELECT page_id, ordinal, row_number() OVER (ORDER BY topic DESC, relevance DESC, page_id, ordinal) AS rank
-            FROM (SELECT c.page_id, c.ordinal, to_tsvector({Configuration(literal)}, c.header) @@ q.query AS topic,
-                         ts_rank_cd(c.search_vector, q.query) AS relevance
+            FROM (SELECT c.page_id, c.ordinal, to_tsvector({Configuration(literal)}, c.header) @@ q.query AS topic, c.relevance
                   FROM current_passages c CROSS JOIN q
-                  WHERE q.query IS NOT NULL AND c.search_vector @@ q.query
-                  ORDER BY topic DESC, relevance DESC, c.page_id, c.ordinal LIMIT @k) matched
+                  WHERE c.matched
+                  ORDER BY topic DESC, c.relevance DESC, c.page_id, c.ordinal LIMIT @k) matched
         )
         SELECT 'w:' || c.page_id || ':' || c.ordinal, c.page_id, c.title, c.header, c.content, c.updated_at,
-               CASE WHEN @embedded AND c.embedding_fingerprint = @fingerprint AND c.embedding_dimensions = @dimensions
-                   THEN 1 - (c.embedding OPERATOR(public.<=>) @embedding::public.vector) END,
-               vec.rank, lex.rank, COALESCE(c.search_vector @@ q.query, FALSE)
-        FROM current_passages c CROSS JOIN q
+               1 - c.distance, vec.rank, lex.rank, c.matched
+        FROM current_passages c
         LEFT JOIN vec ON vec.page_id = c.page_id AND vec.ordinal = c.ordinal
         LEFT JOIN lex ON lex.page_id = c.page_id AND lex.ordinal = c.ordinal
         WHERE vec.rank IS NOT NULL OR lex.rank IS NOT NULL;

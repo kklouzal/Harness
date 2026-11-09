@@ -412,6 +412,112 @@ public sealed class ActiveMemoryPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task WikiRecallReturnsExactlyWhatTheVectorCarryingQueryReturned()
+    {
+        // F7 (review/whole-audit-20261106/delta-memory-web.md): WikiSql no longer carries vectors through its materialized
+        // CTE. Its rows must equal the former query's, kept here as the oracle, field for field (scores bit for bit).
+        await using var scene = await Scene.CreateAsync();
+        string[] vocabulary = ["neo", "beagle", "birthday", "mochi", "cat", "salmon", "garden", "roses", "water", "will", "may",
+            "lyon", "phone", "number", "week", "train", "ticket", "paris", "dentist", "monday"];
+        var random = new Random(7);
+        string Sentence() => string.Join(' ', Enumerable.Range(0, 12).Select(_ => vocabulary[random.Next(vocabulary.Length)])) + ".";
+        var pages = new List<Guid>();
+        for (var page = 0; page < 40; page++)
+        {
+            var markdown = string.Join("\n", Enumerable.Range(0, 3).Select(section =>
+                $"## {vocabulary[random.Next(vocabulary.Length)]} {section}\n" + string.Join(' ', Enumerable.Range(0, 8).Select(_ => Sentence()))));
+            pages.Add((await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, $"notes/{page}", $"Notes {vocabulary[page % vocabulary.Length]} {page}", markdown)).Id);
+        }
+        await IndexPassagesAsync(scene.Services.Store);
+        // A suppressed page and a page edited after its passages were built are both left out.
+        await Execute(scene.Cs, "INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id) VALUES (@owner, @agent, @page, @page)",
+            ("owner", scene.Owner), ("agent", scene.Agent), ("page", pages[0]));
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "notes/1", "Notes edited", "## Neo\nNeo the beagle moved.");
+        Assert.True(await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages WHERE embedding IS NOT NULL") >= 100);
+
+        var compared = 0;
+        foreach (var (query, literal) in new[] { ("neo beagle birthday", false), ("roses water garden", false), ("ticket", false),
+                     ("will may", true), ("will", true), ("unmatched words zzz", false) })
+        {
+            var words = literal ? ActiveMemoryText.SearchWords(query).Words : ActiveMemoryText.ContentWords(query);
+            var embedding = await scene.Services.Store.EmbedQueryAsync(scene.Owner, query, CancellationToken.None);
+            foreach (var embedded in new[] { embedding, null })
+            {
+                var expected = await WikiRowsAsync(scene, WikiOracleSql(literal), words, embedded);
+                var actual = await WikiRowsAsync(scene, MemoryRecallSearch.WikiSql(literal), words, embedded);
+                Assert.Equal(expected, actual);
+                compared += expected.Count;
+            }
+        }
+        Assert.True(compared > 100, $"Only {compared} rows were compared.");
+    }
+
+    private static async Task<List<string>> WikiRowsAsync(Scene scene, string sql, IReadOnlyList<string> words, MemoryStore.QueryEmbedding? embedding)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(scene.Cs, scene.Owner, CancellationToken.None);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", scene.Owner);
+        command.Parameters.AddWithValue("agent", scene.Agent);
+        command.Parameters.AddWithValue("tsquery", ActiveMemoryText.TsQuery(words));
+        command.Parameters.AddWithValue("k", MemoryRecallSearch.ListSize);
+        command.Parameters.AddWithValue("embedded", embedding is not null);
+        command.Parameters.Add("embedding", NpgsqlDbType.Text).Value = embedding is null ? DBNull.Value : MemoryStore.ToVectorLiteral(embedding.Vector);
+        command.Parameters.Add("fingerprint", NpgsqlDbType.Bytea).Value = (object?)embedding?.Fingerprint ?? DBNull.Value;
+        command.Parameters.AddWithValue("dimensions", embedding?.Dimensions ?? 0);
+        var rows = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync())
+            rows.Add(string.Join('|', reader.GetString(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                reader.GetDateTime(5).Ticks, reader.IsDBNull(6) ? "null" : BitConverter.DoubleToInt64Bits(reader.GetDouble(6)).ToString(),
+                reader.IsDBNull(7) ? "null" : reader.GetInt64(7), reader.IsDBNull(8) ? "null" : reader.GetInt64(8), reader.GetBoolean(9)));
+        rows.Sort(StringComparer.Ordinal);
+        return rows;
+    }
+
+    // The former MemoryRecallSearch.WikiSql (master 95ecf20d), which carried each passage's vector and tsvector.
+    private static string WikiOracleSql(bool literal)
+    {
+        var configuration = literal ? "'simple'::regconfig" : "'english'::regconfig";
+        return $"""
+            WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery({configuration}, @tsquery) END AS query),
+            current_passages AS (
+                SELECT p.page_id, p.ordinal, p.header, p.content,
+                       {(literal ? "to_tsvector('simple'::regconfig, p.header || E'\\n' || p.content)" : "p.search_vector")} AS search_vector,
+                       p.embedding, p.embedding_fingerprint,
+                       p.embedding_dimensions, w.title, w.updated_at
+                FROM memory_wiki_passages p
+                JOIN agent_memory_wiki_pages w ON w.id = p.page_id AND w.revision = p.page_revision
+                    AND w.owner_user_id = @owner AND w.agent_id = @agent
+                WHERE p.owner_user_id = @owner AND p.agent_id = @agent
+                  AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = @owner AND suppression.agent_id = @agent
+                        AND suppression.memory_id = p.page_id)
+            ), vec AS (
+                SELECT page_id, ordinal, row_number() OVER (ORDER BY distance, page_id, ordinal) AS rank
+                FROM (SELECT page_id, ordinal, embedding OPERATOR(public.<=>) @embedding::public.vector AS distance
+                      FROM current_passages
+                      WHERE @embedded AND embedding_fingerprint = @fingerprint AND embedding_dimensions = @dimensions
+                      ORDER BY distance, page_id, ordinal LIMIT @k) nearest
+            ), lex AS (
+                SELECT page_id, ordinal, row_number() OVER (ORDER BY topic DESC, relevance DESC, page_id, ordinal) AS rank
+                FROM (SELECT c.page_id, c.ordinal, to_tsvector({configuration}, c.header) @@ q.query AS topic,
+                             ts_rank_cd(c.search_vector, q.query) AS relevance
+                      FROM current_passages c CROSS JOIN q
+                      WHERE q.query IS NOT NULL AND c.search_vector @@ q.query
+                      ORDER BY topic DESC, relevance DESC, c.page_id, c.ordinal LIMIT @k) matched
+            )
+            SELECT 'w:' || c.page_id || ':' || c.ordinal, c.page_id, c.title, c.header, c.content, c.updated_at,
+                   CASE WHEN @embedded AND c.embedding_fingerprint = @fingerprint AND c.embedding_dimensions = @dimensions
+                       THEN 1 - (c.embedding OPERATOR(public.<=>) @embedding::public.vector) END,
+                   vec.rank, lex.rank, COALESCE(c.search_vector @@ q.query, FALSE)
+            FROM current_passages c CROSS JOIN q
+            LEFT JOIN vec ON vec.page_id = c.page_id AND vec.ordinal = c.ordinal
+            LEFT JOIN lex ON lex.page_id = c.page_id AND lex.ordinal = c.ordinal
+            WHERE vec.rank IS NOT NULL OR lex.rank IS NOT NULL;
+            """;
+    }
+
+    [PostgreSqlFact]
     public async Task AFailedRerankerFallsBackToTheEmbeddingOnlyThresholdsOrNothing()
     {
         await using var scene = await Scene.CreateAsync();
