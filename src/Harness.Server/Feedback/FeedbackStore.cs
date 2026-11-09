@@ -177,14 +177,6 @@ internal sealed class FeedbackStore(IConfiguration configuration)
         return new FeedbackPage(items, more ? items[^1].Id : null);
     }
 
-    /// <summary>How many submissions await review, of those the caller can read (the Administrators' badge).</summary>
-    internal async Task<long> CountAwaitingReviewAsync(Guid viewer, CancellationToken cancellationToken)
-    {
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, viewer, cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM feedback WHERE review_state = 'awaiting_review'", ownerDb.Connection);
-        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
-    }
-
     internal async Task<FeedbackDetailRecord?> GetAsync(Guid viewer, Guid id, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, viewer, cancellationToken);

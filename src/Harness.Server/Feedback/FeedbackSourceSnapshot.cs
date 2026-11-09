@@ -252,12 +252,14 @@ internal sealed class FeedbackSourceSnapshot
         if (arguments.StartLine > Math.Max(1, lines.Length))
             return Failure($"The file has {lines.Length} lines; startLine is past its end.");
         var text = new StringBuilder();
+        var bytes = 0;
         var last = arguments.StartLine - 1;
         for (var at = arguments.StartLine - 1; at < lines.Length && at < arguments.StartLine - 1 + arguments.LineCount; at++)
         {
             var line = lines[at].Length > MaximumLineCharacters * 2 ? lines[at][..(MaximumLineCharacters * 2)] + "…" : lines[at];
             var entry = $"{at + 1}: {line}\n";
-            if (Encoding.UTF8.GetByteCount(text.ToString()) + Encoding.UTF8.GetByteCount(entry) > MaximumOutputBytes) break;
+            bytes += Encoding.UTF8.GetByteCount(entry);
+            if (bytes > MaximumOutputBytes) break;
             text.Append(entry);
             last = at + 1;
         }
