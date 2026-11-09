@@ -626,19 +626,21 @@ internal sealed partial class MemoryStore
         internal byte[] Fingerprint => EmbeddingIndexProfile.Fingerprint(Provider);
     }
 
-    internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        string query,
-        int limit,
-        CancellationToken cancellationToken)
+    /// <summary>A search's query vector with the profile it belongs to: only vectors of that fingerprint are compared.</summary>
+    internal sealed record QueryEmbedding(float[] Vector, byte[] Fingerprint, int Dimensions, ProviderConfig Provider);
+
+    /// <summary>
+    /// The query embedded with the default embedding provider's query format. Unavailability is a
+    /// <see cref="ConversationRecallUnavailableException"/>; an outage reported on the shared tracker is one without a call.
+    /// </summary>
+    internal async Task<QueryEmbedding> EmbedQueryAsync(Guid ownerUserId, string query, CancellationToken cancellationToken)
     {
-        EmbeddingProviderSnapshot provider;
-        float[] queryEmbedding;
         try
         {
-            provider = await ResolveProviderAsync(ownerUserId, cancellationToken);
-            queryEmbedding = await EmbedAsync(provider, query, cancellationToken);
+            var provider = await ResolveProviderAsync(ownerUserId, cancellationToken);
+            if (_outages?.Get(provider.ProviderId) is not null)
+                throw new ProviderUnavailableException("The embedding provider is down.");
+            return new(await EmbedAsync(provider, query, cancellationToken), provider.Fingerprint, provider.Dimensions, provider.Provider);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && ConversationRecallUnavailableException.TryCreate(exception) is { } unavailable)
@@ -652,7 +654,19 @@ internal sealed partial class MemoryStore
             }
             throw unavailable;
         }
-        var vector = ToVectorLiteral(queryEmbedding);
+    }
+
+    internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
+        CancellationToken cancellationToken,
+        QueryEmbedding? embedding = null)
+    {
+        embedding ??= await EmbedQueryAsync(ownerUserId, query, cancellationToken);
+        var provider = embedding;
+        var vector = ToVectorLiteral(embedding.Vector);
         var candidateLimit = Math.Max(40, limit * 8);
         var sql = SearchSql;
 
@@ -662,8 +676,8 @@ internal sealed partial class MemoryStore
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("query", query);
-        command.Parameters.AddWithValue("embedding_provider", provider.Identity);
-        command.Parameters.AddWithValue("embedding_model", provider.Model);
+        command.Parameters.AddWithValue("embedding_provider", provider.Provider.Id.ToString("D"));
+        command.Parameters.AddWithValue("embedding_model", provider.Provider.Model);
         command.Parameters.AddWithValue("embedding_dimensions", provider.Dimensions);
         command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, provider.Fingerprint);
         command.Parameters.AddWithValue("index_version", IndexVersion);
@@ -996,7 +1010,11 @@ internal sealed partial class MemoryStore
         CancellationToken cancellationToken)
     {
         if (sweep.Generation is null || !generation.AsSpan().SequenceEqual(sweep.Generation))
+        {
             (sweep.Generation, sweep.Cursor, sweep.Complete) = (generation, null, false);
+            // The Wiki passages follow the same profile: pages without a current vector set are queued again.
+            await EnqueueStalePassagesAsync(owner, cancellationToken);
+        }
         // A changed attempt identity alone (for example the request timeout, which is not part of
         // the vector identity) rebuilds nothing, so it starts no sweep; it only re-arms the jobs that
         // exist (queued or quarantined) under the new identity, once, as the sweep's conflict rule does.
@@ -1144,7 +1162,7 @@ internal sealed partial class MemoryStore
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
             operation.CancelAfter(provider.Provider.RequestTimeout);
             var vectors = await _providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-                .EmbedChunksAsync(provider.Provider, source.Content, provider.Dimensions, operation.Token);
+                .EmbedChunksAsync(provider.Provider, EmbeddingTaskFormats.Document(provider.Provider, null, source.Content), provider.Dimensions, operation.Token);
             if (vectors.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks)
                 throw new ProviderProtocolException("Embedding chunk count was invalid.");
             foreach (var vectorValue in vectors) ProviderResultContract.ValidateEmbedding(vectorValue, provider.Dimensions);
@@ -1502,7 +1520,7 @@ internal sealed partial class MemoryStore
     {
         return ProviderResultContract.ValidateEmbedding(await _providerAdapters
             .ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
-            .EmbedAsync(provider.Provider, input, provider.Dimensions, cancellationToken),
+            .EmbedAsync(provider.Provider, EmbeddingTaskFormats.Query(provider.Provider, input), provider.Dimensions, cancellationToken),
             provider.Dimensions);
     }
 
@@ -1608,6 +1626,12 @@ internal sealed class MemoryIndexWorker(
                 if (embeddingSpaceGuard.IsDue) await embeddingSpaceGuard.VerifyAsync(stoppingToken);
                 var swept = await memoryStore.EnqueueBackfillAsync(stoppingToken) > 0;
                 var processed = false;
+                // Wiki passages first: a page edit is what recall reads next, and each job is one small batch.
+                for (var index = 0; index < 20; index++)
+                {
+                    if (!await memoryStore.ProcessNextWikiPassageJobAsync(stoppingToken)) break;
+                    processed = true;
+                }
                 for (var index = 0; index < 20; index++)
                 {
                     if (!await memoryStore.ProcessNextIndexJobAsync(stoppingToken)) break;
@@ -1616,6 +1640,7 @@ internal sealed class MemoryIndexWorker(
                 if (processed) continue;
                 var wait = swept ? ActiveInterval : IdleFallback;
                 if (memoryStore.NextIndexJobDue is { } due && due < wait) wait = due;
+                if (memoryStore.NextPassageJobDue is { } passageDue && passageDue < wait) wait = passageDue;
                 if (embeddingSpaceGuard.UntilDue < wait) wait = embeddingSpaceGuard.UntilDue;
                 await wake.WaitIdleAsync(wait < TimeSpan.Zero ? TimeSpan.Zero : wait, ActiveInterval, TimeProvider.System, stoppingToken);
             }

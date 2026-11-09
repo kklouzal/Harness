@@ -150,7 +150,8 @@ internal static class RunSteeringStore
             EXECUTE FUNCTION promote_pending_run_steering();
         """;
 
-    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion);
+    // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes.
+    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "");
 
     // Called at a tool-group boundary of the active run. Requests that no longer
     // fit the run's input message stay pending and become the next turn instead.
@@ -262,6 +263,7 @@ internal static class RunSteeringStore
                 item.Receipt, item.Content, item.BindingId, item.Label, item.ReplyLabel)))
             .OrderBy(item => item.CreatedAt).ToArray();
         var delivered = new List<string>();
+        string? firstReceipt = null;
         foreach (var request in ordered)
         {
             await ConversationInputMutation.MarkAppendAsync(connection, transaction,
@@ -302,6 +304,7 @@ internal static class RunSteeringStore
             if (await mark.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("A pending steering request changed during boundary delivery.");
             delivered.Add(request.Content);
+            firstReceipt ??= request.Receipt;
         }
         if (delivered.Count == 0)
         {
@@ -313,7 +316,7 @@ internal static class RunSteeringStore
         var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
             claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
-        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared);
+        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared, firstReceipt!);
     }
 
     private static void AddRun(NpgsqlCommand command, RunWorker.RunClaim claim)

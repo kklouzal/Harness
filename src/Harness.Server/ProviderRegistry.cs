@@ -192,6 +192,10 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    /// <summary>The instance reranker (active memory's relevance gate); null when none is configured.</summary>
+    Task<ProviderConfig?> GetDefaultRerankingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -206,6 +210,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultImageGenerationSelector = "d.default_image_generation_provider_id";
     private const string DefaultMusicGenerationSelector = "d.default_music_generation_provider_id";
     private const string DefaultSoundEffectGenerationSelector = "d.default_sound_effect_generation_provider_id";
+    private const string DefaultRerankingSelector = "d.default_reranking_provider_id";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -307,6 +312,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSoundEffectGenerationSelector, ownerUserId, cancellationToken);
+
+    public Task<ProviderConfig?> GetDefaultRerankingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultRerankingSelector, ownerUserId, cancellationToken);
 
     private async Task<ProviderConfig?> GetDefaultAsync(
         string providerIdSelector,

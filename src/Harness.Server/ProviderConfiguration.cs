@@ -130,6 +130,9 @@ internal static partial class ProviderConfiguration
         if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold
             && !ThinkingControlDiscovery.ValidateConfiguration(JsonSerializer.SerializeToElement(canonical), out var thinkingError))
             return Fail(thinkingError!, out normalized, out error);
+        if (fields.Any(field => field.Key == EmbeddingTaskFormats.QueryKey)
+            && !EmbeddingTaskFormats.Validate(JsonSerializer.SerializeToElement(canonical), out var formatError))
+            return Fail(formatError!, out normalized, out error);
         var json = JsonSerializer.Serialize(canonical);
         if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Count, MaxSerializedBytes))
             return Fail("Provider configuration exceeded its size limit.", out normalized, out error);

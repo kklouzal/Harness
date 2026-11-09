@@ -420,7 +420,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                             embeddingProvider.Provider.Type)
                         .EmbedBatchChunksAsync(
                             embeddingProvider.Provider,
-                            embeddingPages.Select(page => page.RoutingText).ToArray(),
+                            embeddingPages.Select(page => EmbeddingTaskFormats.Document(embeddingProvider.Provider, null, page.RoutingText)).ToArray(),
                             embeddingProvider.Dimensions, cancellationToken);
                     if (values.Count != embeddingPages.Count)
                         throw new ProviderProtocolException(

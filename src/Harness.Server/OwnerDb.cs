@@ -257,6 +257,13 @@ internal static class AccountDirectory
     internal static Task<IReadOnlyList<Guid>> OwnersWithMemoryIndexJobsAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_memory_index_jobs() AS id ORDER BY id", cancellationToken);
 
+    /// <summary>Active owners with queued Wiki passage work, and active owners with an agent that has active memory on.</summary>
+    internal static Task<IReadOnlyList<Guid>> OwnersWithWikiPassageJobsAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_wiki_passage_jobs() AS id ORDER BY id", cancellationToken);
+
+    internal static Task<IReadOnlyList<Guid>> OwnersWithActiveMemoryAsync(string connectionString, CancellationToken cancellationToken) =>
+        ReadAsync(connectionString, "SELECT id FROM harness_owners_with_active_memory() AS id ORDER BY id", cancellationToken);
+
     internal static Task<IReadOnlyList<Guid>> OwnersWithSubagentWorkAsync(string connectionString, CancellationToken cancellationToken) =>
         ReadAsync(connectionString, "SELECT id FROM harness_owners_with_subagent_work() AS id ORDER BY id", cancellationToken);
 

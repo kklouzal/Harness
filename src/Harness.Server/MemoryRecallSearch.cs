@@ -1,0 +1,275 @@
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// Hybrid recall over the Wiki passage index and, optionally, transcript vectors (docs/memory.md#active-memory): a
+/// cosine search and a PostgreSQL English full-text search per source, merged by reciprocal-rank fusion. Wiki passages
+/// rank above transcripts; transcripts keep the small recency weight message recall always had. Every row is read in one
+/// owner-scoped snapshot. Used by active memory and by memory_search.
+/// </summary>
+internal sealed class MemoryRecallSearch(string connectionString)
+{
+    // Reciprocal-rank fusion constant (Cormack et al.); each list contributes 1/(K + rank).
+    internal const int FusionK = 60;
+    internal const double WikiBoost = 1.5;
+    // The former 0.02 recency weight relative to a top semantic score, on the fused scale (two lists at rank 1).
+    internal const double RecencyWeight = 0.02 * 2.0 / (FusionK + 1);
+    internal const int ListSize = 20;
+    private const int TranscriptContentCharacters = 20_000;
+    // Full-text indexing of a transcript message stops here (agent_memories.search_vector); a vector covers the rest.
+    internal const int MaximumIndexedTranscriptCharacters = 20_000;
+
+    internal sealed record Scope(bool Transcripts, Guid? ExcludeConversation, bool ExplicitRemembers, bool WholePageFallback);
+
+    internal sealed record Result(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> VectorBackground);
+
+    private sealed record Row(string Key, bool Wiki, Guid SourceId, string Title, string Header, string Content, DateTime Timestamp,
+        double? Cosine, long? VectorRank, long? LexicalRank, bool LexicalMatch);
+
+    internal static string WikiSql => """
+        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery('english'::regconfig, @tsquery) END AS query),
+        current_passages AS (
+            SELECT p.page_id, p.ordinal, p.header, p.content, p.search_vector, p.embedding, p.embedding_fingerprint,
+                   p.embedding_dimensions, w.title, w.updated_at
+            FROM memory_wiki_passages p
+            JOIN agent_memory_wiki_pages w ON w.id = p.page_id AND w.revision = p.page_revision
+                AND w.owner_user_id = @owner AND w.agent_id = @agent
+            WHERE p.owner_user_id = @owner AND p.agent_id = @agent
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = @owner AND suppression.agent_id = @agent
+                    AND suppression.memory_id = p.page_id)
+        ), vec AS (
+            SELECT page_id, ordinal, row_number() OVER (ORDER BY distance, page_id, ordinal) AS rank
+            FROM (SELECT page_id, ordinal, embedding OPERATOR(public.<=>) @embedding::public.vector AS distance
+                  FROM current_passages
+                  WHERE @embedded AND embedding_fingerprint = @fingerprint AND embedding_dimensions = @dimensions
+                  ORDER BY distance, page_id, ordinal LIMIT @k) nearest
+        ), lex AS (
+            -- A passage whose page/section header names the subject ranks first, as the page's topic always did.
+            SELECT page_id, ordinal, row_number() OVER (ORDER BY topic DESC, relevance DESC, page_id, ordinal) AS rank
+            FROM (SELECT c.page_id, c.ordinal, to_tsvector('english'::regconfig, c.header) @@ q.query AS topic,
+                         ts_rank_cd(c.search_vector, q.query) AS relevance
+                  FROM current_passages c CROSS JOIN q
+                  WHERE q.query IS NOT NULL AND c.search_vector @@ q.query
+                  ORDER BY topic DESC, relevance DESC, c.page_id, c.ordinal LIMIT @k) matched
+        )
+        SELECT 'w:' || c.page_id || ':' || c.ordinal, c.page_id, c.title, c.header, c.content, c.updated_at,
+               CASE WHEN @embedded AND c.embedding_fingerprint = @fingerprint AND c.embedding_dimensions = @dimensions
+                   THEN 1 - (c.embedding OPERATOR(public.<=>) @embedding::public.vector) END,
+               vec.rank, lex.rank, COALESCE(c.search_vector @@ q.query, FALSE)
+        FROM current_passages c CROSS JOIN q
+        LEFT JOIN vec ON vec.page_id = c.page_id AND vec.ordinal = c.ordinal
+        LEFT JOIN lex ON lex.page_id = c.page_id AND lex.ordinal = c.ordinal
+        WHERE vec.rank IS NOT NULL OR lex.rank IS NOT NULL;
+        """;
+
+    // memory_search only: a page whose passages are not yet built at its current revision is matched whole, lexically,
+    // so an edit is never invisible while the indexer catches up; and explicit remembers still awaiting curation.
+    internal static string FallbackSql => """
+        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery('english'::regconfig, @tsquery) END AS query),
+        pages AS (
+            SELECT w.id, w.title, w.markdown, w.updated_at,
+                   (to_tsvector('english'::regconfig, w.title || ' ' || w.path) @@ q.query)::integer * 1000000
+                       + ts_rank_cd(to_tsvector('english'::regconfig, left(w.title || E'\n' || w.markdown, 200000)), q.query) AS relevance
+            FROM agent_memory_wiki_pages w CROSS JOIN q
+            WHERE @fallback AND q.query IS NOT NULL AND w.owner_user_id = @owner AND w.agent_id = @agent
+              AND NOT EXISTS (SELECT 1 FROM memory_wiki_passages p WHERE p.page_id = w.id AND p.page_revision = w.revision)
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = @owner AND suppression.agent_id = @agent AND suppression.memory_id = w.id)
+              AND to_tsvector('english'::regconfig, left(w.title || ' ' || w.path || E'\n' || w.markdown, 200000)) @@ q.query
+        ), remembers AS (
+            SELECT stored.id, stored.content, stored.updated_at,
+                   ts_rank_cd(to_tsvector('english'::regconfig, stored.content), q.query) AS relevance
+            FROM memory_write_candidates stored CROSS JOIN q
+            WHERE @explicit AND q.query IS NOT NULL AND stored.owner_user_id = @owner AND stored.agent_id = @agent
+              AND stored.origin = 'explicit' AND stored.action = 'remember'
+              AND stored.status IN ('pending', 'processing', 'failed')
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = stored.owner_user_id AND suppression.agent_id = stored.agent_id
+                    AND suppression.memory_id = stored.id)
+              AND to_tsvector('english'::regconfig, stored.content) @@ q.query
+        )
+        SELECT 'p:' || id, id, title, 'Page: ' || title, markdown, updated_at, relevance FROM pages
+        UNION ALL
+        SELECT 'e:' || id, id, '', '', content, updated_at, relevance FROM remembers
+        ORDER BY 7 DESC, 2
+        LIMIT @k;
+        """;
+
+    internal static string TranscriptSql => $"""
+        WITH q AS (SELECT CASE WHEN @tsquery = '' THEN NULL ELSE to_tsquery('english'::regconfig, @tsquery) END AS query),
+        excluded AS MATERIALIZED (
+            SELECT @current::uuid AS id WHERE @current::uuid IS NOT NULL
+            UNION SELECT b.conversation_id FROM channel_bindings b WHERE b.owner_user_id = @owner AND b.multi_user
+            UNION SELECT sc.conversation_id FROM channel_binding_subconversations sc
+                JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
+                WHERE sc.owner_user_id = @owner AND b.multi_user
+            UNION SELECT task.child_conversation_id FROM subagent_tasks task WHERE task.owner_user_id = @owner
+        ), eligible AS (
+            SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,
+                   am.embedding_provider_fingerprint, am.embedding_dimensions, am.index_version, am.search_vector,
+                   m.created_at, c.title
+            FROM agent_memories am
+            JOIN messages m ON m.id = am.source_message_id AND m.owner_user_id = @owner
+                AND m.conversation_id = am.conversation_id AND m.role IN ('user', 'assistant')
+                AND {TranscriptVisibility.MessageSql("m")}
+            JOIN conversations c ON c.id = m.conversation_id AND c.owner_user_id = @owner AND c.agent_id = @agent
+            LEFT JOIN runs r ON r.id = m.run_id AND r.owner_user_id = @owner
+            WHERE am.owner_user_id = @owner AND am.agent_id = @agent
+              AND am.conversation_id NOT IN (SELECT id FROM excluded)
+              -- Other people's words: a run of a multi-user channel binding, whatever the binding is now.
+              AND NOT COALESCE(r.multi_user_channel, FALSE)
+              AND NOT EXISTS (SELECT 1 FROM memory_index_jobs job WHERE job.source_message_id = am.source_message_id)
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = am.owner_user_id AND suppression.agent_id = am.agent_id
+                    AND suppression.memory_id IN (am.memory_id, am.source_message_id))
+        ), scored AS (
+            SELECT e.*, GREATEST(1 - (e.embedding OPERATOR(public.<=>) @embedding::public.vector),
+                       COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
+                           FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id = e.source_message_id),
+                           '-Infinity'::double precision)) AS cosine
+            FROM eligible e
+            WHERE @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
+              AND e.index_version = @index_version
+        ), vec AS (
+            SELECT memory_id, row_number() OVER (ORDER BY cosine DESC, memory_id) AS rank
+            FROM (SELECT memory_id, cosine FROM scored ORDER BY cosine DESC, memory_id LIMIT @k) nearest
+        ), lex AS (
+            SELECT memory_id, row_number() OVER (ORDER BY relevance DESC, memory_id) AS rank
+            FROM (SELECT e.memory_id, ts_rank_cd(e.search_vector, q.query) AS relevance
+                  FROM eligible e CROSS JOIN q
+                  WHERE q.query IS NOT NULL AND e.search_vector @@ q.query
+                  ORDER BY relevance DESC, e.memory_id LIMIT @k) matched
+        ), chosen AS (
+            SELECT memory_id FROM vec UNION SELECT memory_id FROM lex
+        )
+        SELECT 't:' || e.memory_id, e.memory_id, e.title, '', left(e.content, {TranscriptContentCharacters}), e.created_at,
+               CASE WHEN @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
+                       AND e.index_version = @index_version
+                   THEN GREATEST(1 - (e.embedding OPERATOR(public.<=>) @embedding::public.vector),
+                       COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
+                           FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id = e.source_message_id),
+                           '-Infinity'::double precision)) END,
+               vec.rank, lex.rank, COALESCE(e.search_vector @@ q.query, FALSE)
+        FROM chosen JOIN eligible e ON e.memory_id = chosen.memory_id CROSS JOIN q
+        LEFT JOIN vec ON vec.memory_id = e.memory_id
+        LEFT JOIN lex ON lex.memory_id = e.memory_id;
+        """;
+
+    /// <summary>The fused candidates (best first, at most <paramref name="limit"/>) and the cosine background of the vector lists.</summary>
+    internal async Task<Result> SearchAsync(Guid owner, Guid agent, IReadOnlyList<string> words, MemoryStore.QueryEmbedding? embedding,
+        Scope scope, int limit, CancellationToken cancellationToken)
+    {
+        var tsquery = ActiveMemoryText.TsQuery(words);
+        var rows = new List<Row>();
+        // One snapshot: curation replaces an explicit request with Wiki content atomically.
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, cancellationToken, System.Data.IsolationLevel.RepeatableRead);
+        await using (var wiki = Command(WikiSql, ownerDb, owner, agent, tsquery, embedding))
+            await ReadAsync(wiki, rows, wiki: true, cancellationToken);
+        if (scope.WholePageFallback || scope.ExplicitRemembers)
+        {
+            await using var fallback = Command(FallbackSql, ownerDb, owner, agent, tsquery, embedding);
+            fallback.Parameters.AddWithValue("fallback", scope.WholePageFallback);
+            fallback.Parameters.AddWithValue("explicit", scope.ExplicitRemembers);
+            await using var reader = await fallback.ExecuteReaderAsync(cancellationToken);
+            long rank = 0;
+            while (await reader.ReadAsync(cancellationToken))
+                rows.Add(new(reader.GetString(0), true, reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetDateTime(5), null, null, ++rank, true));
+        }
+        if (scope.Transcripts)
+        {
+            await using var transcripts = Command(TranscriptSql, ownerDb, owner, agent, tsquery, embedding);
+            transcripts.Parameters.Add("current", NpgsqlDbType.Uuid).Value = (object?)scope.ExcludeConversation ?? DBNull.Value;
+            transcripts.Parameters.AddWithValue("index_version", AttachmentIndexProjection.Version);
+            await ReadAsync(transcripts, rows, wiki: false, cancellationToken);
+        }
+        await ownerDb.CommitAsync(cancellationToken);
+        var now = DateTime.UtcNow;
+        var fused = rows.Select(row => new ActiveMemoryCandidate(row.Key, row.Wiki, row.SourceId, row.Title, row.Header,
+                row.Wiki ? row.Content : BestWindow(row.Content, words), row.Timestamp, row.Cosine, row.LexicalMatch,
+                Fuse(row, now)))
+            .OrderByDescending(candidate => candidate.Fused).ThenBy(candidate => candidate.Key, StringComparer.Ordinal)
+            .Take(limit).ToArray();
+        var background = rows.Where(row => row.VectorRank is not null && row.Cosine is { } cosine && double.IsFinite(cosine))
+            .Select(row => row.Cosine!.Value).OrderDescending().Take(ListSize).ToArray();
+        return new(fused, background);
+    }
+
+    private static double Fuse(Row row, DateTime now)
+    {
+        var score = (row.VectorRank is { } vector ? 1.0 / (FusionK + vector) : 0) + (row.LexicalRank is { } lexical ? 1.0 / (FusionK + lexical) : 0);
+        if (row.Wiki) return score * WikiBoost;
+        var age = Math.Max(0, (now - row.Timestamp.ToUniversalTime()).TotalSeconds);
+        return score + RecencyWeight * Math.Exp(-age / (365.0 * 86400.0));
+    }
+
+    private static NpgsqlCommand Command(string sql, OwnerTransaction ownerDb, Guid owner, Guid agent, string tsquery, MemoryStore.QueryEmbedding? embedding)
+    {
+        var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("tsquery", tsquery);
+        command.Parameters.AddWithValue("k", ListSize);
+        command.Parameters.AddWithValue("embedded", embedding is not null);
+        command.Parameters.Add("embedding", NpgsqlDbType.Text).Value = embedding is null ? DBNull.Value : MemoryStore.ToVectorLiteral(embedding.Vector);
+        command.Parameters.Add("fingerprint", NpgsqlDbType.Bytea).Value = (object?)embedding?.Fingerprint ?? DBNull.Value;
+        command.Parameters.AddWithValue("dimensions", embedding?.Dimensions ?? 0);
+        return command;
+    }
+
+    private static async Task ReadAsync(NpgsqlCommand command, List<Row> rows, bool wiki, CancellationToken cancellationToken)
+    {
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            double? cosine = reader.IsDBNull(6) ? null : reader.GetDouble(6);
+            if (cosine is { } value) MemorySemanticScore.RequireFinite(value, reader.GetGuid(1), wiki ? "wiki passage" : "message");
+            rows.Add(new(reader.GetString(0), wiki, reader.GetGuid(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                reader.GetDateTime(5), cosine, reader.IsDBNull(7) ? null : reader.GetInt64(7),
+                reader.IsDBNull(8) ? null : reader.GetInt64(8), reader.GetBoolean(9)));
+        }
+    }
+
+    /// <summary>
+    /// memory_search's results from fused candidates: an exact duplicate body takes one slot (separate identities stay
+    /// stored), at most two passages of one page, and each a Wiki page's (or explicit request's) memory id with its
+    /// passage under its header as the snippet.
+    /// </summary>
+    internal static IReadOnlyList<(Guid Id, string Snippet)> ToolResults(IReadOnlyList<ActiveMemoryCandidate> candidates, int limit,
+        ISet<string> seenContent)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(limit, MemoryTools.MaxLimit);
+        var results = new List<(Guid, string)>(limit);
+        var perPage = new Dictionary<Guid, int>();
+        foreach (var candidate in candidates)
+        {
+            if (results.Count == limit) break;
+            perPage.TryGetValue(candidate.SourceId, out var shown);
+            if (shown == 2) continue;
+            if (!seenContent.Add(NormalizeBody(candidate.Content))) continue;
+            perPage[candidate.SourceId] = shown + 1;
+            results.Add((candidate.SourceId, MemoryTools.Snippet(candidate.Header.Length == 0 ? candidate.Content : candidate.Header + "\n" + candidate.Content)));
+        }
+        return results;
+    }
+
+    internal static string NormalizeBody(string content) =>
+        string.Join(' ', content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+
+    /// <summary>A long transcript message is represented by its ~600-character window that shares the most query words.</summary>
+    internal static string BestWindow(string content, IReadOnlyList<string> words)
+    {
+        if (content.Length <= WikiPassages.TargetLength) return content;
+        var query = words.ToHashSet(StringComparer.Ordinal);
+        string? best = null;
+        var bestScore = -1;
+        foreach (var window in WikiPassages.Cut(content, WikiPassages.TargetLength))
+        {
+            var score = ActiveMemoryText.ContentWords(window).Count(query.Contains);
+            if (score > bestScore) (best, bestScore) = (window, score);
+        }
+        return best ?? TextBounds.Truncate(content, WikiPassages.TargetLength);
+    }
+}

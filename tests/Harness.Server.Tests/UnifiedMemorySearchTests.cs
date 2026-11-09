@@ -14,15 +14,15 @@ public sealed class UnifiedMemorySearchTests
             for (var index = 0; index < MemoryTools.MaxLimit; index++)
                 await wiki.UpsertAsync(owner, agent, $"page-{index}", "Older reference", $"older alpha only entry {index}");
             var fresh = await queue.EnqueueAsync(owner, agent, MemoryEditAction.Remember, "alpha beta gamma");
-            var results = await wiki.SearchRecallAsync(owner, agent, "ALPHA beta gamma gamma", MemoryTools.MaxLimit);
+            var results = await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "ALPHA beta gamma gamma", MemoryTools.MaxLimit, CancellationToken.None);
             Assert.Equal(MemoryTools.MaxLimit, results.Count);
             Assert.Equal(fresh.Id, results[0].Id);
             Assert.Equal("alpha beta gamma", results[0].Content);
-            Assert.Equal(fresh.Id, Assert.Single(await wiki.SearchRecallAsync(owner, agent, "alpha beta gamma", 1)).Id);
-            Assert.Empty(await wiki.SearchRecallAsync(owner, agent, "! a _", 1));
-            Assert.Empty(await wiki.SearchRecallAsync(owner, agent, "nonexistent", 1));
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => wiki.SearchRecallAsync(owner, agent, "alpha", 0));
-            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => wiki.SearchRecallAsync(owner, agent, "alpha", MemoryTools.MaxLimit + 1));
+            Assert.Equal(fresh.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha beta gamma", 1, CancellationToken.None)).Id);
+            Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "! a _", 1, CancellationToken.None));
+            Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "nonexistent", 1, CancellationToken.None));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha", 0, CancellationToken.None));
+            await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "alpha", MemoryTools.MaxLimit + 1, CancellationToken.None));
         });
 
     [PostgreSqlFact]
@@ -62,10 +62,10 @@ public sealed class UnifiedMemorySearchTests
                 command.Parameters.AddWithValue("suppressed", suppressed.Id);
                 await command.ExecuteNonQueryAsync();
             }
-            var results = await wiki.SearchRecallAsync(owner, agent, "marker", 12);
+            var results = await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "marker", 12, CancellationToken.None);
             Assert.Equal(new[] { page.Id, pending.Id, failed.Id, processing.Id }.Order(), results.Select(result => result.Id).Order());
-            Assert.Empty(await wiki.SearchRecallAsync(Guid.NewGuid(), agent, "marker", 12));
-            Assert.Empty(await wiki.SearchRecallAsync(owner, Guid.NewGuid(), "marker", 12));
+            Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, Guid.NewGuid(), agent, "marker", 12, CancellationToken.None));
+            Assert.Empty(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, Guid.NewGuid(), "marker", 12, CancellationToken.None));
             Assert.NotNull((await queue.GetReceiptAsync(owner, agent, pending.Id))!.Content);
             Assert.Null((await queue.GetReceiptAsync(owner, agent, suppressed.Id))!.Content);
             Assert.Null((await queue.GetReceiptAsync(owner, agent, curated.Id))!.Content);
@@ -94,8 +94,8 @@ public sealed class UnifiedMemorySearchTests
             var expected = new[] { page.Id, remembered.Id }.Order().ToArray();
             for (var iteration = 0; iteration < 3; iteration++)
             {
-                Assert.Equal(expected, (await wiki.SearchRecallAsync(owner, agent, "tie", 2)).Select(result => result.Id));
-                Assert.Equal(expected[0], Assert.Single(await wiki.SearchRecallAsync(owner, agent, "tie", 1)).Id);
+                Assert.Equal(expected, (await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "tie", 2, CancellationToken.None)).Select(result => result.Id));
+                Assert.Equal(expected[0], Assert.Single(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "tie", 1, CancellationToken.None)).Id);
             }
         });
 
@@ -106,16 +106,17 @@ public sealed class UnifiedMemorySearchTests
             var wiki = new MemoryWikiStore(connectionString);
             var queue = new MemoryEditQueue(connectionString);
             var saved = await queue.EnqueueAsync(owner, agent, MemoryEditAction.Remember, "transition marker");
-            Assert.Equal(saved.Id, Assert.Single(await wiki.SearchRecallAsync(owner, agent, "transition marker", 12)).Id);
+            Assert.Equal(saved.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "transition marker", 12, CancellationToken.None)).Id);
             var claims = await queue.ClaimBatchAsync(10);
             Assert.Equal(saved.Id, Assert.Single(claims).Id);
-            Assert.Equal(saved.Id, Assert.Single(await wiki.SearchRecallAsync(owner, agent, "transition marker", 12)).Id);
+            Assert.Equal(saved.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "transition marker", 12, CancellationToken.None)).Id);
             Assert.True(await queue.ApplyAndCompleteAsync(claims,
                 [new(CuratorPageAction.Upsert, "transition", "Transition", "transition marker curated", null, null)],
                 [], [], []));
-            var result = Assert.Single(await wiki.SearchRecallAsync(owner, agent, "transition marker", 12));
+            var result = Assert.Single(await MemoryRecallTestSupport.RecallAsync(connectionString, owner, agent, "transition marker", 12, CancellationToken.None));
             Assert.Equal((await wiki.GetAsync(owner, agent, "transition"))!.Id, result.Id);
-            Assert.Equal("transition marker curated", result.Content);
+            // A Wiki result is its passage under the page header (memory_search's passage contract).
+            Assert.Equal("Page: Transition\ntransition marker curated", result.Content);
             Assert.Null((await queue.GetReceiptAsync(owner, agent, saved.Id))!.Content);
         });
 

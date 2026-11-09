@@ -101,6 +101,7 @@ builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
+builder.Services.AddSingleton<ActiveMemoryService>();
 builder.Services.AddSingleton<EmbeddingSpaceGuard>();
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
@@ -723,6 +724,7 @@ app.MapCronJobs();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();
+app.MapActiveMemory();
 app.MapContextInjections();
 app.MapStorageGovernance();
 app.MapCoding();

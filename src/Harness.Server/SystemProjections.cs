@@ -117,7 +117,8 @@ internal static class SystemProjections
                       'harness_owners_with_queued_exec_jobs', 'harness_owners_with_pending_wakes',
                       'harness_owners_with_goal_evidence', 'harness_owners_with_memory_index_jobs',
                       'harness_owners_with_subagent_work', 'harness_owners_with_device_jobs',
-                      'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices')
+                      'harness_owners_with_paused_runs', 'harness_owners_with_provider_wait_notices',
+                      'harness_owners_with_wiki_passage_jobs', 'harness_owners_with_active_memory')
             LOOP
                 EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
                 EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
