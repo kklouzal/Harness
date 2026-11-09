@@ -1352,9 +1352,9 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         }
     }
 
-    private static async Task<Fixture> CreateFixture()
+    private static async Task<Fixture> CreateFixture(string? schemaConnectionString = null)
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var connectionString = schemaConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
             connectionString, $"exec-job-{Guid.NewGuid():N}", "Exec Job User",
             "http://stub/prefix/", "test-model"));
@@ -1384,11 +1384,14 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
 
     // AC39's other half, spec 13.3: a daemon is live work even with no output, however long a timer has to run. A real process
     // under the real job worker holds the Pod through idle passes; only when it ends does the same pass stop it, the timer still waiting.
+    // A schema of its own: another class's coordinator in the shared one would retire this owner's generation on its pass.
     [PostgreSqlFact]
     public async Task AC39_ARunningDaemonKeepsThePodWhileAFutureTimerDoesNot()
     {
         var token = TestContext.Current.CancellationToken;
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var fixture = await CreateFixture(schema.ConnectionString);
         var workspace = Workspace(fixture);
         var runtime = new TestExecRuntime(workspace);
         await using var rig = new OwnerRuntimeCoordinatorPostgreSqlTests.WorkRig(fixture.ConnectionString, runtime);

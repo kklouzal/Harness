@@ -10,11 +10,13 @@ public sealed partial class RunWorkerPostgreSqlTests
     // AC39 end to end, spec 13.3: the model schedules a timer through the real tool in a real run, so nothing it holds pins the
     // Pod and a reconcile stops it. The real wake worker then delivers the timer as a queued run, which starts nothing by itself:
     // a new generation comes only when that run reaches a tool that needs one. Only the Pod is a stand-in (staging proves a real one).
+    // A schema of its own: another class's coordinator in the shared one would retire this owner's generation on its pass.
     [PostgreSqlFact]
     public async Task AC39_AFutureTimerReleasesComputeThroughAStopAndLaterWakesANewGeneration()
     {
         var token = TestContext.Current.CancellationToken;
-        var fixture = await CreateFixture();
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreatePrivateInstanceFixture(schema);
         var workspaces = Workspace(fixture);
         await using var rig = new OwnerRuntimeCoordinatorPostgreSqlTests.WorkRig(fixture.ConnectionString,
             new InProcessExecRuntime(root => workspaces.EnsureAgentWorkspace(root.OwnerUserId, root.AgentId)));
