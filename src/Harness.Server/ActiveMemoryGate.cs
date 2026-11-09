@@ -198,9 +198,10 @@ internal static class ActiveMemoryProfile
         // review/active-memory/evidence/calibration-depth4.md: two-fold held-out precision 1.00 strict, 0.97 summarize.
         [$"embedding:embeddinggemma2#{DefaultFormatsDigest}|reranker:qwen3-reranker"] = new(
             Strict: new(0.05, 0, ActiveMemoryGateThresholds.MaximumBypass), Summarize: new(0.05, 0, ActiveMemoryGateThresholds.MaximumBypass)),
-        // Held-out precision 0.89 strict, 0.73 summarize.
+        // review/active-memory/evidence/calibration-d13-sweep.md: strict fitted at the 0.98 target (held-out precision 0.97,
+        // 1 of 70 unrelated messages fired); summarize held-out precision 0.73.
         [$"embedding:embeddinggemma2#{DefaultFormatsDigest}|reranker:{NoReranker}"] = new(
-            Strict: new(0.61, 0, 0.65), Summarize: new(0.59, 0.06, 0.6)),
+            Strict: new(0.66, 0.04, ActiveMemoryGateThresholds.MaximumBypass), Summarize: new(0.59, 0.06, 0.6)),
     }.ToFrozenDictionary(StringComparer.Ordinal);
 }
 

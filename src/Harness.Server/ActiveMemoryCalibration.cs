@@ -9,7 +9,8 @@ using Npgsql;
 /// </summary>
 internal static class ActiveMemoryCalibration
 {
-    internal const double StrictTarget = 0.90;
+    // Owner decision 2026-11-09: as few false notes as possible, at some cost in recall (design: about 90 %).
+    internal const double StrictTarget = 0.98;
     internal const double SummarizeTarget = 0.70;
     internal const int MinimumMessages = 40;
     internal const int MinimumPositives = 8;
