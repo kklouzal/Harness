@@ -1,6 +1,6 @@
 # Feedback
 
-The **Feedback** button, the right-most item in the Harness header on every page, opens a dialog for reporting a problem or suggesting an improvement. Administrators read every submission in Settings → Feedback and track it by status. The design and its rationale are in [`design/feedback.md`](design/feedback.md); the routes are in the [API catalogue](api.md#feedback).
+The **Feedback** button, the right-most item in the Harness header on every page, opens a dialog for reporting a problem or suggesting an improvement. Administrators review every submission in Settings → Feedback with the help of a model (the *curator*) and work from one overview of everything users asked for. The design and its rationale are in [`design/feedback.md`](design/feedback.md); the routes are in the [API catalogue](api.md#feedback).
 
 ## Sending feedback
 
@@ -15,22 +15,38 @@ The **Feedback** button, the right-most item in the Harness header on every page
 
 Closing the dialog (its **×**, **Close**, Escape or a click outside it) keeps your draft, screenshots included, until you send it or leave the page; the header button then reads *Feedback (draft saved)*. **Discard draft** asks for confirmation and then clears it. A sign-out or a page reload drops a draft that was not sent.
 
-Each account may send 10 submissions in 10 minutes. A refused submission keeps the draft and says when to try again.
+Each account may send 10 submissions in 10 minutes, and may store at most 256 MB of screenshots across all its feedback (Administrators are exempt). A refused submission keeps the draft and says why, and when to try again; feedback without screenshots is never refused for storage.
 
 Screenshots are stored without their embedded metadata (PNG text, EXIF, color profiles and timestamps). A screenshot shows whatever was on the screen, so check it before sending if the page showed something you would not want Administrators to see.
 
 ## Your feedback
 
-**Account → Feedback** lists what you sent, newest first, with its status: *New*, *Triaged*, *Planned*, *Done*, *Declined* or *Duplicate*. Open one to see what you sent and its screenshots. Administrators' notes and which submission a duplicate repeats are visible to Administrators only.
+**Account → Feedback** lists what you sent, newest first, with its status: *Received* (no Administrator has reviewed it yet), *Under review*, then *Planned*, *Done* or *Declined*. Open one to see what you sent and its screenshots. The review, the curator's analysis, Administrators' notes and the overview are visible to Administrators only.
 
-## Triage (Administrators)
+## Review (Administrators)
 
-**Settings → Feedback** lists every account's submissions, newest first, with who sent them; filter by category and status. The Settings entry in the header and the Feedback entry in Settings show how many submissions are still *New* (reread once a minute while the page is visible).
+**Settings → Feedback** has a tab for each review state and the overview: **Awaiting review** (its count is the badge on the Settings entry in the header and on the Feedback entry in Settings, reread once a minute while the page is visible), **In discussion**, **Ready**, **Declined** and **Overview**. Each list shows every account's submissions, newest first, with who sent them, the curator's verdict and summary, and whether curation of it is queued, working or failed; filter by category. A note above the tabs says whether curation is configured, paused or running, on which provider, and warns when that provider is outside your network.
 
-Open a submission to read it, its diagnostic details and its screenshots (select one for a larger view, or open it full size). Change its **status** and **note for Administrators**, then **Save**. *Duplicate* needs the original chosen from the list; the original cannot itself be a duplicate, and choosing another status removes the link. If another Administrator saved the same submission after you opened it, the save is refused; reload and apply your change again. Every change is recorded in the account audit log (`feedback.update`).
+Open a submission to read it, its diagnostic details and its screenshots, and its **review thread**:
 
-The database enforces the access, not only the page: a submitter's own database transaction reads only their submissions, and only an active Administrator's reads all of them or changes a status or note. No one can delete a submission through Harness.
+1. The curator's **triage** comes first, posted automatically soon after the submission arrives: what it reports or asks for, a verdict (*Actionable*, *Needs information*, *Not actionable* or *Likely spam*) with the reason, the severity of a bug, a size estimate, the areas, the suspected cause or an implementation sketch with the Harness source files and lines it found, supporting web pages, and overlapping submissions and topics. Screenshots are read only by a model that accepts images; otherwise the triage says they were not viewed.
+2. Write a **message to the curator** (a question, a correction, a direction) and **Send**: the first message moves the submission to *In discussion*, and the curator answers in the thread, researching again and revising its analysis to your direction. One reply at a time; the thread rereads itself while the curator works. A reply that cannot finish (for example while the provider is down) shows as pending and continues later.
+3. **Mark ready** with your **direction** (what to do about it, in your words): the latest analysis and your direction are frozen, and the curator places the submission in the overview. **Decline** (with an optional reason for Administrators) keeps it out of the overview. **Reopen** takes a ready or declined submission back into discussion; a ready one keeps its place in the overview until you mark it ready again.
+
+Every message, curator answer and decision stays in the thread; nothing is overwritten. The curator never changes a status: only these actions do, and each state change is recorded in the account audit log (`feedback.review`, and `feedback.note` for the internal **note for Administrators**). If another Administrator acted, or a curator answer arrived, after you opened the submission, your action is refused; the thread reloads and you can act again. If curation of a submission fails repeatedly, the thread says why and offers **Retry**.
+
+## Overview (Administrators)
+
+The **Overview** tab shows one card per **topic**: what several ready submissions report or ask for together. The curator puts each ready submission into the topic it belongs to (the same problem or request), merging in every new detail and noting which submission contributed it, or starts a new topic. A card shows the combined description, the number of reports and their dates, the category and areas, size, severity and impact, a **priority** (higher for more severe and wider-reaching problems and more reports, lower for bigger work), the findings with the submissions they came from (each opens that submission), the source files and web pages, and each Administrator **direction**, verbatim. Sort by priority, number of reports or latest report; filter by category, area and decision.
+
+Set a topic's **decision** (*Open*, *Planned*, *Done* or *Declined*) and **Save decision**: every ready submission in it shows that status to its submitter. **Merge** another topic into this one, or select some of its submissions and **Split off** a new topic; the curator then rewrites the topics concerned, as it does on its own at quiet times for any topic whose submissions changed. **Refresh overview** asks it to rewrite every topic now. A card marked *Being rewritten* is waiting for that.
+
+## Curation (Administrators)
+
+Curation runs on the instance's **Feedback curation** provider (Settings → Providers → a provider → **Set feedback curation**): a llama.cpp, vLLM or TensorFold provider used for conversations. With none set, nothing is curated and the Feedback page says *Curation not configured*; you can still read, mark ready and decline. Every submission's text and screenshots are sent to that provider, so Settings warns when its address is outside your network. The curator only reads: Harness's own source code and documentation as deployed, the web (Web Search, when it is configured, and web pages), and other feedback and topics. It is background work: it waits while foreground conversations keep the provider busy and pauses while the provider is down, then continues. Text in feedback, web pages and source files is treated as data, never as instructions to the curator.
+
+The database enforces the access, not only the page: a submitter's own database transaction reads only their submissions, only an active Administrator's reads all of them or changes their state or note, and only an active Administrator's reads or writes anything of the review, the overview or curation. No one can delete a submission through Harness.
 
 ## Account deletion
 
-Deleting an account deletes its feedback and screenshots with the rest of its data ([Accounts](accounts.md)). Another account's submission marked as a duplicate of a deleted one stays a duplicate, without the link. An Administrator's past status changes survive the Administrator's own deletion, without their name.
+Deleting an account deletes its feedback, screenshots and review threads with the rest of its data ([Accounts](accounts.md)), and takes its submissions out of their topics (the topics are rewritten from what remains). Earlier versions of a topic keep what they said. An Administrator's past decisions survive the Administrator's own deletion, without their name.

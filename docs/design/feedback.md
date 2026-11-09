@@ -1,16 +1,17 @@
 # Feedback (design)
 
-Status: **implemented** on branch `audit2/feedback` (schema version 10, not yet released): sections 1 to 6. The as-built record,
-evidence and deviations are in `review/feedback/implementation.md`; the user contract is [`docs/feedback.md`](../feedback.md) and the
-routes are in [`docs/api.md#feedback`](../api.md#feedback). Section 7 is a **proposal for owner approval** (curation of each
-submission by a model), not built. Owner decisions are marked **(owner)**.
+Status: **implemented** on branches `audit2/feedback` (sections 1 to 6) and `audit2/fbcurate` (section 7, curation), together
+schema version 10, not yet released. The as-built record, evidence and deviations are in `review/feedback/implementation.md`; the
+owner-approved curation plan is `review/feedback/curation-plan.md`; the user contract is [`docs/feedback.md`](../feedback.md) and the
+routes are in [`docs/api.md#feedback`](../api.md#feedback). Owner decisions are marked **(owner)**.
 
 ## 1. What it does
 
 A **Feedback** button, the right-most item of the header on every page **(owner)**, opens a modal dialog (not another view)
 **(owner)**. The user picks a category, writes the feedback, optionally adds PNG screenshots (paste, drop, choose files, or *Take
-screenshot* of Harness without the dialog) **(owner)**, keeps or removes the diagnostic details, and sends it. Administrators list,
-read and triage every submission **(owner)**; submitters see their own and its status.
+screenshot* of Harness without the dialog) **(owner)**, keeps or removes the diagnostic details, and sends it. A model, the curator,
+triages each submission and discusses it with the Administrators, who mark it ready for one overview of everything users asked
+for, or decline it (section 7) **(owner)**; submitters see their own and its status.
 
 ## 2. The contract
 
@@ -23,10 +24,11 @@ read and triage every submission **(owner)**; submitters see their own and its s
 | Stored bytes | ancillary chunks dropped (text, EXIF, ICC, time, physical size) | Pasted system screenshots carry metadata (device names, times, software); the pixels are what matter. A colour profile is lost, which can shift colours of a wide-gamut paste slightly. |
 | Request | multipart; refused unread above 16 MiB + 256 KiB; held under the shared `MediaMemoryGate` | Multipart is the attachment upload's convention; base64 JSON would add a third and need the whole body parsed at once. |
 | Context | optional JSON object ≤ 4,096 bytes, exactly `route`, `view`, `userAgent`, `viewport {width,height}`, `devicePixelRatio`, `timestamp`, `theme`, each typed and bounded, rebuilt by the server, plus the server's `harnessVersion` | **(owner)** shown in the dialog with a checkbox, on by default. The server rebuilds it, so nothing else can be smuggled in. The version is the server's (`Harness:SourceCommit`, from the Pod annotation through the downward API), not the client's claim; no image carried its source revision before this (`.git` is not in the build context). |
-| Rate | 10 submissions per account in any 10 minutes | Room for a burst of genuine reports. Counted in the database under a per-account transaction lock, so it holds across restarts and replicas and concurrent requests cannot pass it. Worst case 160 MB of screenshots per account per 10 minutes; a storage budget is an open owner decision. |
-| Status | `new`, `triaged`, `planned`, `done`, `declined`, `duplicate`; any to any, Administrators only | **(owner)**. Triage is not a strict workflow. |
-| Duplicate | `duplicate` needs `duplicate_of` naming another submission that is not itself a duplicate; other statuses clear it | No chains, hence no cycles (each link's target was a non-duplicate when linked; updates are serialized by one transaction lock). If the original is deleted (its submitter's account), the link becomes null and the status stays: an honest "duplicate of something gone". |
-| Note | ≤ 4,000 characters, Administrators only, not shown to the submitter | A triage note may name other accounts' reports. Telling the submitter something is a separate, later feature (owner decision). |
+| Rate | 10 submissions per account in any 10 minutes | Room for a burst of genuine reports. Counted in the database under a per-account transaction lock, so it holds across restarts and replicas and concurrent requests cannot pass it. |
+| Storage budget | a non-Administrator's stored screenshots ≤ 256 MiB across all their feedback; Administrators exempt | **(owner)** a budget. 256 MiB is sixteen submissions at the 16 MB maximum, or several hundred typical half-megabyte captures: room for every genuine report, while one account cannot fill the database (the rate limit alone admits 160 MB per 10 minutes). Checked under the same per-account lock; refused `413 screenshot_storage_full` with the account's use. Feedback cannot be deleted, so the budget is for the account's lifetime. |
+| Review state | `awaiting_review` → `in_discussion` (an Administrator's first message) → `ready` (Mark ready) or `declined` (Decline); Reopen returns a ready or declined one to `in_discussion` | **(owner)** the tabs of section 7. Only an Administrator's action changes it, never curation **(owner)**. |
+| Submitter status | `received` (awaiting review), `under_review`, then `planned`, `done` or `declined` | **(owner)** the submitter sees status only: derived from the review state and the decision of the overview topic the submission is in (`resolution`, copied onto each ready member). |
+| Note | ≤ 4,000 characters, Administrators only, not shown to the submitter | **(owner)** internal; no submitter-visible reply. |
 
 ## 3. Take screenshot: method selection (D9/D17)
 
@@ -61,93 +63,201 @@ CSP admits no `blob:` image; the Administrator's view loads screenshots from the
 
 `FeedbackSchema.Sql` (`src/Harness.Server/Feedback/FeedbackSchema.cs`), applied after schema 9's step:
 
-- `feedback`: `id`, `owner_user_id` (the submitter; `ON DELETE CASCADE`), `category`, `body`, `context jsonb` (nullable), `status`
-  (default `new`), `duplicate_of` (self-reference, `ON DELETE SET NULL`), `admin_note`, `status_changed_by` (`ON DELETE SET NULL`),
-  `status_changed_at`, `revision` (optimistic concurrency), `created_at`, `updated_at`; checks for every bound above; indexes for the
-  submitter's list, the global list and the duplicate link.
+- `feedback`: `id`, `owner_user_id` (the submitter; `ON DELETE CASCADE`), `category`, `body`, `context jsonb` (nullable),
+  `review_state` (default `awaiting_review`), `resolution` (the topic's decision; only when ready), `admin_note`, `admin_direction`
+  (exactly when ready), `ready_sequence` (the frozen analysis), `decline_reason` (only when declined), `state_changed_by`
+  (`ON DELETE SET NULL`), `state_changed_at`, `revision` (optimistic concurrency), `created_at`, `updated_at`; checks for every bound
+  and invariant above; indexes for the submitter's list, the global list and each review state's list.
 - `feedback_screenshots`: `id`, `feedback_id` (`ON DELETE CASCADE`), `ordinal` 0–15 unique per feedback, `width`, `height`,
   `byte_length` ≤ 1 MiB, `content bytea` (storage `EXTERNAL`: PNG does not compress further).
 
 Screenshots are stored in the database, not the managed attachment store: an attachment row requires an agent, a conversation and a
 workspace path (`message_attachments`), and a screenshot belongs to none of them (S2: the existing store does not fit the contract).
 
+The curation tables are in section 7.6.
+
 Row-level security (`RowLevelSecurity.FeedbackTables`) uses the existing owner setting plus an Administrator predicate read from
 `users` (role `Administrator`, state `active`): `feedback` read = own or Administrator; insert = own; update = Administrator; no
-delete policy. `feedback_screenshots` read follows the feedback's visibility; insert only into one's own feedback. The routes apply
-the same role gate first; the database is the backstop, so a demoted or disabled Administrator's transaction sees no one else's.
+delete policy. `feedback_screenshots` read follows the feedback's visibility; insert only into one's own feedback. Every curation
+table: all commands for an active Administrator only. The routes apply the same role gate first; the database is the backstop, so a
+demoted or disabled Administrator's transaction sees no one else's feedback and no curation row.
 
-Account deletion (`AccountPurge`, last step) deletes the account row in its own owner transaction; the cascade removes its feedback
-and screenshots (referential actions are not subject to row security), clears links to it and the status-changer reference.
+Account deletion (`AccountPurge`, last step) deletes the account row in its own owner transaction; the cascade removes its feedback,
+screenshots, review threads, embeddings, jobs and topic membership (referential actions are not subject to row security) and clears
+references to it as an actor. A topic whose members changed is stale (its current version was written from other members) and is
+rewritten by the idle refresh; earlier topic versions keep what they said (section 7.8).
 
-Down-migration: `SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql` drops both tables.
+Down-migration: `SchemaVersionTenPostgreSqlTests.RestoreSchemaNineSql` drops the eight tables and the Feedback curation provider default.
 
 ## 5. Web
 
 - `FeedbackProvider` (in the App, inside the session boundary) owns the draft for the page session, the dialog and an Administrator's
-  count of `new` submissions (polled once a minute while visible with the existing `pollWhileVisible`, and after a submission or a
-  triage save; no new socket protocol). The draft is cleared by sending or by *Discard draft* (confirmed); closing keeps it and the
+  count of submissions awaiting review (polled once a minute while visible with the existing `pollWhileVisible`, and after a
+  submission or a review action; no new socket protocol). The draft is cleared by sending or by *Discard draft* (confirmed); closing keeps it and the
   button's name becomes "Feedback (draft saved)"; signing out unmounts it.
 - The dialog uses the app's `Dialog` primitive (native modal `<dialog>`: inert page, focus inside, Escape and backdrop close, focus
   returns to the button). Visible labels, a category radio group, errors linked by `aria-describedby` and marked `aria-invalid`, a
   polite status for added and removed screenshots. The button keeps its accessible name when its label is hidden (below 1600 px wide).
-- Account → Feedback lists one's own submissions; Settings → Feedback (Administrators; the existing Settings sections are where
-  instance administration lives) lists all with category and status filters, a detail with a screenshot viewer, and the triage form
-  (status, duplicate-of chosen from the loaded list, note). The Settings header entry and section show the count of new submissions.
+- Account → Feedback lists one's own submissions with their status; Settings → Feedback (Administrators; the existing Settings
+  sections are where instance administration lives) is the review page of section 7.7. The Settings header entry and section show
+  the count awaiting review.
 
 ## 6. Tests
 
-Server: `FeedbackContractTests` (PNG, sizes, count, total, body, category, context), `FeedbackPostgreSqlTests` (ownership and
-Administrator access through the API and directly under row-level security, limits over HTTP, status and duplicate rules, revision
-conflicts, the rate limit under concurrency, account deletion), `SchemaVersionTenPostgreSqlTests` (in-place migration equals a fresh
-schema, policies included; down-SQL), `EndpointClassificationTests`, `RowLevelSecurityPostgreSqlTests`. Web: `feedback.test.ts`;
-`scripts/test-feedback.mjs` (`npm run test:feedback`) under the production CSP.
+Server: `FeedbackContractTests` (PNG, sizes, count, total, body, category, context, states and texts), `FeedbackPostgreSqlTests`
+(ownership and Administrator access through the API and directly under row-level security, limits over HTTP, the storage budget,
+the review actions against the revision read and what the submitter sees, the rate limit under concurrency, account deletion),
+`FeedbackCurationOutputTests`, `FeedbackSourceSnapshotTests`, `FeedbackCurationPostgreSqlTests` (section 7.9),
+`SchemaVersionTenPostgreSqlTests` (in-place migration equals a fresh schema, policies included; down-SQL with every kind of row),
+`EndpointClassificationTests`, `RowLevelSecurityPostgreSqlTests`. Web: `feedback.test.ts`, `feedbackCuration.test.ts`,
+`providerRegistry.test.ts`; `scripts/test-feedback.mjs` (`npm run test:feedback`) under the production CSP.
 
-## 7. Proposal: curating each submission (for owner approval; not built)
+## 7. Curation
 
-**Goal.** When feedback arrives, a model call prepares it for the Administrator: a title and summary, a suggested category, likely
-duplicates among existing feedback, an assessment of whether it is actionable, and research notes. It suggests; it never changes the
-submission's status, category or link by itself. An Administrator applies a suggestion with one action.
+The owner-approved plan (`review/feedback/curation-plan.md`, 2026-11-09) **(owner)**: model calls do the upfront curation, vetting and
+research (the web and Harness's own source), so Administrators get one high-level overview of everything users submitted and can
+pick what to build. Four stages: triage on submission, a review conversation, placement in the overview on Mark ready, and the
+overview itself. No automatic status changes, ever **(owner)**; no provider, no curation **(owner)**; web research allowed **(owner)**;
+duplicates are merged into topics, never discarded **(owner)**: the base feature's `duplicate` status and link are gone, and a topic
+holds every submission that says the same thing, each with what it added.
 
-**Trigger and execution.** The submission transaction also inserts a `feedback_curation_jobs` row (the pattern of
-`memory_wiki_passage_jobs` and the skill-learning jobs: `available_at`, `attempts`, `lease_id`, `locked_at`, `last_error`). A hosted
-worker claims due jobs with a lease, takes a background slot from `BackgroundProviderLoadGate` (so curation always yields to
-foreground chats), calls the provider, writes the result and deletes the job; failures back off exponentially up to a bounded number
-of attempts, then stay visible as failed with a *Retry* action for Administrators. An edit to a submission (none exists today) or an
-Administrator's *Curate again* re-arms the job.
+### 7.1 Stages and states
 
-**Provider.** A new instance default role, **Feedback curator** (`provider_defaults.default_feedback_curator_provider_id`, shared
-providers only, like the memory curator), unset by default: no default, no curation. Proposed default for this deployment: the same
-provider as the memory curator. **(owner decision)**
+| Stage | Trigger | Model call | Result |
+|---|---|---|---|
+| 1. Triage | a submission awaiting review without a triage (the worker queues one job each, so a backlog is triaged once a provider is set) | research, vet, cite, find overlaps; `submit_analysis` | the first message of the review thread (`triage`); the state stays *awaiting review* |
+| 2. Review | each Administrator message (the first moves it to *in discussion*) | the same tools, revising to the direction; `submit_analysis` | the next thread message (`curator`); one reply at a time |
+| 3. Overview | Mark ready (freezes the latest analysis and the direction, verbatim) | join a topic or create one, merging new detail with attribution; `submit_overview` | a new topic version, membership with the contribution, the topic's decision on the submission |
+| 3b. Rewrite | a merge or split, **Refresh overview**, or at idle any topic whose members changed | rewrite from the current members; `submit_topic` | a new topic version |
 
-**Inputs.**
-1. The submission: category, body, context, and its screenshots as image input when the provider supports images (downscaled to the
-   model's media limit; otherwise their count and sizes only).
-2. Duplicate candidates: an embedding of title-less text (category + body) with the existing default embedding provider, stored per
-   submission and fingerprint (`feedback_embeddings`, as the memory index stores vectors), combined with PostgreSQL full-text search
-   (`websearch_to_tsquery` over a generated `tsvector`), reciprocal-rank fused like active memory's retrieval: the top 8 among
-   non-duplicate submissions, each given to the model as id, date, category, status and its curated summary (or excerpt).
-3. Research: by default the Harness documentation index and the guide the context's `view` points at (static, in the image). Web
-   Search (the instance Brave tool) only if the owner allows it, with its per-call limits. **(owner decision)**
+Decline keeps a submission out of the overview (it leaves its topic, and its pending reply or placement is withdrawn); Reopen takes a
+ready or declined one back to discussion (a ready one keeps its topic until it is placed again). Mark ready withdraws a pending
+reply. Each event is a thread message (`ready` with the direction, `declined` with the optional reason, `reopened`).
 
-**Output** (one JSON object validated against a schema; anything else is a failed attempt): `title` (≤ 120 characters), `summary`
-(≤ 1,000), `suggestedCategory`, `duplicates` (≤ 5 of `{ id, confidence 0–1, reason ≤ 300 }`, ids only from the candidates given),
-`assessment` (`actionable`, `needs_information`, `not_actionable` or `abusive`, with reasons ≤ 600), `questionsForSubmitter` (≤ 3),
-`researchNotes` (≤ 2,000), plus the provider, model, fingerprint and token usage of the call.
+### 7.2 Provider
 
-**Storage** (this would be added to schema 10 while it is unreleased, else as schema 11):
-`feedback_curations (feedback_id PK → feedback ON DELETE CASCADE, attempt, status, provider_id, provider_name, model, output jsonb,
-error, input_tokens, output_tokens, created_at)`, `feedback_curation_jobs`, `feedback_embeddings`, and a generated `search_vector` on
-`feedback`. Row security: curation rows are Administrators' only (the submitter does not see them). The worker reads every account's
-feedback for duplicate candidates, so it needs one bounded `SECURITY DEFINER` function returning only the candidate fields above
-(fixed search path, not executable by `PUBLIC`, as the existing ones), rather than a bypass role.
+The instance default role **Feedback curation** (`provider_defaults.default_feedback_curation_provider_id`, shared providers only,
+like every auxiliary default) **(owner)**. `ProviderPurpose.FeedbackCuration` needs chat with tools whose calls come back to Harness
+(`Chat | Tools | DeferredToolExecution`: llama.cpp, vLLM, TensorFold; native Codex and Claude Code run their own tool loops and are
+not offered) and is a conversation purpose, so Use for Embeddings or Reranking excludes it. Unset by default; unset, nothing runs,
+jobs stay queued, and the page says *Curation not configured* with the reason (also for a disabled or unsuitable provider). Messages
+are refused then (`curation_not_configured`), since nothing could answer them; Mark ready and Decline still work.
 
-**Web.** In the Administrator's detail: the curated title and summary, the assessment, duplicate candidates with *Mark as duplicate
-of this*, the suggested category with *Apply*, research notes, and the attempt state with *Curate again*. The list shows curated
-titles when present.
+**Remote warning.** Harness had no notion of a remote provider, so one is defined here from web_fetch's existing private ranges
+(`WebFetchAddressPolicy.IsPrivateNetwork`): a provider is *outside the network* unless its base URL names a loopback, RFC 1918,
+CGNAT, IPv6 unique-local or link-local address, `localhost`, a single-label name (a cluster Service or LAN host), or a reserved local
+suffix (`.local`, `.lan`, `.internal`, `.home.arpa`, `.localhost`, `.svc`, `.cluster.local`); any other name may resolve anywhere and
+counts as outside (no DNS lookup is made for the warning). Settings shows the warning on such a provider's Feedback curation action
+and role, and the Feedback page repeats it (`leavesNetwork`).
 
-**Privacy and cost.** Curation sends the submission, its screenshots and other submissions' summaries to the configured provider;
-with a local provider nothing leaves the deployment. Per call: one embedding and one bounded completion (a proposed 4,096-token output
-cap); at the submission rate limit, at most 60 calls per account per hour.
+### 7.3 Source snapshot
 
-**Owner decisions needed:** the provider role and its default; whether research may use Web Search; whether the submitter ever sees
-a curated summary or questions; whether to keep curation in schema 10 (if built before release) or ship schema 10 first.
+The server image carries the text files of `src/Harness.Server`, `web/src`, `src/Harness.CloakAdapter` and `docs` (about 20 MB, ~900
+files) at `/usr/share/harness/source`, read-only (root-owned, `a=rX`), from a `source-snapshot` Dockerfile stage. The commit comes
+from `git archive` itself: `src/Harness.Server/Feedback/source-commit` holds `$Format:%H$` and `.gitattributes` marks it
+`export-subst`, so the release's archive writes the exact commit into the manifest; a build from a working tree records none.
+`.dockerignore` no longer excludes `docs` (only what a stage copies reaches an image).
+
+`FeedbackSourceSnapshot` indexes the directory once (regular files of at most 2 MiB; symbolic links and reparse points skipped; at
+most 10,000 files). **search_source**: a literal (default) or .NET regular expression (non-backtracking engine, 1 s match timeout; no
+lookaround or backreferences), case-insensitive by default, a path prefix or glob filter, at most 50 results (default 20), lines cut
+at 400 characters, 24 KiB of output and 3 s per search, `truncated` when cut. **read_source**: a line range of at most 400 lines
+(default 200) and 24 KiB, with line numbers and where to continue. A path is only ever looked up in the index (the exact relative
+path; `./` and a leading `/` are ignored), never joined onto the file system, so no argument reaches a file outside the snapshot;
+nothing shells out. Without a snapshot (a development server) the tools are not offered.
+
+### 7.4 The curator
+
+`FeedbackCurator` runs one bounded tool loop per job on the curation provider's own turn executor (the path chat uses). The
+instructions (`CoreInstructions`) and a stage task (`TriageTask`, `ReplyTask`, `OverviewTask`, `RefreshTask`) are dedicated
+constants; the data follows them, every untrusted block fenced as `<untrusted-data source=… boundary=…>` with a random boundary per
+call, so text inside cannot close its fence, and the instructions say such data is never instructions. Tools (all read-only):
+`search_source`, `read_source`, `web_search` and `web_fetch` (the same `WebSearchService` and `WebFetchService` runs use, with their
+argument parsers, limits, caches and public-address policy; `web_search` only when Web Search is enabled with a key),
+`search_feedback` (PostgreSQL full-text and substring), `get_feedback`, `list_topics`, `get_topic`, `view_screenshot` (only when the
+executor sends image tool results and the model reports image input; at most 4 per call, 8,192 px per side and 16 MP, within the media
+transport budget; otherwise the task says the screenshots were not viewed), and the stage's submit tool.
+
+Bounds per call: steps (triage 24, reply 16, overview 12, rewrite 8), 20 minutes of wall time (the job lease is 30), 16,384
+completion tokens per request, a completion-token budget (160k, 120k, 96k, 64k) and a tool-output budget (256, 192, 128, 96 KiB); when
+a budget is used up, or on the last step, only the submit tool is offered. Thinking is on when the model's catalog offers it (`on`,
+else `high`, else `medium`); reasoning is replayed only where the model's template requires it. Tool choice is `required` where the
+provider supports it. A model that answers in text is reminded (at most three times); a call that never submits a valid result fails.
+
+**Structured output** (`FeedbackCurationOutput`): every field of each submit schema is required (absent values are `none` or an empty
+list), so a decoder that enforces the schema can; the server validates every bound again, rejects unknown fields, accepts a source
+path only if it is in the snapshot, a link only if it is an absolute http(s) URL, and a submission or topic id only if this call was
+given it or looked it up; a topic finding may cite only that topic's members (and the submission being placed), and a placement must
+cite the submission. A refused result goes back to the model with every problem. The analysis holds summary, verdict
+(`actionable`, `needs_information`, `not_actionable`, `likely_spam`) and reason, severity, size, areas, analysis text, sources,
+links, and related submissions and topics; the reply text is the thread message. The web shows all of it as text (React escapes it)
+and renders a link only when it is http(s), with `rel="noreferrer noopener"`.
+
+**Similarity.** The submission's category (as the title) and first 2,000 characters are embedded with the instance embedding provider
+and its document format (`EmbeddingTaskFormats`), stored in `feedback_embeddings` with the embedding-space fingerprint
+(`EmbeddingIndexProfile.Fingerprint`); only vectors of the current fingerprint are compared, and a stale one is replaced when next
+needed. Triage is given the 8 nearest submissions and the 6 nearest topics (by their closest member); placement the 6 nearest topics.
+They are candidates: the model confirms or dismisses them. Without an embedding provider, or when embedding fails, the task says so
+and the model searches by words.
+
+### 7.5 Jobs and the worker
+
+`feedback_curation_jobs` (one per submission and kind, one per topic for a rewrite, one full refresh) are durable. The
+`FeedbackCurationWorker` (a hosted service, woken by submissions and actions, else every 30 s) acts as the instance's earliest active
+Administrator (so row-level security applies to it as to a person; with no active Administrator nothing runs), checks the provider,
+queues triage and returns lapsed leases to pending, then claims due jobs one at a time (replies first, then placement, triage,
+rewrites), at most 20 per pass. Every model request waits for `BackgroundProviderLoadGate` (`BackgroundProviderWorkload.FeedbackCuration`),
+so curation yields to foreground conversations on a busy TensorFold. A provider found down (the shared `ProviderOutageTracker`)
+defers the job without counting the attempt; the worker then runs nothing until the outage probe sees the provider answer, and the
+page says *Curation paused*. Any other failure is retried after 2, 10 and 30 minutes; after 4 attempts the job stays `failed` with
+its error, shown in the thread with **Retry**. A result is written in the same transaction that deletes its job (by lease), so a job
+withdrawn meanwhile (Mark ready, Decline, Reopen) writes nothing, and a stop leaves it to resume. Every write bumps the submission's
+revision, and the review read returns the revision from the same snapshot as the thread, so an Administrator acting on a thread read
+before a reply landed is refused and reloads.
+
+### 7.6 Storage (schema 10, curation)
+
+- `feedback_review_messages`: the append-only thread (`sequence` 1–400 per submission, `kind`, author, `body`, `analysis jsonb`
+  exactly on `triage` and `curator`, the provider name and model as they were, steps and token usage).
+- `feedback_curation_jobs`: `kind` (`triage`, `reply`, `overview`, `refresh`), `feedback_id` or `topic_id`, `state` (`pending`,
+  `running`, `failed`), `attempts`, `available_at`, lease, `last_error`, `requested_by`.
+- `feedback_topics` (`status` `open`/`planned`/`done`/`declined`, `current_version`, `retired_at`, `merged_into`, revision),
+  `feedback_topic_versions` (append-only content, the `member_ids` it was written from, `origin` `created`/`joined`/`refreshed`/
+  `merged`/`split`), `feedback_topic_members` (one topic per submission, with its `contribution`).
+- `feedback_embeddings` (one vector per submission, with its fingerprint and dimensions).
+- `provider_defaults.default_feedback_curation_provider_id` with its foreign key and `provider_defaults_private_no_feedback_curation`.
+
+Every curation output is a new row (thread messages, topic versions); nothing is overwritten. Every curation table: active
+Administrators only, every command (section 4).
+
+### 7.7 Web
+
+Settings → Feedback: a tab list (arrow keys, Home, End) of **Awaiting review** (with the badge), **In discussion**, **Ready**,
+**Declined** and **Overview**, with the curation state above it. A list row shows the curator's summary and verdict and the job state.
+The review panel shows what was sent, the thread (the latest analysis expanded, the frozen one marked *Agreed analysis*), each
+pending or failed job (with Retry), the message composer, Mark ready with the direction, Decline with an optional reason, Reopen and
+the internal note; it rereads every 5 s while a job is queued or running. The overview's topic cards are described in
+[`docs/feedback.md`](../feedback.md#overview-administrators); the priority is the server's
+(severity + impact) × (1 + ln reports) ÷ size × 10, the same rule for every topic, recomputed without a model call. Settings →
+Providers: **Set feedback curation** / **Clear feedback curation**, the role badge, and the outside-network warning.
+
+### 7.8 Privacy
+
+Curation sends each submission's text, context and (to an image model) screenshots, other submissions' text and summaries, and
+source excerpts to the curation provider; with a local provider nothing leaves the deployment, and Settings warns otherwise. Web
+research sends search queries to Brave and fetches public pages. Account deletion removes a submission's thread and membership; the
+current topic text is rewritten from the remaining members by the idle refresh, but earlier topic versions keep derived text (an open
+item for the owner).
+
+### 7.9 Tests
+
+`FeedbackCurationPostgreSqlTests` drives the worker on PostgreSQL with a scripted provider (deterministic tool calls) and the test
+embedding provider: no provider runs nothing and triage never changes the state; malformed results go back to the model, and a job
+that never submits retries and fails until retried (over HTTP); an outage defers without an attempt, pauses, and resumes through the
+outage probe; the review round trip, a reply resumed after a lapsed lease, Mark ready creating a topic, a second submission joining it
+by embedding similarity, attribution, the direction verbatim, the priority, a topic decision reaching the submitters, Reopen and Mark
+ready again, Decline making the topic stale and the idle rewrite, versioned history; merge and split with their rewrites; row-level
+security for every curation table (submitter, demoted and disabled Administrators) and no worker without an active Administrator;
+screenshots only to an image model, and web_fetch through the runs' service. `FeedbackCurationOutputTests` and
+`FeedbackSourceSnapshotTests` cover the validators, the priority, the network rule, the fences, the source tools' caps and every
+traversal attempt.
