@@ -4097,19 +4097,21 @@ internal sealed class RunWorker(
                 {
                     try
                     {
-                        queryEmbedding = await context.MemoryStore.EmbedQueryAsync(context.Claim.OwnerUserId, call.Search.Query, cancellationToken);
+                        queryEmbedding = await context.MemoryStore.EmbedQueryAsync(context.Claim.OwnerUserId, call.Search.Query,
+                            MemoryTools.SearchEmbeddingBudget, cancellationToken);
                     }
                     catch (ConversationRecallUnavailableException unavailable)
                     {
                         embeddingUnavailable = unavailable;
                     }
                 }
+                var (searchWords, literalWords) = ActiveMemoryText.SearchWords(call.Search.Query);
                 var storedRecall = await context.MemoryWikiStore.Recall.SearchAsync(
                     context.Claim.OwnerUserId,
                     context.AgentId,
-                    ActiveMemoryText.ContentWords(call.Search.Query),
+                    searchWords,
                     queryEmbedding,
-                    new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true),
+                    new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literalWords),
                     MemoryRecallSearch.ListSize,
                     cancellationToken);
                 var seenContent = new HashSet<string>(StringComparer.Ordinal);

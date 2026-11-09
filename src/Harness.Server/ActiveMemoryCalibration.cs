@@ -276,9 +276,11 @@ internal sealed class ActiveMemoryCalibrationWorker(
             if (samples.Count == SampleMessages) break;
             var query = ActiveMemoryText.Query(content);
             if (ActiveMemoryText.IsTrivial(query)) continue;
-            var retrieval = await activeMemory.RetrieveAsync(owner, agent, conversation, query, past, reranker, cancellationToken);
+            var retrieval = await activeMemory.RetrieveAsync(owner, agent, conversation, query, past, reranker,
+                ActiveMemoryService.Deadline.Unbounded(clock), cancellationToken);
             // A message the reranker failed on has cosine scores, not the profile's reranker scores: it cannot calibrate it.
-            if (retrieval is null || retrieval.Candidates.Count == 0 || retrieval.Reranked != reranker.HasValue) continue;
+            // One the embedding server did not answer in time is skipped like any other unavailable one.
+            if (retrieval.UnavailableStage is not null || retrieval.Candidates.Count == 0 || retrieval.Reranked != reranker.HasValue) continue;
             var top = retrieval.Candidates.OrderByDescending(candidate => retrieval.Reranked ? candidate.Rerank ?? 0 : candidate.Cosine ?? -1)
                 .Take(ActiveMemoryCalibration.JudgedPerMessage).ToArray();
             var labels = new Dictionary<string, bool>(StringComparer.Ordinal);

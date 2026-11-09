@@ -4643,6 +4643,60 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // A hung (not yet outage-tracked) embedding server held memory_search's Wiki results until the provider timeout: the
+    // query embedding is bounded, the Wiki is searched lexically and the note says recall was narrowed (R9).
+    [PostgreSqlFact]
+    public async Task MemorySearchBoundsAHungQueryEmbeddingAndStillReturnsTheWiki()
+    {
+        await using var schema = new PrivatePostgresSchema();
+        var fixture = await CreateFixtureWithInstanceEmbeddings(schema);
+        try
+        {
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var slow = new NpgsqlCommand(
+                    "UPDATE providers SET request_timeout_seconds = 120 WHERE id = (SELECT default_embedding_provider_id FROM provider_defaults WHERE owner_user_id IS NULL)",
+                    connection);
+                Assert.Equal(1, await slow.ExecuteNonQueryAsync());
+            }
+            var page = await new MemoryWikiStore(fixture.ConnectionString).UpsertAsync(
+                fixture.UserId, fixture.AgentId, "preferences/editor", "Editor", "The alpha editor preference is modal editing.");
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+            {
+                1 => Sse(HttpStatusCode.OK, ToolStream("memory_search_hung", MemoryTools.SearchName,
+                    "{\"query\":\"alpha editor preference\",\"limit\":3}")),
+                _ => Sse(HttpStatusCode.OK, TextStream("done"))
+            })));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(),
+                memoryStore: CreateMemoryStore(fixture, hangEmbeddings: true),
+                memoryWikiStore: new MemoryWikiStore(fixture.ConnectionString),
+                memoryEditQueue: new MemoryEditQueue(fixture.ConnectionString));
+            Assert.InRange(watch.Elapsed, MemoryTools.SearchEmbeddingBudget, MemoryTools.SearchEmbeddingBudget + TimeSpan.FromSeconds(20));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
+            Assert.Equal(MemoryTools.StableId(page.Id),
+                Assert.Single(search.RootElement.GetProperty("results").EnumerateArray()).GetProperty("id").GetString());
+            Assert.Equal(
+                "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy. " +
+                "Only saved memories were searched; missing results are not proof of absence.",
+                search.RootElement.GetProperty("note").GetString());
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
     // Production memory_search failed outright when the embedding provider was unavailable
     // and nothing saved matched, and read failures told the model a write may have
     // happened. Recall degrades explicitly, bare memory UUIDs resolve with a canonical
@@ -6972,14 +7026,14 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken) => Task.FromResult("test-scope");
     }
 
-    private static MemoryStore CreateMemoryStore(Fixture fixture, bool failEmbeddings = false)
+    private static MemoryStore CreateMemoryStore(Fixture fixture, bool failEmbeddings = false, bool hangEmbeddings = false)
     {
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?>
             {
                 ["ConnectionStrings:Postgres"] = fixture.ConnectionString
             }).Build();
-        var factory = new StubHttpClientFactory(new StubHandler(_ => Task.FromResult(
+        var factory = new StubHttpClientFactory(hangEmbeddings ? new HangingHandler() : new StubHandler(_ => Task.FromResult(
             failEmbeddings
                 ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
                 : new HttpResponseMessage(HttpStatusCode.OK)
@@ -7229,6 +7283,16 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
             handler(request);
+    }
+
+    // A server that accepts the request and never answers; only cancellation ends the wait.
+    private sealed class HangingHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            throw new InvalidOperationException("Unreachable.");
+        }
     }
 
     private sealed class StaticRunProviderAdapter(

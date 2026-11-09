@@ -35,7 +35,7 @@ A base URL is the server address without `/v1`: Harness appends `/v1/...` itself
 | New conversations | The account's private Chat preference, otherwise the instance's Chat default. |
 | Goal observation | Explicit goal-ledger default only. |
 | Skill learning | Explicit skill-learning default only; independent of goals. |
-| Compaction | Explicit compaction default, otherwise the instance's Chat default. Also summarizes [active memory](memory.md#active-memory) notes (thinking off, 2–3 s) and judges weekly active memory calibration as background work. |
+| Compaction | Explicit compaction default, otherwise the instance's Chat default. Also summarizes [active memory](memory.md#active-memory) notes (thinking off, within the 3 s text / 2 s voice deadline active memory shares across its stages) and judges weekly active memory calibration as background work. |
 | Memory curation | Explicit memory-curator default, otherwise compaction, otherwise the instance's Chat default. |
 | Embeddings | Explicit embedding default with matching declared dimensions; a verified change in the served model or width is adopted automatically and rebuilds every vector ([details](memory.md#served-embedding-space-changes)). Its **embedding query format** and **embedding document format** (blank: EmbeddingGemma 2's task prefixes) shape what is embedded; changing either rebuilds every vector ([task formats](memory.md#embedding-task-formats)). |
 | Speech-to-text / text-to-speech | Independent explicit speech defaults. |

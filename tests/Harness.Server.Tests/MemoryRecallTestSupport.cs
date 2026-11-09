@@ -8,8 +8,9 @@ internal static class MemoryRecallTestSupport
     internal static async Task<IReadOnlyList<Recalled>> RecallAsync(string connectionString, Guid owner, Guid agent, string query, int limit,
         CancellationToken token)
     {
-        var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, ActiveMemoryText.ContentWords(query), null,
-            new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true), MemoryRecallSearch.ListSize, token);
+        var (words, literal) = ActiveMemoryText.SearchWords(query);
+        var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, words, null,
+            new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true, literal), MemoryRecallSearch.ListSize, token);
         return MemoryRecallSearch.ToolResults(search.Candidates, limit, new HashSet<string>(StringComparer.Ordinal))
             .Select(result => new Recalled(result.Id, result.Snippet)).ToArray();
     }

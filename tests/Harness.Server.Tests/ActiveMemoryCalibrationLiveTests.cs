@@ -105,10 +105,10 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         {
             var query = ActiveMemoryText.Query(text);
             watch.Restart();
-            var plain = (await service.RetrieveAsync(owner, agent, conversation, query, false, null, token))!;
+            var plain = await service.RetrieveAsync(owner, agent, conversation, query, false, null, ActiveMemoryService.Deadline.Unbounded(TimeProvider.System), token);
             retrieveTimes.Add(watch.Elapsed.TotalMilliseconds);
             watch.Restart();
-            var reranked = (await service.RetrieveAsync(owner, agent, conversation, query, false, reranker, token))!;
+            var reranked = await service.RetrieveAsync(owner, agent, conversation, query, false, reranker, ActiveMemoryService.Deadline.Unbounded(TimeProvider.System), token);
             rerankTimes.Add(watch.Elapsed.TotalMilliseconds);
             Assert.True(reranked.Reranked);
             Dictionary<string, bool> Labels(IEnumerable<ActiveMemoryCandidate> candidates) =>
