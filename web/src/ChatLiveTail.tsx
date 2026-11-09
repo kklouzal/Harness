@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import type { ConversationCompaction, ConversationGoalLedger, MaintenanceFailure } from './appTypes.ts'
+import type { ConversationCompaction, ConversationGoalLedger, MaintenanceFailure, Run } from './appTypes.ts'
 import type { LiveToolCallStart } from './appState.ts'
 import { goalDeliveryLabel } from './goalGuidance.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
@@ -10,6 +10,7 @@ import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
+import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -30,6 +31,8 @@ type ChatLiveTailProps = {
   maintenanceFailures: MaintenanceFailure[]
   /** Assistant-working status text, or null when the indicator is hidden. */
   providerActivity: string | null
+  /** The active run when it is paused for its provider (it carries `providerWait`); null otherwise. */
+  pausedRun: Run | null
   /** The conversation's agent, which labels the streaming response; null shows the role. */
   assistantName: string | null
 }
@@ -39,7 +42,7 @@ type ChatLiveTailProps = {
  * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
-  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, assistantName,
+  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, pausedRun, assistantName,
 }: ChatLiveTailProps) {
   return <>
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
@@ -57,6 +60,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
       <CompactionBubble compaction={latestFailedCompaction} />
     )}
     <MaintenanceNotices failures={maintenanceFailures} />
+    {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} wait={pausedRun.providerWait} />}
     {providerActivity !== null && (
       <article className="provider-activity" aria-label="Assistant working" role="status">
         <div className="message-header"><strong>Assistant working…</strong></div>

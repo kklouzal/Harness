@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 
 // REST and the SSE snapshot expose the same fields. Keep the concrete row
@@ -64,8 +65,22 @@ internal sealed record RunResponse(
     string? ProviderReasoningEffort,
     string? GoalLedgerError,
     // Why Harness ended the run early, beyond its status: "step_limit" or null.
-    string? StopReason)
+    string? StopReason,
+    // Set while the run is paused for its provider (docs/providers.md#provider-outages); omitted otherwise.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RunProviderWait? ProviderWait = null)
 {
+    // The run's pause, as one JSON column read after the run columns (column offset + 20) by the readers that show it.
+    internal const string ProviderWaitSql = """
+        CASE WHEN runs.provider_wait_since IS NULL THEN NULL ELSE jsonb_build_object(
+            'since', runs.provider_wait_since,
+            'resuming', runs.provider_wait_resume_at IS NOT NULL,
+            'outageSince', (SELECT outage.since FROM provider_outages outage WHERE outage.provider_id = runs.provider_id),
+            'nextAttemptAt', (SELECT outage.next_attempt_at FROM provider_outages outage WHERE outage.provider_id = runs.provider_id),
+            'failure', (SELECT outage.failure FROM provider_outages outage WHERE outage.provider_id = runs.provider_id),
+            'partialContent', runs.provider_wait_state #>> '{partial,content}',
+            'partialReasoning', runs.provider_wait_state #>> '{partial,reasoning}')::text END
+        """;
+
     internal static RunResponse Read(DbDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset),
         reader.GetGuid(offset + 1),
@@ -86,7 +101,23 @@ internal sealed record RunResponse(
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
         reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
-        reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19));
+        reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19),
+        reader.FieldCount > offset + 20 && !reader.IsDBNull(offset + 20)
+            ? JsonSerializer.Deserialize<RunProviderWait>(reader.GetString(offset + 20), RunProviderWait.Json) : null);
+}
+
+// What the web shows for a paused run: the provider's outage (start, next attempt, failure; absent once it recovered and
+// the run waits for a worker: resuming) and the interrupted reply kept for the resumed call. Never model context.
+internal sealed record RunProviderWait(
+    [property: JsonPropertyName("since")] DateTimeOffset Since,
+    [property: JsonPropertyName("resuming")] bool Resuming,
+    [property: JsonPropertyName("outageSince")] DateTimeOffset? OutageSince,
+    [property: JsonPropertyName("nextAttemptAt")] DateTimeOffset? NextAttemptAt,
+    [property: JsonPropertyName("failure")] string? Failure,
+    [property: JsonPropertyName("partialContent")] string? PartialContent,
+    [property: JsonPropertyName("partialReasoning")] string? PartialReasoning)
+{
+    internal static readonly JsonSerializerOptions Json = new() { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
 }
 
 // A row carries either its output (stdout, stderr) or, when a reader omits it

@@ -11,6 +11,7 @@ import type {
   Message as SnapshotMessage,
   ReasoningMessage as SnapshotReasoningMessage,
   Run as SnapshotRun,
+  RunProviderWait,
   ToolExecution as SnapshotToolExecution,
 } from './appTypes.ts'
 import { isProviderMetrics } from './providerTelemetry.ts'
@@ -561,6 +562,12 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
   (message.attachments === undefined || Array.isArray(message.attachments) &&
     message.attachments.every(isAttachment))
 
+/** A paused run's `providerWait` (RunProviderWait on the server); the server omits it when the run is not paused. */
+const isRunProviderWait = (value: unknown): value is RunProviderWait => isRecord(value) &&
+  isTimestamp(value.since) && typeof value.resuming === 'boolean' &&
+  isNullableTimestamp(value.outageSince) && isNullableTimestamp(value.nextAttemptAt) &&
+  isNullableString(value.failure) && isNullableString(value.partialContent) && isNullableString(value.partialReasoning)
+
 const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRecord(run) && isId(run.id) &&
   isId(run.ownerUserId) && run.conversationId === conversationId &&
   typeof run.status === 'string' && runStatuses.has(run.status) &&
@@ -574,6 +581,7 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
   isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
   isNullableString(run.providerReasoningEffort) &&
   (run.stopReason === undefined || run.stopReason === null || run.stopReason === 'step_limit') &&
+  (run.providerWait === undefined || isRunProviderWait(run.providerWait)) &&
   ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
     (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
      typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&

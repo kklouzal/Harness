@@ -293,7 +293,7 @@ internal static class AccountDirectory
         return await command.ExecuteScalarAsync(cancellationToken) as string[] ?? [];
     }
 
-    private static async Task<IReadOnlyList<Guid>> ReadAsync(string connectionString, string sql, CancellationToken cancellationToken)
+    internal static async Task<IReadOnlyList<Guid>> ReadAsync(string connectionString, string sql, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);

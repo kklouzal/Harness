@@ -3,8 +3,11 @@ using System.Text.Json;
 
 internal sealed class RuntimeContextStatusService(
     TimeProvider? timeProvider = null,
-    IOwnerRuntimes? ownerRuntimes = null)
+    IOwnerRuntimes? ownerRuntimes = null,
+    string? timeZoneId = null)
 {
+    // The instance's local time zone (HARNESS_EXEC_TIME_ZONE, the one commands run in), for the snapshot's local date and time.
+    private readonly string timeZoneId = timeZoneId ?? ExecTool.ConfiguredTimeZone();
     internal const int MaxSupportProbeCacheEntries = 256;
     private readonly object supportGate = new();
     private readonly Dictionary<ProviderIdentity, Lazy<Task<bool>>> support = [];
@@ -16,13 +19,13 @@ internal sealed class RuntimeContextStatusService(
     private const int MaximumCachedBudgets = 256;
 
     internal async Task<string> CreateAsync(
-        Guid ownerUserId, ProviderConfig provider, string? reasoningEffort, int promptTokens, int contextMaximum,
+        Guid ownerUserId, int promptTokens, int contextMaximum,
         CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Passive: reports what a running Pod says, and starting one for a status line would defeat idle stop.
         var runtime = ownerRuntimes?.TryRunning(ownerUserId);
-        if (runtime is null) return Create(provider, reasoningEffort, promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools);
+        if (runtime is null) return Create(promptTokens, contextMaximum, ExecutionResourceBudget.Unknown, tools);
         Task<ExecutionResourceBudget> snapshot;
         lock (budgetGate)
         {
@@ -39,7 +42,7 @@ internal sealed class RuntimeContextStatusService(
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
-        return Create(provider, reasoningEffort, promptTokens, contextMaximum, budget, tools);
+        return Create(promptTokens, contextMaximum, budget, tools);
     }
 
     private async Task<ExecutionResourceBudget> ReadBudgetAsync(IExecRuntime execRuntime)
@@ -122,43 +125,68 @@ internal sealed class RuntimeContextStatusService(
     }
 
     internal string Create(
-        ProviderConfig provider,
-        string? reasoningEffort,
         int promptTokens,
         int contextMaximum,
         ExecutionResourceBudget? executionBudget = null,
         IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
-        ArgumentNullException.ThrowIfNull(provider);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
         var percentage = 100d * promptTokens / contextMaximum;
         var budget = executionBudget ?? ExecutionResourceBudget.Unknown;
-        var thinking = reasoningEffort is null
-            ? "provider-default"
-            : JsonSerializer.Serialize(reasoningEffort);
-        var status =
-            "[Harness context status]\n" +
-            $"Runtime: provider={JsonSerializer.Serialize(provider.Name)} " +
-            $"(type={JsonSerializer.Serialize(provider.Type)}); " +
-            $"model={JsonSerializer.Serialize(provider.Model)}; thinking={thinking}.\n" +
-            $"Snapshot time: {timeProvider.GetUtcNow().ToString(
-                "yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture)}.\n" +
+        // Persisted with its run's input and replayed unchanged, so it states facts as of the run's start. The provider,
+        // model and effort are not repeated here: they do not change what the model should do.
+        return "[Harness context status]\n" +
+            $"Snapshot: {LocalSnapshot(timeProvider.GetUtcNow(), timeZoneId)}\n" +
             $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} " +
             "(visible shared limits, not free).\n" +
             (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
-            $"Prompt snapshot (excluding this notice): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
+            $"Context utilization: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
-            $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
-        return status +
-            // Persisted with its run's input: later runs replay it unchanged.
-            "This snapshot is not refreshed during tool exchanges or later runs and excludes later output. " +
-            "Harness considers automatic maintenance at completed tool-group or turn boundaries, not at a token countdown; " +
-            "the current task, pending work and recent suffix stay protected. Continue normal work. " +
-            "Use context_status for newer last-request usage, thresholds or summary boundaries; " +
-            "context_compact requests a safe checkpoint when useful, not on a schedule.\n" +
+            $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%)\n" +
             ToolUseNudge(tools) +
             "[/Harness context status]";
+    }
+
+    /// <summary>
+    /// "date=2026-11-08 (Sunday) time=14:05 MST": the local date, weekday and 24-hour time in the zone, with the zone's
+    /// abbreviation from its tzdata rule (daylight or standard as it applies at that instant), or its UTC offset.
+    /// </summary>
+    internal static string LocalSnapshot(DateTimeOffset utc, string timeZoneId)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        var local = TimeZoneInfo.ConvertTime(utc, zone);
+        var abbreviation = Abbreviation(timeZoneId, zone.IsDaylightSavingTime(local))
+            ?? "UTC" + local.ToString("zzz", CultureInfo.InvariantCulture);
+        return $"date={local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} " +
+            $"({local.ToString("dddd", CultureInfo.InvariantCulture)}) " +
+            $"time={local.ToString("HH:mm", CultureInfo.InvariantCulture)} {abbreviation}";
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Standard, string? Daylight)?> Abbreviations = new();
+
+    // The POSIX TZ rule at the end of a TZif file (RFC 8536 section 3.3), e.g. "MST7" or "MST7MDT,M3.2.0,M11.1.0":
+    // its names are the zone's own abbreviations. Numeric names ("<+0530>") are shown without their brackets.
+    private static string? Abbreviation(string timeZoneId, bool daylight)
+    {
+        var names = Abbreviations.GetOrAdd(timeZoneId, static id =>
+        {
+            try
+            {
+                var bytes = File.ReadAllBytes(Path.Combine("/usr/share/zoneinfo", id));
+                var end = bytes.Length - 1;
+                if (end < 1 || bytes[end] != (byte)'\n') return null;
+                var start = Array.LastIndexOf(bytes, (byte)'\n', end - 1) + 1;
+                var rule = System.Text.Encoding.ASCII.GetString(bytes, start, end - start);
+                var match = System.Text.RegularExpressions.Regex.Match(rule,
+                    @"^(<[^>]+>|[A-Za-z]{3,})[-+]?\d{1,2}(?::\d{2}){0,2}(<[^>]+>|[A-Za-z]{3,})?");
+                if (!match.Success) return null;
+                static string Clean(string name) => name.Trim('<', '>');
+                return (Clean(match.Groups[1].Value), match.Groups[2].Success ? Clean(match.Groups[2].Value) : null);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+        });
+        return names is not { } value ? null : daylight && value.Daylight is { } summer ? summer : value.Standard;
     }
 
     // Measured against a long, tool-free voice history with thinking off (review/tool-calling-20261030):

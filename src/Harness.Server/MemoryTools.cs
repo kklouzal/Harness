@@ -580,16 +580,18 @@ internal sealed partial class MemoryStore
     private readonly ProviderAdapterCatalog _providerAdapters;
 
     private readonly MemoryIndexWakeSignal? _indexWake;
+    private readonly ProviderOutageTracker? _outages;
 
     [ActivatorUtilitiesConstructor]
     public MemoryStore(
         IConfiguration configuration,
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
-        MemoryIndexWakeSignal? indexWake = null)
+        MemoryIndexWakeSignal? indexWake = null,
+        ProviderOutageTracker? outages = null)
         : this(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
-            providerRegistry, providerAdapters, indexWake)
+            providerRegistry, providerAdapters, indexWake, outages)
     {
     }
 
@@ -597,12 +599,14 @@ internal sealed partial class MemoryStore
         string connectionString,
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
-        MemoryIndexWakeSignal? indexWake = null)
+        MemoryIndexWakeSignal? indexWake = null,
+        ProviderOutageTracker? outages = null)
     {
         _connectionString = connectionString;
         _providerRegistry = providerRegistry;
         _providerAdapters = providerAdapters;
         _indexWake = indexWake;
+        _outages = outages;
     }
 
     private int _embeddingSpaceVerificationRequested;
@@ -1099,6 +1103,7 @@ internal sealed partial class MemoryStore
         using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         work.CancelAfter(TimeSpan.FromMinutes(9));
         var workToken = work.Token;
+        ProviderConfig? embeddingProvider = null;
 
         try
         {
@@ -1129,6 +1134,13 @@ internal sealed partial class MemoryStore
                 return true;
             }
 
+            embeddingProvider = provider.Provider;
+            // The embedding provider is down (shared tracker): the job waits for its next attempt without spending one.
+            if (_outages?.Get(provider.ProviderId) is { } outage)
+            {
+                await DeferIndexJobAsync(job, outage.NextAttemptAt, workToken);
+                return true;
+            }
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
             operation.CancelAfter(provider.Provider.RequestTimeout);
             var vectors = await _providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
@@ -1149,9 +1161,47 @@ internal sealed partial class MemoryStore
         {
             if (exception is EmbeddingDimensionMismatchException)
                 Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
+            // The embedding provider went down during this job: the outage is recorded on the shared tracker and the job
+            // waits for its next attempt instead of spending its bounded retries (and being quarantined) on an outage.
+            var outageFailure = embeddingProvider is not null && _outages is not null
+                && ProviderOutageSchedule.Participates(embeddingProvider.Type) && !cancellationToken.IsCancellationRequested
+                ? EmbeddingOutage(exception) : null;
+            if (outageFailure is not null)
+            {
+                var outage = await _outages!.ReportAsync(embeddingProvider!, job.OwnerUserId, outageFailure, cancellationToken);
+                await DeferIndexJobAsync(job, outage.NextAttemptAt, cancellationToken);
+                return true;
+            }
             await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
+    }
+
+    // A connection failure, HTTP 5xx or 429 from the embedding provider (not a request-size rejection or a timeout).
+    private static ProviderTransientRetry.Failure? EmbeddingOutage(Exception exception) => exception switch
+    {
+        EmbeddingProviderFailure { Transient: true, Status: System.Net.HttpStatusCode.TooManyRequests } =>
+            new(ProviderTransientRetry.FailureKind.RateLimited, 429, null),
+        EmbeddingProviderFailure { Transient: true } failure when (int)failure.Status >= 500 =>
+            new(ProviderTransientRetry.FailureKind.ServerError, (int)failure.Status, null),
+        EmbeddingProviderFailure => null,
+        _ => BackgroundProviderLoadGate.BackgroundOutage(exception)
+    };
+
+    private async Task DeferIndexJobAsync(IndexJob job, DateTime until, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, job.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_index_jobs SET locked_at=NULL, lease_id=NULL, available_at=GREATEST(@until, clock_timestamp() + @recheck),
+                updated_at=clock_timestamp()
+            WHERE source_message_id=@source_message_id AND lease_id=@lease_id;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
+        command.Parameters.AddWithValue("lease_id", job.LeaseId);
+        command.Parameters.AddWithValue("until", until);
+        // Never at once: a probe can still be running when its attempt time has passed.
+        command.Parameters.AddWithValue("recheck", BackgroundProviderLoadGate.RecheckDelay);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     // A job's owner is its source message's (memory_index_jobs_owner), and its index leads with that owner.

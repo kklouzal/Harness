@@ -181,6 +181,18 @@ internal sealed class MemoryCuratorWorker(
         }
         catch (Exception exception)
         {
+            // The curator provider is down (shared tracker): deferred like load, no attempt charged; it runs again once the
+            // provider answers (BackgroundProviderLoadGate).
+            if (loadGate is not null && BackgroundProviderLoadGate.BackgroundOutage(exception) is not null
+                && await loadGate.DeferForOutageAsync(await providerRegistry.GetDefaultMemoryCuratorAsync(requests[0].OwnerUserId,
+                    cancellationToken), requests[0].OwnerUserId, exception, cancellationToken))
+            {
+                if (!await queue.DeferBatchAsync(requests, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
+                    && logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation("Memory curator outage deferral was stale for lease {LeaseId} and requests {RequestIds}",
+                        leaseId, requests.Select(request => request.Id).ToArray());
+                return (0, true);
+            }
             var category = FailureCategory(exception);
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(

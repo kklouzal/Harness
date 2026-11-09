@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { BrandMark, Icon, workspaceViewIcons } from './icons.tsx'
-import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
+import type { Agent, CurrentUser, Health, ProviderOutage, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
 import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
 import type { summarizeUnsentWork } from './unsentWork.ts'
@@ -19,10 +19,21 @@ type ShellHeaderProps = {
   apiStatus: Health
   databaseStatus: Health
   providerStatus: ProviderStatus | null
+  /** Shared providers down now (GET /api/provider-outages); null before the first read. */
+  providerOutages: ProviderOutage[] | 'unavailable' | null
   currentUser: CurrentUser
   selectView: (view: WorkspaceViewId) => void
   /** Opening the status menu rereads provider status, whose server load is volatile. */
   refreshProviderStatus: () => void
+  /** Opening the status menu reads the current provider outages. */
+  refreshProviderOutages: () => void
+}
+
+/** One outage in the status menu: its failure, start, next probe and the user's conversations waiting for it. */
+function providerOutageSummary(outage: ProviderOutage): string {
+  const paused = outage.pausedConversationIds.length
+  return `${outage.failure ? `${outage.failure} · ` : ''}down since ${new Date(outage.since).toLocaleString()} · next attempt ${
+    new Date(outage.nextAttemptAt).toLocaleTimeString()} · ${paused} of your conversations paused`
 }
 
 /** Escape closes the open status disclosure and returns focus to its summary. */
@@ -38,8 +49,8 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, views, attention, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
-  refreshProviderStatus,
+  activeView, views, attention, apiStatus, databaseStatus, providerStatus, providerOutages, currentUser, selectView,
+  refreshProviderStatus, refreshProviderOutages,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   // A view change from any route (a menu choice, Back/Forward, a notification) closes the menu.
@@ -108,7 +119,11 @@ export const ShellHeader = memo(function ShellHeader({
         ))}
       </nav>
       <details className="system-status" onKeyDown={closeStatusOnEscape}
-        onToggle={(event) => { if (event.currentTarget.open) refreshProviderStatus() }}>
+        onToggle={(event) => {
+          if (!event.currentTarget.open) return
+          refreshProviderStatus()
+          refreshProviderOutages()
+        }}>
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
@@ -133,6 +148,12 @@ export const ShellHeader = memo(function ShellHeader({
           <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
+          {providerOutages === 'unavailable'
+            ? <div className="status-outage"><dt>Provider outages</dt><dd className="unavailable">unavailable</dd></div>
+            : providerOutages?.map((outage) => <div className="status-outage" key={outage.providerId}>
+              <dt>Provider outage · {outage.providerName}</dt>
+              <dd className="unavailable">{providerOutageSummary(outage)}</dd>
+            </div>)}
           <div><dt>User</dt><dd>{currentUser.displayName}</dd></div>
         </dl>
       </details>

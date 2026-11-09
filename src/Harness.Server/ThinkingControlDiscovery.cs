@@ -275,10 +275,16 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(discoveryBudget);
                 ProviderThinkingProfile? discovered;
+                Exception? down = null;
                 try { discovered = await DiscoverAsync(provider, timeout.Token); }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                { discovered = null; }
+                {
+                    discovered = null;
+                    // Only a provider that is down (ProviderTransientRetry.Classify: no connection, HTTP 5xx or 429) is
+                    // reported; any other refusal or a malformed answer keeps the degraded profile, as before.
+                    if (DiscoveryOutage(exception) is not null) down = exception;
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (discovered is null && entry.Initialized && entry.Answered)
                 {
@@ -292,6 +298,11 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                             provider.Id, provider.Model);
                     return entry.Profile;
                 }
+                // A provider that cannot be reached gave no answer at all. Caching "unknown" for it would leave work
+                // started right after it comes back (a run resuming from an outage pause) with a degraded profile and
+                // another prompt prefix; the caller sees the provider unavailable instead, and nothing is cached.
+                if (down is not null)
+                    throw DiscoveryOutage(down)!;
                 var profile = discovered ?? ProviderThinkingProfile.Unknown;
                 if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
                 profile = profile with { PromptPreparation = preparation };
@@ -309,6 +320,18 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         }
         finally { lock (cacheLock) entry.Users--; }
     }
+
+    // The outage form of a discovery failure, or null: a connection failure (no status), or HTTP 5xx or 429 carried as a
+    // status-bearing diagnostic, so ProviderTransientRetry classifies it like any other pre-turn request.
+    private static ProviderContextUnavailableException? DiscoveryOutage(Exception exception) => exception switch
+    {
+        HttpRequestException { StatusCode: { } status } when (int)status is 429 or (>= 500 and <= 599) =>
+            new ProviderContextDiagnosticException($"Thinking-profile discovery failed (HTTP {(int)status}).", exception)
+            { StatusCode = status },
+        HttpRequestException { StatusCode: null } when ProviderTransientRetry.IsUnreachable(exception) =>
+            new ProviderContextUnavailableException("Thinking-profile discovery could not reach the provider.", exception),
+        _ => null
+    };
 
     // Transport failures propagate (the refresh is unavailable, not an answer);
     // a definitive rejection or invalid answer yields a reduced or unknown profile.

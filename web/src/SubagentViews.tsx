@@ -14,6 +14,7 @@ import {
 } from './appState.ts'
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
+import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import {
@@ -104,8 +105,11 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
 })
 
 /** The banner above a shown child's transcript. */
-function SubagentBanner({ title, status, error, coding, back }: {
-  title: string; status: SubagentStatus | null; error: string | null; coding: boolean; back: () => void
+function SubagentBanner({ title, status, pausedFor, error, coding, back }: {
+  title: string; status: SubagentStatus | null
+  /** What the child's run is paused for (docs/providers.md#provider-outages); null when not paused. */
+  pausedFor: string | null
+  error: string | null; coding: boolean; back: () => void
 }) {
   const banner = useRef<HTMLDivElement>(null)
   // Opened from a transcript link, whose row this view replaced: keep the keyboard position here.
@@ -114,7 +118,9 @@ function SubagentBanner({ title, status, error, coding, back }: {
     <div aria-label="Subagent view" className="subagent-banner" ref={banner} role="region" tabIndex={-1}>
       <div className="subagent-banner-copy">
         <p><span>Viewing subagent:</span> <strong>{title}</strong>
-          {status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, false)}>{subagentStatusLabel(status)}</span>}</p>
+          {pausedFor !== null
+            ? <span className="subagent-status waiting" title="It resumes by itself when its provider answers again.">Paused · {pausedFor}</span>
+            : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, false)}>{subagentStatusLabel(status)}</span>}</p>
         {coding && <small>It works in this conversation’s worktree; the coding bar and inspector show the main conversation.</small>}
         {error && <small className="subagent-banner-error">{error}</small>}
       </div>
@@ -440,8 +446,12 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const activeRun = runs.find(run => run.status === 'queued' || run.status === 'running') ?? null
   const injections = useContextInjections(conversationId, showInjections && active, `${rows.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
   const reasoningRuns = useMemo(() => reasoningMessages.map(row => ({ role: 'assistant' as const, runId: row.runId })), [reasoningMessages])
-  const assistantText = visiblePartialText(partialAssistant, messages, runs)
-  const reasoningText = visiblePartialText(partialReasoning, reasoningRuns, runs)
+  // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
+  const pausedRun = activeRun?.providerWait ? activeRun : null
+  const assistantText = liveOrKeptPartial(partialAssistant, visiblePartialText(partialAssistant, messages, runs),
+    pausedRun?.id ?? null, pausedRun?.providerWait?.partialContent ?? null)
+  const reasoningText = liveOrKeptPartial(partialReasoning, visiblePartialText(partialReasoning, reasoningRuns, runs),
+    pausedRun?.id ?? null, pausedRun?.providerWait?.partialReasoning ?? null)
   const visibleToolCallStarts = useMemo(() => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs), [runs, toolCallStarts, toolExecutions])
   const pendingCompaction = compactions.find(row => row.status === 'pending') ?? null
   const latestRun = runs.at(-1) ?? null
@@ -451,10 +461,13 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     && toolExecutions.some(tool => tool.runId === latestRun.id && presentedQuestionIds.has(tool.id)))
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive: false, providerProgress,
     otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
+      || pausedRun !== null
       || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
 
   return <>
-    <SubagentBanner back={back} coding={coding} error={details.error} status={status} title={details.title} />
+    <SubagentBanner back={back} coding={coding} error={details.error} pausedFor={pausedRun?.providerWait
+      ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
+      title={details.title} />
     {view.problem && <div className="subagent-view-problem" role="status">
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
@@ -501,6 +514,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           maintenanceFailures={maintenanceFailures}
           partialAssistant={assistantText}
           partialReasoning={reasoningText}
+          pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
           providerActivity={providerActivity}
           toolCallStarts={visibleToolCallStarts}

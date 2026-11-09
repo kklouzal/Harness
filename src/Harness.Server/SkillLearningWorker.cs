@@ -182,6 +182,7 @@ internal sealed class SkillLearningWorker(
         if (job is null) return selection.MadeProgress;
         // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
         OwnerWorkFence.Scope? fenced = null;
+        ProviderConfig? jobProvider = null;
         try
         {
             if (ownerWork is not null) fenced = await ownerWork.EnterActiveAsync(job.Owner, token);
@@ -200,6 +201,7 @@ internal sealed class SkillLearningWorker(
                 await store.FailAsync(job, "provider_unavailable", false, token);
                 return true;
             }
+            jobProvider = provider;
             using var admission = activity.TryBeginLearning(provider);
             if (admission is null) { await store.DeferAsync(job, token); return true; }
             // The in-process gate sees Harness's own foreground runs; the server's
@@ -334,6 +336,12 @@ internal sealed class SkillLearningWorker(
         catch (Exception exception) when (exception is ProviderProtocolException or ProviderContextUnavailableException
             or ProviderUnavailableException or OperationCanceledException or HttpRequestException or ArgumentException)
         {
+            // The provider is down (shared tracker): waits like a busy provider instead of spending an attempt.
+            if (loadGate is not null && await loadGate.DeferForOutageAsync(jobProvider, job.Owner, exception, token))
+            {
+                await store.DeferAsync(job, token);
+                return true;
+            }
             var (category, retry) = Classify(exception, job.Stage);
             await store.FailAsync(job, category, retry, token);
             if (logger.IsEnabled(LogLevel.Warning))

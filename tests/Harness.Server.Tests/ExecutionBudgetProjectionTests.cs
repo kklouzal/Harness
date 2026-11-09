@@ -119,8 +119,7 @@ public sealed class ExecutionBudgetProjectionTests
     }
 
     private static Task<string> CreateAsync(RuntimeContextStatusService service, CancellationToken cancellationToken = default) =>
-        service.CreateAsync(TestWorkspaces.Owner, new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "provider", "llama.cpp",
-            new Uri("http://localhost/"), "model", TimeSpan.FromSeconds(30), true, 0), null, 100, 1_000, cancellationToken);
+        service.CreateAsync(TestWorkspaces.Owner, 100, 1_000, cancellationToken);
 
     private static HttpResponseMessage Json(ExecutionResourceBudget budget) =>
         new(HttpStatusCode.OK) { Content = JsonContent.Create(budget) };

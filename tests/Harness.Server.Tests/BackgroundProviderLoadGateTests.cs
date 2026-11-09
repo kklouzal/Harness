@@ -194,6 +194,47 @@ public sealed class BackgroundProviderLoadGateTests
         Assert.Single(fixture.Handler.Paths);
     }
 
+    // A provider that is down (the shared outage tracker) defers every background workload, any provider type and
+    // without the 10-minute bound, and sends it nothing; a job whose own call finds it down reports the outage.
+    [Fact]
+    public async Task AProviderThatIsDownDefersBackgroundWorkUntilItAnswers()
+    {
+        var probe = new ProviderOutageTests.ScriptedProbe();
+        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+        await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, time);
+        var handler = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(Idle));
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(handler,
+            new TensorFoldServerStatsTests.RecordingLogger<TensorFoldServerStatsReader>(), clock),
+            new TensorFoldServerStatsTests.RecordingLogger<BackgroundProviderLoadGate>(), clock, tracker);
+        var llama = TensorFoldContextServiceTests.Provider() with { Type = ProviderTypes.LlamaCpp };
+        var token = TestContext.Current.CancellationToken;
+        Assert.True(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.SkillLearning, token));
+
+        // Not outages: a 400, a timeout (background calls wait behind foreground work), a native provider.
+        Assert.False(await gate.DeferForOutageAsync(llama, Guid.NewGuid(), new ProviderHttpStatusException("x", 400, null), token));
+        Assert.False(await gate.DeferForOutageAsync(llama, Guid.NewGuid(),
+            new ProviderUnavailableException("x", new TaskCanceledException()), token));
+        Assert.False(await gate.DeferForOutageAsync(llama with { Type = ProviderTypes.Codex }, Guid.NewGuid(),
+            new ProviderTransientCompletionException(503), token));
+        Assert.False(tracker.IsDown(llama.Id));
+
+        Assert.True(await gate.DeferForOutageAsync(llama, Guid.NewGuid(), new ProviderTransientCompletionException(503), token));
+        Assert.True(tracker.IsDown(llama.Id));
+        foreach (var workload in Enum.GetValues<BackgroundProviderWorkload>())
+            Assert.False(await gate.TryAdmitAsync(llama, workload, token));
+        // Far past the load deferral bound, still deferred: only the outage's probe ends it.
+        clock.Advance(BackgroundProviderLoadGate.MaximumDeferral * 3);
+        Assert.False(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.GoalLedger, token));
+        Assert.Empty(handler.Paths);
+
+        probe.Next(llama.Id, ProviderProbeResult.Up(llama));
+        time.Advance(TimeSpan.FromSeconds(30));
+        await ProviderOutageTests.Eventually(() => !tracker.IsDown(llama.Id));
+        Assert.True(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.GoalLedger, token));
+    }
+
     private sealed class Fixture
     {
         internal Fixture(string snapshot) : this((Func<HttpRequestMessage, HttpResponseMessage>?)null) => Snapshot = snapshot;

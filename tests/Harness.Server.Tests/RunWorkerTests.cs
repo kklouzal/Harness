@@ -2084,13 +2084,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 message => message.Kind == HarnessMessageKind.RuntimeInstruction)).ToArray();
             Assert.Contains("100 / 1,000 tokens (10.0%)", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
-            Assert.Contains(
-                $"provider={JsonSerializer.Serialize(claim.ProviderName)} " +
-                $"(type={JsonSerializer.Serialize(claim.ProviderType)}); " +
-                $"model={JsonSerializer.Serialize(claim.ProviderModel)}; thinking=\"high\".",
-                runtimeMessages[0].Content,
-                StringComparison.Ordinal);
-            Assert.Contains("Snapshot time: ", runtimeMessages[0].Content,
+            Assert.DoesNotContain("provider=", runtimeMessages[0].Content, StringComparison.Ordinal);
+            Assert.Contains("Snapshot: date=", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
             Assert.Equal(runtimeMessages[0].Content, runtimeMessages[1].Content);
             foreach (var request in observed)
@@ -6808,7 +6803,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         McpToolExecutor? mcpTools = null,
         NodeToolService? nodeTools = null,
         IProviderNativeContinuationCapability? providerNativeContinuation = null,
-        SshService? ssh = null)
+        SshService? ssh = null,
+        RunProviderPauses? pauses = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6852,7 +6848,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
             voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
-            coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh);
+            coding: coding, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
