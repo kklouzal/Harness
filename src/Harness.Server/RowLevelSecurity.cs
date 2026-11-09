@@ -113,6 +113,33 @@ internal static class RowLevelSecurity
             new("harness_update", 'w', SharedOrOwnerPredicate, ContextPredicate),
             new("harness_delete", 'd', ContextPredicate, null),
         })),
+        .. FeedbackTables,
+    ];
+
+    // An active Administrator's own transaction: the role and state are read from the account row (users carries no row
+    // security), so the database, not only the route gate, decides who reads everyone's feedback.
+    private const string AdministratorPredicate =
+        "EXISTS (SELECT 1 FROM users harness_administrator WHERE harness_administrator.id = harness_current_owner() "
+        + "AND harness_administrator.role = 'Administrator' AND harness_administrator.state = 'active')";
+
+    /// <summary>
+    /// Feedback (docs/design/feedback.md): a submitter creates and reads their own; an active Administrator reads all and
+    /// changes status and note. No owner transaction deletes any: the submitter's account deletion cascades.
+    /// Screenshots are read through their feedback's visibility and added only to the caller's own feedback.
+    /// </summary>
+    internal static readonly (string Table, PolicyDefinition[] Policies)[] FeedbackTables =
+    [
+        ("feedback", [
+            new("harness_read", 'r', $"{OwnerPredicate} OR {AdministratorPredicate}", null),
+            new("harness_insert", 'a', null, OwnerPredicate),
+            new("harness_update", 'w', AdministratorPredicate, AdministratorPredicate),
+        ]),
+        ("feedback_screenshots", [
+            new("harness_read", 'r', "EXISTS (SELECT 1 FROM feedback harness_parent WHERE harness_parent.id = feedback_screenshots.feedback_id)", null),
+            new("harness_insert", 'a', null,
+                "EXISTS (SELECT 1 FROM feedback harness_parent WHERE harness_parent.id = feedback_screenshots.feedback_id "
+                + "AND harness_parent.owner_user_id = harness_current_owner())"),
+        ]),
     ];
 
     private static PolicyDefinition[] Owned(string predicate) => [new("harness_owner", '*', predicate, predicate)];

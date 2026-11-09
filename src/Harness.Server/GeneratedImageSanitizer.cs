@@ -21,6 +21,19 @@ internal static class GeneratedImageSanitizer
         return image with { Content = output.ToArray(), Width = 1024, Height = 1024 };
     }
 
+    /// <summary>
+    /// A user-supplied static PNG (feedback screenshots): the same structural validation, keeping the compressed pixels and
+    /// dropping every ancillary chunk (text, EXIF, color profiles, timestamps). <paramref name="dimensions"/> sees the IHDR
+    /// size before any pixel data is read and throws to refuse it. A malformed container throws
+    /// <see cref="ProviderProtocolException"/>. Nothing is decoded.
+    /// </summary>
+    internal static byte[] SanitizeUploadedPng(byte[] content, Action<uint, uint> dimensions)
+    {
+        using var output = new MemoryStream(content.Length);
+        SanitizePng(content, output, dimensions);
+        return output.ToArray();
+    }
+
     private static ProviderProtocolException Invalid() => new(
         "Generated image is malformed, unsupported, animated, or not 1024×1024; it was not saved or attached.");
 

@@ -166,6 +166,11 @@ spec:
           # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
           # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
           env:
+            # The source commit this Pod runs, from its template annotation: feedback records it (docs/design/feedback.md).
+            - name: Harness__SourceCommit
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['harness.openclaw.dev/source-commit']
             - name: HttpsAutomation__Enabled
               value: "true"
             # A Pod here reaches only its own node's API address, so this is k8s-cp-03's (root-rotator.yaml).

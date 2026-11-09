@@ -316,6 +316,7 @@ builder.Services.AddSingleton(sp => new SshStore(ConfigurationValue.Required(
 builder.Services.AddSingleton<SshProxyRelay>();
 builder.Services.AddSingleton<SshSessions>();
 builder.Services.AddSingleton<SshService>();
+builder.Services.AddSingleton<FeedbackStore>();
 builder.Services.AddHostedService<MediaRetentionService>();
 builder.Services.AddSingleton(sp => new CompanionTrustBundleClient(
     sp.GetRequiredService<HttpsAutomationSettings>().Namespace, sp.GetRequiredService<KubernetesApiClient>()));
@@ -740,6 +741,7 @@ app.MapCompanion();
 app.MapCompanionOwner();
 app.MapDeviceProtections();
 app.MapSshEndpoints();
+app.MapFeedback();
 app.MapNodes();
 app.MapLanguagePacks();
 app.MapMcp();
