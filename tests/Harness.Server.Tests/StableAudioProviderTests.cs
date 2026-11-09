@@ -435,14 +435,16 @@ public sealed class StableAudioProviderTests
         }
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == GenerateAudioTool.Name);
         var description = GenerateAudioTool.ToolDefinition.Description;
-        // The sound an agent's words cannot make, for implied cues as well as requests, but never for speech or talk about
-        // sound; the clip plays exactly at the call, so the agent places it there and never announces or describes it.
-        foreach (var hint in new[] { "music", "song", "jingle", "soundtrack", "lullaby", "ambience", "sound effect", "humming",
-                     "whistling", "beat", "imitation", "your words can't", "implied cues", "too quiet", "instrument picked up",
-                     "celebration", "game moment", "what does X sound like?", "Not for speech, recommendations, or describing or explaining a sound in words",
-                     "plays exactly where you call this, in chat and voice", "call it where the sound belongs, then carry on",
-                     "never announce, point to or describe it", "1–380 s", "1–30 s", "no lyrics", "seconds to minutes",
-                     "cancelled work may run", "no blind retry" })
+        // Precision first (owner decision): a sound only when the person asks to hear one or a running scene reaches one;
+        // everything words can do stays words. The clip plays exactly at the call, so the agent places it there and never
+        // announces or describes it.
+        foreach (var hint in new[] { "only when the person asks to hear one, or a scene or game you are running reaches one",
+                     "music", "song", "jingle", "soundtrack", "lullaby", "ambience", "sound effect", "humming", "whistling",
+                     "beat", "imitation", "too quiet", "what does X sound like?", "set the scene", "picks up her lute",
+                     "Everything else is words, never sound", "jokes, puns, stories, poems", "figures of speech",
+                     "When in doubt, use words", "plays exactly where you call this, in chat and voice",
+                     "call it where the sound belongs, then carry on", "never announce, point to or describe it", "1–380 s",
+                     "1–30 s", "no lyrics", "seconds to minutes", "cancelled work may run", "no blind retry" })
             Assert.Contains(hint, description);
     }
 
