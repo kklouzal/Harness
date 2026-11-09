@@ -116,7 +116,7 @@ internal static class ActiveMemorySchema
             latency_ms integer NOT NULL CHECK (latency_ms >= 0),
             created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             PRIMARY KEY (anchor_message_id, input_offset),
-            CONSTRAINT active_memory_notes_content_check CHECK ((content IS NOT NULL) = (outcome = 'injected')),
+            CONSTRAINT active_memory_notes_injected_check CHECK ((content IS NOT NULL) = (outcome = 'injected')),
             FOREIGN KEY (agent_id, owner_user_id) REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
             FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
         );
