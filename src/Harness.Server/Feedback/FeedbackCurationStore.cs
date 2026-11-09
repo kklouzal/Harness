@@ -308,13 +308,7 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
     internal async Task RequestRefreshAsync(Guid administrator, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(_connectionString, administrator, cancellationToken);
-        await using var command = Command(scope, """
-            INSERT INTO feedback_curation_jobs (id, kind, requested_by) VALUES (@id, 'refresh', @administrator)
-            ON CONFLICT (COALESCE(topic_id, '00000000-0000-0000-0000-000000000000'::uuid)) WHERE kind = 'refresh'
-            DO UPDATE SET state = 'pending', attempts = 0, available_at = clock_timestamp(), last_error = NULL
-            WHERE feedback_curation_jobs.state = 'failed'
-            """, ("id", Guid.NewGuid()), ("administrator", administrator));
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        await QueueRefreshAsync(scope, null, administrator, cancellationToken);
     }
 
     // ---- Reads for the pages --------------------------------------------------------------------------------------------
@@ -555,14 +549,16 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         return (new TopicAction.Done(), created);
     }
 
-    private static async Task QueueRefreshAsync(OwnerTransaction scope, Guid topic, Guid? requestedBy, CancellationToken cancellationToken)
+    /// <summary>Queues a topic's rewrite, or with no topic the full refresh; a failed one is replaced, a queued one stays.</summary>
+    private static async Task QueueRefreshAsync(OwnerTransaction scope, Guid? topic, Guid? requestedBy, CancellationToken cancellationToken)
     {
         await using var command = Command(scope, """
             INSERT INTO feedback_curation_jobs (id, kind, topic_id, requested_by) VALUES (@id, 'refresh', @topic, @by)
             ON CONFLICT (COALESCE(topic_id, '00000000-0000-0000-0000-000000000000'::uuid)) WHERE kind = 'refresh'
             DO UPDATE SET state = 'pending', attempts = 0, available_at = clock_timestamp(), last_error = NULL
             WHERE feedback_curation_jobs.state = 'failed'
-            """, ("id", Guid.NewGuid()), ("topic", topic));
+            """, ("id", Guid.NewGuid()));
+        command.Parameters.Add(Uuid("topic", topic));
         command.Parameters.Add(Uuid("by", requestedBy));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
@@ -900,6 +896,11 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
             ORDER BY min(other.embedding OPERATOR(public.<=>) mine.embedding), t.id
             LIMIT @limit
             """, ("id", id), ("fingerprint", fingerprint), ("limit", limit));
+        return await TopicBriefsAsync(command, cancellationToken);
+    }
+
+    private static async Task<List<TopicBrief>> TopicBriefsAsync(NpgsqlCommand command, CancellationToken cancellationToken)
+    {
         var result = new List<TopicBrief>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -919,11 +920,7 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
             ORDER BY t.updated_at DESC, t.id LIMIT @limit
             """, ("limit", limit));
         command.Parameters.Add(Text("query", query));
-        var result = new List<TopicBrief>();
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            result.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.GetString(4)));
-        return result;
+        return await TopicBriefsAsync(command, cancellationToken);
     }
 
     internal async Task<FeedbackTopicRecord?> OpenTopicAsync(Guid administrator, Guid id, CancellationToken cancellationToken)

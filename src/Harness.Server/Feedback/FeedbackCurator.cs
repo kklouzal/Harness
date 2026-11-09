@@ -315,11 +315,13 @@ internal sealed class FeedbackCurator(
                     _ => $"Event {message.Kind}",
                 };
                 text.Append($"[#{message.Sequence} {who}, {message.CreatedAt:yyyy-MM-dd HH:mm}]\n");
+                // The Administrators' words are their direction; the curator's own earlier output was written from untrusted
+                // data (it may quote a submission's injected text), so it is fenced like that data.
                 if (message.Body is { } body)
-                    text.Append(message.Kind == "administrator" ? body : Clip(body, 3_000)).Append('\n');
+                    text.Append(message.Kind == "administrator" ? body : Fence(call.Nonce, "your earlier reply", Clip(body, 3_000))).Append('\n');
                 if (message.AnalysisJson is { } analysis && message.Sequence == latestAnalysis)
                 {
-                    text.Append("Your current analysis:\n").Append(analysis).Append('\n');
+                    text.Append("Your current analysis:\n").Append(Fence(call.Nonce, "your current analysis", analysis)).Append('\n');
                     Remember(call, analysis);
                 }
             }
@@ -370,7 +372,7 @@ internal sealed class FeedbackCurator(
         var frozen = subject.ReadySequence is { } sequence ? subject.Thread.FirstOrDefault(message => message.Sequence == sequence) : null;
         if (frozen?.AnalysisJson is { } analysis)
         {
-            text.Append("The agreed analysis (frozen at Mark ready):\n").Append(analysis).Append('\n');
+            text.Append("The agreed analysis (frozen at Mark ready):\n").Append(Fence(call.Nonce, "agreed analysis", analysis)).Append('\n');
             Remember(call, analysis);
         }
         else text.Append("No curator analysis was agreed (it was marked ready without one); work from the submission.\n");

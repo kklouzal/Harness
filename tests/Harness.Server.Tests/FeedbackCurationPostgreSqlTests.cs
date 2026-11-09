@@ -365,6 +365,9 @@ public sealed class FeedbackCurationPostgreSqlTests
             Assert.Contains($"Administrator Ada Admin", Prompt(request), StringComparison.Ordinal);
             Assert.Contains(question, Prompt(request), StringComparison.Ordinal);
             Assert.Contains("Your current analysis:", Prompt(request), StringComparison.Ordinal);
+            // The curator's own earlier output was written from untrusted data, so it is fenced as data too.
+            Assert.Matches("<untrusted-data source=\"your earlier reply\" boundary=\"[0-9a-f]{24}\">\nActionable:", Prompt(request));
+            Assert.Matches("<untrusted-data source=\"your current analysis\" boundary=\"[0-9a-f]{24}\">\n\\{", Prompt(request));
             return Calls((FeedbackCurationOutput.AnalysisTool, Analysis("It happens in landscape too; the desktop layout is untouched by the fix.")));
         });
         Assert.Equal(1, await scene.PassAsync());
@@ -386,7 +389,7 @@ public sealed class FeedbackCurationPostgreSqlTests
         scene.Model.Script.Enqueue(request =>
         {
             Assert.StartsWith(FeedbackCurator.OverviewTask, Prompt(request), StringComparison.Ordinal);
-            Assert.Contains("The agreed analysis (frozen at Mark ready)", Prompt(request), StringComparison.Ordinal);
+            Assert.Contains("The agreed analysis (frozen at Mark ready):\n<untrusted-data source=\"agreed analysis\"", Prompt(request), StringComparison.Ordinal);
             Assert.Contains(direction, Prompt(request), StringComparison.Ordinal);
             Assert.Equal([FeedbackCurator.GetFeedbackTool, FeedbackCurator.GetTopicTool, FeedbackCurator.ListTopicsTool, FeedbackSourceSnapshot.ReadTool,
                 FeedbackCurator.SearchFeedbackTool, FeedbackSourceSnapshot.SearchTool, FeedbackCurationOutput.OverviewTool], ToolNames(request));
