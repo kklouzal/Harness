@@ -108,7 +108,7 @@ The first reserved-headroom and summary-target values can be seeded from the dep
 
 [Providers](providers.md#provider-defaults) lists the actual default-resolution chains. The imported embeddings section becomes a provider whose [Use for](providers.md#use-for) is Embeddings; when it reuses the imported chat or compaction provider instead, that provider's becomes Both. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
 
-Image, music and sound-effect generation have no deployment keys: their providers and defaults exist only in the registry (Settings → Providers), and the music and sound-effect defaults are schema 6 columns (`provider_defaults.default_music_generation_provider_id`, `default_sound_effect_generation_provider_id`). Generated audio is encoded with the server image's `ffmpeg`; the server needs HTTP access to the Gradio servers' origins ([Stable Audio](providers.md#stable-audio)).
+Image, music and sound-effect generation have no deployment keys: their providers and defaults exist only in the registry (Settings → Providers), and the music and sound-effect defaults are schema 6 columns (`provider_defaults.default_music_generation_provider_id`, `default_sound_effect_generation_provider_id`). Generated audio is encoded with the server image's `ffmpeg`; the server needs HTTP access to the Gradio servers' origins ([Stable Audio](providers.md#stable-audio)). Reranking has none either: its provider and default are registry entries, the default a schema 8 column (`provider_defaults.default_reranking_provider_id`, [Reranking](providers.md#reranking)).
 
 ## Container paths and toolchain
 
