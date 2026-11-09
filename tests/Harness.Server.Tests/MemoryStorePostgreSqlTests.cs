@@ -72,6 +72,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             down = false;
             probe.Next(outage.ProviderId, ProviderProbeResult.Up(new ProviderConfig(outage.ProviderId, null, outage.ProviderName,
                 ProviderTypes.LlamaCpp, null, "m", TimeSpan.FromSeconds(1), true, 0)));
+            await ProviderOutageTests.Armed(time, tracker, outage.ProviderId);
             time.Advance(TimeSpan.FromSeconds(30));
             await ProviderOutageTests.Eventually(() => !tracker.IsDown(outage.ProviderId));
             await fixture.PrioritizeJobsAsync(sourceId);

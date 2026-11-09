@@ -643,13 +643,16 @@ public sealed class StableAudioProviderTests
             var pipe = new System.IO.Pipelines.Pipe();
             _ = Task.Run(async () =>
             {
+                Exception? aborted = null;
                 try
                 {
                     await pipe.Writer.WriteAsync(events, cancellationToken);
                     if (hold) await Task.Delay(Timeout.Infinite, cancellationToken);
                 }
-                catch (OperationCanceledException) { }
-                finally { await pipe.Writer.CompleteAsync(); }
+                // The reader's cancellation aborts the read, as a real transport's does; a clean end here could reach the reader
+                // before its own cancellation and read as the server ending the stream.
+                catch (OperationCanceledException exception) { aborted = exception; }
+                finally { await pipe.Writer.CompleteAsync(aborted); }
             }, CancellationToken.None);
             return Task.FromResult(pipe.Reader.AsStream());
         }

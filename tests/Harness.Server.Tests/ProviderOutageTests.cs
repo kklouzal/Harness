@@ -425,7 +425,7 @@ public sealed class ProviderOutageTests
     }
 
     // The prober's timer for the outage's next attempt is armed (see ManualTimeProvider.HasTimerDueAt).
-    private static Task Armed(ManualTimeProvider time, ProviderOutageTracker tracker, Guid providerId) =>
+    internal static Task Armed(ManualTimeProvider time, ProviderOutageTracker tracker, Guid providerId) =>
         Eventually(() => tracker.Get(providerId) is { } outage && time.HasTimerDueAt(new DateTimeOffset(outage.NextAttemptAt, TimeSpan.Zero)));
 
     internal static async Task Eventually(Func<bool> condition)

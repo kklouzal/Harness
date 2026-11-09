@@ -230,6 +230,7 @@ public sealed class BackgroundProviderLoadGateTests
         Assert.Empty(handler.Paths);
 
         probe.Next(llama.Id, ProviderProbeResult.Up(llama));
+        await ProviderOutageTests.Armed(time, tracker, llama.Id);
         time.Advance(TimeSpan.FromSeconds(30));
         await ProviderOutageTests.Eventually(() => !tracker.IsDown(llama.Id));
         Assert.True(await gate.TryAdmitAsync(llama, BackgroundProviderWorkload.GoalLedger, token));

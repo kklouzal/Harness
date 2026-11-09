@@ -7,9 +7,12 @@ namespace Harness.Server.Tests;
 
 // One owner, one Pod: admission, capacity, idle stop, drain races and proof of termination (spec 13, AC34-AC42).
 // Kubernetes and the two components are test doubles; the lifecycle rows are real.
-public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
+// A schema of its own: every coordinator's pass visits every owner's row, so one in the shared schema would retire generations other
+// classes' coordinators are running (and capacity counts them), and this class clears the table.
+public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema schema) : IClassFixture<PrivatePostgresSchema>
 {
     private static CancellationToken Token => TestContext.Current.CancellationToken;
+    private string ConnectionString => schema.ConnectionString;
 
     internal sealed class FakePods : IOwnerPodApi
     {
@@ -225,23 +228,24 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         internal required FakeConnector Connector { get; init; }
         internal required Clock Time { get; init; }
         internal required OwnerRuntimeSettings Settings { get; init; }
+        internal required string ConnectionString { get; init; }
         internal List<Guid> Owners { get; } = [];
 
         internal async Task<Guid> OwnerAsync()
         {
-            var user = await TestDatabase.ProvisionAsync(PostgreSqlFactAttribute.ConnectionString!, "rt-" + Guid.NewGuid(), "Owner");
+            var user = await TestDatabase.ProvisionAsync(ConnectionString, "rt-" + Guid.NewGuid(), "Owner");
             Owners.Add(user.Id);
             return user.Id;
         }
 
         public async ValueTask DisposeAsync()
         {
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+            await using var connection = new NpgsqlConnection(ConnectionString);
             await connection.OpenAsync();
             await using var clean = new NpgsqlCommand("DELETE FROM user_execution_runtimes WHERE owner_user_id=ANY(@ids)", connection);
             clean.Parameters.AddWithValue("ids", Owners.ToArray());
             await clean.ExecuteNonQueryAsync();
-            await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, Owners.ToArray());
+            await PostgresTestSupport.DeleteUsers(ConnectionString, Owners.ToArray());
             Directory.Delete(Root, recursive: true);
         }
     }
@@ -262,9 +266,9 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> StartAsync(int maximumActivePods = 2, IOwnerRuntimeRecovery? recovery = null)
+    private async Task<Fixture> StartAsync(int maximumActivePods = 2, IOwnerRuntimeRecovery? recovery = null)
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var cs = ConnectionString;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
             ["ConnectionStrings:Postgres"] = cs,
@@ -275,7 +279,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             ["Embeddings:Dimensions"] = "3"
         }).Build();
         await TestDatabase.EnsureMigratedAsync(configuration);
-        // The shared test database may hold other tests' rows; capacity counts only this instance's real state.
+        // An earlier test's rows; capacity counts only this instance's real state.
         await using (var connection = new NpgsqlConnection(cs))
         {
             await connection.OpenAsync();
@@ -297,7 +301,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
             NullLogger<OwnerRuntimeCoordinator>.Instance);
         await coordinator.StartAsync(CancellationToken.None);
         await Task.Delay(50);
-        return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings };
+        return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings, ConnectionString = cs };
     }
 
     // AC41: a generation is recovered before anything is admitted to it, and a failure admits nothing.
@@ -311,7 +315,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         // What scripts/restore-fence.sql leaves, with a Pod still alive from after the backup.
         await fixture.Store.TransitionAsync(owner, row.Generation!.Value, OwnerRuntimeStates.Ready, OwnerRuntimeStates.Unavailable, null, "database_restored", null, Token);
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
-            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build(),
             fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 
         await restarted.ReconcileAtStartupAsync(Token);
@@ -399,7 +403,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         while (Volatile.Read(ref fixture.Pods.Creates) == 0) await Task.Delay(10, Token);
 
         // Committed while the first start holds the gate; its stop and any later acquisition both wait for that start.
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(ConnectionString))
         {
             await connection.OpenAsync(Token);
             await using var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@id", connection);
@@ -730,7 +734,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         new OwnerRuntimeFiles(fixture.Settings).PrepareSignIn(owner, orphan);
         fixture.Pods.DeletesLinger = true;
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
-            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build(),
             fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 
         // Reconciliation finishes for everyone else; this owner admits nothing while the sign-in Pod may still be writing to their home.
@@ -770,7 +774,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         await using (await fixture.Coordinator.AcquireAsync(other, OwnerRuntimePurpose.Run, CancellationToken.None)) { }
         fixture.Connector.UnansweringOwner = frozen;
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
-            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build(),
             fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 
         await restarted.ReconcileAtStartupAsync(CancellationToken.None).WaitAsync(fixture.Settings.StartupDeadline + TimeSpan.FromSeconds(10));
@@ -800,7 +804,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         await using var fixture = await StartAsync();
         var owner = await fixture.OwnerAsync();
-        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await using var connection = new NpgsqlConnection(ConnectionString);
         await connection.OpenAsync();
         await using (var set = new NpgsqlCommand("UPDATE users SET network_allowlist='{192.168.1.50/32}' WHERE id=@id", connection))
         {
@@ -833,7 +837,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
     {
         await using var fixture = await StartAsync();
         var owner = await fixture.OwnerAsync();
-        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        await using (var connection = new NpgsqlConnection(ConnectionString))
         {
             await connection.OpenAsync();
             await using var disable = new NpgsqlCommand("UPDATE users SET state='disabled' WHERE id=@id", connection);
@@ -1135,7 +1139,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         var lease = await fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, CancellationToken.None);
         async Task SetAsync(string ranges)
         {
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+            await using var connection = new NpgsqlConnection(ConnectionString);
             await connection.OpenAsync();
             await using var update = new NpgsqlCommand("UPDATE users SET network_allowlist=@ranges::cidr[] WHERE id=@owner", connection);
             update.Parameters.AddWithValue("ranges", ranges);
@@ -1172,7 +1176,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         fixture.Pods.DeletesLinger = true;
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString
+            ["ConnectionStrings:Postgres"] = ConnectionString
         }).Build();
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
             configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
@@ -1238,7 +1242,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
         var disposals = fixture.Connector.Native.Disposals;
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector,
             [new RecordingRecovery { FailReady = new InvalidOperationException("recovery failed") }],
-            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString }).Build(),
+            new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = ConnectionString }).Build(),
             fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
 
         await restarted.ReconcileAtStartupAsync(CancellationToken.None);
@@ -1300,7 +1304,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests
 
         var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
-            ["ConnectionStrings:Postgres"] = PostgreSqlFactAttribute.ConnectionString
+            ["ConnectionStrings:Postgres"] = ConnectionString
         }).Build();
         var restarted = new OwnerRuntimeCoordinator(fixture.Settings, fixture.Store, new OwnerRuntimeFiles(fixture.Settings), fixture.Pods, fixture.Connector, [],
             configuration, fixture.Time, NullLogger<OwnerRuntimeCoordinator>.Instance);
