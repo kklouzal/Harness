@@ -145,11 +145,16 @@ internal sealed class MemoryCuratorWorker(
                         leaseId, requests.Select(request => request.Id).ToArray(), category);
                 await TransitionFailedBatchAsync(requests, category, cancellationToken);
             }
-            else if (elapsed is not null && logger.IsEnabled(LogLevel.Information))
-                logger.LogInformation("Memory curation committed {Requests} request outcomes with {Writes} page operations in {ElapsedMs} ms; {Applied} applied and {AlreadyRepresented} already represented",
+            else
+            {
+                // The committed pages' passages are queued by trigger; the index worker picks them up now.
+                if (decision.Operations.Count > 0) memoryStore.SignalIndex();
+                if (elapsed is not null && logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation("Memory curation committed {Requests} request outcomes with {Writes} page operations in {ElapsedMs} ms; {Applied} applied and {AlreadyRepresented} already represented",
                     requests.Count, decision.Operations.Count, elapsed.ElapsedMilliseconds,
                     decision.Outcomes.Count(outcome => outcome.Status == "applied"),
                     decision.Outcomes.Count(outcome => outcome.Status == "already_represented"));
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

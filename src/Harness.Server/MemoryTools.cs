@@ -613,6 +613,9 @@ internal sealed partial class MemoryStore
 
     // Set when an index attempt observed a vector width other than the configured one;
     // MemoryIndexWorker consumes it to verify the served embedding space promptly.
+    /// <summary>Wakes the index worker after a committed change it should index (Wiki passages are queued by trigger).</summary>
+    internal void SignalIndex() => _indexWake?.Signal();
+
     internal bool TakeEmbeddingSpaceVerificationRequest() =>
         Interlocked.Exchange(ref _embeddingSpaceVerificationRequested, 0) != 0;
 
