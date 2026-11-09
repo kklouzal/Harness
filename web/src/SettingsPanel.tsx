@@ -18,6 +18,7 @@ import {
   initialProviderConfiguration,
   providerModelValue,
   providerSupports,
+  providerServesConversations,
   providerSupportsPurpose,
   providerTakesCredential,
   type ProviderCredentialDraft,
@@ -396,7 +397,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       <strong>Live status</strong>
       {!hasHealth && <span>This plugin does not expose health information.</span>}
       {hasHealth && registryStatusLoading && <span>Checking…</span>}
-      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</span>}
+      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status}{providerServesConversations(provider.useFor) && <> · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</>}</span>}
     </div>
     <div className="provider-detail-actions">
       {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}

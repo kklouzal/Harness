@@ -264,6 +264,14 @@ export function providerSupportsPurpose(
   return true
 }
 
+/**
+ * Whether a provider takes chat prompts (the server's ProviderUsage.ServesConversations): one for Embeddings or Reranking
+ * only runs no chat template, so its prompt-template compatibility and prompt metrics mean nothing and are not probed.
+ * Null (a type without the setting) imposes nothing.
+ */
+export const providerServesConversations = (useFor: ProviderUseFor | null): boolean =>
+  useFor === null || useFor === 'conversations' || useFor === 'both'
+
 const useForField = (plugin: ProviderPluginDescriptor | undefined) =>
   plugin?.configurationFields.find((field) => field.projectionName === 'useFor')
 

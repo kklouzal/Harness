@@ -81,8 +81,11 @@ function activeMemoryServer() {
         { id: 'c2', status: 'applied', startedAt: '2026-11-08T03:00:00Z', completedAt: '2026-11-08T03:12:00Z',
           report: { sampleSize: 100, judged: 98, positives: 31, estimatedPrecision: { strict: 0.93, summarize: 0.81 },
             firedRate: { strict: 0.12, summarize: 0.3 }, changes: [{ mode: 'strict', field: 'minScore', from: 0.85, to: 0.9 }] } },
+        // The weekly job's insufficient report: its reason code reads as a sentence.
+        { id: 'c1', status: 'insufficient', startedAt: '2026-11-01T03:00:00Z', completedAt: '2026-11-01T03:01:00Z',
+          report: { sampleSize: 12, judged: 60, positives: 3, reason: 'too_few_samples', minimumMessages: 40, minimumPositives: 8 } },
         // A report without any of the expected fields still renders.
-        { id: 'c1', status: 'insufficient', startedAt: '2026-11-01T03:00:00Z', completedAt: '2026-11-01T03:01:00Z', report: { reason: 'Only 12 messages.' } },
+        { id: 'c0', status: 'failed', startedAt: '2026-10-25T03:00:00Z', completedAt: null, report: {} },
       ] }
   }
   const append = (source, pinned, value) => state.history.unshift({ version: state.history[0].version + 1, source, pinned, thresholds: value, createdAt: stamp })
@@ -219,14 +222,17 @@ try {
       const current = section.locator('table.active-memory-thresholds')
       assert.deepEqual(await current.locator('tbody tr').allInnerTexts(), ['Without summary\t0.90\t0.30\t0.80', 'With summary\t0.60\t0.15\t0.75'])
       const calibrations = await section.getByRole('list', { name: 'Calibrations' }).getByRole('listitem').allInnerTexts()
-      assert.equal(calibrations.length, 2)
+      assert.equal(calibrations.length, 3)
       assert.match(calibrations[0], /^Applied/)
       assert.match(calibrations[0], /100 messages sampled · 98 judged · 31 relevant/)
       assert.match(calibrations[0], /Estimated precision: without summary 93% · with summary 81%/)
       assert.match(calibrations[0], /Would fire: without summary 12% · with summary 30%/)
       assert.match(calibrations[0], /strict minScore 0\.85 → 0\.90/)
       assert.match(calibrations[1], /^Too few samples/)
-      assert.match(calibrations[1], /Only 12 messages\./)
+      assert.match(calibrations[1], /12 messages sampled · 60 judged · 3 relevant/)
+      assert.match(calibrations[1], /Too few recent messages or relevant matches to refit the thresholds\./)
+      assert.doesNotMatch(calibrations[1], /too_few_samples/)
+      assert.match(calibrations[2], /^Failed/)
       const history = section.locator('table.active-memory-history tbody tr')
       assert.equal(await history.count(), 2)
       assert.match(await history.nth(0).innerText(), /Current/)

@@ -152,6 +152,22 @@ export const calibrationStatusLabels: Record<CalibrationStatus, string> = {
   failed: 'Failed',
 }
 
+// The weekly job's report reasons (ActiveMemoryCalibrationWorker). "applied" and "unchanged" repeat the run's status.
+const calibrationReasons: Record<string, string | null> = {
+  applied: null,
+  unchanged: null,
+  too_few_samples: 'Too few recent messages or relevant matches to refit the thresholds.',
+  override_pinned: 'A manual override is pinned, so nothing was changed; the changes are what calibration would have made.',
+  stopped: 'The server stopped during calibration.',
+  error: 'Calibration failed; it is retried after a day.',
+}
+
+/** A report's reason as a sentence; null where the status already says it. An unknown reason keeps its server text. */
+export function calibrationReasonText(reason: string | null): string | null {
+  if (reason === null) return null
+  return Object.hasOwn(calibrationReasons, reason) ? calibrationReasons[reason]! : reason
+}
+
 const outcomeLabels: Record<string, string> = {
   injected: 'Note added',
   trivial: 'Message too short',

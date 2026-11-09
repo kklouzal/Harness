@@ -203,7 +203,7 @@ internal sealed partial class ActiveMemoryService(
         return scored is null ? new(search.Candidates, search.VectorBackground, false) : new(scored, search.VectorBackground, true);
     }
 
-    // Gate, repetition guards, note. Shared by DecideAsync and the calibration harness's offline replay.
+    // Gate, repetition guards, note.
     private async Task<Decision> ConcludeAsync(Input input, Eligibility eligibility, string query, IReadOnlyList<ActiveMemoryCandidate> candidates,
         IReadOnlyList<double> background, bool reranked, ActiveMemoryThresholds thresholds, Deadline deadline, CancellationToken cancellationToken)
     {

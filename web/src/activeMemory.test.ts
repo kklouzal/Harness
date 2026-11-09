@@ -4,6 +4,7 @@ import {
   bindingActiveMemoryAvailability,
   bindingActiveMemoryFields,
   bindingActiveMemorySummary,
+  calibrationReasonText,
   decodeActiveMemoryView,
   decodeCalibrationReport,
   firedRate,
@@ -58,6 +59,20 @@ test('a calibration report keeps only well-typed fields and never guesses the re
   assert.deepEqual(partial.estimatedPrecision, { strict: null, summarize: 0.8 })
   assert.deepEqual(partial.changes, [{ mode: 'strict', field: 'minScore', from: null, to: 0.5 }])
   assert.equal(partial.reason, null)
+})
+
+test('a calibration reason reads as a sentence, never as the weekly job\'s code', () => {
+  assert.match(calibrationReasonText('too_few_samples') ?? '', /^Too few recent messages/)
+  assert.match(calibrationReasonText('override_pinned') ?? '', /manual override is pinned/)
+  assert.match(calibrationReasonText('stopped') ?? '', /server stopped/)
+  assert.match(calibrationReasonText('error') ?? '', /retried after a day/)
+  // The run's status already says these.
+  assert.equal(calibrationReasonText('applied'), null)
+  assert.equal(calibrationReasonText('unchanged'), null)
+  assert.equal(calibrationReasonText(null), null)
+  // A reason a newer server adds keeps its text; an inherited property name is not a known reason.
+  assert.equal(calibrationReasonText('new_reason'), 'new_reason')
+  assert.equal(calibrationReasonText('toString'), 'toString')
 })
 
 test('report formatting: outcomes by count, fired rate and thresholds', () => {

@@ -150,33 +150,43 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
                     "override", true, thresholds, null, token);
             await ownerDb.CommitAsync(token);
         }
+        // One pass over every message; times are kept only when a list is given.
+        async Task<int> DeliverAllAsync(List<double>? times)
+        {
+            var injected = 0;
+            foreach (var (text, _) in messages)
+            {
+                var run = Guid.NewGuid();
+                var message = Guid.NewGuid();
+                await Execute(cs, """
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (@message, @owner, @conversation, @run, 0, 'user', @text);
+                    """, ("run", run), ("owner", owner), ("conversation", conversation), ("message", message), ("text", text));
+                var claim = (await RunWorker.ClaimAsync(cs, token))!;
+                var scope = await Scalar<Guid>(cs, "SELECT execution_scope_id FROM runs WHERE id=@run", ("run", run));
+                watch.Restart();
+                var note = await service.DeliverAsync(new(claim, scope, message, 0, text, []), token);
+                times?.Add(watch.Elapsed.TotalMilliseconds);
+                if (note is not null) injected++;
+                await Execute(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", run));
+            }
+            return injected;
+        }
         foreach (var (label, past) in new[] { ("Wiki only", false), ("Wiki and past conversations", true) })
         {
             if (past) await SeedTranscriptsAsync(cs, owner, agent, registry, token);
             await Execute(cs, "UPDATE agents SET active_memory_past_conversations=@past WHERE id=@agent", ("past", past), ("agent", agent));
+            // A discarded warm-up pass (reranker on, so both paths' tables and the reranker are warm): otherwise whichever
+            // series runs first after seeding pays the cold caches (measured: 432 ms p95 first, 197 ms second, same series).
+            await Execute(cs, "UPDATE provider_defaults SET default_reranking_provider_id=@reranker WHERE owner_user_id IS NULL", ("reranker", rerankerId));
+            await DeliverAllAsync(null);
             foreach (var withRerank in new[] { true, false })
             {
                 await Execute(cs, "UPDATE provider_defaults SET default_reranking_provider_id=@reranker WHERE owner_user_id IS NULL",
                     ("reranker", withRerank ? rerankerId : (object)DBNull.Value));
                 var times = new List<double>();
-                var injected = 0;
-                foreach (var (text, _) in messages)
-                {
-                    var run = Guid.NewGuid();
-                    var message = Guid.NewGuid();
-                    await Execute(cs, """
-                        INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
-                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                        VALUES (@message, @owner, @conversation, @run, 0, 'user', @text);
-                        """, ("run", run), ("owner", owner), ("conversation", conversation), ("message", message), ("text", text));
-                    var claim = (await RunWorker.ClaimAsync(cs, token))!;
-                    var scope = await Scalar<Guid>(cs, "SELECT execution_scope_id FROM runs WHERE id=@run", ("run", run));
-                    watch.Restart();
-                    var note = await service.DeliverAsync(new(claim, scope, message, 0, text, []), token);
-                    times.Add(watch.Elapsed.TotalMilliseconds);
-                    if (note is not null) injected++;
-                    await Execute(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", run));
-                }
+                var injected = await DeliverAllAsync(times);
                 Report($"Added latency, {label}, {(withRerank ? "with" : "without")} reranker, summarize off, {messages.Length} messages: {Percentiles(times)}; injected {injected}.");
                 // The design's target (section 11): the no-model path adds under 200 ms at p95. The default (Wiki only)
                 // without a reranker must meet it; the other cases are measured and reported.
