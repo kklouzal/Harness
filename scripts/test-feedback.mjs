@@ -415,7 +415,8 @@ try {
     await page.getByRole('button', { name: /^Feedback What you sent/ }).click()
     const row = page.getByRole('button', { name: /Bug · .*3 screenshots Received The send button hides/ })
     await row.click()
-    await page.getByText('The send button hides behind the keyboard on phones.', { exact: true }).waitFor()
+    // The opened submission's full text (the row above it shows the same short text as its excerpt).
+    await page.locator('p.feedback-body').filter({ hasText: /^The send button hides behind the keyboard on phones\.$/ }).waitFor()
     const images = page.locator('.feedback-gallery img')
     await images.nth(2).waitFor()
     assert.equal(await images.count(), 3)
