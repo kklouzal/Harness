@@ -485,7 +485,8 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         await useFor.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy.
+    // A section configured on one endpoint reuses a shared row with the same settings instead of adding a copy, but only
+    // one whose Use for serves conversations (ProviderUsage): an Embeddings or Reranking row on that endpoint is not one.
     private static async Task ImportTextServiceAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, string flag, string column, string name, string type,
         Uri baseUrl, string model, TimeSpan timeout, CancellationToken cancellationToken)
@@ -497,6 +498,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                 SELECT p.id FROM providers p, pending
                 WHERE p.owner_user_id IS NULL AND p.enabled AND p.type=@type
                   AND p.base_url=@base_url AND p.model=@model AND p.request_timeout_seconds=@timeout
+                  AND {ProviderUsage.ServesConversationsSql("p")}
                 ORDER BY p.display_order, p.id
                 LIMIT 1
             ), inserted AS (

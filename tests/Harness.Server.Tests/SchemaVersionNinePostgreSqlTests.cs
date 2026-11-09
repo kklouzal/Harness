@@ -94,4 +94,50 @@ public sealed class SchemaVersionNinePostgreSqlTests
             FROM providers WHERE id=@reranker
             """, ("reranker", reranker)));
     }
+
+    // The migration's one import reuses a shared row on the configured endpoint only when it serves conversations: a
+    // Reranking (or Embeddings) llama.cpp row with the same base URL, model and timeout is never made a text default.
+    [PostgreSqlFact]
+    public async Task TheCompactionImportDoesNotReuseARerankingRow()
+    {
+        var token = TestContext.Current.CancellationToken;
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        var cs = schema.ConnectionString;
+        await TestDatabase.EnsureMigratedAsync(PostgresTestSupport.Configuration(cs, $"schema9-import-{Guid.NewGuid():N}", "Import"), token);
+        var reranker = Guid.NewGuid();
+        var embedder = Guid.NewGuid();
+        await ExecuteAsync(cs, """
+            INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+            VALUES (@reranker, NULL, 'Reranker', 'llama.cpp', 'http://shared.test/', 'shared-model', 30, TRUE, 0,
+                    '{"baseUrl":"http://shared.test/","useFor":"reranking"}'),
+                   (@embedder, NULL, 'Embedder', 'llama.cpp', 'http://shared.test/', 'shared-model', 30, TRUE, 1,
+                    '{"baseUrl":"http://shared.test/","useFor":"embeddings"}');
+            UPDATE provider_registry_imports SET compaction_imported=FALSE;
+            """, ("reranker", reranker), ("embedder", embedder));
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Compaction:BaseUrl"] = "http://shared.test/",
+            ["Compaction:Model"] = "shared-model",
+            ["Compaction:RequestTimeoutSeconds"] = "30"
+        }).Build();
+        await using (var connection = new Npgsql.NpgsqlConnection(cs))
+        {
+            await connection.OpenAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await ProviderRegistryStore.ImportConfiguredServicesAsync(connection, transaction, configuration, token);
+            await transaction.CommitAsync(token);
+        }
+
+        var compaction = await ScalarAsync<Guid>(cs, "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id IS NULL");
+        Assert.NotEqual(reranker, compaction);
+        Assert.NotEqual(embedder, compaction);
+        Assert.True(await ScalarAsync<bool>(cs, """
+            SELECT name='Compaction llama.cpp' AND type='llama.cpp' AND configuration->>'useFor'='conversations'
+            FROM providers WHERE id=@id
+            """, ("id", compaction)));
+        Assert.Equal(2L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM providers WHERE id IN (@reranker, @embedder) AND configuration->>'useFor' IN ('reranking','embeddings')",
+            ("reranker", reranker), ("embedder", embedder)));
+    }
 }
