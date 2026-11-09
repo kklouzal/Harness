@@ -28,7 +28,8 @@ internal sealed partial class ActiveMemoryService(
     internal const int SummarizerCompletionTokens = 120;
     private const int SummarizerResponseBytes = 16_384;
     // Per-stage caps, each further bounded by what is left of the input's whole budget (TextBudget / VoiceBudget), so the
-    // stages share one deadline: active memory never holds the first provider call back longer than that.
+    // stages share one deadline: its network and search stages never hold the first provider call back longer than that
+    // (only its small settings, threshold and record reads run outside it).
     internal static readonly TimeSpan EmbeddingBudget = TimeSpan.FromSeconds(2);
     internal static readonly TimeSpan RerankBudget = TimeSpan.FromSeconds(2);
     internal static readonly TimeSpan TextBudget = TimeSpan.FromSeconds(3);

@@ -137,20 +137,22 @@ internal sealed class MemoryRecallSearch(string connectionString)
         ), nearest AS MATERIALIZED (
             -- Every current-profile vector of the agent, a long message by its best window, nearest first. Only the vectors
             -- are read here; the eligibility joins run below for the nearest rows alone (review/active-memory/implementation.md,
-            -- "Recall latency"): exact, and 145 ms instead of 370 ms at 20,000 messages.
+            -- "Recall latency"): exact, and 145 ms instead of 370 ms at 20,000 messages. The excluded conversations (multi-user
+            -- bindings, subagent children) are left out here already, as the old full scan did, so an agent whose history is
+            -- mostly there neither scores those vectors nor checks those rows one by one.
             SELECT memory_id, max(cosine) AS cosine
             FROM (SELECT am.memory_id, 1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector) AS cosine
                   FROM agent_memories am
                   WHERE @embedded AND am.owner_user_id = @owner AND am.agent_id = @agent
                     AND am.embedding_provider_fingerprint = @fingerprint AND am.embedding_dimensions = @dimensions
-                    AND am.index_version = @index_version
+                    AND am.index_version = @index_version AND am.conversation_id NOT IN (SELECT id FROM excluded)
                   UNION ALL
                   SELECT am.memory_id, 1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector)
                   FROM agent_memory_embedding_chunks chunk
                   JOIN agent_memories am ON am.source_message_id = chunk.source_message_id
                   WHERE @embedded AND am.owner_user_id = @owner AND am.agent_id = @agent
                     AND am.embedding_provider_fingerprint = @fingerprint AND am.embedding_dimensions = @dimensions
-                    AND am.index_version = @index_version) windows
+                    AND am.index_version = @index_version AND am.conversation_id NOT IN (SELECT id FROM excluded)) windows
             GROUP BY memory_id
             ORDER BY cosine DESC, memory_id
         ), vec AS (
@@ -162,6 +164,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
             SELECT am.memory_id, ts_rank_cd(am.search_vector, q.query) AS relevance
             FROM agent_memories am CROSS JOIN q
             WHERE q.query IS NOT NULL AND am.owner_user_id = @owner AND am.agent_id = @agent AND am.search_vector @@ q.query
+              AND am.conversation_id NOT IN (SELECT id FROM excluded)
             ORDER BY relevance DESC, am.memory_id
         ), lex AS (
             SELECT memory_id, row_number() OVER (ORDER BY relevance DESC, memory_id) AS rank
