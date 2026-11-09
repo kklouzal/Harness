@@ -156,6 +156,34 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal(["/prefix/health", "/prefix/v1/models"], handler.Requests.Select(item => item.Uri.AbsolutePath).Order());
     }
 
+    [Fact]
+    public async Task StatusOfAVllmProviderForEmbeddingsReadsItsContextAndProbesNoChatTemplate()
+    {
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/health" => TensorFoldServerStatsTests.Json("{}"),
+            "/prefix/v1/models" => TensorFoldServerStatsTests.Json(
+                """{"object":"list","data":[{"id":"test-model","object":"model","max_model_len":8192}]}"""),
+            _ => TensorFoldServerStatsTests.Json("{}")
+        });
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Vectors", ProviderTypes.Vllm,
+            new Uri("http://provider.invalid/prefix/"), "test-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: """{"baseUrl":"http://provider.invalid/prefix/","useFor":"embeddings"}""");
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/status", TestContext.Current.CancellationToken);
+        var text = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(text);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var metadata = body.RootElement.GetProperty("metadata");
+        Assert.Equal(8192, metadata.GetProperty("capability").GetProperty("contextMaximum").GetInt32());
+        Assert.Contains(OpenAiCompatibleContextService.NotUsedForConversations, text);
+        Assert.All(handler.Requests, item => Assert.Equal(HttpMethod.Get, item.Method));
+        Assert.DoesNotContain(handler.Requests, item => item.Uri.AbsolutePath.Contains("tokenize", StringComparison.Ordinal));
+    }
+
     // These probes would launch a native client, so a native provider's capabilities stay unverified until real use.
     [PostgreSqlFact]
     public async Task NativeCapabilitiesStayUnverifiedAndProbeNothing()

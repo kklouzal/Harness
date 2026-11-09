@@ -28,6 +28,7 @@ internal sealed class OpenAiCompatibleContextService
         thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
 
     internal const string HttpClientName = "openai-compatible.context";
+    internal const string NotUsedForConversations = "Not checked; this provider is not used for conversations.";
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     // Whole-context measurement precedes chunk selection. Token-ID arrays can be
@@ -335,6 +336,10 @@ internal sealed class OpenAiCompatibleContextService
                 new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
                     "vLLM model metadata was unavailable."));
         }
+        // A provider for embeddings only takes no chat prompts: its context size stands, and no chat template is probed.
+        if (!ProviderUsage.ServesConversations(provider.UseFor))
+            return new(new ProviderContextCapability(ProviderContextState.Available, context),
+                new ProviderCompatibility(ProviderCompatibilityState.Unavailable, NotUsedForConversations));
 
         try
         {
