@@ -69,38 +69,20 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
             document.RootElement, expectedDimensions, expectedCount);
     }
 
-    private static async Task<JsonDocument> ReadBoundedJsonAsync(
+    // The embedding and metadata responses (OpenAiEmbeddingChunks) share one bounded reader.
+    private static Task<JsonDocument> ReadBoundedJsonAsync(
         Stream stream,
         CancellationToken cancellationToken,
-        int maxBytes = MemoryTools.MaxProviderResponseBytes)
-    {
-        await using var buffer = new MemoryStream();
-        var chunk = new byte[8_192];
-        while (true)
-        {
-            var read = await stream.ReadAsync(chunk, cancellationToken);
-            if (read == 0) break;
-            if (buffer.Length + read > maxBytes)
-                throw new ProviderProtocolException(
-                    "Embedding provider response exceeded its bounded response limit.");
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
-        }
-        try
-        {
-            return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
+        int maxBytes = MemoryTools.MaxProviderResponseBytes) =>
+        ProviderHttp.ReadBoundedJsonAsync(stream, maxBytes,
+            static () => new ProviderProtocolException("Embedding provider response exceeded its bounded response limit."),
+            "Embedding provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
                 AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 16
-            });
-        }
-        catch (JsonException exception)
-        {
-            throw new ProviderProtocolException(
-                "Embedding provider returned invalid JSON.", exception);
-        }
-    }
+            }, cancellationToken);
 
     internal static IReadOnlyList<float[]> ParseEmbeddingBatchResponse(
         JsonElement root,

@@ -123,6 +123,39 @@ public sealed class ProviderStatusEndpointTests
             .Select(item => item.GetString()));
     }
 
+    // A provider for embeddings or reranking only takes no chat prompts: its capabilities read health and the model list,
+    // and never probe the chat template, thinking controls or prompt metrics (props, apply-template, tokenize).
+    [Theory]
+    [InlineData("embeddings")]
+    [InlineData("reranking")]
+    public async Task CapabilitiesOfAProviderNotUsedForConversationsProbeNoChatTemplate(string useFor)
+    {
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/health" => TensorFoldServerStatsTests.Json("""{"status":"ok"}"""),
+            "/prefix/v1/models" => TensorFoldServerStatsTests.Json("""{"object":"list","data":[{"id":"test-model","object":"model"}]}"""),
+            _ => TensorFoldServerStatsTests.Json("{}")
+        });
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "Vectors or scores", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "test-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: $$"""{"baseUrl":"http://provider.invalid/prefix/","useFor":"{{useFor}}"}""");
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/capabilities", TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var verified = (ProviderCapabilities)body.RootElement.GetProperty("verifiedCapabilities").GetInt32();
+        var unverified = (ProviderCapabilities)body.RootElement.GetProperty("unverifiedCapabilities").GetInt32();
+        Assert.Equal(ProviderCapabilities.Health | ProviderCapabilities.ModelCatalog, verified);
+        Assert.True(unverified.HasFlag(ProviderCapabilities.PromptMetrics));
+        Assert.Contains("Prompt metrics: not checked; this provider is not used for conversations.",
+            body.RootElement.GetProperty("notes").EnumerateArray().Select(note => note.GetString()));
+        Assert.All(handler.Requests, item => Assert.Equal(HttpMethod.Get, item.Method));
+        Assert.Equal(["/prefix/health", "/prefix/v1/models"], handler.Requests.Select(item => item.Uri.AbsolutePath).Order());
+    }
+
     // These probes would launch a native client, so a native provider's capabilities stay unverified until real use.
     [PostgreSqlFact]
     public async Task NativeCapabilitiesStayUnverifiedAndProbeNothing()

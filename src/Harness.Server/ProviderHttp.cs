@@ -9,6 +9,20 @@ using System.Net;
 /// </summary>
 internal static class ProviderHttp
 {
+    /// <summary>
+    /// A provider's whole JSON response body, read through <see cref="BoundedReadStream"/>: more than
+    /// <paramref name="maxBytes"/> throws <paramref name="tooLarge"/>'s exception, and invalid JSON is a
+    /// <see cref="ProviderProtocolException"/> with <paramref name="invalidJsonMessage"/>. The stream stays open.
+    /// </summary>
+    internal static async Task<System.Text.Json.JsonDocument> ReadBoundedJsonAsync(Stream stream, int maxBytes,
+        Func<Exception> tooLarge, string invalidJsonMessage, System.Text.Json.JsonDocumentOptions options,
+        CancellationToken cancellationToken)
+    {
+        await using var bounded = new BoundedReadStream(stream, maxBytes, tooLarge, leaveOpen: true);
+        try { return await System.Text.Json.JsonDocument.ParseAsync(bounded, options, cancellationToken); }
+        catch (System.Text.Json.JsonException exception) { throw new ProviderProtocolException(invalidJsonMessage, exception); }
+    }
+
     internal static readonly HttpRequestOptionsKey<Guid> ProviderIdOption = new("Harness.ProviderId");
 
     /// <summary>Set on a request whose every hop must stay on its first origin, credential or not (generated-audio downloads).</summary>

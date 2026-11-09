@@ -111,36 +111,17 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         return new ProviderSpeechAudio("audio/wav");
     }
 
-    private static async Task<JsonDocument> ReadBoundedJsonAsync(
+    private static Task<JsonDocument> ReadBoundedJsonAsync(
         Stream stream,
-        CancellationToken cancellationToken)
-    {
-        await using var buffer = new MemoryStream();
-        var chunk = new byte[8 * 1024];
-        while (true)
-        {
-            var read = await stream.ReadAsync(chunk, cancellationToken);
-            if (read == 0) break;
-            if (read > ProviderSpeechContract.MaxTranscriptionBytes - buffer.Length)
-                throw new ProviderProtocolException(
-                    "Speech-to-text provider response exceeded the 64 KiB limit.");
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
-        }
-        try
-        {
-            return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
+        CancellationToken cancellationToken) =>
+        ProviderHttp.ReadBoundedJsonAsync(stream, ProviderSpeechContract.MaxTranscriptionBytes,
+            static () => new ProviderProtocolException("Speech-to-text provider response exceeded the 64 KiB limit."),
+            "Speech-to-text provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 16
-            });
-        }
-        catch (JsonException exception)
-        {
-            throw new ProviderProtocolException(
-                "Speech-to-text provider returned invalid JSON.", exception);
-        }
-    }
+            }, cancellationToken);
 
     internal static ProviderSpeechToTextResult ParseTranscription(JsonElement root)
     {

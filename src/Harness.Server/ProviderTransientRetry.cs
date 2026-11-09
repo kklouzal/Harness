@@ -51,16 +51,14 @@ internal static class ProviderTransientRetry
             new(FailureKind.Timeout, null, null),
         // The transport boundary wraps connect/send failures; the stream parser
         // reports a read disconnect with its partial output (empty before output).
-        ProviderUnavailableException { InnerException: { } inner } when Unreachable(inner) =>
+        ProviderUnavailableException { InnerException: { } inner } when IsUnreachable(inner) =>
             new(FailureKind.Connection, null, null),
         _ => null
     };
 
     // DNS, connect, reset and a response that ended early. A TLS, protocol or proxy
     // failure is a configuration fault that waiting does not cure.
-    internal static bool IsUnreachable(Exception inner) => Unreachable(inner);
-
-    private static bool Unreachable(Exception inner) => inner switch
+    internal static bool IsUnreachable(Exception inner) => inner switch
     {
         HttpRequestException
         {

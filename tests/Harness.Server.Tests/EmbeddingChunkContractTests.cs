@@ -228,6 +228,32 @@ public sealed class EmbeddingChunkContractTests
         internal void Advance(TimeSpan value) => timestamp += value.Ticks;
     }
 
+    // The embedding response bound (1 MiB) holds whether the length is declared or only streamed; a body cut short is
+    // invalid JSON. Both are protocol failures, never a partial vector.
+    [Fact]
+    public async Task OversizedOrTruncatedEmbeddingResponsesAreProtocolFailures()
+    {
+        var valid = """{"data":[{"index":0,"embedding":[0.5,0.25]}]}""";
+        var padding = new string(' ', MemoryTools.MaxProviderResponseBytes);
+        async Task<ProviderProtocolException> Fails(Func<HttpResponseMessage> respond) =>
+            await Assert.ThrowsAsync<ProviderProtocolException>(() => new OpenAiEmbeddingTransport(
+                new Factory((_, _) => Task.FromResult(respond()))).EmbedAsync(Provider(), "input", 2, TestContext.Current.CancellationToken));
+        Assert.Contains("1 MiB", (await Fails(() =>
+        {
+            var response = Json(valid);
+            response.Content.Headers.ContentLength = MemoryTools.MaxProviderResponseBytes + 1;
+            return response;
+        })).Message, StringComparison.Ordinal);
+        Assert.Contains("bounded response limit", (await Fails(() => new(HttpStatusCode.OK)
+        { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(valid + padding))) })).Message, StringComparison.Ordinal);
+        Assert.Contains("invalid JSON", (await Fails(() => new(HttpStatusCode.OK)
+        { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(valid[..^5]))) })).Message, StringComparison.Ordinal);
+        // Exactly at the bound is accepted.
+        var inside = new OpenAiEmbeddingTransport(new Factory((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        { Content = new StreamContent(new UnknownLengthStream(Encoding.UTF8.GetBytes(valid + padding[..(MemoryTools.MaxProviderResponseBytes - valid.Length)]))) })));
+        Assert.Equal(new[] { 0.5f, 0.25f }, await inside.EmbedAsync(Provider(), "input", 2, TestContext.Current.CancellationToken));
+    }
+
     private static ProviderConfig Provider() => new(Guid.Parse("10000000-0000-0000-0000-000000000001"), Guid.Empty, "Embeddings", ProviderTypes.LlamaCpp,
         new("http://provider.invalid/prefix/"), "model", TimeSpan.FromSeconds(30), true, 0, 2);
     private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
@@ -248,4 +274,11 @@ public sealed class EmbeddingChunkContractTests
     }
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => respond(request, token); }
+}
+
+/// <summary>A response body whose length is not declared (StreamContent declares a seekable stream's), so a reader's
+/// streamed bound is what refuses it.</summary>
+internal sealed class UnknownLengthStream(byte[] bytes) : MemoryStream(bytes)
+{
+    public override bool CanSeek => false;
 }

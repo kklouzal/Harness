@@ -42,40 +42,20 @@ internal sealed class LlamaCppRerankTransport(IHttpClientFactory httpClientFacto
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
                 $"Reranking provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
-        if (response.Content.Headers.ContentLength > MaxResponseBytes)
-            throw new ProviderProtocolException("Reranking provider response exceeded the 64 KiB limit.");
+        if (response.Content.Headers.ContentLength > MaxResponseBytes) throw TooLarge();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
-        using var document = await ReadBoundedJsonAsync(stream, timeout.Token);
-        return ParseScores(document.RootElement, documents.Count);
-    }
-
-    private static async Task<JsonDocument> ReadBoundedJsonAsync(Stream stream, CancellationToken cancellationToken)
-    {
-        await using var buffer = new MemoryStream();
-        var chunk = new byte[8 * 1024];
-        while (true)
-        {
-            var read = await stream.ReadAsync(chunk, cancellationToken);
-            if (read == 0) break;
-            if (buffer.Length + read > MaxResponseBytes)
-                throw new ProviderProtocolException("Reranking provider response exceeded the 64 KiB limit.");
-            await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
-        }
-        try
-        {
-            return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
+        using var document = await ProviderHttp.ReadBoundedJsonAsync(stream, MaxResponseBytes, TooLarge,
+            "Reranking provider returned invalid JSON.", new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
                 AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 8
-            });
-        }
-        catch (JsonException exception)
-        {
-            throw new ProviderProtocolException("Reranking provider returned invalid JSON.", exception);
-        }
+            }, timeout.Token);
+        return ParseScores(document.RootElement, documents.Count);
     }
+
+    private static ProviderProtocolException TooLarge() => new("Reranking provider response exceeded the 64 KiB limit.");
 
     /// <summary>One score per document in input order, from results that must name every index exactly once.</summary>
     internal static IReadOnlyList<double> ParseScores(JsonElement root, int documentCount)

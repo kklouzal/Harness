@@ -205,9 +205,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         {
             var models = await contextService.ListModelsAsync(
                 provider, cancellationToken, Descriptor.DisplayName);
-            // A reranker (Use for Reranking) runs no chat template: its thinking controls are not probed, and its models
-            // name no reasoning efforts.
-            if (provider.UseFor == ProviderUseFor.Reranking)
+            // A provider for embeddings or reranking only runs no chat template: its thinking controls are not probed,
+            // and its models name no reasoning efforts.
+            if (!ProviderUsage.ServesConversations(provider.UseFor))
                 return (IReadOnlyList<ProviderModel>)models.Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray();
             // Resolve only the selected model (or a sole initial model). Routers
             // keep their complete catalog without probing every served template.

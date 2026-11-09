@@ -101,6 +101,12 @@ internal static class ProviderUsage
     internal static string ServesConversationsSql(string provider) =>
         $"COALESCE({provider}.configuration->>'{ConfigurationKey}', '{BothValue}') IN ('{ConversationsValue}', '{BothValue}')";
 
+    /// <summary>
+    /// Whether the provider takes chat prompts: one for Embeddings or Reranking only runs no chat template, so its thinking
+    /// controls and prompt metrics are never probed.
+    /// </summary>
+    internal static bool ServesConversations(ProviderUseFor useFor) => Allows(useFor, ProviderPurpose.Chat);
+
     internal static bool Allows(ProviderUseFor useFor, ProviderPurpose purpose) => useFor switch
     {
         ProviderUseFor.Both => purpose != ProviderPurpose.Reranking,
