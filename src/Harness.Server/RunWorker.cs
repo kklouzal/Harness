@@ -50,7 +50,8 @@ internal sealed class RunWorker(
     McpToolExecutor? mcpTools = null,
     NodeToolService? nodeTools = null,
     SshService? ssh = null,
-    RunProviderPauses? pauses = null) : BackgroundService
+    RunProviderPauses? pauses = null,
+    ActiveMemoryService? activeMemory = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -210,7 +211,8 @@ internal sealed class RunWorker(
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
-                    languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses);
+                    languageTools: languageTools, mcpTools: mcpTools, nodeTools: nodeTools, ssh: ssh, pauses: pauses,
+                    activeMemory: activeMemory);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -791,7 +793,8 @@ internal sealed class RunWorker(
         McpToolExecutor? mcpTools = null,
         NodeToolService? nodeTools = null,
         SshService? ssh = null,
-        RunProviderPauses? pauses = null)
+        RunProviderPauses? pauses = null,
+        ActiveMemoryService? activeMemory = null)
     {
         // A paused run the tracker could not let continue (its provider was disabled, removed or changed model) ends
         // here, its interrupted output saved exactly as a failure saves partial output, before anything is sent.
@@ -944,6 +947,9 @@ internal sealed class RunWorker(
             await toolCatalog.RefreshAsync(cancellationToken);
             contextTools.Coding = codingSession;
         }
+        // Active memory first: its note is the innermost frame of the run's input, so the other frames wrap it.
+        if (activeMemory is not null && resume is null)
+            context = await DeliverActiveMemoryAsync(activeMemory, claim, context, cancellationToken);
         // Every frame of a context window, at admission and again after this run adopts a compaction.
         Task<RunContext> DeliverFramesAsync(RunContext loaded, CancellationToken token) => DeliverRunFramesAsync(
             connectionString, claim, loaded, workspace, codingSession, nodeSession, modelSupport,
@@ -1779,7 +1785,11 @@ internal sealed class RunWorker(
             if ((providerCapabilities & ProviderCapabilities.RunSteering) == 0
                 && await RunSteeringStore.DeliverAtBoundaryAsync(connectionString, claim, cancellationToken) is { } steered)
             {
-                messages.Add(HarnessMessage.User(steered.Content));
+                // A follow-up is a new user input: active memory may note it, live before the follow-up and on replay
+                // where its append starts in the run's input message.
+                var steeredNote = activeMemory is null ? null
+                    : await ActiveMemoryForSteeringAsync(activeMemory, connectionString, claim, context, steered, messages, cancellationToken);
+                messages.Add(HarnessMessage.User(steeredNote is null ? steered.Content : steeredNote + "\n\n" + steered.Content));
                 preparedMaxCompletionTokens = null;
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                 if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
@@ -4079,27 +4089,40 @@ internal sealed class RunWorker(
             {
                 if (context.MemoryWikiStore is null)
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var storedRecall = await context.MemoryWikiStore.SearchRecallAsync(
+                // One query embedding serves the Wiki passages and the conversation messages. Saved memories are also
+                // matched lexically, so they are searched even when the embedding provider is unavailable.
+                MemoryStore.QueryEmbedding? queryEmbedding = null;
+                ConversationRecallUnavailableException? embeddingUnavailable = null;
+                if (context.MemoryStore is not null)
+                {
+                    try
+                    {
+                        queryEmbedding = await context.MemoryStore.EmbedQueryAsync(context.Claim.OwnerUserId, call.Search.Query, cancellationToken);
+                    }
+                    catch (ConversationRecallUnavailableException unavailable)
+                    {
+                        embeddingUnavailable = unavailable;
+                    }
+                }
+                var storedRecall = await context.MemoryWikiStore.Recall.SearchAsync(
                     context.Claim.OwnerUserId,
                     context.AgentId,
-                    call.Search.Query,
-                    call.Search.Limit,
+                    ActiveMemoryText.ContentWords(call.Search.Query),
+                    queryEmbedding,
+                    new(Transcripts: false, ExcludeConversation: null, ExplicitRemembers: true, WholePageFallback: true),
+                    MemoryRecallSearch.ListSize,
                     cancellationToken);
-                var results = new List<MemorySearchPayload>(call.Search.Limit);
                 var seenContent = new HashSet<string>(StringComparer.Ordinal);
+                var results = MemoryRecallSearch.ToolResults(storedRecall.Candidates, call.Search.Limit, seenContent)
+                    .Select(result => new MemorySearchPayload(MemoryTools.StableId(result.Id), result.Snippet)).ToList();
                 void AddResult(Guid id, string memory)
                 {
                     if (results.Count == call.Search.Limit) return;
-                    var normalized = NormalizeMemoryContent(memory);
-                    if (!seenContent.Add(normalized)) return;
-                    results.Add(new MemorySearchPayload(
-                        MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
+                    if (!seenContent.Add(MemoryRecallSearch.NormalizeBody(memory))) return;
+                    results.Add(new MemorySearchPayload(MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
                 }
-                foreach (var result in storedRecall)
-                    AddResult(result.Id, result.Content);
 
-                // Saved memories are searched lexically; conversation history needs the
-                // embedding provider and a current index. Report any reduced coverage so
+                // Conversation history needs the embedding provider and a current index. Report any reduced coverage so
                 // an empty or short result is never presented as complete recall.
                 string? recallNote = null;
                 if (results.Count < call.Search.Limit && context.MemoryStore is not null)
@@ -4107,12 +4130,14 @@ internal sealed class RunWorker(
                     var conversationSearched = false;
                     try
                     {
+                        if (embeddingUnavailable is not null) throw embeddingUnavailable;
                         var messageResults = await context.MemoryStore.SearchAsync(
                             context.Claim.OwnerUserId,
                             context.AgentId,
                             call.Search.Query,
                             call.Search.Limit,
-                            cancellationToken);
+                            cancellationToken,
+                            queryEmbedding);
                         conversationSearched = true;
                         foreach (var result in messageResults)
                             AddResult(result.Id, result.Content);
@@ -5642,7 +5667,7 @@ internal sealed class RunWorker(
               AND te.provider_turn_id IS NOT NULL
             ORDER BY te.requested_at, te.id;
 
-            SELECT f.window_key, f.anchor_message_id, f.system_role, f.content, f.kind, f.source_sha256
+            SELECT f.window_key, f.anchor_message_id, f.system_role, f.content, f.kind, f.source_sha256, f.input_offset
             FROM ({RuntimeStatusFrames.FrameUnionSql}) f
             INNER JOIN runs active_run ON active_run.execution_scope_id = f.scope_id
             WHERE active_run.id = @run_id
@@ -5707,7 +5732,8 @@ internal sealed class RunWorker(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            if (reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
+            // A note has no window: it renders for as long as its message renders verbatim.
+            if (reader.IsDBNull(0) || reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
         }
         await reader.DisposeAsync();
         await ownerDb.CommitAsync(cancellationToken);
@@ -5752,6 +5778,53 @@ internal sealed class RunWorker(
         if (coding is null) return context;
         context = await DeliverCodingNoticeAsync(connectionString, claim, context, coding, cancellationToken);
         return await DeliverProjectDiagnosticsAsync(connectionString, claim, context, coding, cancellationToken);
+    }
+
+    // Active memory's note for the run's durable input (ActiveMemoryService), before every other frame of that input. A
+    // recorded note is already in the loaded context; an input that already carries another frame (a run restarted after
+    // a failed evaluation) gets none now, so its bytes stay as they were first sent.
+    private static async Task<RunContext> DeliverActiveMemoryAsync(ActiveMemoryService activeMemory, RunClaim claim,
+        RunContext context, CancellationToken cancellationToken)
+    {
+        if (context.Frames.Any(frame => frame.AnchorMessageId == context.StatusAnchor)) return context;
+        var input = context.CurrentRunMessages.FirstOrDefault(message => message.Kind == HarnessMessageKind.User
+            && message.SourceMessageId == context.StatusAnchor);
+        if (input?.Content is not { Length: > 0 } text) return context;
+        var block = await activeMemory.DeliverAsync(new(claim, context.ScopeId, context.StatusAnchor, 0, text,
+            RecentTurns(context.Messages, context.StatusAnchor)), cancellationToken);
+        if (block is null) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, block, RuntimeFrameKind.ActiveMemory);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
+    }
+
+    // Active memory for a follow-up delivered at a tool boundary: anchored at its first append in the run's input message.
+    private static async Task<string?> ActiveMemoryForSteeringAsync(ActiveMemoryService activeMemory, string connectionString,
+        RunClaim claim, RunContext context, RunSteeringStore.BoundaryDelivery steered, IReadOnlyList<HarnessMessage> live,
+        CancellationToken cancellationToken)
+    {
+        int? offset;
+        await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken))
+            offset = await ActiveMemoryService.AppendOffsetAsync(ownerDb.Connection, context.StatusAnchor, steered.FirstReceipt, cancellationToken);
+        if (offset is not > 0) return null;
+        return await activeMemory.DeliverAsync(new(claim, context.ScopeId, context.StatusAnchor, offset.Value, steered.Content,
+            RecentTurns(live, null)), cancellationToken);
+    }
+
+    // The last few user and assistant turns before an input (the end of the list without an anchor), newest first, for active
+    // memory's repetition guard.
+    private static IReadOnlyList<string> RecentTurns(IReadOnlyList<HarnessMessage> messages, Guid? anchor)
+    {
+        var index = anchor is null ? -1 : messages.ToList().FindIndex(message => message.SourceMessageId == anchor);
+        var end = index < 0 ? messages.Count : index;
+        var turns = new List<string>();
+        for (var at = end - 1; at >= 0 && turns.Count < 6; at--)
+            if (messages[at].Kind is HarnessMessageKind.User or HarnessMessageKind.Assistant && messages[at].Content is { Length: > 0 } content)
+                turns.Add(content);
+        return turns;
     }
 
     // The frames a context window carries at the run's input, in their recording order: instructions (with the
@@ -6926,10 +6999,6 @@ internal sealed class RunWorker(
 
     private static string Bound(string value, int length) =>
         TextBounds.BoundDiagnostic(value, length);
-
-    private static string NormalizeMemoryContent(string content) =>
-        string.Join(' ', content.Split(
-            (char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
 
     // What a native adapter wraps around the message list it receives (CodexMessageTranslator, ClaudeCodeRuntime.Input).
     private static IReadOnlyList<ContextWireText> NativeWireTexts(string providerType, bool checkpointResume, string? continuationId,

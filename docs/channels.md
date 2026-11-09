@@ -57,6 +57,10 @@ The binding form's **Tools** section lists every built-in tool, grouped, with a 
 
 A run takes the binding's set when it is claimed (`runs.disabled_tools`), as it takes its node selection, so a change applies from the next run. A sub-conversation takes its binding's set, and a subagent child takes its parent run's set, so delegating cannot reach a switched-off tool. Those tools are left out of the catalog and are also refused at dispatch (`policy: "channel_tools"`), because a model can name a tool it was not offered. MCP tools are not in this list: the bound conversation's MCP selection controls them. The groups and labels come from `GET /api/channel-bindings/tools`.
 
+### Active memory per binding
+
+The binding form's **Active memory** (Off/On, default Off, API `activeMemory`) and **Summarize with model** (Use agent's setting/On/Off, API `activeMemorySummarize`: `agent`, `on`, `off`) decide [active memory](memory.md#active-memory) for the binding's conversations, overriding the agent's on/off. A multi-user binding cannot have it, because its memories would surface one person's facts to another, and neither can a binding whose `memory_search` tool is switched off: the form greys both controls out and shows them off, the API refuses `activeMemory: true` together with either, and making a binding multi-user or switching off `memory_search` turns it off. Each run checks its claim too. Conversations of multi-user bindings (and runs of a multi-user channel) are also never a source of past-conversation memories for other conversations.
+
 Drafts and pending saves remain owned while switching pages; an intentional new
 binding draft also survives directory refreshes. Choosing another account for a
 new draft resets its address/editor. Write-only credential drafts are cleared

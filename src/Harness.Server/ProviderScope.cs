@@ -171,7 +171,10 @@ internal static class ProviderScopeMigration
                 NEW.default_skill_learning_provider_id, NEW.default_compaction_provider_id, NEW.default_memory_curator_provider_id,
                 NEW.default_embedding_provider_id, NEW.default_speech_to_text_provider_id, NEW.default_text_to_speech_provider_id,
                 NEW.default_image_generation_provider_id, NEW.default_music_generation_provider_id,
-                NEW.default_sound_effect_generation_provider_id]
+                NEW.default_sound_effect_generation_provider_id,
+                -- Read by name: this function is replaced before schema 8's step adds the column, and the migration writes
+                -- provider_defaults in between (and a rolled-back schema-7 database has no such column).
+                (to_jsonb(NEW)->>'default_reranking_provider_id')::uuid]
             LOOP
                 IF selected IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM providers p WHERE p.id=selected AND p.retiring_at IS NULL

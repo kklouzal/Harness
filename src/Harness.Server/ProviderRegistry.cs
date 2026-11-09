@@ -13,6 +13,8 @@ internal static class ProviderTypes
     internal const string Automatic1111 = "automatic1111";
     internal const string StableAudioMusic = "stable-audio-music";
     internal const string StableAudioSoundEffects = "stable-audio-sound-effects";
+    // llama.cpp's rerank endpoint: the llama.cpp server family, named for its one purpose as the speech types are.
+    internal const string LlamaCppReranker = "llama.cpp-reranker";
 }
 
 internal sealed record ProviderConfig(
@@ -192,6 +194,10 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultSoundEffectGenerationAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    /// <summary>The instance reranker (active memory's relevance gate); null when none is configured.</summary>
+    Task<ProviderConfig?> GetDefaultRerankingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -206,6 +212,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultImageGenerationSelector = "d.default_image_generation_provider_id";
     private const string DefaultMusicGenerationSelector = "d.default_music_generation_provider_id";
     private const string DefaultSoundEffectGenerationSelector = "d.default_sound_effect_generation_provider_id";
+    private const string DefaultRerankingSelector = "d.default_reranking_provider_id";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -307,6 +314,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultSoundEffectGenerationSelector, ownerUserId, cancellationToken);
+
+    public Task<ProviderConfig?> GetDefaultRerankingAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultRerankingSelector, ownerUserId, cancellationToken);
 
     private async Task<ProviderConfig?> GetDefaultAsync(
         string providerIdSelector,

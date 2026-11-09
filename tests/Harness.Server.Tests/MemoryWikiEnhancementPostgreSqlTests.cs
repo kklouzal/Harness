@@ -340,7 +340,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         await using var f = await Fixture.Create();
         var canonical = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/postgres", "PostgreSQL", "Production verification is pending.", f.Token);
         await f.Wiki.UpsertAsync(f.Owner, f.Agent, "events/recent", "Recent activity", string.Concat(Enumerable.Repeat("PostgreSQL activity. ", 50)), f.Token);
-        Assert.Equal(canonical.Id, Assert.Single(await f.Wiki.SearchRecallAsync(f.Owner, f.Agent, "PostgreSQL", 1, f.Token)).Id);
+        Assert.Equal(canonical.Id, Assert.Single(await MemoryRecallTestSupport.RecallAsync(f.ConnectionString, f.Owner, f.Agent, "PostgreSQL", 1, f.Token)).Id);
     }
 
     [PostgreSqlFact]

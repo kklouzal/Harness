@@ -5,6 +5,7 @@ import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { defaultActiveMemoryView } from './companion-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -19,6 +20,7 @@ const initialAgents = [
   { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null },
   { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null },
 ]
+const agentWrite = pathname => pathname.startsWith('/api/agents') && !pathname.endsWith('/active-memory')
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
@@ -87,6 +89,10 @@ async function scenario(name, body) {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`External request: ${url.origin}`); return route.abort() }
     if (!url.pathname.startsWith('/api/')) return route.continue()
+    // The editor's Active memory section reads its own settings (scripts/test-active-memory.mjs covers it); these
+    // scenarios count only agent writes.
+    if (/^\/api\/agents\/[^/]+\/active-memory$/.test(url.pathname) && request.method() === 'GET')
+      return route.fulfill({ json: defaultActiveMemoryView })
     const write = { path: url.pathname, method: request.method(), body: request.postDataJSON() }
     writes.push(write)
     const pending = held
@@ -111,11 +117,11 @@ async function scenario(name, body) {
   const waitForWrite = count => page.waitForFunction(() => document.querySelector('button[type="submit"]') !== null)
     .then(async () => {
       // A routed request is the admission barrier; no wall-clock delay is used.
-      if (writes.length < count) await page.waitForRequest(request => new URL(request.url()).pathname.startsWith('/api/agents'))
+      if (writes.length < count) await page.waitForRequest(request => agentWrite(new URL(request.url()).pathname))
       assert.equal(writes.length, count)
     })
   const releaseAndSettle = async pending => {
-    const response = page.waitForResponse(value => new URL(value.url()).pathname.startsWith('/api/agents'))
+    const response = page.waitForResponse(value => agentWrite(new URL(value.url()).pathname))
     pending.release()
     await response
     await page.waitForFunction(() => !document.body.textContent.includes('Saving…') && !document.body.textContent.includes('Creating…'))

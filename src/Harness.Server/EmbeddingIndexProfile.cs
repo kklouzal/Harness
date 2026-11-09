@@ -6,7 +6,8 @@ using NpgsqlTypes;
 
 internal static class EmbeddingIndexProfile
 {
-    internal const string PolicyVersion = "exact-native-token-windows-v1";
+    // v2: documents and queries carry EmbeddingTaskFormats' default task prefixes unless the configuration sets its own.
+    internal const string PolicyVersion = "exact-native-token-windows-v1;task-formats-v1";
     // Registry snapshots retain PostgreSQL's canonical configuration::text.
     // Length prefixes make field boundaries unambiguous even with control text.
     // No configuration or credentials are duplicated in durable fingerprint rows.

@@ -1,5 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
+import { AgentActiveMemory } from './AgentActiveMemory.tsx'
 import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
@@ -398,6 +399,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                     ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
                     : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
                 </section>
+                <AgentActiveMemory agentId={editingAgent.id} agentName={editingAgent.name} key={editingAgent.id} />
               </WorkspaceBody>
             </form>
             <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">

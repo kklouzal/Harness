@@ -28,6 +28,8 @@ internal static class RowLevelSecurity
         "tool_executions", "user_notification_events", "user_skill_settings", "web_push_deliveries", "web_push_subscriptions",
         "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations",
         "native_provider_metadata", "memory_index_jobs", "ssh_keys", "ssh_hosts",
+        "memory_wiki_passages", "memory_wiki_passage_jobs", "active_memory_notes", "active_memory_thresholds",
+        "active_memory_calibrations",
     ];
 
     // Table, its foreign key column, parent table, parent key column.

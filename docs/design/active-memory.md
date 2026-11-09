@@ -1,6 +1,14 @@
 # Active memory (design, owner-approved 2026-11-09)
 
-Status: approved for implementation. Sources: `review/active-memory/openclaw.md` (how OpenClaw does it, from its source at
+Status: **implemented** on branch `audit2/actmem` (schema version 8); the as-built record, measurements, calibration and
+deviations are in `review/active-memory/implementation.md`, and the user-facing contract in `docs/memory.md#active-memory`.
+Deviations from this design, each justified there: the reranker scores the top 4 fused candidates rather than all 20
+(latency on the deployed GPU); a format change rebuilds vectors through the existing guard, which searches only the new
+profile's vectors while it catches up rather than keeping the old ones; the formats live in the provider configuration;
+a binding's on/off decides for its conversations whatever the agent's; native steering follow-ups get no note; an
+uncalibrated profile injects nothing until weekly calibration fits it; the summarize gate's precision target is 70 %.
+
+Originally: approved for implementation. Sources: `review/active-memory/openclaw.md` (how OpenClaw does it, from its source at
 `253a985e`, v2026.11.2) and `review/active-memory/harness.md` (what Harness had). Owner decisions are marked **(owner)**.
 
 ## 1. What it does

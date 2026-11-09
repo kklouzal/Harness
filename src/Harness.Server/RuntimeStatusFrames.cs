@@ -14,10 +14,14 @@ using Npgsql;
 // their own tables. They always prefix the user
 // carrier, each later frame outside the earlier ones, and render inside the status,
 // so reloading reproduces the order in which they were first sent.
-internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts }
+//
+// Active memory notes (ActiveMemoryService) are per message, not per window: a note renders before its own input (or
+// inside it, at a steering append's offset) whenever that message renders verbatim, across provider and effort switches,
+// and always innermost, so every other frame wraps it the same way on every rebuild.
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics, Nodes, SshHosts, ActiveMemory }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
-    RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null);
+    RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null, int Offset = 0);
 
 internal static class RuntimeStatusFrames
 {
@@ -45,28 +49,32 @@ internal static class RuntimeStatusFrames
             AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
         """;
 
-    // Every frame table as one relation: scope_id, window_key, the five Read columns, created_at.
+    // Every frame table as one relation: scope_id, window_key (NULL for a note, which has no window), the six Read columns,
+    // created_at.
     // source_sha256 is each frame's state key: the instruction file state, a coding frame's mode, or
     // the project-diagnostics summary key.
     internal const string FrameUnionSql = $"""
         SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
-            NULL::text AS source_sha256,f.created_at
+            NULL::text AS source_sha256,0 AS input_offset,f.created_at
         FROM runtime_status_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,0,f.created_at
         FROM project_instruction_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,0,f.created_at
         FROM coding_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,0,f.created_at
         FROM project_diagnostic_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,4,f.state_key,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,4,f.state_key,0,f.created_at
         FROM node_frames f {RenderableJoin}
         UNION ALL
-        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,5,f.state_key,f.created_at
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,5,f.state_key,0,f.created_at
         FROM ssh_frames f {RenderableJoin}
+        UNION ALL
+        SELECT f.scope_id,NULL::text,f.anchor_message_id,false,f.content,6,NULL::text,f.input_offset,f.created_at
+        FROM active_memory_notes f {RenderableJoin} WHERE f.content IS NOT NULL
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
@@ -79,17 +87,18 @@ internal static class RuntimeStatusFrames
                 3 => RuntimeFrameKind.ProjectDiagnostics,
                 4 => RuntimeFrameKind.Nodes,
                 5 => RuntimeFrameKind.SshHosts,
+                6 => RuntimeFrameKind.ActiveMemory,
                 _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
             },
-            reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4));
+            reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4), reader.GetInt32(offset + 5));
 
     internal static async Task<IReadOnlyList<RuntimeStatusFrame>> LoadAsync(NpgsqlConnection connection,
         NpgsqlTransaction? transaction, Guid scopeId, string windowKey, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT f.anchor_message_id,f.system_role,f.content,f.kind,f.source_sha256
+            SELECT f.anchor_message_id,f.system_role,f.content,f.kind,f.source_sha256,f.input_offset
             FROM ({FrameUnionSql}) f
-            WHERE f.scope_id=@scope AND f.window_key=@window
+            WHERE f.scope_id=@scope AND (f.window_key=@window OR f.window_key IS NULL)
             ORDER BY f.created_at,f.anchor_message_id,f.kind;
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId);
@@ -139,15 +148,40 @@ internal static class RuntimeStatusFrames
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(frames);
+        var notes = frames.Where(frame => frame.Kind == RuntimeFrameKind.ActiveMemory)
+            .GroupBy(frame => frame.AnchorMessageId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
         var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding
                 or RuntimeFrameKind.ProjectDiagnostics or RuntimeFrameKind.Nodes or RuntimeFrameKind.SshHosts)
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
-        if (byAnchor.Count == 0) return messages.ToList();
-        return messages.Select(message => message.Kind == HarnessMessageKind.User
-            && message.SourceMessageId is { } source && byAnchor.TryGetValue(source, out var anchored)
-                ? message.WithContent(anchored.Aggregate(message.Content ?? "", (content, frame) => frame.Content + "\n\n" + content))
-                : message).ToList();
+        if (byAnchor.Count == 0 && notes.Count == 0) return messages.ToList();
+        return messages.Select(message =>
+        {
+            if (message.Kind != HarnessMessageKind.User || message.SourceMessageId is not { } source) return message;
+            var content = message.Content ?? "";
+            if (notes.TryGetValue(source, out var anchoredNotes)) content = InsertNotes(content, anchoredNotes);
+            if (byAnchor.TryGetValue(source, out var anchored))
+                content = anchored.Aggregate(content, (current, frame) => frame.Content + "\n\n" + current);
+            return ReferenceEquals(content, message.Content) ? message : message.WithContent(content);
+        }).ToList();
+    }
+
+    /// <summary>
+    /// The active memory notes of one message, innermost: the note of the message itself precedes its text, and a note of a
+    /// steering append is inserted where that append starts, each across a blank line. Offsets come from append-only
+    /// content (an edit retires the notes), so one beyond the text is an invariant violation.
+    /// </summary>
+    internal static string InsertNotes(string content, IReadOnlyList<RuntimeStatusFrame> notes)
+    {
+        foreach (var note in notes.OrderByDescending(note => note.Offset))
+        {
+            if (note.Offset > content.Length || note.Offset > 0 && note.Offset < content.Length && char.IsLowSurrogate(content[note.Offset]))
+                throw new InvalidOperationException("An active memory note's offset is outside its message.");
+            content = note.Offset == 0 ? note.Content + "\n\n" + content
+                : content[..note.Offset] + "\n\n" + note.Content + content[note.Offset..];
+        }
+        return content;
     }
 
     // Projects a new run's status at its durable input (never at a later live

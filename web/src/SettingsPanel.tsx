@@ -162,6 +162,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
             {provider.isDefaultImageGeneration && <span>Image default</span>}
             {provider.isDefaultMusicGeneration && <span>Music default</span>}
             {provider.isDefaultSoundEffectGeneration && <span>Sound-effect default</span>}
+            {provider.isDefaultReranking && <span>Reranking default</span>}
             {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
             {provider.isDefaultSkillLearning && <span>Skill learning</span>}
           </div>
@@ -369,6 +370,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const supportsImageGeneration = supports('imageGeneration')
   const supportsMusicGeneration = supports('musicGeneration')
   const supportsSoundEffectGeneration = supports('soundEffectGeneration')
+  const supportsReranking = supports('reranking')
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader
@@ -386,6 +388,7 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {provider.isDefaultImageGeneration && <span>Default image generation</span>}
       {provider.isDefaultMusicGeneration && <span>Default music generation</span>}
       {provider.isDefaultSoundEffectGeneration && <span>Default sound effects</span>}
+      {provider.isDefaultReranking && <span>Default reranking</span>}
       {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
       {provider.isDefaultSkillLearning && <span>Skill learning</span>}
     </div>
@@ -426,6 +429,9 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       {supportsSoundEffectGeneration && (provider.isDefaultSoundEffectGeneration
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('sound-effect-generation'), 'DELETE', 'clear-sound-effect-generation', 'Sound-effect default cleared; sound effects use the music default when it can make them.')} type="button">Clear sound-effect default</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('sound-effect-generation', provider.id), 'PUT', `default-sound-effect-generation:${provider.id}`, 'Default sound-effect provider saved.')} type="button">Set sound-effect default</button>)}
+      {supportsReranking && (provider.isDefaultReranking
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking'), 'DELETE', 'clear-reranking', 'Reranking default cleared.')} type="button">Clear reranking default</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('reranking', provider.id), 'PUT', `default-reranking:${provider.id}`, 'Default reranking provider saved.')} type="button">Set reranking default</button>)}
     </div>
     <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
       <div>

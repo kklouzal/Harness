@@ -101,6 +101,7 @@ builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
+builder.Services.AddSingleton<ActiveMemoryService>();
 builder.Services.AddSingleton<EmbeddingSpaceGuard>();
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
@@ -112,6 +113,7 @@ builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IC
 builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
+builder.Services.AddHostedService<ActiveMemoryCalibrationWorker>();
 builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
@@ -153,6 +155,7 @@ builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();
 builder.Services.AddSingleton<Automatic1111Transport>();
 builder.Services.AddSingleton<GradioAudioTransport>();
+builder.Services.AddSingleton<LlamaCppRerankTransport>();
 // Native providers run only in each owner's Pod. These reach them through its typed bridge.
 builder.Services.AddSingleton<INativeProviderMetadata, NativeProviderMetadataStore>();
 builder.Services.AddSingleton<NativeLoginRegistry>();
@@ -172,6 +175,7 @@ builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter
 builder.Services.AddSingleton<IProviderPlugin, Automatic1111ProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioMusicProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioSoundEffectsProviderAdapter>();
+builder.Services.AddSingleton<IProviderPlugin, LlamaCppRerankerProviderAdapter>();
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();
@@ -723,6 +727,7 @@ app.MapCronJobs();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();
+app.MapActiveMemory();
 app.MapContextInjections();
 app.MapStorageGovernance();
 app.MapCoding();

@@ -124,7 +124,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.Contains("My birthday is February 8th.", memory.Content, StringComparison.Ordinal);
             Assert.Contains("name: portrait.png", memory.Content, StringComparison.Ordinal);
             Assert.Contains("kind: image", memory.Content, StringComparison.Ordinal);
-            Assert.Equal(memory.Content, handler.Inputs[^1]);
+            Assert.Equal("title: none | text: " + memory.Content, handler.Inputs[^1]);
         }
         finally
         {
@@ -647,11 +647,11 @@ public sealed partial class MemoryStorePostgreSqlTests
             if (request.RequestUri!.AbsolutePath.EndsWith("/props", StringComparison.Ordinal)) return JsonResponse("{\"default_generation_settings\":{\"n_ctx\":4}}");
             using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(token));
             if (request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal))
-                return JsonResponse(body.RootElement.GetProperty("content").GetString() == "chunk source" ? "{\"tokens\":[101,2,3,4,102]}" : "{\"tokens\":[101]}");
+                return JsonResponse(body.RootElement.GetProperty("content").GetString() == "title: none | text: chunk source" ? "{\"tokens\":[101,2,3,4,102]}" : "{\"tokens\":[101]}");
             var input = body.RootElement.GetProperty("input");
             if (input.ValueKind == JsonValueKind.String)
             {
-                if (input.GetString() == "chunk source") return new(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"type\":\"exceed_context_size_error\",\"message\":\"request (5 tokens) exceeds the available context size (4 tokens)\"}}") };
+                if (input.GetString() == "title: none | text: chunk source") return new(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"type\":\"exceed_context_size_error\",\"message\":\"request (5 tokens) exceeds the available context size (4 tokens)\"}}") };
                 return JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}");
             }
             return input.GetArrayLength() == 2 ? JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[-1,0,0]},{\"index\":1,\"embedding\":[1,0,0]}]}") :

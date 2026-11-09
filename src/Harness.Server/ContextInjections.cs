@@ -122,6 +122,15 @@ internal static partial class ContextInjectionExtractor
         List<ContextInjection> result)
     {
         if (string.Equals(sent, visible, StringComparison.Ordinal)) return;
+        // An active memory note of a steering follow-up sits inside the message, where that follow-up starts.
+        if (role == "user" && sent.Contains("\n\n" + ActiveMemoryService.BlockOpen + "\n", StringComparison.Ordinal))
+            foreach (Match note in InlineNote().Matches(sent).Reverse())
+            {
+                if (note.Index == 0) continue;
+                result.Add(new("inline", ActiveMemoryLabel, "user_inline", anchorKind, anchor, "after", note.Groups[1].Value));
+                sent = sent.Remove(note.Index, note.Length);
+            }
+        if (string.Equals(sent, visible, StringComparison.Ordinal)) return;
         var at = TranscriptOffset(sent, visible);
         if (at < 0)
         {
@@ -231,6 +240,12 @@ internal static partial class ContextInjectionExtractor
             _ => fallback,
         };
     }
+
+    private static readonly string ActiveMemoryLabel = ActiveMemoryService.BlockOpen.Trim('[', ']');
+
+    [GeneratedRegex(@"\n\n(\[Harness active memory\]\n[^\n]*\n\[/Harness active memory\])(?=\n\n\[User steering follow-up\]\n)",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex InlineNote();
 
     // Harness blocks only: a paragraph of a skill or project file can start with any other bracket.
     [GeneratedRegex(@"(?<=\n\n)\[Harness [^\]\n]{0,80}\]", RegexOptions.CultureInvariant)]

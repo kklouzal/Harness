@@ -1,0 +1,468 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using NpgsqlTypes;
+using Xunit;
+using static Harness.Server.Tests.ActiveMemoryTestSupport;
+
+namespace Harness.Server.Tests;
+
+/// <summary>
+/// Active memory on the test database with deterministic providers (docs/design/active-memory.md): the passage index,
+/// task-formatted vectors, transcript exclusions, eligibility, notes and their lifetime, the summarizer's fallbacks and
+/// weekly calibration. Each test owns a private schema, because the providers it uses are instance defaults.
+/// </summary>
+public sealed class ActiveMemoryPostgreSqlTests
+{
+    private sealed class Scene : IAsyncDisposable
+    {
+        internal required PrivatePostgresSchema Schema { get; init; }
+        internal required string Cs { get; init; }
+        internal required Guid Owner { get; init; }
+        internal required Guid Agent { get; init; }
+        internal required Guid Conversation { get; init; }
+        internal required Services Services { get; init; }
+        internal required Providers Providers { get; init; }
+        internal MemoryWikiStore Wiki => new(Cs);
+        public ValueTask DisposeAsync() => Schema.DisposeAsync();
+
+        internal static async Task<Scene> CreateAsync(bool reranker = true, ProviderOutageTracker? outages = null)
+        {
+            var schema = new PrivatePostgresSchema();
+            await schema.InitializeAsync();
+            var cs = schema.ConnectionString;
+            var owner = (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"active-memory-{Guid.NewGuid():N}", "Active memory"))).Id;
+            var providers = await ConfigureAsync(cs, reranker);
+            var agent = Guid.NewGuid();
+            var conversation = Guid.NewGuid();
+            await Execute(cs, """
+                INSERT INTO agents (id, owner_user_id, name, system_prompt, active_memory, active_memory_summarize)
+                VALUES (@agent, @owner, 'Agent', 'Prompt', TRUE, FALSE);
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Current');
+                """, ("agent", agent), ("owner", owner), ("conversation", conversation));
+            var services = Create(cs, outages);
+            await SetThresholdsAsync(services, cs, owner, agent, Permissive, reranker);
+            return new() { Schema = schema, Cs = cs, Owner = owner, Agent = agent, Conversation = conversation, Services = services, Providers = providers };
+        }
+
+        internal async Task<Guid> ConversationAsync(string title)
+        {
+            var id = Guid.NewGuid();
+            await Execute(Cs, "INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@id, @owner, @agent, @title)",
+                ("id", id), ("owner", Owner), ("agent", Agent), ("title", title));
+            return id;
+        }
+
+        // A queued run with its input, claimed (so it is running with its scope), as RunWorker would.
+        // Each in a new conversation unless one is named: one conversation has one active run, and the repetition guard
+        // compares consecutive messages of a conversation.
+        internal async Task<(RunWorker.RunClaim Claim, Guid Scope, Guid Input)> ClaimAsync(string input, Guid? conversation = null)
+        {
+            conversation ??= await ConversationAsync("Turn");
+            var run = Guid.NewGuid();
+            var message = Guid.NewGuid();
+            await Execute(Cs, """
+                INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                VALUES (@message, @owner, @conversation, @run, 0, 'user', @input);
+                """, ("run", run), ("owner", Owner), ("conversation", conversation), ("message", message), ("input", input));
+            var claim = (await RunWorker.ClaimAsync(Cs))!;
+            Assert.Equal(run, claim.Id);
+            var scope = await Scalar<Guid>(Cs, "SELECT execution_scope_id FROM runs WHERE id=@run", ("run", run));
+            return (claim, scope, message);
+        }
+
+        internal async Task<string?> DeliverAsync(string input, Guid? conversation = null, IReadOnlyList<string>? recent = null)
+        {
+            var (claim, scope, anchor) = await ClaimAsync(input, conversation);
+            var note = await Services.ActiveMemory.DeliverAsync(new(claim, scope, anchor, 0, input, recent ?? []), CancellationToken.None);
+            await Execute(Cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", claim.Id));
+            return note;
+        }
+
+        internal Task<string> OutcomeAsync() => Scalar<string>(Cs, "SELECT outcome FROM active_memory_notes ORDER BY created_at DESC LIMIT 1");
+    }
+
+    [PostgreSqlFact]
+    public async Task ThePassageIndexFollowsPageEditsKeepsUnchangedVectorsAndDropsDeletedPages()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var page = await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets",
+            "# Pets\n## Mochi\nMochi is a grey cat who eats salmon.\n## Neo\nNeo is a beagle born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var passages = await Rows(scene.Cs, "SELECT header || ' | ' || content FROM memory_wiki_passages WHERE page_id=@page ORDER BY ordinal", ("page", page.Id));
+        Assert.Equal(["Page: Pets › Mochi | Mochi is a grey cat who eats salmon.", "Page: Pets › Neo | Neo is a beagle born on 2019-04-02."], passages);
+        // Embedded as documents: EmbeddingGemma's document format, the page title, the contextual header.
+        Assert.Contains("title: Pets | text: Page: Pets › Neo\nNeo is a beagle born on 2019-04-02.", scene.Services.Embedding.Inputs);
+        Assert.Equal(2L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages WHERE embedding IS NOT NULL"));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passage_jobs"));
+
+        // Editing one section re-embeds only that passage.
+        var before = scene.Services.Embedding.Calls;
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets",
+            "# Pets\n## Mochi\nMochi is a grey cat who eats salmon.\n## Neo\nNeo is a beagle born on 2019-04-02 who loves the beach.");
+        // Until the indexer runs, the old passages are not current, so recall never returns text the page no longer has.
+        var stale = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["beagle"], null,
+            new(false, null, false, false), 20, CancellationToken.None);
+        Assert.Empty(stale.Candidates);
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(before + 1, scene.Services.Embedding.Calls);
+        var current = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["beach"], null,
+            new(false, null, false, false), 20, CancellationToken.None);
+        Assert.Equal("Neo is a beagle born on 2019-04-02 who loves the beach.", Assert.Single(current.Candidates).Content);
+
+        // memory_search returns the passage under its header, as the page's memory id.
+        var recalled = await MemoryRecallTestSupport.RecallAsync(scene.Cs, scene.Owner, scene.Agent, "salmon", 4, CancellationToken.None);
+        Assert.Equal((page.Id, "Page: Pets › Mochi\nMochi is a grey cat who eats salmon."), (recalled[0].Id, recalled[0].Content));
+
+        // A deleted page takes its passages and job with it.
+        await Execute(scene.Cs, "DELETE FROM agent_memory_wiki_pages WHERE id=@page", ("page", page.Id));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM memory_wiki_passages"));
+    }
+
+    [PostgreSqlFact]
+    public async Task AChangedTaskFormatRebuildsEveryVectorWithoutMixingProfiles()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "Neo is a beagle born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var old = await Scalar<byte[]>(scene.Cs, "SELECT embedding_fingerprint FROM memory_wiki_passages");
+        Assert.Equal(old, EmbeddingIndexProfile.Fingerprint((await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!));
+        await Execute(scene.Cs, """
+            UPDATE providers SET configuration = configuration || '{"embeddingDocumentFormat":"passage: {text}","embeddingQueryFormat":"query: {text}"}'
+            WHERE id=@id
+            """, ("id", scene.Providers.Embedding));
+        var changed = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
+        // Search with the new profile ignores the old vectors (lexical matches still come back, unscored).
+        var query = await scene.Services.Store.EmbedQueryAsync(scene.Owner, "beagle", CancellationToken.None);
+        Assert.Equal("query: beagle", scene.Services.Embedding.Inputs[^1]);
+        var before = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["beagle"], query,
+            new(false, null, false, false), 20, CancellationToken.None);
+        Assert.Null(Assert.Single(before.Candidates).Cosine);
+        Assert.Empty(before.VectorBackground);
+        // The backfill sweep sees the new profile and re-queues the page; the rebuild uses the new document format.
+        await scene.Services.Store.EnqueueBackfillAsync(CancellationToken.None);
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal("passage: Page: Pets\nNeo is a beagle born on 2019-04-02.", scene.Services.Embedding.Inputs[^1]);
+        Assert.Equal(EmbeddingIndexProfile.Fingerprint(changed), await Scalar<byte[]>(scene.Cs, "SELECT embedding_fingerprint FROM memory_wiki_passages"));
+        var after = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["beagle"], query,
+            new(false, null, false, false), 20, CancellationToken.None);
+        Assert.NotNull(Assert.Single(after.Candidates).Cosine);
+    }
+
+    [PostgreSqlFact]
+    public async Task PastConversationsExcludeTheCurrentOneOtherPeoplesSubagentsHiddenSuppressedAndPendingRows()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var provider = (await scene.Services.Registry.GetDefaultEmbeddingAsync(scene.Owner, CancellationToken.None))!;
+        var eligible = await scene.ConversationAsync("Trip planning");
+        var multiUser = await scene.ConversationAsync("Shared channel");
+        var child = await scene.ConversationAsync("Delegated");
+        var hiddenConversation = await scene.ConversationAsync("Rewound");
+        const string text = "We booked the Lisbon apartment near Alfama for the September trip.";
+        var kept = await TranscriptAsync(scene, provider, eligible, text + " Kept.");
+        await TranscriptAsync(scene, provider, scene.Conversation, text + " Current.");
+        await TranscriptAsync(scene, provider, multiUser, text + " Other people.");
+        await TranscriptAsync(scene, provider, child, text + " Child.");
+        var hidden = await TranscriptAsync(scene, provider, hiddenConversation, text + " Hidden.");
+        var suppressed = await TranscriptAsync(scene, provider, eligible, text + " Suppressed.");
+        var pending = await TranscriptAsync(scene, provider, eligible, text + " Pending.");
+        var snapshotted = await TranscriptAsync(scene, provider, eligible, text + " Multi-user run.", multiUserRun: true);
+        var account = await Scalar<Guid>(scene.Cs, "INSERT INTO channel_accounts (id, name, type, configuration, enabled, authentication_state) VALUES (gen_random_uuid(), 'Cloak', 'test', '{}', TRUE, 'not_required') RETURNING id");
+        var parent = await scene.ClaimAsync("Delegate the research, please.", scene.Conversation);
+        var childRun = await Scalar<Guid>(scene.Cs, "SELECT run_id FROM messages WHERE conversation_id=@child", ("child", child));
+        await Execute(scene.Cs, """
+            INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name, conversation_kind,
+                native_conversation_id, routing_mode, channel_mode, enabled, multi_user)
+            VALUES (gen_random_uuid(), @owner, @account, @agent, @conversation, 'Shared', 'group', 'shared', 'single', 'text', TRUE, TRUE);
+            INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                provider_turn_id, provider_tool_name, provider_arguments_json, command, status)
+            VALUES (@tool, @owner, @agent, @current, @parent, 1, 1, 'delegate', gen_random_uuid(), 'subagent_create', '{}', 'subagent_create', 'pending');
+            INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id, child_conversation_id,
+                creation_tool_id, title)
+            VALUES (@child_run, @owner, @current, @parent, @scope, @child, @tool, 'Child');
+            UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=(SELECT run_id FROM messages WHERE id=@hidden);
+            INSERT INTO agent_memory_recall_suppressions (owner_user_id, agent_id, memory_id, request_id) VALUES (@owner, @agent, @suppressed, @suppressed);
+            INSERT INTO memory_index_jobs (source_message_id) VALUES (@pending);
+            """, ("owner", scene.Owner), ("account", account), ("agent", scene.Agent), ("conversation", multiUser), ("current", scene.Conversation),
+            ("child", child), ("hidden", hidden), ("suppressed", suppressed), ("pending", pending), ("tool", Guid.NewGuid()),
+            ("parent", parent.Claim.Id), ("scope", parent.Scope), ("child_run", childRun));
+        var query = await scene.Services.Store.EmbedQueryAsync(scene.Owner, "Lisbon apartment Alfama", CancellationToken.None);
+        var found = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["lisbon", "apartment", "alfama"], query,
+            new(true, scene.Conversation, false, false), 20, CancellationToken.None);
+        var transcripts = found.Candidates.Where(candidate => !candidate.Wiki).ToArray();
+        Assert.Equal(text + " Kept.", Assert.Single(transcripts).Content);
+        Assert.Equal(kept, await Scalar<Guid>(scene.Cs, "SELECT source_message_id FROM agent_memories WHERE memory_id=@id", ("id", transcripts[0].SourceId)));
+        Assert.NotEqual(Guid.Empty, snapshotted);
+        // Off: no transcript at all.
+        var wikiOnly = await new MemoryRecallSearch(scene.Cs).SearchAsync(scene.Owner, scene.Agent, ["lisbon"], query,
+            new(false, scene.Conversation, false, false), 20, CancellationToken.None);
+        Assert.Empty(wikiOnly.Candidates);
+    }
+
+    private static async Task<Guid> TranscriptAsync(Scene scene, ProviderConfig provider, Guid conversation, string text, bool multiUserRun = false)
+    {
+        var run = Guid.NewGuid();
+        var message = Guid.NewGuid();
+        await Execute(scene.Cs, """
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at, multi_user_channel)
+            VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp(), @multi);
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            VALUES (@message, @owner, @conversation, @run, 0, 'user', @text);
+            DELETE FROM memory_index_jobs WHERE source_message_id=@message;
+            INSERT INTO agent_memories (memory_id, owner_user_id, agent_id, conversation_id, source_message_id, role, content, content_hash,
+                embedding, embedding_provider, embedding_model, embedding_dimensions, index_version, created_at, embedding_provider_fingerprint)
+            VALUES (gen_random_uuid(), @owner, @agent, @conversation, @message, 'user', @text, sha256(convert_to(@text, 'UTF8')),
+                @embedding::public.vector, @provider, @model, @dimensions, @version, (SELECT created_at FROM messages WHERE id=@message), @fingerprint);
+            """, ("run", run), ("owner", scene.Owner), ("conversation", conversation), ("multi", multiUserRun), ("message", message), ("text", text),
+            ("agent", scene.Agent), ("embedding", MemoryStore.ToVectorLiteral(Embedding.Vector(EmbeddingTaskFormats.Document(provider, null, text)))),
+            ("provider", provider.Id.ToString("D")), ("model", provider.Model), ("dimensions", Dimensions), ("version", AttachmentIndexProjection.Version),
+            ("fingerprint", EmbeddingIndexProfile.Fingerprint(provider)));
+        return message;
+    }
+
+    [PostgreSqlFact]
+    public async Task EligibilityFollowsTheAgentTheBindingAndRunOrigin()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        const string question = "When was Neo the beagle born?";
+        // Web conversation, agent on, summarize off: the strict note, the passage under its section.
+        Assert.Equal("[Harness active memory]\nPets › Neo: Neo the beagle was born on 2019-04-02.\n[/Harness active memory]",
+            await scene.DeliverAsync(question));
+        // Agent off: nothing, and nothing recorded.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory=FALSE WHERE id=@agent", ("agent", scene.Agent));
+        var before = await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes");
+        Assert.Null(await scene.DeliverAsync(question + " Again?"));
+        Assert.Equal(before, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes"));
+        // A binding overrides the agent: on for its conversation even with the agent off, unless it is multi-user or lacks memory_search.
+        var bound = await scene.ConversationAsync("Cloak channel");
+        var account = await Scalar<Guid>(scene.Cs, "INSERT INTO channel_accounts (id, name, type, configuration, enabled, authentication_state) VALUES (gen_random_uuid(), 'Cloak', 'test', '{}', TRUE, 'not_required') RETURNING id");
+        var binding = await Scalar<Guid>(scene.Cs, """
+            INSERT INTO channel_bindings (id, owner_user_id, account_id, agent_id, conversation_id, display_name, conversation_kind,
+                native_conversation_id, routing_mode, channel_mode, enabled, active_memory)
+            VALUES (gen_random_uuid(), @owner, @account, @agent, @conversation, 'Bound', 'group', 'bound', 'single', 'text', TRUE, TRUE)
+            RETURNING id
+            """, ("owner", scene.Owner), ("account", account), ("agent", scene.Agent), ("conversation", bound));
+        Assert.NotNull(await scene.DeliverAsync("Remind me when Neo the beagle was born", bound));
+        await Execute(scene.Cs, "UPDATE channel_bindings SET active_memory=FALSE, multi_user=TRUE WHERE id=@id", ("id", binding));
+        Assert.Null(await scene.DeliverAsync("What is the birthday of Neo the beagle", bound));
+        // A run that is a subagent's, a wake's or a cron job's never gets one.
+        await Execute(scene.Cs, "UPDATE agents SET active_memory=TRUE WHERE id=@agent", ("agent", scene.Agent));
+        var (claim, scope, anchor) = await scene.ClaimAsync("When is the beagle Neo's birthday?");
+        foreach (var background in new[] { claim with { CronConversation = true }, claim with { ParentConversationId = Guid.NewGuid() },
+                     claim with { DisabledToolSet = ChannelToolSwitches.Set([MemoryTools.SearchName]) } })
+            Assert.Null(await scene.Services.ActiveMemory.DeliverAsync(new(background, scope, anchor, 0, "When is the beagle Neo's birthday?", []), CancellationToken.None));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@anchor", ("anchor", anchor)));
+        await Execute(scene.Cs, "UPDATE runs SET request_id='wake:test' WHERE id=@run", ("run", claim.Id));
+        Assert.Null(await scene.Services.ActiveMemory.DeliverAsync(new(claim, scope, anchor, 0, "When is the beagle Neo's birthday?", []), CancellationToken.None));
+        // Trivial messages are not searched.
+        Assert.Null(await scene.DeliverAsync("ok thanks"));
+        Assert.Equal(ActiveMemoryOutcomes.Trivial, await scene.OutcomeAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task ANoteIsRecordedOnceAndLivesExactlyAsLongAsItsMessageRendersVerbatim()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Mochi\nMochi the cat eats salmon twice a day.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var (claim, scope, anchor) = await scene.ClaimAsync("What does Mochi the cat eat?");
+        var note = await scene.Services.ActiveMemory.DeliverAsync(new(claim, scope, anchor, 0, "What does Mochi the cat eat?", []), CancellationToken.None);
+        Assert.NotNull(note);
+        // Replayed, not re-decided: a changed Wiki does not change what this message carries.
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Mochi\nMochi the cat now eats chicken.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Equal(note, await scene.Services.ActiveMemory.DeliverAsync(new(claim, scope, anchor, 0, "What does Mochi the cat eat?", []), CancellationToken.None));
+        // Loaded with every frame of any window, before its message only.
+        await using (var connection = new NpgsqlConnection(scene.Cs))
+        {
+            await connection.OpenAsync();
+            var frame = Assert.Single(await RuntimeStatusFrames.LoadAsync(connection, null, scope, "any-window", CancellationToken.None));
+            Assert.Equal((anchor, RuntimeFrameKind.ActiveMemory, note), (frame.AnchorMessageId, frame.Kind, frame.Content));
+        }
+        // Never message content: neither the transcript nor its memory index holds it.
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM messages WHERE content LIKE '%[Harness active memory]%'"));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM agent_memories WHERE content LIKE '%[Harness active memory]%'"));
+        // An append keeps it; an edit of the text retires it; deleting the message deletes it.
+        await Execute(scene.Cs, "UPDATE messages SET content=content || '\n\n[User steering follow-up]\nand Neo?' WHERE id=@id", ("id", anchor));
+        Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@id", ("id", anchor)));
+        await Execute(scene.Cs, "UPDATE messages SET content='What does Neo eat?' WHERE id=@id", ("id", anchor));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@id", ("id", anchor)));
+        var second = await scene.ClaimAsync("Does Mochi the cat eat salmon?");
+        Assert.NotNull(await scene.Services.ActiveMemory.DeliverAsync(new(second.Claim, second.Scope, second.Input, 0, "Does Mochi the cat eat chicken?", []), CancellationToken.None));
+        // Hidden (rewound) runs render nothing: their messages are not loaded.
+        await Execute(scene.Cs, "UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=@run", ("run", second.Claim.Id));
+        await Execute(scene.Cs, "DELETE FROM messages WHERE id=@id", ("id", second.Input));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@id", ("id", second.Input)));
+        // A run without execution authority records nothing.
+        var third = await scene.ClaimAsync("What does Mochi the cat eat now?");
+        await Execute(scene.Cs, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@run", ("run", third.Claim.Id));
+        Assert.Null(await scene.Services.ActiveMemory.DeliverAsync(new(third.Claim, third.Scope, third.Input, 0, "What does Mochi the cat eat now?", []), CancellationToken.None));
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes WHERE anchor_message_id=@id", ("id", third.Input)));
+    }
+
+    [PostgreSqlFact]
+    public async Task RepetitionGuardsSkipWhatTheConversationSaysAndTheSameMemoryTwiceInARow()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.Null(await scene.DeliverAsync("When was Neo the beagle born?", scene.Conversation, recent: ["Neo the beagle was born on 2019-04-02, you told me."]));
+        Assert.Equal(ActiveMemoryOutcomes.Repeated, await scene.OutcomeAsync());
+        Assert.NotNull(await scene.DeliverAsync("Tell me about Neo the beagle's birth", scene.Conversation));
+        Assert.Null(await scene.DeliverAsync("And when was the beagle Neo born again?", scene.Conversation));
+        Assert.Equal(ActiveMemoryOutcomes.Repeated, await scene.OutcomeAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task SummariesAreValidatedAndEveryFailureFallsBackToTheStrictPickWithoutPausingAnything()
+    {
+        var probe = new ProviderOutageTests.ScriptedProbe();
+        await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
+            NullLogger<ProviderOutageTracker>.Instance);
+        await using var scene = await Scene.CreateAsync(outages: tracker);
+        await Execute(scene.Cs, "UPDATE agents SET active_memory_summarize=TRUE WHERE id=@agent", ("agent", scene.Agent));
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02 in Lyon.");
+        await IndexPassagesAsync(scene.Services.Store);
+        var summarizer = scene.Services.Summarizer;
+
+        summarizer.Reply = (_, _) => Task.FromResult("Neo the beagle was born on 2019-04-02 in Lyon.");
+        Assert.Equal(ActiveMemoryService.Block("Neo the beagle was born on 2019-04-02 in Lyon."), await scene.DeliverAsync("When was Neo the beagle born?"));
+        var (messages, maxTokens, thinking) = Assert.Single(summarizer.Calls);
+        Assert.Equal(ActiveMemoryService.SummaryInstructions, messages[0].Content);
+        Assert.Contains("Neo the beagle was born on 2019-04-02 in Lyon.", messages[1].Content, StringComparison.Ordinal);
+        Assert.Equal((ActiveMemoryService.SummarizerCompletionTokens, false), (maxTokens, thinking));
+
+        summarizer.Reply = (_, _) => Task.FromResult("NONE");
+        Assert.Null(await scene.DeliverAsync("Where was Neo the beagle born?"));
+        Assert.Equal(ActiveMemoryOutcomes.ModelNone, await scene.OutcomeAsync());
+
+        // Invented or chatty text is rejected; the strict pick (the passage itself) stands in when it passes.
+        summarizer.Reply = (_, _) => Task.FromResult("Hello! Neo is allergic to chicken and loves swimming.");
+        Assert.Equal(ActiveMemoryService.Block("Pets › Neo: Neo the beagle was born on 2019-04-02 in Lyon."),
+            await scene.DeliverAsync("Remind me of the beagle Neo's birth date"));
+        // A slow summarizer runs out of its time budget; an unreachable one is not reported as an outage.
+        summarizer.Reply = async (_, token) => { await Task.Delay(TimeSpan.FromSeconds(30), token); return "late"; };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        Assert.NotNull(await scene.DeliverAsync("When exactly was Neo the beagle born in Lyon?"));
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, ActiveMemoryService.TextSummaryBudget + TimeSpan.FromSeconds(5));
+        summarizer.Reply = (_, _) => throw new HttpRequestException("refused", new System.Net.Sockets.SocketException(111));
+        Assert.NotNull(await scene.DeliverAsync("Which city was Neo the beagle born in?"));
+        Assert.Empty(tracker.Current());
+        // The embedding provider failing makes the input go without a note, and the run goes on.
+        scene.Services.Embedding.Failure = new HttpRequestException("down");
+        Assert.Null(await scene.DeliverAsync("What breed is Neo the dog?"));
+        Assert.Equal(ActiveMemoryOutcomes.Unavailable, await scene.OutcomeAsync());
+        Assert.Empty(tracker.Current());
+    }
+
+    [PostgreSqlFact]
+    public async Task AFailedRerankerFallsBackToTheEmbeddingOnlyThresholdsOrNothing()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets", "## Neo\nNeo the beagle was born on 2019-04-02.");
+        await IndexPassagesAsync(scene.Services.Store);
+        scene.Services.Reranker.Failure = new HttpRequestException("reranker down");
+        Assert.Null(await scene.DeliverAsync("When was Neo the beagle born?"));
+        Assert.Equal(ActiveMemoryOutcomes.Unavailable, await scene.OutcomeAsync());
+        await SetThresholdsAsync(scene.Services, scene.Cs, scene.Owner, scene.Agent, Permissive, reranked: false);
+        Assert.NotNull(await scene.DeliverAsync("What is the birth date of Neo the beagle?"));
+        // Without any thresholds for the profile nothing is injected (and no provider is called).
+        await Execute(scene.Cs, "DELETE FROM active_memory_thresholds");
+        var calls = scene.Services.Embedding.Calls;
+        Assert.Null(await scene.DeliverAsync("When is the birthday of Neo the beagle?"));
+        Assert.Equal(ActiveMemoryOutcomes.Uncalibrated, await scene.OutcomeAsync());
+        Assert.Equal(calls, scene.Services.Embedding.Calls);
+    }
+
+    [PostgreSqlFact]
+    public async Task WeeklyCalibrationNeedsEnoughSamplesKeepsAPinnedOverrideAndRecordsItsReport()
+    {
+        await using var scene = await Scene.CreateAsync();
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "pets", "Pets",
+            "## Neo\nNeo the beagle was born on 2019-04-02.\n## Mochi\nMochi the cat eats salmon.");
+        await IndexPassagesAsync(scene.Services.Store);
+        // Not TensorFold, so the gate reads no statistics and admits.
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(
+            new TensorFoldServerStatsTests.Handler(_ => throw new InvalidOperationException("No statistics are read.")),
+            NullLogger<TensorFoldServerStatsReader>.Instance, new TensorFoldServerStatsTests.ManualClock()), NullLogger<BackgroundProviderLoadGate>.Instance);
+        var worker = new ActiveMemoryCalibrationWorker(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.ActiveMemory,
+            scene.Services.Registry, new ProviderAdapterCatalog([scene.Services.Embedding, scene.Services.Reranker, scene.Services.Summarizer]),
+            gate, new DatabaseInitializationReadiness(), NullLogger<ActiveMemoryCalibrationWorker>.Instance);
+        scene.Services.Summarizer.Reply = (messages, _) => Task.FromResult(
+            messages[1].Content!.Contains("Neo", StringComparison.Ordinal) && messages[1].Content!.Split("Passage:")[1].Contains("Neo", StringComparison.Ordinal) ? "YES" : "NO");
+        // Too few messages: nothing changes.
+        for (var index = 0; index < 5; index++) await scene.DeliverAsync($"When was Neo the beagle born, question {index}?");
+        Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_thresholds"));
+        // Enough: the pinned override stays, and the report still says what calibration found.
+        for (var index = 0; index < 60; index++)
+            await scene.DeliverAsync(index % 2 == 0 ? $"When was Neo the beagle born, take {index}?" : $"What does Mochi the cat eat, take {index}?");
+        Assert.Equal("unchanged", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_thresholds"));
+        Assert.Equal("override_pinned", await Scalar<string>(scene.Cs, "SELECT report->>'reason' FROM active_memory_calibrations WHERE status='unchanged'"));
+        Assert.True(await Scalar<int>(scene.Cs, "SELECT (report->>'judged')::integer FROM active_memory_calibrations WHERE status='unchanged'") > 0);
+        // Calibration stores numbers only.
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations WHERE report::text LIKE '%beagle%'"));
+        // Unpinned (a reset), a run applies its fit as a new version, which revert can undo.
+        await Execute(scene.Cs, "UPDATE active_memory_thresholds SET pinned=FALSE");
+        var outcome = await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None);
+        Assert.Contains(outcome, new[] { "applied", "unchanged" });
+        Assert.Equal(0L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_calibrations WHERE status='running'"));
+
+        // A message the reranker fails on has cosine scores, so it is no sample of the reranker profile.
+        scene.Services.Reranker.Failure = new HttpRequestException("reranker down");
+        Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(0, await Scalar<int>(scene.Cs,
+            "SELECT (report->>'sampleSize')::integer FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        scene.Services.Reranker.Failure = null;
+        // A run ends within its lease: past its budget it fails, to be retried a day later.
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var bounded = new ActiveMemoryCalibrationWorker(PostgresTestSupport.Configuration(scene.Cs, "unused", "unused"), scene.Services.ActiveMemory,
+            scene.Services.Registry, new ProviderAdapterCatalog([scene.Services.Embedding, scene.Services.Reranker, scene.Services.Summarizer]),
+            gate, new DatabaseInitializationReadiness(), NullLogger<ActiveMemoryCalibrationWorker>.Instance, clock);
+        scene.Services.Summarizer.Reply = (_, _) =>
+        {
+            clock.Advance(ActiveMemoryCalibrationWorker.RunBudget);
+            return Task.FromResult("YES");
+        };
+        var judged = scene.Services.Summarizer.Calls.Count;
+        Assert.Equal("failed", await bounded.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
+        Assert.Equal(nameof(TimeoutException), await Scalar<string>(scene.Cs,
+            "SELECT error FROM active_memory_calibrations ORDER BY started_at DESC LIMIT 1"));
+        Assert.Equal(judged + 1, scene.Services.Summarizer.Calls.Count);
+    }
+
+    // ---- helpers ----
+
+    private static async Task Execute(string cs, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task<T> Scalar<T>(string cs, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    private static async Task<List<string>> Rows(string cs, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        var rows = new List<string>();
+        await using var reader = await command.ExecuteReaderAsync();
+        while (await reader.ReadAsync()) rows.Add(reader.GetString(0));
+        return rows;
+    }
+}

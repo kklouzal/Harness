@@ -1,11 +1,11 @@
 using System.Net;
 
 /// <summary>
-/// The HTTP clients of shared providers (chat, streaming, counting and metadata, health, embeddings, speech, images)
-/// and the one place their credential is applied (docs/providers.md#credentials). A request names its provider with
-/// <see cref="Request(Guid, HttpMethod, Uri)"/>; <see cref="ProviderCredentialHandler"/> adds that provider's credential
-/// only to its own origin and follows redirects itself, so a credential never reaches another origin. Logged request
-/// headers are redacted.
+/// The HTTP clients of shared providers (chat, streaming, counting and metadata, health, embeddings, speech, images,
+/// generated audio, reranking) and the one place their credential is applied (docs/providers.md#credentials). A request
+/// names its provider with <see cref="Request(Guid, HttpMethod, Uri)"/>; <see cref="ProviderCredentialHandler"/> adds that
+/// provider's credential only to its own origin and follows redirects itself, so a credential never reaches another
+/// origin. Logged request headers are redacted.
 /// </summary>
 internal static class ProviderHttp
 {
@@ -17,7 +17,8 @@ internal static class ProviderHttp
     internal static readonly string[] ClientNames =
     [
         OpenAiCompatibleContextService.HttpClientName, OpenAiChatTransport.HttpClientName, OpenAiEmbeddingTransport.HttpClientName,
-        OpenAiSpeechTransport.HttpClientName, Automatic1111Transport.HttpClientName, GradioAudioTransport.HttpClientName
+        OpenAiSpeechTransport.HttpClientName, Automatic1111Transport.HttpClientName, GradioAudioTransport.HttpClientName,
+        LlamaCppRerankTransport.HttpClientName
     ];
 
     internal static IServiceCollection AddProviderHttpClients(this IServiceCollection services)

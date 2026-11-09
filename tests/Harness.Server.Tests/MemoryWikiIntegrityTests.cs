@@ -160,7 +160,7 @@ public sealed class MemoryWikiIntegrityTests
         var second = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "facts/two", "Two", "alpha beta repeated fact", f.Token);
         var pending = await f.Edit(MemoryEditAction.Remember, "alpha beta repeated fact");
         await f.Wiki.UpsertAsync(f.Owner, f.OtherAgent, "private/other", "Foreign", "alpha beta foreign detail", f.Token);
-        var results = await f.Wiki.SearchRecallAsync(f.Owner, f.Agent, "alpha beta", 2, f.Token);
+        var results = await MemoryRecallTestSupport.RecallAsync(f.ConnectionString, f.Owner, f.Agent, "alpha beta", 2, f.Token);
         Assert.Equal(2, results.Count);
         Assert.Equal(2, results.Select(item => item.Content).Distinct(StringComparer.Ordinal).Count());
         Assert.Contains(results, item => item.Id == distinct.Id);

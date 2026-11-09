@@ -471,7 +471,7 @@ internal sealed class LlamaCppProviderAdapter(
         ProviderTypes.LlamaCpp,
         "llama.cpp",
         OpenAiCompatibleProviderAdapter.Capabilities,
-        OpenAiCompatibleProviderAdapter.ConfigurationFields);
+        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields, .. EmbeddingTaskFormats.Fields]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => false;
@@ -510,7 +510,7 @@ internal sealed class VllmProviderAdapter(
         ProviderTypes.Vllm,
         "vLLM",
         OpenAiCompatibleProviderAdapter.Capabilities,
-        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields,
+        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields, .. EmbeddingTaskFormats.Fields,
             new("vllmRenderer", "vLLM prompt preparation", ProviderConfigurationFieldType.String,
                 HelpText: "Optional verified serving contract for every selected model: hf requires an HF renderer/parser that adds no output-format or forced-choice prompt inputs. kimi_k3 records native preparation; forced/schema exact counts remain unavailable. Leave blank when unverified.", MaximumLength: 32)]);
 
@@ -637,6 +637,7 @@ internal sealed class ProviderAdapterCatalog
             plugin, descriptor, ProviderCapabilities.TextToSpeech);
         ValidateCapability<IProviderImageGenerationCapability>(
             plugin, descriptor, ProviderCapabilities.ImageGeneration);
+        ValidateCapability<IProviderRerankingCapability>(plugin, descriptor, ProviderCapabilities.Reranking);
         // One capability serves both audio purposes; the flags say which kinds the type makes.
         if (plugin is IProviderAudioGenerationCapability
             != (descriptor.Supports(ProviderCapabilities.MusicGeneration) || descriptor.Supports(ProviderCapabilities.SoundEffectGeneration)))

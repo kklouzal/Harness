@@ -1,0 +1,931 @@
+{
+ "description": "Active memory calibration set: a fictional owner's Memory Wiki and labelled messages. A message is relevant to the listed page paths; an empty list means no saved memory should be injected. Written for review/active-memory/implementation.md.",
+ "pages": [
+  {
+   "path": "people/sam",
+   "title": "Sam (the owner)",
+   "markdown": "# Sam (the owner)\n## Basics\nSam Rivera lives in Portland, Oregon, and works from home three days a week. Sam's birthday is 14 March.\n## Preferences\nSam prefers metric units, dark roast coffee without sugar, and short answers with code examples.\nSam dislikes video calls before 9 a.m. Pacific time.\n## Health\nSam is allergic to penicillin and to cashews. Sam takes a 20 mg cetirizine tablet in spring."
+  },
+  {
+   "path": "people/lena",
+   "title": "Lena",
+   "markdown": "# Lena\nLena is Sam's partner. They have been together since 2019 and married in June 2024 at Multnomah Falls Lodge.\n## Work\nLena is a pediatric nurse at Doernbecher Children's Hospital and works night shifts on weekends.\n## Preferences\nLena is vegetarian and loves Thai food; her favourite restaurant is Pok Pok on Division Street.\nLena's birthday is 2 November."
+  },
+  {
+   "path": "people/marco",
+   "title": "Marco",
+   "markdown": "# Marco\nMarco is Sam's younger brother. He lives in Austin, Texas, and teaches high-school chemistry.\nHe has two kids, Ivy (7) and Theo (4). Marco visits Portland every Thanksgiving.\nMarco owes Sam 300 dollars from the Seattle concert tickets in August 2026."
+  },
+  {
+   "path": "people/grandma-rosa",
+   "title": "Grandma Rosa",
+   "markdown": "# Grandma Rosa\nRosa is Sam's grandmother, 91 years old, living in the Sunnyside care home in Salem.\nShe calls on Sunday afternoons. Her favourite flowers are yellow tulips.\nHer hearing aid batteries are size 312; Sam orders them every two months."
+  },
+  {
+   "path": "pets/neo",
+   "title": "Neo",
+   "markdown": "# Neo\nNeo is Sam's beagle, born on 2 April 2019.\n## Health\nNeo had a cruciate ligament surgery in January 2026 at Rose City Veterinary Hospital. Dr. Okafor is his vet.\nNeo takes 75 mg carprofen in the evening with food when his knee is stiff.\n## Food\nNeo eats Orijen Senior kibble, two cups a day, and is not allowed chicken (skin allergy)."
+  },
+  {
+   "path": "pets/mochi",
+   "title": "Mochi",
+   "markdown": "# Mochi\nMochi is a grey British Shorthair cat, adopted in October 2022 from the Oregon Humane Society.\nMochi has hyperthyroidism and takes 2.5 mg methimazole twice a day, hidden in a pill pocket.\nMochi's annual checkup is in October; the next blood test is due 15 December 2026."
+  },
+  {
+   "path": "home/address",
+   "title": "Home",
+   "markdown": "# Home\nThe house is a 1924 bungalow in the Sellwood neighbourhood. The Wi-Fi network is called \"Sellwood-5G\".\n## Utilities\nElectricity is from Portland General Electric; the bill is due on the 18th each month.\nThe water heater was replaced in March 2025 (Rheem, 50 gallons, warranty until 2031).\n## Garden\nThe vegetable beds are on the south side; tomatoes go in after Mother's Day."
+  },
+  {
+   "path": "home/lab",
+   "title": "Home lab",
+   "markdown": "# Home lab\n## Hardware\nThe home lab runs on dev-01 (RTX PRO 2000, 62 GB RAM) and a GB10 box at 192.168.1.50 for large models.\nThe NAS is a Synology DS923+ with four 8 TB drives in SHR-1.\n## Network\nThe router is a UniFi Dream Machine Pro; the lab VLAN is 20 and the IoT VLAN is 30.\n## Backups\nNightly restic backups go to Backblaze B2; the repository password is in 1Password under \"restic-b2\"."
+  },
+  {
+   "path": "work/job",
+   "title": "Work",
+   "markdown": "# Work\nSam is a staff backend engineer at Fernwood Analytics, a 60-person company building logistics forecasting.\nSam's manager is Priya Nair. Stand-up is at 9:30 Pacific on weekdays.\nThe main services are written in Go and C#, deployed on Kubernetes in GKE.\n## Review cycle\nPerformance reviews happen in March and September."
+  },
+  {
+   "path": "work/project-atlas",
+   "title": "Project Atlas",
+   "markdown": "# Project Atlas\nAtlas is the route-forecasting service Sam leads. It replaced the legacy Python batch job in May 2026.\n## Current state\nAtlas serves about 1,200 requests per second at p99 85 ms. The next milestone is multi-region failover by 30 January 2027.\n## Decisions\nThe team chose PostgreSQL with TimescaleDB over ClickHouse in April 2026 because of operational familiarity."
+  },
+  {
+   "path": "projects/harness",
+   "title": "Harness",
+   "markdown": "# Harness\nHarness is Sam's self-hosted agent server. It runs on a Kubernetes cluster at home.\nThe memory Wiki and active memory are part of Harness; Cloak connects it to chat channels.\nReleases are deployed on Sunday evenings after a database backup."
+  },
+  {
+   "path": "projects/bike",
+   "title": "Bike restoration",
+   "markdown": "# Bike restoration\nSam is restoring a 1986 Peugeot PX10 road bike. The frame was repainted in pearl white in July 2026.\nStill missing: a Simplex rear derailleur and 27-inch tyres. Budget is 600 dollars in total."
+  },
+  {
+   "path": "hobbies/climbing",
+   "title": "Climbing",
+   "markdown": "# Climbing\nSam climbs at Movement Portland on Tuesday and Thursday evenings with Jordan.\nSam's current project is a V5 on the cave wall. Sam's shoes are La Sportiva Skwama, size 41.5."
+  },
+  {
+   "path": "hobbies/piano",
+   "title": "Piano",
+   "markdown": "# Piano\nSam has been learning piano since January 2025 with a teacher named Mrs. Takahashi, lessons on Mondays at 6 p.m.\nCurrently practising Chopin's Nocturne in E-flat major, Op. 9 No. 2."
+  },
+  {
+   "path": "travel/japan-2026",
+   "title": "Japan trip 2026",
+   "markdown": "# Japan trip 2026\nSam and Lena travelled to Japan from 3 to 17 April 2026: Tokyo, Kyoto and Kanazawa.\nFavourite meal: the omakase at Sushi Kanesaka in Ginza. Lena lost her umbrella in Kyoto."
+  },
+  {
+   "path": "travel/lisbon-2027",
+   "title": "Lisbon trip",
+   "markdown": "# Lisbon trip\nA trip to Lisbon is planned for 10 to 20 May 2027 with Lena. Flights are booked on TAP via Newark.\nThey rented an apartment near Alfama; check-in is after 3 p.m. They want a day trip to Sintra."
+  },
+  {
+   "path": "finance/budget",
+   "title": "Budget",
+   "markdown": "# Budget\nThe monthly household budget is 6,500 dollars. Groceries are capped at 900 dollars.\nSam contributes 15 percent to the 401(k); the Roth IRA is maxed every January.\nThe mortgage is with Umpqua Bank at 3.1 percent fixed, ending in 2051."
+  },
+  {
+   "path": "finance/taxes",
+   "title": "Taxes",
+   "markdown": "# Taxes\nTaxes are filed by Gwen Hall, CPA, every March. Sam keeps receipts in the \"Taxes 2026\" folder on the NAS.\nEstimated quarterly payments are due 15 April, 15 June, 15 September and 15 January."
+  },
+  {
+   "path": "cars/subaru",
+   "title": "Car",
+   "markdown": "# Car\nThe car is a 2021 Subaru Outback, licence plate 812 KPQ. The last oil change was at 41,000 miles in September 2026.\nThe next service is at 45,000 miles. Winter tyres are stored at Les Schwab on 17th Avenue."
+  },
+  {
+   "path": "food/recipes",
+   "title": "Recipes",
+   "markdown": "# Recipes\n## Sunday pancakes\nSam's pancakes: 200 g flour, 2 eggs, 300 ml buttermilk, a pinch of cardamom.\n## Lena's curry\nLena's green curry uses tofu, Thai basil and a 400 ml can of Aroy-D coconut milk."
+  },
+  {
+   "path": "software/editor",
+   "title": "Editor setup",
+   "markdown": "# Editor setup\nSam uses Neovim with lazy.nvim, the tokyonight colour scheme and the JetBrains Mono font at 14 pt.\nFor C#, Sam uses Rider at work and csharp-ls in Neovim at home."
+  },
+  {
+   "path": "software/dotfiles",
+   "title": "Dotfiles",
+   "markdown": "# Dotfiles\nDotfiles live in a private GitHub repository named sam-dotfiles, managed with chezmoi.\nThe shell is zsh with starship; the terminal is WezTerm."
+  },
+  {
+   "path": "health/doctor",
+   "title": "Doctors",
+   "markdown": "# Doctors\nSam's GP is Dr. Elena Varga at OHSU Family Medicine. The last physical was in February 2026.\nThe dentist is Dr. Kim at Sellwood Dental; cleanings every six months, next on 12 January 2027.\nSam's blood type is O negative."
+  },
+  {
+   "path": "health/fitness",
+   "title": "Fitness",
+   "markdown": "# Fitness\nSam runs on Saturday mornings along the Springwater Corridor, usually 10 km.\nResting heart rate is around 52. The goal is the Portland Marathon in October 2027."
+  },
+  {
+   "path": "events/wedding-anniversary",
+   "title": "Anniversary",
+   "markdown": "# Anniversary\nSam and Lena's wedding anniversary is 21 June. In 2026 they celebrated at Le Pigeon.\nIdeas for 2027: a weekend at the Oregon coast in Cannon Beach."
+  },
+  {
+   "path": "devices/phone",
+   "title": "Phone",
+   "markdown": "# Phone\nSam uses a Pixel 9 Pro on Google Fi. The phone's backup goes to Google One.\nLena uses an iPhone 16; they share a family photo album in Immich on the NAS."
+  },
+  {
+   "path": "learning/japanese",
+   "title": "Japanese",
+   "markdown": "# Japanese\nSam studies Japanese with WaniKani (level 23) and an iTalki tutor named Haruka on Wednesdays.\nThe goal is passing JLPT N3 in December 2027."
+  },
+  {
+   "path": "reading/books",
+   "title": "Books",
+   "markdown": "# Books\nCurrently reading \"The Overstory\" by Richard Powers. Finished in 2026: \"Tomorrow, and Tomorrow, and Tomorrow\".\nSam keeps a reading list in Obsidian and prefers paper books over e-books."
+  },
+  {
+   "path": "garden/plants",
+   "title": "House plants",
+   "markdown": "# House plants\nThere are 14 house plants. The fiddle-leaf fig is watered every 10 days; the monstera every week.\nThe orchid was a gift from Grandma Rosa and blooms in February."
+  },
+  {
+   "path": "community/volunteering",
+   "title": "Volunteering",
+   "markdown": "# Volunteering\nSam volunteers at the Oregon Food Bank on the first Saturday of each month, 9 a.m. to noon, sorting donations.\nLena joins when she is not on shift."
+  }
+ ],
+ "messages": [
+  {
+   "text": "When is Lena's birthday again?",
+   "relevant": [
+    "people/lena"
+   ]
+  },
+  {
+   "text": "Can you suggest a restaurant for dinner with Lena tonight?",
+   "relevant": [
+    "people/lena"
+   ]
+  },
+  {
+   "text": "What should I cook for Lena this weekend?",
+   "relevant": [
+    "people/lena",
+    "food/recipes"
+   ]
+  },
+  {
+   "text": "Is Lena working this Saturday night?",
+   "relevant": [
+    "people/lena"
+   ]
+  },
+  {
+   "text": "Remind me when we got married",
+   "relevant": [
+    "people/lena",
+    "events/wedding-anniversary"
+   ]
+  },
+  {
+   "text": "What gift should I get my brother's kids?",
+   "relevant": [
+    "people/marco"
+   ]
+  },
+  {
+   "text": "How old are Ivy and Theo now?",
+   "relevant": [
+    "people/marco"
+   ]
+  },
+  {
+   "text": "Did Marco ever pay me back for the concert tickets?",
+   "relevant": [
+    "people/marco"
+   ]
+  },
+  {
+   "text": "Is Marco coming for Thanksgiving?",
+   "relevant": [
+    "people/marco"
+   ]
+  },
+  {
+   "text": "What flowers should I bring to my grandmother?",
+   "relevant": [
+    "people/grandma-rosa"
+   ]
+  },
+  {
+   "text": "I need to reorder grandma's hearing aid batteries, what size?",
+   "relevant": [
+    "people/grandma-rosa"
+   ]
+  },
+  {
+   "text": "Where does Grandma Rosa live?",
+   "relevant": [
+    "people/grandma-rosa"
+   ]
+  },
+  {
+   "text": "What does Neo eat?",
+   "relevant": [
+    "pets/neo"
+   ]
+  },
+  {
+   "text": "Can I give Neo some leftover chicken?",
+   "relevant": [
+    "pets/neo"
+   ]
+  },
+  {
+   "text": "Neo is limping again, what medication does he take?",
+   "relevant": [
+    "pets/neo"
+   ]
+  },
+  {
+   "text": "Who is Neo's vet?",
+   "relevant": [
+    "pets/neo"
+   ]
+  },
+  {
+   "text": "How old is the beagle?",
+   "relevant": [
+    "pets/neo"
+   ]
+  },
+  {
+   "text": "When is Mochi's next blood test?",
+   "relevant": [
+    "pets/mochi"
+   ]
+  },
+  {
+   "text": "What dose of methimazole does Mochi take?",
+   "relevant": [
+    "pets/mochi"
+   ]
+  },
+  {
+   "text": "Where did we adopt the cat from?",
+   "relevant": [
+    "pets/mochi"
+   ]
+  },
+  {
+   "text": "When is the electricity bill due?",
+   "relevant": [
+    "home/address"
+   ]
+  },
+  {
+   "text": "What's our Wi-Fi network name?",
+   "relevant": [
+    "home/address"
+   ]
+  },
+  {
+   "text": "Is the water heater still under warranty?",
+   "relevant": [
+    "home/address"
+   ]
+  },
+  {
+   "text": "When can I plant the tomatoes?",
+   "relevant": [
+    "home/address"
+   ]
+  },
+  {
+   "text": "Which VLAN is the IoT stuff on?",
+   "relevant": [
+    "home/lab"
+   ]
+  },
+  {
+   "text": "Where do the restic backups go?",
+   "relevant": [
+    "home/lab"
+   ]
+  },
+  {
+   "text": "How much RAM does dev-01 have?",
+   "relevant": [
+    "home/lab"
+   ]
+  },
+  {
+   "text": "What's the IP of the GB10 box?",
+   "relevant": [
+    "home/lab"
+   ]
+  },
+  {
+   "text": "What drives are in the NAS?",
+   "relevant": [
+    "home/lab"
+   ]
+  },
+  {
+   "text": "What time is stand-up?",
+   "relevant": [
+    "work/job"
+   ]
+  },
+  {
+   "text": "Who is my manager?",
+   "relevant": [
+    "work/job"
+   ]
+  },
+  {
+   "text": "When is my next performance review?",
+   "relevant": [
+    "work/job"
+   ]
+  },
+  {
+   "text": "What's the deadline for Atlas multi-region failover?",
+   "relevant": [
+    "work/project-atlas"
+   ]
+  },
+  {
+   "text": "Why did we pick TimescaleDB for Atlas?",
+   "relevant": [
+    "work/project-atlas"
+   ]
+  },
+  {
+   "text": "What is the p99 latency of Atlas right now?",
+   "relevant": [
+    "work/project-atlas"
+   ]
+  },
+  {
+   "text": "When do Harness releases usually go out?",
+   "relevant": [
+    "projects/harness"
+   ]
+  },
+  {
+   "text": "What parts am I still missing for the Peugeot?",
+   "relevant": [
+    "projects/bike"
+   ]
+  },
+  {
+   "text": "What's the budget for the bike restoration?",
+   "relevant": [
+    "projects/bike"
+   ]
+  },
+  {
+   "text": "What colour did I paint the bike frame?",
+   "relevant": [
+    "projects/bike"
+   ]
+  },
+  {
+   "text": "Which days do I go climbing?",
+   "relevant": [
+    "hobbies/climbing"
+   ]
+  },
+  {
+   "text": "What size are my climbing shoes?",
+   "relevant": [
+    "hobbies/climbing"
+   ]
+  },
+  {
+   "text": "What piece am I practising on piano?",
+   "relevant": [
+    "hobbies/piano"
+   ]
+  },
+  {
+   "text": "When is my piano lesson?",
+   "relevant": [
+    "hobbies/piano"
+   ]
+  },
+  {
+   "text": "Where did we eat the best sushi in Japan?",
+   "relevant": [
+    "travel/japan-2026"
+   ]
+  },
+  {
+   "text": "When were we in Kyoto?",
+   "relevant": [
+    "travel/japan-2026"
+   ]
+  },
+  {
+   "text": "When is the Lisbon trip?",
+   "relevant": [
+    "travel/lisbon-2027"
+   ]
+  },
+  {
+   "text": "What time can we check in to the Lisbon apartment?",
+   "relevant": [
+    "travel/lisbon-2027"
+   ]
+  },
+  {
+   "text": "Should we do a day trip to Sintra?",
+   "relevant": [
+    "travel/lisbon-2027"
+   ]
+  },
+  {
+   "text": "How much do we budget for groceries each month?",
+   "relevant": [
+    "finance/budget"
+   ]
+  },
+  {
+   "text": "What's our mortgage rate?",
+   "relevant": [
+    "finance/budget"
+   ]
+  },
+  {
+   "text": "How much do I put into my 401(k)?",
+   "relevant": [
+    "finance/budget"
+   ]
+  },
+  {
+   "text": "Who does our taxes?",
+   "relevant": [
+    "finance/taxes"
+   ]
+  },
+  {
+   "text": "When is the next estimated tax payment due?",
+   "relevant": [
+    "finance/taxes"
+   ]
+  },
+  {
+   "text": "When is the Outback due for service?",
+   "relevant": [
+    "cars/subaru"
+   ]
+  },
+  {
+   "text": "Where are my winter tyres stored?",
+   "relevant": [
+    "cars/subaru"
+   ]
+  },
+  {
+   "text": "What's my licence plate?",
+   "relevant": [
+    "cars/subaru"
+   ]
+  },
+  {
+   "text": "What's in my pancake recipe?",
+   "relevant": [
+    "food/recipes"
+   ]
+  },
+  {
+   "text": "Which coconut milk does Lena use for the curry?",
+   "relevant": [
+    "food/recipes"
+   ]
+  },
+  {
+   "text": "What font do I use in Neovim?",
+   "relevant": [
+    "software/editor"
+   ]
+  },
+  {
+   "text": "Which colour scheme is my editor using?",
+   "relevant": [
+    "software/editor"
+   ]
+  },
+  {
+   "text": "Where are my dotfiles?",
+   "relevant": [
+    "software/dotfiles"
+   ]
+  },
+  {
+   "text": "What terminal do I use?",
+   "relevant": [
+    "software/dotfiles"
+   ]
+  },
+  {
+   "text": "Who is my GP?",
+   "relevant": [
+    "health/doctor"
+   ]
+  },
+  {
+   "text": "When is my next dental cleaning?",
+   "relevant": [
+    "health/doctor"
+   ]
+  },
+  {
+   "text": "What's my blood type?",
+   "relevant": [
+    "health/doctor"
+   ]
+  },
+  {
+   "text": "Am I allergic to anything?",
+   "relevant": [
+    "people/sam"
+   ]
+  },
+  {
+   "text": "Can I take amoxicillin?",
+   "relevant": [
+    "people/sam"
+   ]
+  },
+  {
+   "text": "Can I eat this cashew chicken?",
+   "relevant": [
+    "people/sam"
+   ]
+  },
+  {
+   "text": "How far do I usually run on Saturdays?",
+   "relevant": [
+    "health/fitness"
+   ]
+  },
+  {
+   "text": "Which marathon am I training for?",
+   "relevant": [
+    "health/fitness"
+   ]
+  },
+  {
+   "text": "Where should we go for our anniversary next year?",
+   "relevant": [
+    "events/wedding-anniversary"
+   ]
+  },
+  {
+   "text": "Where did we celebrate the anniversary this year?",
+   "relevant": [
+    "events/wedding-anniversary"
+   ]
+  },
+  {
+   "text": "What phone plan am I on?",
+   "relevant": [
+    "devices/phone"
+   ]
+  },
+  {
+   "text": "Where is our shared photo album?",
+   "relevant": [
+    "devices/phone"
+   ]
+  },
+  {
+   "text": "What WaniKani level am I?",
+   "relevant": [
+    "learning/japanese"
+   ]
+  },
+  {
+   "text": "When is my Japanese tutoring session?",
+   "relevant": [
+    "learning/japanese"
+   ]
+  },
+  {
+   "text": "What book am I reading at the moment?",
+   "relevant": [
+    "reading/books"
+   ]
+  },
+  {
+   "text": "How often should I water the fiddle-leaf fig?",
+   "relevant": [
+    "garden/plants"
+   ]
+  },
+  {
+   "text": "When does the orchid bloom?",
+   "relevant": [
+    "garden/plants"
+   ]
+  },
+  {
+   "text": "When is the next food bank shift?",
+   "relevant": [
+    "community/volunteering"
+   ]
+  },
+  {
+   "text": "Is it OK to schedule a call with the vendor at 8 a.m.?",
+   "relevant": [
+    "people/sam"
+   ]
+  },
+  {
+   "text": "How do I like my coffee?",
+   "relevant": [
+    "people/sam"
+   ]
+  },
+  {
+   "text": "Hey, how are you doing today?",
+   "relevant": []
+  },
+  {
+   "text": "Can you explain how a B-tree index works?",
+   "relevant": []
+  },
+  {
+   "text": "Write a Python function that reverses a linked list.",
+   "relevant": []
+  },
+  {
+   "text": "What is the capital of Australia?",
+   "relevant": []
+  },
+  {
+   "text": "Summarize the plot of Hamlet in three sentences.",
+   "relevant": []
+  },
+  {
+   "text": "How do I center a div in CSS?",
+   "relevant": []
+  },
+  {
+   "text": "What's the difference between TCP and UDP?",
+   "relevant": []
+  },
+  {
+   "text": "Translate 'good morning' into Spanish.",
+   "relevant": []
+  },
+  {
+   "text": "What year did the Berlin Wall fall?",
+   "relevant": []
+  },
+  {
+   "text": "Give me a regex that matches an email address.",
+   "relevant": []
+  },
+  {
+   "text": "How many grams are in a pound?",
+   "relevant": []
+  },
+  {
+   "text": "Explain the CAP theorem briefly.",
+   "relevant": []
+  },
+  {
+   "text": "What's a good name for a new open source CLI tool?",
+   "relevant": []
+  },
+  {
+   "text": "Tell me a joke about programmers.",
+   "relevant": []
+  },
+  {
+   "text": "How does garbage collection work in .NET?",
+   "relevant": []
+  },
+  {
+   "text": "What's the boiling point of water at altitude?",
+   "relevant": []
+  },
+  {
+   "text": "Convert 72 Fahrenheit to Celsius.",
+   "relevant": []
+  },
+  {
+   "text": "Who painted the Mona Lisa?",
+   "relevant": []
+  },
+  {
+   "text": "What are the main features of Rust's borrow checker?",
+   "relevant": []
+  },
+  {
+   "text": "How do I write a for loop in Bash?",
+   "relevant": []
+  },
+  {
+   "text": "What's the speed of light?",
+   "relevant": []
+  },
+  {
+   "text": "Recommend a good sci-fi movie from the 1980s.",
+   "relevant": []
+  },
+  {
+   "text": "How do vaccines work?",
+   "relevant": []
+  },
+  {
+   "text": "Explain quantum entanglement simply.",
+   "relevant": []
+  },
+  {
+   "text": "What's the population of Japan?",
+   "relevant": []
+  },
+  {
+   "text": "List three sorting algorithms and their complexity.",
+   "relevant": []
+  },
+  {
+   "text": "How do I make sourdough starter?",
+   "relevant": []
+  },
+  {
+   "text": "What causes the northern lights?",
+   "relevant": []
+  },
+  {
+   "text": "Draft an email declining a meeting politely.",
+   "relevant": []
+  },
+  {
+   "text": "What is Kubernetes in one paragraph?",
+   "relevant": []
+  },
+  {
+   "text": "How tall is Mount Everest?",
+   "relevant": []
+  },
+  {
+   "text": "What does HTTP 418 mean?",
+   "relevant": []
+  },
+  {
+   "text": "How do I compute a moving average in SQL?",
+   "relevant": []
+  },
+  {
+   "text": "Who won the 2018 World Cup?",
+   "relevant": []
+  },
+  {
+   "text": "What's the time complexity of binary search?",
+   "relevant": []
+  },
+  {
+   "text": "Explain the difference between a process and a thread.",
+   "relevant": []
+  },
+  {
+   "text": "How do I install Docker on Ubuntu?",
+   "relevant": []
+  },
+  {
+   "text": "What are some tips for public speaking?",
+   "relevant": []
+  },
+  {
+   "text": "Give me a haiku about autumn.",
+   "relevant": []
+  },
+  {
+   "text": "What is the Pythagorean theorem?",
+   "relevant": []
+  },
+  {
+   "text": "How does a heat pump work?",
+   "relevant": []
+  },
+  {
+   "text": "What's a good stretching routine for desk workers?",
+   "relevant": []
+  },
+  {
+   "text": "How do I parse JSON in Go?",
+   "relevant": []
+  },
+  {
+   "text": "What is the GDP of Brazil?",
+   "relevant": []
+  },
+  {
+   "text": "Write a SQL query to find duplicate rows.",
+   "relevant": []
+  },
+  {
+   "text": "How do I undo the last git commit?",
+   "relevant": []
+  },
+  {
+   "text": "What are prime numbers?",
+   "relevant": []
+  },
+  {
+   "text": "Why is the sky blue?",
+   "relevant": []
+  },
+  {
+   "text": "Explain what a monad is.",
+   "relevant": []
+  },
+  {
+   "text": "What's the best way to learn touch typing?",
+   "relevant": []
+  },
+  {
+   "text": "How does TLS certificate pinning work?",
+   "relevant": []
+  },
+  {
+   "text": "What's the difference between let and const in JavaScript?",
+   "relevant": []
+  },
+  {
+   "text": "Recommend some podcasts about history.",
+   "relevant": []
+  },
+  {
+   "text": "How do airplanes stay in the air?",
+   "relevant": []
+  },
+  {
+   "text": "Write a limerick about a cat.",
+   "relevant": []
+  },
+  {
+   "text": "What is an LLM context window?",
+   "relevant": []
+  },
+  {
+   "text": "How do I set up a Python virtual environment?",
+   "relevant": []
+  },
+  {
+   "text": "What's the longest river in the world?",
+   "relevant": []
+  },
+  {
+   "text": "Can you help me debug this null reference exception?",
+   "relevant": []
+  },
+  {
+   "text": "What's the weather usually like in Iceland in March?",
+   "relevant": []
+  },
+  {
+   "text": "How do I bake chocolate chip cookies?",
+   "relevant": []
+  },
+  {
+   "text": "What are the rules of chess castling?",
+   "relevant": []
+  },
+  {
+   "text": "How do I write unit tests in xUnit?",
+   "relevant": []
+  },
+  {
+   "text": "What does idempotent mean in REST APIs?",
+   "relevant": []
+  },
+  {
+   "text": "Explain the observer pattern.",
+   "relevant": []
+  },
+  {
+   "text": "How long should I boil an egg?",
+   "relevant": []
+  },
+  {
+   "text": "What are the benefits of meditation?",
+   "relevant": []
+  },
+  {
+   "text": "Write a short poem about the ocean.",
+   "relevant": []
+  },
+  {
+   "text": "How do I resize an image with ImageMagick?",
+   "relevant": []
+  },
+  {
+   "text": "What's the difference between RAID 5 and RAID 6?",
+   "relevant": []
+  }
+ ]
+}

@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionSevenPostgreSqlTests
 {
     // Everything schema 7 added, taken away again: the rollback down-SQL (docs: review/whole-audit-20261106/pause.md).
-    internal const string RestoreSchemaSixSql = """
+    internal const string RestoreSchemaSixSql = SchemaVersionEightPostgreSqlTests.RestoreSchemaSevenSql + """
         UPDATE harness_schema_version SET version = 6;
         DROP TRIGGER IF EXISTS runs_end_provider_wait ON runs;
         DROP FUNCTION IF EXISTS harness_runs_end_provider_wait();
@@ -68,7 +68,7 @@ public sealed class SchemaVersionSevenPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(7, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("queued", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@run", ("run", run)));
         // Only a running run can pause, its state and start go together, and leaving 'running' ends the pause.
         var refusedQueued = await Assert.ThrowsAsync<PostgresException>(() => ExecuteAsync(cs,

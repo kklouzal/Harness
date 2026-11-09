@@ -15,74 +15,8 @@ internal sealed partial class MemoryWikiStore
 
     internal MemoryWikiStore(string connectionString) => _connectionString = connectionString;
 
-    // Recall both sources in one database snapshot: curation replaces an explicit
-    // candidate with wiki content atomically, so separate reads can miss both.
-    internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchRecallAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        string query,
-        int limit,
-        CancellationToken cancellationToken = default)
-    {
-        if (limit is < 1 or > MemoryTools.MaxLimit)
-            throw new ArgumentOutOfRangeException(nameof(limit));
-        const string sql = """
-            WITH query_terms AS (
-                SELECT DISTINCT term
-                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
-                WHERE char_length(term) >= 2
-                ORDER BY term
-                LIMIT 32
-            ), memories AS (
-                -- Lowercased once per row, not once per query term.
-                SELECT id, markdown AS content, updated_at,
-                       lower(title || ' ' || path || ' ' || markdown) AS searchable,
-                       (lower(title)=lower(@query) OR lower(path)=lower(@query)) AS exact_topic,
-                       lower(title || ' ' || path) AS topic
-                FROM agent_memory_wiki_pages
-                WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-                UNION ALL
-                SELECT stored.id, stored.content, stored.updated_at, lower(stored.content), false, ''
-                FROM memory_write_candidates stored
-                WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
-                  AND stored.origin = 'explicit' AND stored.action = 'remember'
-                  AND stored.status IN ('pending', 'processing', 'failed')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM agent_memory_recall_suppressions suppression
-                      WHERE suppression.owner_user_id = stored.owner_user_id
-                        AND suppression.agent_id = stored.agent_id
-                        AND suppression.memory_id = stored.id)
-            ), scored AS (
-                SELECT id, content, updated_at, exact_topic,
-                       (SELECT count(*) FROM query_terms WHERE strpos(topic,term)>0) AS topic_terms,
-                       (SELECT count(*) FROM query_terms term
-                        WHERE searchable LIKE ('%' || term.term || '%')) AS matched_terms
-                FROM memories
-            )
-            SELECT id, content
-            FROM (
-                SELECT DISTINCT ON (content COLLATE "C") id, content, exact_topic, topic_terms, matched_terms, updated_at
-                FROM scored WHERE matched_terms > 0 OR exact_topic
-                ORDER BY content COLLATE "C", exact_topic DESC, topic_terms DESC, matched_terms DESC, updated_at DESC, id
-            ) distinct_bodies
-            ORDER BY exact_topic DESC, topic_terms DESC, matched_terms DESC, updated_at DESC, id
-            LIMIT @limit;
-            """;
-        // Every row has the same query-term denominator, so counting matched terms
-        // preserves the existing lexical ranking without repeated division.
-        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
-        var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("agent_id", agentId);
-        command.Parameters.AddWithValue("query", query);
-        command.Parameters.AddWithValue("limit", limit);
-        var results = new List<StoredMemorySearchResult>(limit);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
-        return results;
-    }
+    /// <summary>Saved-memory recall (<see cref="MemoryRecallSearch"/>) over this store's database.</summary>
+    internal MemoryRecallSearch Recall => new(_connectionString);
 
     internal async Task<IReadOnlyList<WikiPage>> SearchPagesAsync(
         Guid ownerUserId,

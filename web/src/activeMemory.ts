@@ -1,0 +1,254 @@
+// Active memory settings, report and binding availability (docs/design/active-memory.md sections 2 and 10).
+// GET/PUT /api/agents/{id}/active-memory and its override/revert routes return one view, decoded here.
+import { isOneOf, isRecord } from './jsonValues.ts'
+
+export type GateThresholds = { minScore: number; minMargin: number; semanticBypass: number }
+export type ActiveMemoryThresholds = { strict: GateThresholds; summarize: GateThresholds }
+
+export const PROFILE_SOURCES = ['none', 'built_in', 'calibration', 'override', 'revert', 'reset'] as const
+export type ProfileSource = typeof PROFILE_SOURCES[number]
+export const CALIBRATION_STATUSES = ['running', 'applied', 'unchanged', 'insufficient', 'failed'] as const
+export type CalibrationStatus = typeof CALIBRATION_STATUSES[number]
+
+export type ThresholdVersion = {
+  version: number
+  source: ProfileSource
+  pinned: boolean
+  thresholds: ActiveMemoryThresholds
+  createdAt: string
+}
+
+export type ActiveMemoryProfile = {
+  key: string
+  calibrated: boolean
+  source: ProfileSource
+  version: number | null
+  pinned: boolean
+  thresholds: ActiveMemoryThresholds | null
+  history: ThresholdVersion[]
+}
+
+/** A weekly calibration's report, reduced to the fields it carried with the expected types. */
+export type CalibrationReport = {
+  sampleSize: number | null
+  judged: number | null
+  positives: number | null
+  estimatedPrecision: { strict: number | null; summarize: number | null } | null
+  firedRate: { strict: number | null; summarize: number | null } | null
+  changes: { mode: string; field: string; from: number | null; to: number | null }[]
+  reason: string | null
+}
+
+export type CalibrationRun = {
+  id: string
+  status: CalibrationStatus
+  startedAt: string
+  completedAt: string | null
+  report: CalibrationReport
+}
+
+export type ActiveMemorySettingsValues = { enabled: boolean; summarize: boolean; pastConversations: boolean }
+
+export type ActiveMemoryView = ActiveMemorySettingsValues & {
+  /** Null without a usable embedding provider: there is no profile and active memory cannot run. */
+  profile: ActiveMemoryProfile | null
+  usage: { since: string; evaluated: number; injected: number; outcomes: Record<string, number> }
+  calibrations: CalibrationRun[]
+}
+
+const invalid = () => new Error('The active memory response is invalid.')
+const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
+const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
+const finite = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
+
+/** The server's range (ActiveMemoryGateThresholds.IsValid). */
+export function gateThresholdsValid(value: GateThresholds): boolean {
+  const { minScore, minMargin, semanticBypass } = value
+  return [minScore, minMargin, semanticBypass].every(Number.isFinite)
+    && minScore >= -1 && minScore <= 1 && minMargin >= 0 && minMargin <= 2 && semanticBypass >= -1 && semanticBypass <= 1.01
+}
+
+function decodeGate(value: unknown): GateThresholds {
+  if (!isRecord(value)) throw invalid()
+  const gate = { minScore: finite(value.minScore), minMargin: finite(value.minMargin), semanticBypass: finite(value.semanticBypass) }
+  if (gate.minScore === null || gate.minMargin === null || gate.semanticBypass === null) throw invalid()
+  return gate as GateThresholds
+}
+
+function decodeThresholds(value: unknown): ActiveMemoryThresholds {
+  if (!isRecord(value)) throw invalid()
+  return { strict: decodeGate(value.strict), summarize: decodeGate(value.summarize) }
+}
+
+const pair = (value: unknown) => isRecord(value) ? { strict: finite(value.strict), summarize: finite(value.summarize) } : null
+
+/** The report is written by the weekly job and may lack any field; malformed fields are left out, never guessed. */
+export function decodeCalibrationReport(value: unknown): CalibrationReport {
+  const report = isRecord(value) ? value : {}
+  const changes = Array.isArray(report.changes) ? report.changes.flatMap((change) =>
+    isRecord(change) && typeof change.mode === 'string' && typeof change.field === 'string'
+      ? [{ mode: change.mode, field: change.field, from: finite(change.from), to: finite(change.to) }] : []) : []
+  return {
+    sampleSize: count(report.sampleSize) ? report.sampleSize : null,
+    judged: count(report.judged) ? report.judged : null,
+    positives: count(report.positives) ? report.positives : null,
+    estimatedPrecision: pair(report.estimatedPrecision),
+    firedRate: pair(report.firedRate),
+    changes,
+    reason: typeof report.reason === 'string' && report.reason.length > 0 ? report.reason : null,
+  }
+}
+
+export function decodeActiveMemoryView(value: unknown): ActiveMemoryView {
+  if (!isRecord(value) || typeof value.enabled !== 'boolean' || typeof value.summarize !== 'boolean'
+    || typeof value.pastConversations !== 'boolean' || !isRecord(value.usage) || !Array.isArray(value.calibrations)) throw invalid()
+  let profile: ActiveMemoryProfile | null = null
+  if (value.profile !== null) {
+    const p = value.profile
+    if (!isRecord(p) || typeof p.key !== 'string' || typeof p.calibrated !== 'boolean' || !isOneOf(PROFILE_SOURCES, p.source)
+      || !(p.version === null || count(p.version)) || typeof p.pinned !== 'boolean' || !Array.isArray(p.history)) throw invalid()
+    profile = {
+      key: p.key, calibrated: p.calibrated, source: p.source, version: p.version as number | null, pinned: p.pinned,
+      thresholds: p.thresholds === null ? null : decodeThresholds(p.thresholds),
+      history: p.history.map((entry) => {
+        if (!isRecord(entry) || !count(entry.version) || !isOneOf(PROFILE_SOURCES, entry.source)
+          || typeof entry.pinned !== 'boolean' || !timestamp(entry.createdAt)) throw invalid()
+        return { version: entry.version, source: entry.source, pinned: entry.pinned, thresholds: decodeThresholds(entry.thresholds),
+          createdAt: entry.createdAt }
+      }),
+    }
+  }
+  const usage = value.usage
+  if (!timestamp(usage.since) || !count(usage.evaluated) || !count(usage.injected) || !isRecord(usage.outcomes)) throw invalid()
+  const outcomes: Record<string, number> = {}
+  for (const [outcome, n] of Object.entries(usage.outcomes)) {
+    if (!count(n)) throw invalid()
+    outcomes[outcome] = n
+  }
+  const calibrations = value.calibrations.map((run): CalibrationRun => {
+    if (!isRecord(run) || typeof run.id !== 'string' || !isOneOf(CALIBRATION_STATUSES, run.status) || !timestamp(run.startedAt)
+      || !(run.completedAt === null || timestamp(run.completedAt))) throw invalid()
+    return { id: run.id, status: run.status, startedAt: run.startedAt, completedAt: run.completedAt as string | null,
+      report: decodeCalibrationReport(run.report) }
+  })
+  return { enabled: value.enabled, summarize: value.summarize, pastConversations: value.pastConversations, profile,
+    usage: { since: usage.since, evaluated: usage.evaluated, injected: usage.injected, outcomes }, calibrations }
+}
+
+export const profileSourceLabels: Record<ProfileSource, string> = {
+  none: 'No thresholds yet',
+  built_in: 'Built-in calibration',
+  calibration: 'Weekly calibration',
+  override: 'Manual override',
+  revert: 'Reverted',
+  reset: 'Override removed',
+}
+
+export const calibrationStatusLabels: Record<CalibrationStatus, string> = {
+  running: 'Running',
+  applied: 'Applied',
+  unchanged: 'Unchanged',
+  insufficient: 'Too few samples',
+  failed: 'Failed',
+}
+
+const outcomeLabels: Record<string, string> = {
+  injected: 'Note added',
+  trivial: 'Message too short',
+  no_candidates: 'Nothing retrieved',
+  gated: 'Below threshold',
+  repeated: 'Already noted',
+  model_none: 'Model found nothing relevant',
+  rejected: 'Note rejected',
+  unavailable: 'Unavailable',
+  uncalibrated: 'No thresholds',
+}
+
+/** Outcomes with counts, most frequent first; an outcome this client does not know keeps its server name. */
+export function outcomeRows(outcomes: Record<string, number>): { outcome: string; label: string; count: number }[] {
+  return Object.entries(outcomes).filter(([, n]) => n > 0)
+    .map(([outcome, n]) => ({ outcome, label: outcomeLabels[outcome] ?? outcome, count: n }))
+    .sort((a, b) => b.count - a.count || a.outcome.localeCompare(b.outcome))
+}
+
+/** A 0..1 fraction as a whole percentage, or an em dash when absent. */
+export const percent = (value: number | null): string => value === null ? '—' : `${Math.round(value * 100)}%`
+
+/** How often active memory added a note among evaluated messages. */
+export const firedRate = (usage: { evaluated: number; injected: number }): number | null =>
+  usage.evaluated === 0 ? null : usage.injected / usage.evaluated
+
+export const formatThreshold = (value: number | null): string => value === null ? '—' : value.toFixed(2)
+
+export const THRESHOLD_FIELDS = [
+  { field: 'minScore', label: 'Minimum score' },
+  { field: 'minMargin', label: 'Minimum margin' },
+  { field: 'semanticBypass', label: 'Semantic bypass' },
+] as const satisfies readonly { field: keyof GateThresholds; label: string }[]
+
+export const THRESHOLD_MODES = [
+  { mode: 'strict', label: 'Without summary' },
+  { mode: 'summarize', label: 'With summary' },
+] as const satisfies readonly { mode: keyof ActiveMemoryThresholds; label: string }[]
+
+export type ThresholdDraft = Record<keyof ActiveMemoryThresholds, Record<keyof GateThresholds, string>>
+
+export function thresholdDraft(thresholds: ActiveMemoryThresholds | null): ThresholdDraft {
+  const text = (value: number | undefined) => value === undefined ? '' : String(value)
+  return {
+    strict: { minScore: text(thresholds?.strict.minScore), minMargin: text(thresholds?.strict.minMargin), semanticBypass: text(thresholds?.strict.semanticBypass) },
+    summarize: { minScore: text(thresholds?.summarize.minScore), minMargin: text(thresholds?.summarize.minMargin), semanticBypass: text(thresholds?.summarize.semanticBypass) },
+  }
+}
+
+/** The override request's thresholds, or the reason the draft cannot be saved. */
+export function parseThresholdDraft(draft: ThresholdDraft): { thresholds: ActiveMemoryThresholds } | { error: string } {
+  const gate = (mode: keyof ActiveMemoryThresholds): GateThresholds | null => {
+    const values = THRESHOLD_FIELDS.map(({ field }) => draft[mode][field].trim())
+    if (values.some((text) => text === '')) return null
+    const [minScore, minMargin, semanticBypass] = values.map(Number) as [number, number, number]
+    const parsed = { minScore, minMargin, semanticBypass }
+    return gateThresholdsValid(parsed) ? parsed : null
+  }
+  const strict = gate('strict'), summarize = gate('summarize')
+  if (!strict || !summarize)
+    return { error: 'Enter all six numbers: minimum score from −1 to 1, minimum margin from 0 to 2, semantic bypass from −1 to 1.01 (above 1: never bypass).' }
+  return { thresholds: { strict, summarize } }
+}
+
+export type BindingSummarize = 'agent' | 'on' | 'off'
+export const BINDING_SUMMARIZE_VALUES = ['agent', 'on', 'off'] as const satisfies readonly BindingSummarize[]
+
+/** The tool active memory needs on a binding (MemoryTools.SearchName). */
+export const MEMORY_SEARCH_TOOL = 'memory_search'
+
+/**
+ * Whether a binding can have active memory (ActiveMemorySettings.Available): never on a multi-user binding, nor with its
+ * memory_search tool switched off. `reason` is the one line the editor shows beside the greyed controls.
+ */
+export function bindingActiveMemoryAvailability(binding: { multiUser: boolean; disabledTools: readonly string[] }):
+  { available: true; reason: null } | { available: false; reason: string } {
+  if (binding.multiUser) return { available: false, reason: 'Unavailable in a multi-user channel: notes are never added where several people share one conversation.' }
+  if (binding.disabledTools.includes(MEMORY_SEARCH_TOOL))
+    return { available: false, reason: 'Unavailable while the memory_search tool is switched off for this binding.' }
+  return { available: true, reason: null }
+}
+
+/** What a binding save sends: an unavailable binding always saves active memory off; summarize is kept as drafted. */
+export function bindingActiveMemoryFields(draft: {
+  multiUser: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
+}): { activeMemory: boolean; activeMemorySummarize: BindingSummarize } {
+  return {
+    activeMemory: draft.activeMemory && bindingActiveMemoryAvailability(draft).available,
+    activeMemorySummarize: draft.activeMemorySummarize,
+  }
+}
+
+/** The binding summary line. */
+export function bindingActiveMemorySummary(binding: {
+  multiUser: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
+}): string {
+  if (!bindingActiveMemoryAvailability(binding).available) return 'off · unavailable on this binding'
+  if (!binding.activeMemory) return 'off'
+  return `on · summarize ${binding.activeMemorySummarize === 'agent' ? 'as the agent sets' : binding.activeMemorySummarize}`
+}
