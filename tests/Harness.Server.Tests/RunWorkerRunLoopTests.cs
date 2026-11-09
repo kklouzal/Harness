@@ -520,7 +520,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var factory = new FixedClientFactory(client);
         var plugin = new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
         return new RunSteeringService(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             new ProviderPluginDescriptorCatalog([plugin]), new RunSteeringCoordinator(), cancellation, broadcaster, notifications);
     }

@@ -4,19 +4,23 @@ using System.Text.Json.Nodes;
 
 /// <summary>
 /// A provider's Use for setting, on provider types that serve both conversations and embeddings (llama.cpp, vLLM):
-/// a llama.cpp server started with <c>--embeddings</c> serves only vectors, and nothing it reports says so.
+/// a llama.cpp server started with <c>--embeddings</c> serves only vectors, one started with <c>--reranking</c> only
+/// relevance scores, and nothing either reports says so. Reranking is offered only where the type reranks (llama.cpp).
 /// </summary>
 internal enum ProviderUseFor
 {
     Conversations,
     Embeddings,
-    Both
+    Both,
+    Reranking
 }
 
 /// <summary>
 /// The Use for setting is stored in the provider's configuration (<see cref="ConfigurationKey"/>) and narrows its type's
-/// purposes: Conversations is the chat family (<see cref="ConversationPurposes"/>), Embeddings the embedding one. A
-/// configuration without the key, which only a row from before the setting or a type without it has, imposes nothing.
+/// purposes: Conversations is the chat family (<see cref="ConversationPurposes"/>), Embeddings the embedding one, Both
+/// the two together. Reranking is exclusive: it serves the Reranking purpose alone, and no other value includes it. A
+/// configuration without the key, which only a row from before the setting has, is Both; a type without the setting
+/// is not narrowed at all (<see cref="ProviderPluginDescriptor.Supports(ProviderPurpose, ProviderUseFor)"/>).
 /// It never changes what a provider generates, so it is left out of every identity hash (<see cref="WithoutUseFor"/>).
 /// </summary>
 internal static class ProviderUsage
@@ -25,6 +29,7 @@ internal static class ProviderUsage
     private const string ConversationsValue = "conversations";
     private const string EmbeddingsValue = "embeddings";
     private const string BothValue = "both";
+    private const string RerankingValue = "reranking";
 
     /// <summary>Chat and the background work that runs on a chat model.</summary>
     internal static readonly IReadOnlyList<ProviderPurpose> ConversationPurposes =
@@ -33,6 +38,7 @@ internal static class ProviderUsage
         ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning
     ];
 
+    /// <summary>The setting on a type that serves conversations and embeddings.</summary>
     internal static readonly ProviderConfigurationFieldDescriptor Field = new(
         ConfigurationKey, "Use for", ProviderConfigurationFieldType.Choice,
         HelpText: "Conversations: chat and its background work (compaction, memory curation, goals, skill learning). Embeddings: memory search vectors only, for a server started with --embeddings.",
@@ -43,6 +49,17 @@ internal static class ProviderUsage
             new(EmbeddingsValue, "Embeddings"),
             new(BothValue, "Both")
         ]);
+
+    /// <summary>The setting on a type that also reranks (llama.cpp): <see cref="Field"/> with Reranking.</summary>
+    internal static readonly ProviderConfigurationFieldDescriptor RerankingField = Field with
+    {
+        HelpText = "Conversations: chat and its background work (compaction, memory curation, goals, skill learning). Embeddings: memory search vectors only, for a server started with --embeddings. Reranking: active memory's reranker only, for a server started with --reranking.",
+        Options = [.. Field.Options!, new(RerankingValue, "Reranking")]
+    };
+
+    /// <summary>The setting a type offering it must carry: with Reranking exactly when the type reranks.</summary>
+    internal static ProviderConfigurationFieldDescriptor FieldFor(ProviderPluginDescriptor descriptor) =>
+        descriptor.TypeSupports(ProviderPurpose.Reranking) ? RerankingField : Field;
 
     /// <summary>The installed types that offer the setting (ProviderUsageTests checks this against the catalog).</summary>
     internal static readonly string[] SettingTypes = [ProviderTypes.LlamaCpp, ProviderTypes.Vllm];
@@ -82,13 +99,14 @@ internal static class ProviderUsage
     /// the provider is disabled, instead of being queued to fail.
     /// </summary>
     internal static string ServesConversationsSql(string provider) =>
-        $"{provider}.configuration->>'{ConfigurationKey}' IS DISTINCT FROM '{EmbeddingsValue}'";
+        $"COALESCE({provider}.configuration->>'{ConfigurationKey}', '{BothValue}') IN ('{ConversationsValue}', '{BothValue}')";
 
     internal static bool Allows(ProviderUseFor useFor, ProviderPurpose purpose) => useFor switch
     {
-        ProviderUseFor.Both => true,
-        ProviderUseFor.Conversations => purpose != ProviderPurpose.Embedding,
-        ProviderUseFor.Embeddings => !ConversationPurposes.Contains(purpose),
+        ProviderUseFor.Both => purpose != ProviderPurpose.Reranking,
+        ProviderUseFor.Conversations => purpose is not (ProviderPurpose.Embedding or ProviderPurpose.Reranking),
+        ProviderUseFor.Embeddings => purpose != ProviderPurpose.Reranking && !ConversationPurposes.Contains(purpose),
+        ProviderUseFor.Reranking => purpose == ProviderPurpose.Reranking,
         _ => throw new ArgumentOutOfRangeException(nameof(useFor))
     };
 
@@ -97,6 +115,7 @@ internal static class ProviderUsage
         ProviderUseFor.Conversations => ConversationsValue,
         ProviderUseFor.Embeddings => EmbeddingsValue,
         ProviderUseFor.Both => BothValue,
+        ProviderUseFor.Reranking => RerankingValue,
         _ => throw new ArgumentOutOfRangeException(nameof(useFor))
     };
 
@@ -107,6 +126,7 @@ internal static class ProviderUsage
             case ConversationsValue: useFor = ProviderUseFor.Conversations; return true;
             case EmbeddingsValue: useFor = ProviderUseFor.Embeddings; return true;
             case BothValue: useFor = ProviderUseFor.Both; return true;
+            case RerankingValue: useFor = ProviderUseFor.Reranking; return true;
             default: useFor = default; return false;
         }
     }

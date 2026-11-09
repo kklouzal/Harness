@@ -1128,7 +1128,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var tensorFold = new TensorFoldProviderAdapter(new TensorFoldContextService(contextService,
             ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport);
         var adapters = new ProviderAdapterCatalog([
-            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings, new LlamaCppRerankTransport(factory)),
             new VllmProviderAdapter(contextService, statusProbe, transport, embeddings),
             decorateTensorFold?.Invoke(tensorFold) ?? tensorFold]);
         var registry = new StaticProviderRegistryReader(provider);

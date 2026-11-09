@@ -99,13 +99,17 @@ internal sealed record ProviderPluginDescriptor(
         (Capabilities & capability) == capability;
 
     /// <summary>
-    /// The one test of whether a configured provider serves a purpose: its type must support the purpose and its
-    /// Use for setting must include the purpose's family. A type without the setting reports <see cref="ProviderUseFor.Both"/>.
+    /// The one test of whether a configured provider serves a purpose: its type must support the purpose and, where the
+    /// type offers the Use for setting, the setting must include the purpose (<see cref="ProviderUsage.Allows"/>). A type
+    /// without the setting reports <see cref="ProviderUseFor.Both"/> and is not narrowed.
     /// </summary>
     internal bool Supports(ProviderPurpose purpose, ProviderUseFor useFor) =>
-        TypeSupports(purpose) && ProviderUsage.Allows(useFor, purpose);
+        TypeSupports(purpose) && (!OffersUseFor || ProviderUsage.Allows(useFor, purpose));
 
-    /// <summary>Whether this type offers the Use for setting: it supports the conversation family and embeddings.</summary>
+    /// <summary>
+    /// Whether this type offers the Use for setting: it supports the conversation family and embeddings. Its choices
+    /// include Reranking exactly when the type also reranks (<see cref="ProviderUsage.FieldFor"/>).
+    /// </summary>
     internal bool OffersUseFor => TypeSupports(ProviderPurpose.Embedding)
         && ProviderUsage.ConversationPurposes.Any(TypeSupports);
 

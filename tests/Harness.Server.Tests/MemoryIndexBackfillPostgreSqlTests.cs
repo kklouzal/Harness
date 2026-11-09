@@ -60,7 +60,7 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
             var http = new NoHttp();
             var store = new MemoryStore(configuration, new ProviderRegistryStore(configuration), new ProviderAdapterCatalog([
                 new LlamaCppProviderAdapter(new OpenAiCompatibleContextService(http), new ProviderStatusProbe(http),
-                    new OpenAiChatTransport(http), new OpenAiEmbeddingTransport(http))]));
+                    new OpenAiChatTransport(http), new OpenAiEmbeddingTransport(http), new LlamaCppRerankTransport(http))]));
             const int bound = MemoryStore.BackfillBatchSize * MemoryStore.MaxBackfillBatchesPerPass;
             async Task<int> SweepAsync()
             {

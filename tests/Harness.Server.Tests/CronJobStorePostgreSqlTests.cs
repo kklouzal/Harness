@@ -171,6 +171,11 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.DoesNotContain(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
             Assert.Null((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
             Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
+            // Reranking is exclusive, so it holds the job too.
+            await SetUseForAsync("reranking");
+            Assert.DoesNotContain(owner.Id, (await store.ReadScheduleAsync(now, TimeSpan.FromSeconds(5), token)).DueOwners);
+            Assert.Null((await store.ProcessOneAsync(owner.Id, now, token)).QueuedRunId);
+            Assert.Equal(0L, await AccountRowBarrier.RunsAsync(connectionString, owner.Id, token));
 
             // Back to a setting with conversations, the held occurrence is queued.
             await SetUseForAsync("conversations");

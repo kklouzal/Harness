@@ -175,7 +175,6 @@ builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter
 builder.Services.AddSingleton<IProviderPlugin, Automatic1111ProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioMusicProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, StableAudioSoundEffectsProviderAdapter>();
-builder.Services.AddSingleton<IProviderPlugin, LlamaCppRerankerProviderAdapter>();
 builder.Services.AddSingleton(sp => new ProviderAdapterCatalog(sp.GetServices<IProviderPlugin>()));
 builder.Services.AddSingleton<ProviderPluginDescriptorCatalog>();
 builder.Services.AddSingleton<ProviderSpeechService>();

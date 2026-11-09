@@ -770,7 +770,7 @@ test('Use for narrows a provider to its family; a type without the setting is un
   assert.equal(providerSupportsPurpose(undefined, 'chat', 'both'), false)
 })
 
-test('choice descriptors decode with their options, and the Use for field must offer exactly its three values', () => {
+test('choice descriptors decode with their options, and the Use for field must offer its three values and no unknown one', () => {
   const field = useForPlugins[0].configurationFields.find((item) => item.key === 'useFor')
   assert.deepEqual(field?.options?.map((option) => option.label), ['Conversations', 'Embeddings', 'Both'])
   assert.equal(field?.projectionName, 'useFor')
@@ -783,6 +783,8 @@ test('choice descriptors decode with their options, and the Use for field must o
   assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [useForField.options[0], useForField.options[0]] })), /choices are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: useForField.options.slice(0, 2) })), /bounds are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, kind: 'string', options: null })), /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins(descriptor({ ...useForField, options: [...useForField.options, { value: 'chat', label: 'Chat' }] })),
+    /bounds are invalid/)
   assert.throws(() => decodeProviderPlugins(descriptor({ ...httpConfigurationFields[0], options: useForField.options })), /field is invalid/)
   assert.equal(decodeProviderPlugins(descriptor({ ...useForField, projectionName: null, key: 'flavour',
     options: [{ value: 'plain', label: 'Plain' }] }))[0].configurationFields[0].kind, 'choice')
@@ -861,26 +863,45 @@ test('music and sound-effect generation are separate default roles with fixed se
   assert.equal(defaultProviderPath('sound-effect-generation'), '/api/providers/default-sound-effect-generation')
 })
 
-test('reranking is its own default role on a type with a typed, discoverable model', () => {
-  const rerankPlugins = decodeProviderPlugins([
-    { type: 'llama.cpp-reranker', displayName: 'llama.cpp reranker', capabilities: 0, capabilityNames: ['reranking', 'modelCatalog', 'health'],
-      supportedPurposes: ['reranking'], configurationFields: [httpConfigurationFields[0]] },
-  ])
-  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'reranking', null), true)
-  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'embedding', null), false)
-  assert.equal(providerSupportsPurpose(rerankPlugins[0], 'chat', null), false)
+test('reranking is its own default role, served by a llama.cpp provider whose Use for is Reranking alone', () => {
+  const rerankingUseFor = { ...useForField, options: [...useForField.options, { value: 'reranking', label: 'Reranking' }] }
+  const rerankPlugins = decodeProviderPlugins([{
+    type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: ['reranking', 'modelCatalog', 'health'],
+    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'reranking'],
+    configurationFields: [...httpConfigurationFields.map((field) => ({ ...field, options: null })), rerankingUseFor],
+  }])
+  const [llama] = rerankPlugins
+  // Reranking serves only reranking, and no other setting includes it.
+  assert.equal(providerSupportsPurpose(llama, 'reranking', 'reranking'), true)
+  for (const purpose of ['chat', 'compaction', 'memoryCurator', 'goalLedger', 'skillLearning', 'embedding'] as const)
+    assert.equal(providerSupportsPurpose(llama, purpose, 'reranking'), false, purpose)
+  for (const useFor of ['conversations', 'embeddings', 'both'] as const)
+    assert.equal(providerSupportsPurpose(llama, 'reranking', useFor), false, useFor)
   const [reranker] = decodeProviderRecords([
-    rawProvider({ type: 'llama.cpp-reranker', model: 'qwen3-reranker', isDefaultChat: false, isDefaultReranking: true }),
+    rawProvider({ type: 'llama.cpp', model: 'qwen3-reranker', isDefaultChat: false, isDefaultReranking: true, useFor: 'reranking',
+      configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'reranking' } }),
   ], rerankPlugins)
   assert.equal(reranker.isDefaultReranking, true)
+  assert.equal(reranker.useFor, 'reranking')
+  // A type that does not rerank cannot report or offer Reranking.
+  assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'reranking' },
+    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for (setting )?is invalid/)
+  assert.throws(() => decodeProviderRecords([rawProvider({ useFor: 'reranking', configuration: { baseUrl: 'http://local.invalid/root/', useFor: 'both' },
+    isDefaultGoalLedger: false, isDefaultImageGeneration: false, isDefaultSkillLearning: false })], useForPlugins), /Use for setting is invalid/)
+  assert.throws(() => decodeProviderPlugins([{ type: 'vllm', displayName: 'vLLM', capabilities: 0, capabilityNames: [],
+    supportedPurposes: ['chat', 'embedding'], configurationFields: [rerankingUseFor] }]), /bounds are invalid/)
+  assert.throws(() => decodeProviderPlugins([{ type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
+    supportedPurposes: ['chat', 'embedding', 'reranking'], configurationFields: [useForField] }]), /bounds are invalid/)
   // Older responses without the flag read as not a default; a malformed flag is refused.
   assert.equal(decodeProviders([rawProvider()])[0].isDefaultReranking, false)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultReranking: 'yes' })]), /state is invalid/)
-  // The model is the server's alias, typed or discovered: no fixed model.
+  // The model is the server's alias, typed or discovered: no fixed model; Reranking is sent in configuration.
   const draft = { ...makeProviderDraft(undefined, rerankPlugins), name: 'Reranker', model: ' qwen3-reranker ',
-    configuration: { baseUrl: 'http://192.168.1.250:18082/' } }
+    configuration: { baseUrl: 'http://192.168.1.250:18082/', useFor: 'reranking' } }
   assert.deepEqual(validateDraft(draft, rerankPlugins), {})
-  assert.equal(makeProviderRequest(draft, 0, rerankPlugins).model, 'qwen3-reranker')
+  const request = makeProviderRequest(draft, 0, rerankPlugins)
+  assert.equal(request.model, 'qwen3-reranker')
+  assert.deepEqual(request.configuration, { baseUrl: 'http://192.168.1.250:18082/', useFor: 'reranking' })
   assert.equal(defaultProviderPath('reranking', 'p 1'), '/api/providers/default-reranking/p%201')
   assert.equal(defaultProviderPath('reranking'), '/api/providers/default-reranking')
 })

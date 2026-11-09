@@ -64,7 +64,7 @@ public sealed class ThinkingRequestIntegrationTests
         var transport = new OpenAiChatTransport(factory, discovery);
         OpenAiCompatibleProviderAdapter adapter = type == ProviderTypes.Vllm
             ? new VllmProviderAdapter(context, new(factory), transport, new(factory))
-            : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory));
+            : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory), new LlamaCppRerankTransport(factory));
         HarnessMessage[] messages = [HarnessMessage.User("Continue")];
         var options = new HarnessPromptMeasurementOptions("xhigh");
 
@@ -136,7 +136,7 @@ public sealed class ThinkingRequestIntegrationTests
         var transport = new OpenAiChatTransport(factory, discovery);
         OpenAiCompatibleProviderAdapter adapter = type == ProviderTypes.Vllm
             ? new VllmProviderAdapter(context, new(factory), transport, new(factory))
-            : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory));
+            : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory), new LlamaCppRerankTransport(factory));
         HarnessMessage[] messages = [HarnessMessage.User("Continue")];
         var measurementOptions = new HarnessPromptMeasurementOptions("on");
         await adapter.CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, [], measurementOptions, CancellationToken.None);

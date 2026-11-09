@@ -903,7 +903,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             var transport = new OpenAiChatTransport(factory);
             var embeddings = new OpenAiEmbeddingTransport(factory);
             var catalog = new ProviderAdapterCatalog([
-                new LlamaCppProviderAdapter(context, status, transport, embeddings),
+                new LlamaCppProviderAdapter(context, status, transport, embeddings, new LlamaCppRerankTransport(factory)),
                 new VllmProviderAdapter(context, status, transport, embeddings)]);
             return new MemoryStore(
                 configuration,

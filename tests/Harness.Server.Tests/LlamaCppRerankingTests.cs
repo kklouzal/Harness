@@ -7,10 +7,10 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// The llama.cpp reranker type against a fake llama.cpp server that answers as <c>format_response_rerank</c> does: results
-/// sorted by descending score and cut to <c>top_n</c>. Requests pass the production credential handler.
+/// A llama.cpp provider with Use for Reranking against a fake llama.cpp server that answers as <c>format_response_rerank</c>
+/// does: results sorted by descending score and cut to <c>top_n</c>. Requests pass the production credential handler.
 /// </summary>
-public sealed class LlamaCppRerankerProviderTests
+public sealed class LlamaCppRerankingTests
 {
     private static readonly Uri Base = new("http://reranker.invalid:18082/");
 
@@ -154,31 +154,52 @@ public sealed class LlamaCppRerankerProviderTests
         });
         var model = Assert.Single(await server.Adapter.ListModelsAsync(Provider(), CancellationToken.None));
         Assert.Equal("qwen3-reranker", model.Id);
+        Assert.Null(model.SupportedReasoningEfforts);
         Assert.Equal(ProviderHealthState.Reachable, (await server.Adapter.GetHealthAsync(Provider(), CancellationToken.None)).State);
         healthy = false;
         Assert.Equal(ProviderHealthState.Unavailable, (await server.Adapter.GetHealthAsync(Provider(), CancellationToken.None)).State);
+        // No chat-template thinking probe (props, apply-template, tokenize) runs against a reranker.
         Assert.All(server.Requests, request => Assert.Equal(HttpMethod.Get, request.Method));
+        Assert.Equal(["/v1/models", "/health", "/health"], server.Requests.Select(request => request.Uri.AbsolutePath));
     }
 
     [Fact]
-    public void TheDescriptorServesRerankingOnlyAndTheCatalogChecksTheCapability()
+    public void RerankingIsAUseForOfTheLlamaCppTypeAndExclusive()
     {
-        var descriptor = LlamaCppRerankerProviderAdapter.PluginDescriptor;
-        Assert.Equal("llama.cpp-reranker", descriptor.Type);
-        Assert.Equal("llama.cpp reranker", descriptor.DisplayName);
-        Assert.Equal(["reranking"], descriptor.SupportedPurposes);
-        Assert.Equal(["modelCatalog", "health", "reranking"], descriptor.CapabilityNames);
-        Assert.False(descriptor.OffersUseFor);
-        Assert.True(descriptor.Supports(ProviderPurpose.Reranking, ProviderUseFor.Both));
-        Assert.False(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
-        var field = Assert.Single(descriptor.ConfigurationFields);
-        Assert.Equal(("baseUrl", true, ProviderConfigurationProjection.BaseUrl), (field.Key, field.Required, field.Projection));
-        Assert.Equal(ProviderScope.Instance, ProviderScope.Of(descriptor.Type));
+        var descriptor = LlamaCppProviderAdapter.PluginDescriptor;
+        Assert.Contains("reranking", descriptor.SupportedPurposes);
+        Assert.Contains("reranking", descriptor.CapabilityNames);
+        Assert.True(descriptor.OffersUseFor);
+        var field = Assert.Single(descriptor.ConfigurationFields, field => field.Projection == ProviderConfigurationProjection.UseFor);
+        Assert.Equal(["conversations", "embeddings", "both", "reranking"], field.Options!.Select(option => option.Value));
+        // Reranking serves only reranking; no other setting includes it.
+        foreach (var purpose in Enum.GetValues<ProviderPurpose>())
+        {
+            Assert.Equal(purpose == ProviderPurpose.Reranking, descriptor.Supports(purpose, ProviderUseFor.Reranking));
+            foreach (var useFor in new[] { ProviderUseFor.Conversations, ProviderUseFor.Embeddings, ProviderUseFor.Both })
+                if (purpose == ProviderPurpose.Reranking) Assert.False(descriptor.Supports(purpose, useFor));
+        }
+        Assert.True(descriptor.Supports(ProviderPurpose.Chat, ProviderUseFor.Both));
+        Assert.True(descriptor.Supports(ProviderPurpose.Embedding, ProviderUseFor.Both));
+        using var reranking = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/","useFor":"reranking"}""");
+        Assert.True(ProviderConfiguration.TryNormalize(descriptor, reranking.RootElement, out var normalized, out var error), error);
+        Assert.Equal(ProviderUseFor.Reranking, normalized!.UseFor);
+        // An update that does not choose keeps Reranking.
+        using var unchosen = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/"}""");
+        Assert.True(ProviderConfiguration.TryNormalize(descriptor, unchosen.RootElement, out normalized, out error, ProviderUseFor.Reranking), error);
+        Assert.Equal(ProviderUseFor.Reranking, normalized!.UseFor);
+
+        // vLLM does not rerank and does not offer the choice.
+        var vllm = VllmProviderAdapter.PluginDescriptor;
+        Assert.DoesNotContain("reranking", vllm.SupportedPurposes);
+        Assert.Equal(["conversations", "embeddings", "both"], vllm.ConfigurationFields
+            .Single(field => field.Projection == ProviderConfigurationProjection.UseFor).Options!.Select(option => option.Value));
+        Assert.False(ProviderConfiguration.TryNormalize(vllm, reranking.RootElement, out _, out _));
+
         Assert.Contains(LlamaCppRerankTransport.HttpClientName, ProviderHttp.ClientNames);
         Assert.Equal(ProviderCapabilities.Reranking, ProviderPluginDescriptor.KnownCapabilities & ProviderCapabilities.Reranking);
-
         var catalog = new ProviderAdapterCatalog([new FakeLlamaCpp(_ => new HttpResponseMessage(HttpStatusCode.NotFound)).Adapter]);
-        Assert.True(catalog.TryResolveCapability<IProviderRerankingCapability>(ProviderTypes.LlamaCppReranker, out _));
+        Assert.True(catalog.TryResolveCapability<IProviderRerankingCapability>(ProviderTypes.LlamaCpp, out _));
         // Advertised without the capability, or the capability without the flag, is refused at startup.
         var advertised = Assert.Throws<InvalidOperationException>(() => new ProviderAdapterCatalog(
             [new DescriptorOnlyPlugin(new("test-reranker", "Test", ProviderCapabilities.Reranking, []))]));
@@ -187,19 +208,8 @@ public sealed class LlamaCppRerankerProviderTests
         Assert.Contains("capability 'Reranking' is advertised=False but implemented=True", undeclared.Message, StringComparison.Ordinal);
     }
 
-    [Fact]
-    public void ABaseUrlEndingInVersionIsRefusedAsForLlamaCpp()
-    {
-        var descriptor = LlamaCppRerankerProviderAdapter.PluginDescriptor;
-        using var accepted = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/"}""");
-        Assert.True(ProviderConfiguration.TryNormalize(descriptor, accepted.RootElement, out _, out var error), error);
-        using var versioned = JsonDocument.Parse("""{"baseUrl":"http://192.168.1.250:18082/v1"}""");
-        Assert.False(ProviderConfiguration.TryNormalize(descriptor, versioned.RootElement, out _, out error));
-        Assert.Equal(ProviderConfiguration.BaseUrlEndsInVersionError, error);
-    }
-
-    private static ProviderConfig Provider() => new(Guid.NewGuid(), null, "Reranker", ProviderTypes.LlamaCppReranker, Base,
-        "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0);
+    private static ProviderConfig Provider() => new(Guid.NewGuid(), null, "Reranker", ProviderTypes.LlamaCpp, Base,
+        "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: $$"""{"baseUrl":"{{Base.AbsoluteUri}}","useFor":"reranking"}""");
 
     private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK)
     { Content = new StringContent(json, Encoding.UTF8, "application/json") };
@@ -215,11 +225,11 @@ public sealed class LlamaCppRerankerProviderTests
         {
             _respond = respond;
             _pipeline = new ProviderCredentialHandler(NoProviderCredentials.Instance) { InnerHandler = this };
-            Adapter = new LlamaCppRerankerProviderAdapter(new LlamaCppRerankTransport(this),
-                new OpenAiCompatibleContextService(this), new ProviderStatusProbe(this));
+            Adapter = new LlamaCppProviderAdapter(new OpenAiCompatibleContextService(this), new ProviderStatusProbe(this),
+                new OpenAiChatTransport(this), new OpenAiEmbeddingTransport(this), new LlamaCppRerankTransport(this));
         }
 
-        internal LlamaCppRerankerProviderAdapter Adapter { get; }
+        internal LlamaCppProviderAdapter Adapter { get; }
         internal List<RecordedRequest> Requests { get; } = [];
         internal bool Hang { get; init; }
 
@@ -273,11 +283,12 @@ public sealed class LlamaCppRerankerLiveTests
         services.AddProviderHttpClients();
         await using var provider = Microsoft.Extensions.DependencyInjection.ServiceCollectionContainerBuilderExtensions.BuildServiceProvider(services);
         var factory = Microsoft.Extensions.DependencyInjection.ServiceProviderServiceExtensions.GetRequiredService<IHttpClientFactory>(provider);
-        var adapter = new LlamaCppRerankerProviderAdapter(new LlamaCppRerankTransport(factory),
-            new OpenAiCompatibleContextService(factory), new ProviderStatusProbe(factory));
-        var config = new ProviderConfig(Guid.NewGuid(), null, "Live reranker", ProviderTypes.LlamaCppReranker,
+        var adapter = new LlamaCppProviderAdapter(new OpenAiCompatibleContextService(factory), new ProviderStatusProbe(factory),
+            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory), new LlamaCppRerankTransport(factory));
+        var config = new ProviderConfig(Guid.NewGuid(), null, "Live reranker", ProviderTypes.LlamaCpp,
             new Uri(Environment.GetEnvironmentVariable("HARNESS_LIVE_RERANKER_URL")!),
-            Environment.GetEnvironmentVariable("HARNESS_LIVE_RERANKER_MODEL") ?? "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0);
+            Environment.GetEnvironmentVariable("HARNESS_LIVE_RERANKER_MODEL") ?? "qwen3-reranker", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: """{"useFor":"reranking"}""");
         var token = TestContext.Current.CancellationToken;
         Assert.Equal(ProviderHealthState.Reachable, (await adapter.GetHealthAsync(config, token)).State);
         var models = await adapter.ListModelsAsync(config, token);

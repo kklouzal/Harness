@@ -665,7 +665,9 @@ internal static class FeatureEndpoints
                 .ResolveCapability<IProviderHealthCapability>(provider.Type)
                 .GetHealthAsync(provider, cancellationToken));
             ProviderMetadata? metadata = null;
-            if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+            // A reranker (Use for Reranking) takes no prompts, so it has no prompt metadata to read.
+            if (provider.UseFor != ProviderUseFor.Reranking
+                && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                     provider.Type, out var promptMetrics))
             {
                 try

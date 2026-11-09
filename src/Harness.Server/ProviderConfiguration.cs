@@ -233,7 +233,7 @@ internal static partial class ProviderConfiguration
                 || field.Projection == ProviderConfigurationProjection.UseFor
                 && (field.Type != ProviderConfigurationFieldType.Choice || field.Key != ProviderUsage.ConfigurationKey || field.Required
                     || !field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal)
-                        .SequenceEqual(ProviderUsage.Field.Options!.Select(option => option.Value).Order(StringComparer.Ordinal))))
+                        .SequenceEqual(ProviderUsage.FieldFor(descriptor).Options!.Select(option => option.Value).Order(StringComparer.Ordinal))))
                 throw new InvalidOperationException(
                     $"Provider plugin '{descriptor.Type}' has an incompatible configuration projection.");
         }

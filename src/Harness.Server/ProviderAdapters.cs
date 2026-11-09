@@ -205,6 +205,10 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         {
             var models = await contextService.ListModelsAsync(
                 provider, cancellationToken, Descriptor.DisplayName);
+            // A reranker (Use for Reranking) runs no chat template: its thinking controls are not probed, and its models
+            // name no reasoning efforts.
+            if (provider.UseFor == ProviderUseFor.Reranking)
+                return (IReadOnlyList<ProviderModel>)models.Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray();
             // Resolve only the selected model (or a sole initial model). Routers
             // keep their complete catalog without probing every served template.
             var selected = models.FirstOrDefault(model => model.Id == provider.Model)
@@ -459,21 +463,35 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     };
 }
 
+/// <summary>
+/// llama.cpp's server: chat and embeddings, and reranking for a server started with <c>--reranking</c>
+/// (docs/providers.md#reranking), which a provider selects with Use for Reranking and which then serves nothing else.
+/// </summary>
 internal sealed class LlamaCppProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport,
+    LlamaCppRerankTransport rerankTransport,
     LlamaCppRequestSlotResolver? requestSlotResolver = null) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability
+        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability,
+    IProviderRerankingCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.LlamaCpp,
         "llama.cpp",
-        OpenAiCompatibleProviderAdapter.Capabilities,
-        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields, .. EmbeddingTaskFormats.Fields]);
+        OpenAiCompatibleProviderAdapter.Capabilities | ProviderCapabilities.Reranking,
+        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields.Select(field =>
+                field.Projection == ProviderConfigurationProjection.UseFor ? ProviderUsage.RerankingField : field),
+            .. EmbeddingTaskFormats.Fields]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
+
+    public Task<IReadOnlyList<double>> RerankAsync(ProviderConfig provider, string query, IReadOnlyList<string> documents,
+        CancellationToken cancellationToken) =>
+        OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => rerankTransport.RerankAsync(provider, query, documents, cancellationToken),
+            "Reranking provider is unavailable.", cancellationToken);
     protected override bool IsVllm => false;
     protected override OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching) => promptCaching switch

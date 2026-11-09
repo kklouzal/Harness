@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionEightPostgreSqlTests
 {
     // Everything schema 8 added, taken away again.
-    internal const string RestoreSchemaSevenSql = """
+    internal const string RestoreSchemaSevenSql = SchemaVersionNinePostgreSqlTests.RestoreSchemaEightSql + """
         UPDATE harness_schema_version SET version = 7;
         DROP TRIGGER IF EXISTS messages_retire_active_memory ON messages;
         DROP FUNCTION IF EXISTS harness_retire_edited_active_memory();
@@ -67,7 +67,7 @@ public sealed class SchemaVersionEightPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(8, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(page, await ScalarAsync<Guid>(cs, "SELECT page_id FROM memory_wiki_passage_jobs"));
         Assert.False(await ScalarAsync<bool>(cs, "SELECT active_memory FROM agents WHERE id=@agent", ("agent", agent)));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT active_memory_summarize FROM agents WHERE id=@agent", ("agent", agent)));

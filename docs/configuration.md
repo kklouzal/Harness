@@ -32,7 +32,7 @@
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | one-time default-chat registry import model |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–900 |
 | `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | initial durable reserved context headroom, integer 1–131072 (default 4096); later Settings saves persist in PostgreSQL |
-| `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record |
+| `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record; a row whose [Use for](providers.md#use-for) excludes conversations (Embeddings, Reranking) is never reused |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
 | `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–900 |
 | `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70); applied to measured tokens of the provider window, and to the separate UTF-8 transport safety net of the 8 MiB conversation text limit |

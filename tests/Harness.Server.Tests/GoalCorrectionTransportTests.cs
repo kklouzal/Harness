@@ -155,7 +155,7 @@ public sealed class GoalCorrectionTransportTests
             var context = new OpenAiCompatibleContextService(factory, discovery);
             var transport = new OpenAiChatTransport(factory, discovery);
             var adapters = new ProviderAdapterCatalog([
-                new LlamaCppProviderAdapter(context, new(factory), transport, new(factory)),
+                new LlamaCppProviderAdapter(context, new(factory), transport, new(factory), new LlamaCppRerankTransport(factory)),
                 new VllmProviderAdapter(context, new(factory), transport, new(factory))]);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()), new(config), registry,
