@@ -86,7 +86,7 @@ serving role's own row-level security context (no bypass; foreign-key cascades r
 1. Retirement copies are captured and retired while their rows and roots still exist.
 2. Agents go one at a time, under the same lease a user's agent deletion takes, with conversations in small transactions.
 3. Projects: a local project's directory is removed. A remote project's share is **unmounted and left as it is**: a repository on the user's own share is the user's data.
-4. The account row and what remains of its private tables, in one transaction with the move to the next phase.
+4. The account row and what remains of its private tables, in one transaction with the move to the next phase. Its [feedback](feedback.md) and screenshots go with the row; another account's submission marked as a duplicate of it keeps that status without the link, and status changes it made as an Administrator keep no name.
 5. The owner's native home (both kinds, credentials, sessions, journals), which refuses until the runtime is proved stopped. Then the tree
    `users/<id>` (agent workspaces, projects, derived media) and control leaves, through descriptors, following no link. It stops if a mount is still inside the tree. The owner's directory, `projects` and any unmounted share points belong to root, so the server removes everything else and asks the storage helper to `rmdir` those; the helper refuses while anything is mounted or left inside.
 

@@ -27,10 +27,11 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Notifications](notifications.md) | Attention state, question reminders, Web Push setup, and troubleshooting. |
 | [SSH hosts](ssh.md) | Devices → SSH: Harness-held keys, host-key pinning, the `ssh` tool's fleet runs and inventory frame, and the relay through the owner's Pod. |
 | [Native desktop companion](companion.md) | Device identity and certificates, the companion proxy, enrollment and renewal, the device router, updates, and root lifecycle. |
+| [Feedback](feedback.md) | The Feedback button: categories, screenshots and their limits, diagnostic details, drafts, what Administrators see and do, and account deletion. |
 | [Development](development.md) | Repository map, supported toolchain, test isolation, and documentation maintenance. |
 | [HTTP and event API](api.md) | Public route catalogue, request contracts, errors, and SSE integration. |
 
-The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md) and [SSH hosts](design/ssh-implementation.md). The guides above are the current contract where the two differ.
+The implementation specifications behind the larger features, with their decisions and acceptance criteria, are in [`design/`](design/): [native companion](design/companion-implementation.md), [multi-user accounts](design/multi-user-implementation.md), [SSH hosts](design/ssh-implementation.md) and [feedback](design/feedback.md) (with its proposed curation step). The guides above are the current contract where the two differ.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) retains its deployment-specific paths and examples. Do not copy its site addresses, image tags, secret names, or old rollout assumptions without verification.
 
