@@ -448,8 +448,11 @@ public sealed class ActiveMemoryPostgreSqlTests
             messages[1].Content!.Contains("Neo", StringComparison.Ordinal) && messages[1].Content!.Split("Passage:")[1].Contains("Neo", StringComparison.Ordinal) ? "YES" : "NO");
         // Too few messages: nothing changes.
         for (var index = 0; index < 5; index++) await scene.DeliverAsync($"When was Neo the beagle born, question {index}?");
+        var (embeddings, judgements) = (scene.Services.Embedding.Calls, scene.Services.Summarizer.Calls.Count);
         Assert.Equal("insufficient", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None));
         Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_thresholds"));
+        // Five messages can never make the minimum of 40, so the run spends no provider call on them.
+        Assert.Equal((embeddings, judgements), (scene.Services.Embedding.Calls, scene.Services.Summarizer.Calls.Count));
         // Enough: the pinned override stays, and the report still says what calibration found.
         for (var index = 0; index < 60; index++)
             await scene.DeliverAsync(index % 2 == 0 ? $"When was Neo the beagle born, take {index}?" : $"What does Mochi the cat eat, take {index}?");

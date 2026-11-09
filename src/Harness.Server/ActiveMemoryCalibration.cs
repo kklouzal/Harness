@@ -269,13 +269,16 @@ internal sealed class ActiveMemoryCalibrationWorker(
             await reader.NextResultAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) messages.Add((reader.GetGuid(0), reader.GetString(1)));
         }
+        var queries = messages.Select(message => (message.Conversation, Query: ActiveMemoryText.Query(message.Content)))
+            .Where(message => !ActiveMemoryText.IsTrivial(message.Query)).ToArray();
         var samples = new List<ActiveMemoryCalibration.Sample>();
         int judged = 0, positives = 0;
-        foreach (var (conversation, content) in messages)
+        for (var index = 0; index < queries.Length && samples.Count < SampleMessages; index++)
         {
-            if (samples.Count == SampleMessages) break;
-            var query = ActiveMemoryText.Query(content);
-            if (ActiveMemoryText.IsTrivial(query)) continue;
+            // Once even every remaining message could not make the minimum, the run is insufficient whatever they hold:
+            // no further embedding, reranking or judging is spent on it (an agent with few messages costs no provider call).
+            if (samples.Count + queries.Length - index < ActiveMemoryCalibration.MinimumMessages) break;
+            var (conversation, query) = queries[index];
             var retrieval = await activeMemory.RetrieveAsync(owner, agent, conversation, query, past, reranker,
                 ActiveMemoryService.Deadline.Unbounded(clock), cancellationToken);
             // A message the reranker failed on has cosine scores, not the profile's reranker scores: it cannot calibrate it.
