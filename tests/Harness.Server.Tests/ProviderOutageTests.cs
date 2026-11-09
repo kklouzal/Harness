@@ -136,6 +136,7 @@ public sealed class ProviderOutageTests
         await Eventually(() => tracker.Get(provider.Id)!.FailedAttempts == 1);
         Assert.Equal(Start.UtcDateTime.AddSeconds(30 + 60), tracker.Get(provider.Id)!.NextAttemptAt);
         probe.Next(provider.Id, ProviderProbeResult.Down("health check unavailable"));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(59));
         await Task.Delay(50, TestContext.Current.CancellationToken);
         Assert.Equal(1, probe.Calls(provider.Id));
@@ -143,6 +144,7 @@ public sealed class ProviderOutageTests
         await Eventually(() => tracker.Get(provider.Id)!.FailedAttempts == 2);
         Assert.Equal(Start.UtcDateTime.AddSeconds(30 + 60 + 90), tracker.Get(provider.Id)!.NextAttemptAt);
         probe.Next(provider.Id, ProviderProbeResult.Down("health check unavailable"));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(90));
         await Eventually(() => tracker.Get(provider.Id)!.FailedAttempts == 3);
         Assert.Equal(Start.UtcDateTime.AddSeconds(30 + 60 + 90 + 90), tracker.Get(provider.Id)!.NextAttemptAt);
@@ -150,6 +152,7 @@ public sealed class ProviderOutageTests
 
         var live = provider with { BaseUrl = new Uri("http://moved.invalid/") };
         probe.Next(provider.Id, ProviderProbeResult.Up(live));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(90));
         await Eventually(() => listener.Recovered.Count == 1);
         Assert.Equal((provider.Id, live), listener.Recovered[0]);
@@ -189,9 +192,11 @@ public sealed class ProviderOutageTests
         Assert.Equal(0, probe.Calls(provider.Id));
 
         probe.Next(provider.Id, ProviderProbeResult.Down("x"));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(300));
         await Eventually(() => tracker.Get(provider.Id)!.FailedAttempts == 1);
         probe.Next(provider.Id, ProviderProbeResult.Up(provider));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(60));
         await Eventually(() => listener.Recovered.Count == 1);
 
@@ -201,6 +206,7 @@ public sealed class ProviderOutageTests
         Assert.Equal((Start.UtcDateTime, 1), (again.Since, again.FailedAttempts));
         Assert.Equal(time.GetUtcNow().UtcDateTime.AddSeconds(60), again.NextAttemptAt);
         probe.Next(provider.Id, ProviderProbeResult.Up(provider));
+        await Armed(time, tracker, provider.Id);
         time.Advance(TimeSpan.FromSeconds(60));
         await Eventually(() => listener.Recovered.Count == 2);
         // Past the grace window a failure opens a new outage at 30 s.
@@ -418,6 +424,10 @@ public sealed class ProviderOutageTests
         return events;
     }
 
+    // The prober's timer for the outage's next attempt is armed (see ManualTimeProvider.HasTimerDueAt).
+    private static Task Armed(ManualTimeProvider time, ProviderOutageTracker tracker, Guid providerId) =>
+        Eventually(() => tracker.Get(providerId) is { } outage && time.HasTimerDueAt(new DateTimeOffset(outage.NextAttemptAt, TimeSpan.Zero)));
+
     internal static async Task Eventually(Func<bool> condition)
     {
         var deadline = DateTime.UtcNow.AddSeconds(10);
@@ -513,6 +523,9 @@ internal sealed class ManualTimeProvider(DateTimeOffset start) : TimeProvider
 
     internal TimeSpan Elapsed { get { lock (_gate) return _now - _start; } }
     internal int PendingTimers { get { lock (_gate) return _timers.Count; } }
+    // A prober computes its wait and then arms the timer relative to the clock at that moment, so a test advances only once the
+    // timer is armed; otherwise an advance in between pushes the attempt past the time the test expects.
+    internal bool HasTimerDueAt(DateTimeOffset due) { lock (_gate) return _timers.Any(timer => timer.Due == due); }
 
     public override DateTimeOffset GetUtcNow() { lock (_gate) return _now; }
     public override long GetTimestamp() { lock (_gate) return _now.UtcTicks; }
