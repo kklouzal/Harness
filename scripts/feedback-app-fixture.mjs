@@ -128,4 +128,6 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
   await installSessionRoutes(page, { auth: () => authState({ user: { ...authState().user, role } }) })
+  // The session fixture answers the badge's poll with zero; this script's feedback model answers it instead.
+  await page.route('**/api/admin/feedback/summary', async (route) => route.fulfill(await feedback(route.request(), new URL(route.request().url()))))
 }

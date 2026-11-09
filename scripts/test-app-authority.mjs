@@ -203,8 +203,6 @@ try {
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
-    // An Administrator's shell polls the count of new feedback (FeedbackDialog.tsx).
-    if (pathname === '/api/admin/feedback/summary') return route.fulfill({ json: { newCount: 0 } })
     if (pathname === '/api/storage') {
       if (holdStorage) { holdStorage = false; heldStorage = route; return }
       return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : storage })
