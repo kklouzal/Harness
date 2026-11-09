@@ -12,7 +12,8 @@ internal enum ProviderPurpose
     TextToSpeech,
     ImageGeneration,
     MusicGeneration,
-    SoundEffectGeneration
+    SoundEffectGeneration,
+    Reranking
 }
 
 [Flags]
@@ -42,7 +43,8 @@ internal enum ProviderCapabilities
     ImageGeneration = 1 << 20,
     FunctionSubmission = 1 << 21,
     MusicGeneration = 1 << 22,
-    SoundEffectGeneration = 1 << 23
+    SoundEffectGeneration = 1 << 23,
+    Reranking = 1 << 24
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -75,7 +77,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.ImageGeneration |
         ProviderCapabilities.FunctionSubmission |
         ProviderCapabilities.MusicGeneration |
-        ProviderCapabilities.SoundEffectGeneration;
+        ProviderCapabilities.SoundEffectGeneration |
+        ProviderCapabilities.Reranking;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -130,6 +133,7 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.ImageGeneration => Supports(ProviderCapabilities.ImageGeneration),
         ProviderPurpose.MusicGeneration => Supports(ProviderCapabilities.MusicGeneration),
         ProviderPurpose.SoundEffectGeneration => Supports(ProviderCapabilities.SoundEffectGeneration),
+        ProviderPurpose.Reranking => Supports(ProviderCapabilities.Reranking),
         _ => false
     };
 

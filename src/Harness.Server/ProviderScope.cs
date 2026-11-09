@@ -171,7 +171,7 @@ internal static class ProviderScopeMigration
                 NEW.default_skill_learning_provider_id, NEW.default_compaction_provider_id, NEW.default_memory_curator_provider_id,
                 NEW.default_embedding_provider_id, NEW.default_speech_to_text_provider_id, NEW.default_text_to_speech_provider_id,
                 NEW.default_image_generation_provider_id, NEW.default_music_generation_provider_id,
-                NEW.default_sound_effect_generation_provider_id]
+                NEW.default_sound_effect_generation_provider_id, NEW.default_reranking_provider_id]
             LOOP
                 IF selected IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM providers p WHERE p.id=selected AND p.retiring_at IS NULL
