@@ -13,6 +13,7 @@ import {
   providerRequest as makeProviderRequest,
   providerSupports,
   initialProviderConfiguration,
+  providerServesConversations,
   providerSupportsPurpose,
   providerStatusRequestIsCurrent,
   reorderedProviderIds,
@@ -904,4 +905,12 @@ test('reranking is its own default role, served by a llama.cpp provider whose Us
   assert.deepEqual(request.configuration, { baseUrl: 'http://192.168.1.250:18082/', useFor: 'reranking' })
   assert.equal(defaultProviderPath('reranking', 'p 1'), '/api/providers/default-reranking/p%201')
   assert.equal(defaultProviderPath('reranking'), '/api/providers/default-reranking')
+})
+
+test('only a provider that takes chat prompts reports prompt-template compatibility', () => {
+  assert.equal(providerServesConversations(null), true)
+  assert.equal(providerServesConversations('conversations'), true)
+  assert.equal(providerServesConversations('both'), true)
+  assert.equal(providerServesConversations('embeddings'), false)
+  assert.equal(providerServesConversations('reranking'), false)
 })
