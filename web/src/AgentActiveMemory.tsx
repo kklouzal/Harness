@@ -7,6 +7,7 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   THRESHOLD_FIELDS,
   THRESHOLD_MODES,
+  calibrationReasonText,
   calibrationStatusLabels,
   decodeActiveMemoryView,
   firedRate,
@@ -158,6 +159,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
         ? <p className="muted">No weekly calibration has run for this agent yet.</p>
         : <ul aria-label="Calibrations" className="active-memory-calibrations">{view.calibrations.map((run) => {
           const { report } = run
+          const reason = calibrationReasonText(report.reason)
           return <li key={run.id}>
             <strong>{calibrationStatusLabels[run.status]}</strong> <span className="muted">{date(run.startedAt)}{run.completedAt && ` – ${date(run.completedAt)}`}</span>
             {(report.sampleSize !== null || report.judged !== null) && <small>
@@ -166,7 +168,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
             {report.estimatedPrecision && <small>Estimated precision: without summary {percent(report.estimatedPrecision.strict)} · with summary {percent(report.estimatedPrecision.summarize)}</small>}
             {report.firedRate && <small>Would fire: without summary {percent(report.firedRate.strict)} · with summary {percent(report.firedRate.summarize)}</small>}
             {report.changes.length > 0 && <small>Changes: {report.changes.map((change) => `${change.mode} ${change.field} ${formatThreshold(change.from)} → ${formatThreshold(change.to)}`).join('; ')}</small>}
-            {report.reason && <small>{report.reason}</small>}
+            {reason && <small>{reason}</small>}
           </li>
         })}</ul>}
 
