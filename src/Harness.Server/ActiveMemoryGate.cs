@@ -195,10 +195,12 @@ internal static class ActiveMemoryProfile
     /// </summary>
     internal static readonly FrozenDictionary<string, ActiveMemoryThresholds> Calibrated = new Dictionary<string, ActiveMemoryThresholds>
     {
+        // review/active-memory/evidence/calibration-depth4.md: two-fold held-out precision 1.00 strict, 0.97 summarize.
         [$"embedding:embeddinggemma2#{DefaultFormatsDigest}|reranker:qwen3-reranker"] = new(
-            Strict: new(0.90, 0.30, 0.80), Summarize: new(0.60, 0.15, 0.75)),
+            Strict: new(0.05, 0, ActiveMemoryGateThresholds.MaximumBypass), Summarize: new(0.05, 0, ActiveMemoryGateThresholds.MaximumBypass)),
+        // Held-out precision 0.89 strict, 0.73 summarize.
         [$"embedding:embeddinggemma2#{DefaultFormatsDigest}|reranker:{NoReranker}"] = new(
-            Strict: new(0.60, 0.12, 0.70), Summarize: new(0.50, 0.08, 0.65)),
+            Strict: new(0.61, 0, 0.65), Summarize: new(0.59, 0.06, 0.6)),
     }.ToFrozenDictionary(StringComparer.Ordinal);
 }
 

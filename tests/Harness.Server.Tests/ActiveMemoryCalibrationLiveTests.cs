@@ -188,6 +188,9 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
                     await Execute(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", run));
                 }
                 Report($"Added latency, {label}, {(withRerank ? "with" : "without")} reranker, summarize off, {messages.Length} messages: {Percentiles(times)}; injected {injected}.");
+                // The design's target (section 11): the no-model path adds under 200 ms at p95. The default (Wiki only)
+                // without a reranker must meet it; the other cases are measured and reported.
+                if (!past && !withRerank) Assert.True(P95(times) < 200, $"Added p95 {P95(times):F1} ms is not under 200 ms.");
             }
         }
 
@@ -282,6 +285,12 @@ public sealed class ActiveMemoryCalibrationLiveTests(ITestOutputHelper output)
         var sorted = values.Order().ToArray();
         double At(double quantile) => sorted[Math.Min(sorted.Length - 1, (int)Math.Ceiling(quantile * sorted.Length) - 1)];
         return $"min {F(sorted[0])}, p50 {F(At(0.5))}, p95 {F(At(0.95))}, max {F(sorted[^1])} (n={sorted.Length})";
+    }
+
+    private static double P95(List<double> values)
+    {
+        var sorted = values.Order().ToArray();
+        return sorted[Math.Min(sorted.Length - 1, (int)Math.Ceiling(0.95 * sorted.Length) - 1)];
     }
 
     private static string F(double value) => value.ToString("0.###", CultureInfo.InvariantCulture);
