@@ -22,9 +22,9 @@ internal sealed partial class ActiveMemoryService(
 {
     internal const string BlockOpen = "[Harness active memory]";
     internal const string BlockClose = "[/Harness active memory]";
-    // Reranking all 20 fused candidates costs about 455 ms on the deployed reranker
-    // (review/active-memory/implementation.md); the top few carry the gate's decision.
-    internal const int RerankDepth = 8;
+    // The reranker scores only the top few fused candidates: on the deployed GPU each 300-600-character passage costs about
+    // 30 ms, and the no-model path must add under 200 ms at p95 (review/active-memory/implementation.md, "Latency").
+    internal const int RerankDepth = 4;
     internal const int SummarizerCompletionTokens = 120;
     private const int SummarizerResponseBytes = 16_384;
     internal static readonly TimeSpan EmbeddingBudget = TimeSpan.FromSeconds(2);

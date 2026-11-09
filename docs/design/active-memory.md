@@ -2,7 +2,7 @@
 
 Status: **implemented** on branch `audit2/actmem` (schema version 8); the as-built record, measurements, calibration and
 deviations are in `review/active-memory/implementation.md`, and the user-facing contract in `docs/memory.md#active-memory`.
-Deviations from this design, each justified there: the reranker scores the top 8 fused candidates rather than all 20
+Deviations from this design, each justified there: the reranker scores the top 4 fused candidates rather than all 20
 (latency on the deployed GPU); a format change rebuilds vectors through the existing guard, which searches only the new
 profile's vectors while it catches up rather than keeping the old ones; the formats live in the provider configuration;
 a binding's on/off decides for its conversations whatever the agent's; native steering follow-ups get no note; an

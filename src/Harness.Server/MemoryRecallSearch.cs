@@ -105,7 +105,8 @@ internal sealed class MemoryRecallSearch(string connectionString)
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.owner_user_id = @owner AND b.multi_user
             UNION SELECT task.child_conversation_id FROM subagent_tasks task WHERE task.owner_user_id = @owner
-        ), eligible AS (
+        ), eligible AS NOT MATERIALIZED (
+            -- Inlined into each list, so the vector scan and the full-text index scan each read only what they need.
             SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,
                    am.embedding_provider_fingerprint, am.embedding_dimensions, am.index_version, am.search_vector,
                    m.created_at, c.title
@@ -123,17 +124,21 @@ internal sealed class MemoryRecallSearch(string connectionString)
               AND NOT EXISTS (SELECT 1 FROM agent_memory_recall_suppressions suppression
                   WHERE suppression.owner_user_id = am.owner_user_id AND suppression.agent_id = am.agent_id
                     AND suppression.memory_id IN (am.memory_id, am.source_message_id))
-        ), scored AS (
-            SELECT e.*, GREATEST(1 - (e.embedding OPERATOR(public.<=>) @embedding::public.vector),
-                       COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
-                           FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id = e.source_message_id),
-                           '-Infinity'::double precision)) AS cosine
+        ), windows AS (
+            -- A long message's best window: its first vector and its extra windows as rows of one list, not a subquery per row.
+            SELECT e.memory_id, 1 - (e.embedding OPERATOR(public.<=>) @embedding::public.vector) AS cosine
             FROM eligible e
             WHERE @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
               AND e.index_version = @index_version
+            UNION ALL
+            SELECT e.memory_id, 1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector)
+            FROM eligible e JOIN agent_memory_embedding_chunks chunk ON chunk.source_message_id = e.source_message_id
+            WHERE @embedded AND e.embedding_provider_fingerprint = @fingerprint AND e.embedding_dimensions = @dimensions
+              AND e.index_version = @index_version
         ), vec AS (
-            SELECT memory_id, row_number() OVER (ORDER BY cosine DESC, memory_id) AS rank
-            FROM (SELECT memory_id, cosine FROM scored ORDER BY cosine DESC, memory_id LIMIT @k) nearest
+            SELECT memory_id, cosine, row_number() OVER (ORDER BY cosine DESC, memory_id) AS rank
+            FROM (SELECT memory_id, max(cosine) AS cosine FROM windows GROUP BY memory_id
+                  ORDER BY cosine DESC, memory_id LIMIT @k) nearest
         ), lex AS (
             SELECT memory_id, row_number() OVER (ORDER BY relevance DESC, memory_id) AS rank
             FROM (SELECT e.memory_id, ts_rank_cd(e.search_vector, q.query) AS relevance

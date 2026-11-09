@@ -63,7 +63,7 @@ internal static class ActiveMemoryTestSupport
 
     internal sealed class Reranker : IProviderPlugin, IProviderRerankingCapability
     {
-        public ProviderPluginDescriptor Descriptor { get; } = new(RerankerType, "Test reranker", ProviderCapabilities.None, []);
+        public ProviderPluginDescriptor Descriptor { get; } = new(RerankerType, "Test reranker", ProviderCapabilities.Reranking, []);
         internal int Calls;
         internal Exception? Failure;
 
