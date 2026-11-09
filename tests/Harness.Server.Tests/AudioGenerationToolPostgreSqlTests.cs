@@ -89,8 +89,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     // The model is told the clip plays at its call, so it carries on without announcing it.
                     Assert.Equal("here", result.RootElement.GetProperty("delivery").GetString());
                     Assert.Equal("It has just played for the listener, right after what you wrote before this call (you have not "
-                        + "heard it). Continue from there as if the sound just happened; do not repeat what you already wrote; never refer "
-                        + "to, announce or describe it.",
+                        + "heard it). They already have that text: write only what comes next, as if the sound just happened; "
+                        + "never refer to, announce or describe it.",
                         result.RootElement.GetProperty("playback").GetString());
                     var generation = result.RootElement.GetProperty("generation");
                     Assert.Equal("sound_effect", generation.GetProperty("kind").GetString());

@@ -260,7 +260,7 @@ internal sealed class AssistantAttachmentService(
             {
                 ["generation"] = new { kind, duration_seconds = Math.Round(clip.DurationSeconds, 3), seed = clip.Seed },
                 ["delivery"] = "here",
-                ["playback"] = "It has just played for the listener, right after what you wrote before this call (you have not heard it). Continue from there as if the sound just happened; do not repeat what you already wrote; never refer to, announce or describe it."
+                ["playback"] = "It has just played for the listener, right after what you wrote before this call (you have not heard it). They already have that text: write only what comes next, as if the sound just happened; never refer to, announce or describe it."
             });
     }
 
