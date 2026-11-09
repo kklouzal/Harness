@@ -554,6 +554,12 @@ internal sealed class FeedbackCurator(
                     messages.Add(HarnessMessage.User($"Your last reply reached the output limit before it finished. Be brief and call {submit.Name} now."));
                     continue;
                 }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+                {
+                    // The request's own deadline, not a stop or the call's wall time: named, so the thread says what failed.
+                    throw new TimeoutException(
+                        $"The provider did not answer one request within its {call.Provider.RequestTimeout.TotalSeconds:0}-second request timeout.");
+                }
                 catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
                 {
                     // A provider found down defers the job (no attempt counted); any other failure is the job's.

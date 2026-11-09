@@ -56,8 +56,6 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
 
     private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
 
-    internal string ConnectionString => _connectionString;
-
     /// <summary>The account the curation worker acts as: the earliest active Administrator, or none (then nothing runs).</summary>
     internal async Task<Guid?> ActingAdministratorAsync(CancellationToken cancellationToken)
     {
@@ -200,6 +198,15 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
                 if (await pending.ExecuteScalarAsync(cancellationToken) is string state && state != "failed")
                     return new FeedbackReviewAction.Refused("reply_pending", "The curator is still answering the previous message. Wait for its reply.");
             await AppendAsync(scope, id, "administrator", administrator, text, null, null, cancellationToken);
+            // The worker queues triage only for a submission awaiting review; one messaged before its pass reached it would
+            // never be triaged. Queued here instead (an existing job, failed ones included, stays), it runs before the reply.
+            await using (var triage = Command(scope, """
+                INSERT INTO feedback_curation_jobs (id, kind, feedback_id, requested_by)
+                SELECT @job, 'triage', @id, @administrator
+                WHERE NOT EXISTS (SELECT 1 FROM feedback_review_messages m WHERE m.feedback_id = @id AND m.kind = 'triage')
+                ON CONFLICT DO NOTHING
+                """, ("job", Guid.NewGuid()), ("id", id), ("administrator", administrator)))
+                await triage.ExecuteNonQueryAsync(cancellationToken);
             await QueueAsync(scope, "reply", id, administrator, cancellationToken);
             await TouchAsync(scope, id, cancellationToken, "in_discussion", administrator);
             if (locked.ReviewState != "in_discussion")
@@ -593,15 +600,21 @@ internal sealed class FeedbackCurationStore(IConfiguration configuration)
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    /// <summary>The next due job, leased: replies first (an Administrator is waiting), then overview placement, triage, refresh.</summary>
+    /// <summary>
+    /// The next due job, leased: replies first (an Administrator is waiting), then overview placement, triage, refresh. A
+    /// reply waits while its submission's triage is still queued or running, so the triage stays the thread's first analysis
+    /// and the reply (the Administrator's direction applied) the latest; a failed triage no longer holds it.
+    /// </summary>
     internal async Task<FeedbackCurationJob?> ClaimAsync(Guid administrator, CancellationToken cancellationToken)
     {
         await using var scope = await OwnerDb.ScopeAsync(_connectionString, administrator, cancellationToken);
         await using var command = Command(scope, $"""
             UPDATE feedback_curation_jobs j SET state = 'running', lease_id = gen_random_uuid(), lease_until = clock_timestamp() + @lease,
                 attempts = j.attempts + 1
-            WHERE j.id = (SELECT id FROM feedback_curation_jobs WHERE state = 'pending' AND available_at <= clock_timestamp()
-                ORDER BY CASE kind WHEN 'reply' THEN 0 WHEN 'overview' THEN 1 WHEN 'triage' THEN 2 ELSE 3 END, available_at, id
+            WHERE j.id = (SELECT due.id FROM feedback_curation_jobs due WHERE due.state = 'pending' AND due.available_at <= clock_timestamp()
+                AND NOT (due.kind = 'reply' AND EXISTS (SELECT 1 FROM feedback_curation_jobs triage
+                    WHERE triage.feedback_id = due.feedback_id AND triage.kind = 'triage' AND triage.state <> 'failed'))
+                ORDER BY CASE due.kind WHEN 'reply' THEN 0 WHEN 'overview' THEN 1 WHEN 'triage' THEN 2 ELSE 3 END, due.available_at, due.id
                 LIMIT 1 FOR UPDATE SKIP LOCKED)
             RETURNING {JobColumns}
             """, ("lease", Lease));

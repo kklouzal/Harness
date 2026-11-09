@@ -30,16 +30,19 @@ public sealed class FeedbackCurationPostgreSqlTests
         internal Queue<Func<HarnessTurnRequest, HarnessTurnResult>> Script { get; } = new();
         internal Func<HarnessTurnRequest, HarnessTurnResult>? Fallback { get; set; }
         internal Exception? Failure { get; set; }
+        /// <summary>A model that does not answer: each request waits this long (or until cancelled).</summary>
+        internal TimeSpan? Hang { get; set; }
 
         public Task<HarnessProviderModelSupport> GetModelSupportAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             Task.FromResult(new HarnessProviderModelSupport(Images, false));
 
-        public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request, CancellationToken cancellationToken)
+        public async Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request, CancellationToken cancellationToken)
         {
             lock (Requests) Requests.Add(request);
+            if (Hang is { } hang) await Task.Delay(hang, cancellationToken);
             if (Failure is not null) throw Failure;
             var step = Script.Count > 0 ? Script.Dequeue() : Fallback ?? throw new InvalidOperationException("The script is exhausted.");
-            return Task.FromResult(step(request));
+            return step(request);
         }
     }
 
@@ -300,6 +303,16 @@ public sealed class FeedbackCurationPostgreSqlTests
         scene.Model.Fallback = Researcher;
         Assert.Equal(1, await scene.PassAsync());
         Assert.Equal(0L, await ScalarAsync<long>(scene.Cs, "SELECT count(*) FROM feedback_curation_jobs"));
+
+        // A request past the provider's own timeout fails the attempt with that reason (not an outage: no deferral).
+        await ExecuteAsync(scene.Cs, "UPDATE providers SET request_timeout_seconds = 1 WHERE id = @id", ("id", scene.ProviderId));
+        scene.Model.Hang = TimeSpan.FromMinutes(1);
+        var third = await scene.SubmitAsync(scene.Alice, "A third report.");
+        Assert.Equal(1, await scene.PassAsync());
+        Assert.Equal(("pending", 1, "The provider did not answer one request within its 1-second request timeout."),
+            (await ScalarAsync<string>(scene.Cs, "SELECT state FROM feedback_curation_jobs WHERE feedback_id=@id", ("id", third)),
+            await ScalarAsync<int>(scene.Cs, "SELECT attempts FROM feedback_curation_jobs WHERE feedback_id=@id", ("id", third)),
+            await ScalarAsync<string>(scene.Cs, "SELECT last_error FROM feedback_curation_jobs WHERE feedback_id=@id", ("id", third))));
     }
 
     [PostgreSqlFact]
@@ -469,6 +482,45 @@ public sealed class FeedbackCurationPostgreSqlTests
         Assert.False(history.Topic.Stale);
         // Every version is kept.
         Assert.Equal([(4, "refreshed"), (3, "joined"), (2, "joined"), (1, "created")], history.Versions.Select(version => (version.Version, version.Origin)));
+    }
+
+    [PostgreSqlFact]
+    public async Task AMessageBeforeTheTriageWaitsForItSoTheReplyStaysTheCurrentAnalysis()
+    {
+        await using var scene = await Scene.CreateAsync();
+        var token = TestContext.Current.CancellationToken;
+        // An Administrator writes before any pass queued the triage: the message queues it, and the reply waits for it.
+        var a = await scene.SubmitAsync(scene.Alice, "The send button is hidden on phones.");
+        Assert.IsType<FeedbackReviewAction.Done>(await scene.ActAsync(revision => scene.Store.PostMessageAsync(scene.Admin.Id, a, "Landscape too?", revision, token), a));
+        Assert.Equal(["reply", "triage"], (await scene.Store.ReviewAsync(scene.Admin.Id, a, token))!.Jobs.Select(job => job.Kind).Order(StringComparer.Ordinal));
+        Assert.Equal("triage", (await scene.Store.ClaimAsync(scene.Admin.Id, token))!.Kind);
+        // While the triage runs, the reply is not due.
+        Assert.Null(await scene.Store.ClaimAsync(scene.Admin.Id, token));
+        await ExecuteAsync(scene.Cs, "UPDATE feedback_curation_jobs SET lease_until = clock_timestamp() - interval '1 second'");
+        scene.Model.Script.Enqueue(request =>
+        {
+            Assert.StartsWith(FeedbackCurator.TriageTask, Prompt(request), StringComparison.Ordinal);
+            return Calls((FeedbackCurationOutput.AnalysisTool, Analysis()));
+        });
+        scene.Model.Script.Enqueue(request =>
+        {
+            Assert.StartsWith(FeedbackCurator.ReplyTask, Prompt(request), StringComparison.Ordinal);
+            Assert.Contains("Your current analysis:", Prompt(request), StringComparison.Ordinal);
+            return Calls((FeedbackCurationOutput.AnalysisTool, Analysis("Landscape too.")));
+        });
+        Assert.Equal(2, await scene.PassAsync());
+        var thread = (await scene.Store.ReviewAsync(scene.Admin.Id, a, token))!;
+        Assert.Equal(["administrator", "triage", "curator"], thread.Messages.Select(message => message.Kind));
+        Assert.Equal("Landscape too.", thread.Messages[^1].Body);
+        Assert.Empty(thread.Jobs);
+        Assert.IsType<FeedbackReviewAction.Done>(await scene.ActAsync(revision => scene.Store.MarkReadyAsync(scene.Admin.Id, a, "Fix it.", revision, token), a));
+        Assert.Equal(3, await ScalarAsync<int>(scene.Cs, "SELECT ready_sequence FROM feedback WHERE id=@id", ("id", a)));
+
+        // A failed triage no longer holds a reply back.
+        var b = await scene.SubmitAsync(scene.Bob, "Send button missing on mobile.");
+        Assert.IsType<FeedbackReviewAction.Done>(await scene.ActAsync(revision => scene.Store.PostMessageAsync(scene.Admin.Id, b, "Which phone?", revision, token), b));
+        await ExecuteAsync(scene.Cs, "UPDATE feedback_curation_jobs SET state = 'failed', attempts = 4, last_error = 'Failed.' WHERE kind = 'triage' AND feedback_id = @id", ("id", b));
+        Assert.Equal("reply", (await scene.Store.ClaimAsync(scene.Admin.Id, token))!.Kind);
     }
 
     [PostgreSqlFact]
