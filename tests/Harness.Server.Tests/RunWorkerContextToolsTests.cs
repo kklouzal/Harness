@@ -252,7 +252,7 @@ public sealed partial class RunWorkerContextToolsTests
             initialNotice ??= notice;
             Assert.Equal(initialNotice, notice);
             Assert.Contains("100 / 10,000 tokens", notice);
-            Assert.Contains("not refreshed during tool exchanges", notice);
+            Assert.Contains("Context utilization: 100 / 10,000 tokens", notice);
             Assert.Equal(turns + 1, metrics.CountCalls); // Initial before/after notice, then one per request.
             if (turns > 1)
             {
