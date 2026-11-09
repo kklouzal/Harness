@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionSixPostgreSqlTests
 {
     // Everything schema 6 added, taken away again.
-    internal const string RestoreSchemaFiveSql = """
+    internal const string RestoreSchemaFiveSql = SchemaVersionSevenPostgreSqlTests.RestoreSchemaSixSql + """
         UPDATE harness_schema_version SET version = 5;
         ALTER TABLE provider_defaults DROP CONSTRAINT provider_defaults_private_no_audio,
             DROP COLUMN default_music_generation_provider_id, DROP COLUMN default_sound_effect_generation_provider_id;
@@ -52,13 +52,13 @@ public sealed class SchemaVersionSixPostgreSqlTests
         {
             await connection.OpenAsync(token);
             var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => DatabaseInitializer.RequireSchemaVersionAsync(connection, token));
-            Assert.Contains("version is 5 but this build requires 6", refused.Message, StringComparison.Ordinal);
+            Assert.Contains($"version is 5 but this build requires {DatabaseInitializer.SchemaVersion}", refused.Message, StringComparison.Ordinal);
         }
 
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(6, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(provider, await ScalarAsync<Guid>(cs, "SELECT default_image_generation_provider_id FROM provider_defaults WHERE owner_user_id IS NULL"));
         Assert.True(await ScalarAsync<bool>(cs, """
             SELECT default_music_generation_provider_id IS NULL AND default_sound_effect_generation_provider_id IS NULL

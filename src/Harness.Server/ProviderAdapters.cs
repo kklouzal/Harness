@@ -37,13 +37,15 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
     bool supportsImageToolResults = false,
     bool supportsVideoToolResults = false,
     bool supportsAudioToolResults = false,
-    Func<ProviderConfig, CancellationToken, Task<ProviderThinkingProfile>>? resolveProfile = null) : IProviderTurnExecutor
+    Func<ProviderConfig, CancellationToken, Task<ProviderThinkingProfile>>? resolveProfile = null,
+    bool supportsAssistantContinuation = false) : IProviderTurnExecutor
 {
     public string ProviderType { get; } = providerType;
     public bool SupportsImageToolResults => supportsImageToolResults;
     public bool SupportsVideoToolResults => supportsVideoToolResults;
     public bool SupportsAudioToolResults => supportsAudioToolResults;
     public bool SupportsSamplingSeed => true;
+    public bool SupportsAssistantContinuation => supportsAssistantContinuation;
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
@@ -79,6 +81,11 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         if (request.MaxCompletionTokens is not > 0)
             throw new InvalidOperationException(
                 $"{ProviderType} requires caller-supplied positive completion-token admission.");
+        if (request.ContinueFinalMessage && (!supportsAssistantContinuation
+                || request.Messages.Count == 0 || request.Messages[^1] is not { Kind: HarnessMessageKind.Assistant, ToolCalls.Count: 0 } last
+                || string.IsNullOrWhiteSpace(last.Content)))
+            throw new InvalidOperationException(
+                $"{ProviderType} continues only a final assistant reply, and only where it declares continuation.");
 
         return await toolAware.CompleteChatAsync(provider, request, cancellationToken);
     }
@@ -167,7 +174,10 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
             supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos, supportsAudioToolResults: SupportsAudio,
-            resolveProfile: contextService.ResolveThinkingProfileAsync);
+            resolveProfile: contextService.ResolveThinkingProfileAsync,
+            // vLLM documents continue_final_message. llama.cpp refuses an assistant prefill while thinking is enabled,
+            // and TensorFold declares no continuation, so their interrupted turns are regenerated (docs/providers.md).
+            supportsAssistantContinuation: IsVllm);
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
@@ -430,7 +440,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     requestOptions,
                     request.ThinkingTokenBudget,
                     ThinkingTokenBudgetFieldName,
-                    request.ReasoningEffort),
+                    request.ReasoningEffort,
+                    request.ContinueFinalMessage),
                 $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
         }
         finally

@@ -322,6 +322,7 @@ h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-wei
 .status-list dd.checking { color: var(--color-attention); }
 .status-list dd.ready { color: var(--color-ready); }
 .status-list dd.unavailable { color: var(--color-failure); }
+.status-list div.status-outage { grid-column: 1 / -1; }
 
 .error-list { width: 100%; max-height: min(30dvh, 12rem); margin: 0 auto; overflow-y: auto; flex: none; overscroll-behavior: contain; }
 .error { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); margin: 0 0 var(--space-2); padding: 0.625rem var(--space-3); border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); overflow-wrap: anywhere; color: var(--color-danger); background: var(--color-danger-bg); font-size: var(--text-sm); }
@@ -1080,6 +1081,10 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.provider-activity .message-header { margin: 0; }
 .messages article.provider-activity .message-header strong { color: var(--color-text-soft); font-size: var(--text-xs); font-weight: 550; text-transform: none; }
 .messages article.provider-activity p { margin: 0; color: var(--color-muted-strong); font-size: var(--text-xs); overflow-wrap: anywhere; }
+/* A run paused for its provider (ProviderWaitNotice): the activity pill in warning colours, its dot steady while it waits. */
+.messages article.provider-activity.provider-wait { border-color: var(--color-warning-soft-border); background: var(--color-warning-soft-bg); }
+.messages article.provider-activity.provider-wait .message-header strong { color: var(--color-warning); }
+.messages article.provider-activity.provider-wait:not(.resuming) .message-header strong::before { background: var(--color-warning); animation: none; }
 .messages article.compaction-bubble { margin-block: var(--space-4); padding: var(--space-3) var(--space-4); border-color: var(--color-info-border); background: var(--color-info-bg); font-size: var(--text-sm); }
 .compaction-bubble .message-header strong, .compaction-bubble details > summary strong { color: var(--color-info); font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.02em; text-transform: none; }
 .goal-ledger-inspector { flex-shrink: 0; margin: var(--space-2) var(--space-4) 0; border: 1px solid var(--color-info-border); border-radius: var(--radius-control); background: var(--color-info-bg); font-size: var(--text-sm); }

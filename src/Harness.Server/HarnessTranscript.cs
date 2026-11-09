@@ -320,7 +320,11 @@ internal sealed record HarnessTurnRequest(
     // SupportsSamplingSeed; null keeps the provider's own seeding.
     int? SamplingSeed = null,
     // The run this turn was admitted under, which a native bridge call is bound to.
-    Guid? RunId = null);
+    Guid? RunId = null,
+    // The last message is the assistant reply a provider outage interrupted: the provider continues it (vLLM
+    // continue_final_message) instead of starting a new turn. Only for executors that declare
+    // SupportsAssistantContinuation.
+    bool ContinueFinalMessage = false);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

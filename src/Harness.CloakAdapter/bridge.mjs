@@ -108,8 +108,8 @@ let checkedKeystore = null
 let stopping = false
 let terminalFailure = false
 let inputStarted = false
-// Replies, typing, activity reactions and question retirement: a conversation sees them in the
-// order Core sent them.
+// Replies, typing, activity reactions, question retirement and provider-outage notices: a
+// conversation sees them in the order Core sent them.
 const sendQueue = createBoundedSerialQueue(64)
 // Reads nothing on sendQueue is ordered against, each on its own chain so neither holds back a
 // reply nor the other: attachment downloads (up to 90 s each, one body in memory at a time) and
@@ -4947,6 +4947,95 @@ async function handleActivity(command) {
   }
 }
 
+// A provider-outage notice (docs/channels.md#provider-outages): one plain bot message in the conversation a paused run
+// came from, posted once and deleted when the run resumes or ends. It names nobody (the SDK pings only the targets a
+// send lists, and this one lists none), is never a reply or a card, and a delete removes only this bot's own message.
+export const MAX_NOTICE_CHARS = 500
+const MAX_NOTICE_MESSAGES = 64
+// Messages this process posted, so their delete needs no history read; after a restart they are found again.
+const noticeMessages = new Map()
+
+export function validNoticeCommand(command) {
+  const direct = command?.conversationKind === 'direct'
+  return command != null && validString(command.operationId, 100)
+    && (direct || command.conversationKind === 'group')
+    && validString(command.conversationId)
+    && (direct ? command.scopeId == null && command.threadId == null && command.groupId == null && validString(command.targetUserId)
+      : validString(command.scopeId) && command.targetUserId == null
+        && (command.threadId == null || validString(command.threadId))
+        && (command.groupId == null || validString(command.groupId)))
+    && (command.action === 'post'
+      ? command.messageId == null && command.sentAt == null && validString(command.content, MAX_NOTICE_CHARS)
+      : command.action === 'delete' && command.content == null && validString(command.messageId)
+        && (command.sentAt == null || validString(command.sentAt, 100) && Number.isFinite(Date.parse(command.sentAt))))
+}
+
+function noticeFailure(message, retryable) {
+  return Object.assign(new Error(message), { retryable })
+}
+
+// A definite server refusal (no permission, invalid target) is not retried; anything else may succeed later.
+function noticeRetryable(reason) {
+  return !(reason instanceof CloakActionError && [-7, -1].includes(reason.code))
+}
+
+/** Posts or deletes one notice and returns its notice_result fields. A delete of a message already gone succeeds. */
+export async function executeNotice(command, activeClient, messages = noticeMessages) {
+  if (!validNoticeCommand(command)) throw noticeFailure('Invalid Cloak notice command.', false)
+  const botId = activeClient?.user?.id
+  if (!validString(botId)) throw noticeFailure('Cloak client is not ready.', true)
+  const subconversationKind = command.conversationKind === 'group' && command.threadId != null
+    ? await resolveSubconversationKind(command, activeClient) : 'thread'
+  if (command.action === 'post') {
+    // Acknowledged like a reply, so the id a later delete needs is known. A send whose acknowledgement never came may
+    // or may not be posted; Core then posts again (at worst a second notice that nothing deletes).
+    const options = { ...(groupSendOptions(command, null, subconversationKind) ?? {}), ack: true, ackTimeoutMs: 15_000 }
+    let message
+    try {
+      message = command.conversationKind === 'direct'
+        ? await activeClient.sendDM(command.targetUserId, command.content, options)
+        : await activeClient.send(command.scopeId, command.conversationId, command.content, options)
+    } catch (reason) {
+      throw noticeFailure(safeError(reason), noticeRetryable(reason))
+    }
+    const messageId = validateSendReceipt(message, command, activeClient)
+    if (messages.size >= MAX_NOTICE_MESSAGES) messages.delete(messages.keys().next().value)
+    messages.set(messageId, message)
+    return { messageId, sentAt: message.createdAt.toISOString() }
+  }
+  let message = messages.get(command.messageId) ?? null
+  if (!message) {
+    const history = await fetchActivityMessages({
+      conversationKind: command.conversationKind, scopeId: command.scopeId ?? null,
+      conversationId: command.conversationId, threadId: command.threadId ?? null,
+      groupId: command.groupId ?? null, messageId: command.messageId,
+      userId: command.targetUserId ?? botId, occurredAt: command.sentAt ?? null,
+    }, activeClient, subconversationKind)
+    message = Array.isArray(history)
+      ? history.find((candidate) => candidate?.messageId === command.messageId) ?? null : null
+  }
+  // Already gone (removed by a moderator, or by an earlier attempt whose result was lost): nothing to do.
+  if (!message) return {}
+  if (message.authorId !== botId) throw noticeFailure('The Cloak message is not this bot\'s notice.', false)
+  try { await message.delete() }
+  catch (reason) {
+    if (!(reason instanceof CloakActionError && reason.code === -5))
+      throw noticeFailure(safeError(reason), noticeRetryable(reason))
+  }
+  messages.delete(command.messageId)
+  return {}
+}
+
+async function handleNotice(command) {
+  try {
+    emit({ type: 'notice_result', operationId: command.operationId, succeeded: true, retryable: false,
+      ...await executeNotice(command, client) })
+  } catch (reason) {
+    emit({ type: 'notice_result', operationId: safeCorrelationId(command?.operationId),
+      succeeded: false, retryable: reason?.retryable !== false, error: safeError(reason) })
+  }
+}
+
 // Shows or clears "Thinking…" on the bot in one server (SDK setBotState, op 822). Core decides
 // when and refreshes it before its TTL ends, so a lost clear expires on its own.
 export async function handleBotState(command, activeClient = client) {
@@ -6910,6 +6999,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'question_retire') {
       void sendQueue.run(() => handleQuestionRetire(value)).catch((reason) => emit({
         type: 'question_retire_result', operationId: safeCorrelationId(value?.operationId),
+        succeeded: false, retryable: true, error: safeError(reason),
+      }))
+    } else if (value?.type === 'notice') {
+      void sendQueue.run(() => handleNotice(value)).catch((reason) => emit({
+        type: 'notice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'activity') {

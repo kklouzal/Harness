@@ -96,7 +96,8 @@ internal static class OpenAiCompatibleRequestBuilder
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
         ProviderThinkingProfile? thinkingProfile = null,
         string? providerType = null,
-        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes)
+        int mediaBudget = HarnessProviderLimits.MaxMediaInputBytes,
+        bool continueFinalMessage = false)
     {
         ValidateModelCapabilities(thinkingProfile ?? ProviderThinkingProfile.Unknown, messages,
             tools is null || tools.Count > 0, false, EffectiveBudgetControl(thinkingProfile,
@@ -122,6 +123,12 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["seed"] = seed;
         if (requestOptions.BackgroundPriority)
             payload["priority"] = "background";
+        if (continueFinalMessage)
+        {
+            // vLLM: render the final assistant message open-ended and continue it; the two flags are exclusive.
+            payload["continue_final_message"] = true;
+            payload["add_generation_prompt"] = false;
+        }
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasMediaInput), mediaBudget);
     }

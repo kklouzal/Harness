@@ -24,7 +24,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         OpenAiCompatibleRequestOptions requestOptions = default,
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget",
-        string? reasoningEffort = null)
+        string? reasoningEffort = null,
+        bool continueFinalMessage = false)
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
         var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
@@ -47,7 +48,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             thinkingControl: control,
             thinkingTokenBudget: thinkingTokenBudget,
             thinkingTokenBudgetFieldName: thinkingTokenBudgetFieldName,
-            thinkingProfile: profile, providerType: provider.Type);
+            thinkingProfile: profile, providerType: provider.Type,
+            continueFinalMessage: continueFinalMessage);
 
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
             provider, "v1/chat/completions", requestBytes);
@@ -426,4 +428,7 @@ internal sealed class ProviderTextCompletionException(
 }
 
 internal sealed class ProviderTransientCompletionException(int statusCode)
-    : ProviderUnavailableException($"Provider temporarily rejected completion (HTTP {statusCode}).");
+    : ProviderUnavailableException($"Provider temporarily rejected completion (HTTP {statusCode}).")
+{
+    internal int StatusCode { get; } = statusCode;
+}

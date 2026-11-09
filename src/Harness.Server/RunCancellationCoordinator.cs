@@ -4,6 +4,10 @@ internal sealed class RunCancellationCoordinator : IDisposable
     private readonly Dictionary<Guid, Entry> _entries = [];
     private bool _disposed;
 
+    // Told about a cancellation for a run that no worker currently executes: a run paused for its provider
+    // (RunProviderPauses), whose end has no worker to observe it.
+    internal Action<Guid>? UnregisteredCancellation { get; set; }
+
     internal Registration Register(Guid runId, CancellationToken hostToken)
     {
         lock (_gate)
@@ -29,7 +33,8 @@ internal sealed class RunCancellationCoordinator : IDisposable
             if (_disposed) return;
             _entries.TryGetValue(runId, out entry);
         }
-        entry?.Source.Cancel();
+        if (entry is null) UnregisteredCancellation?.Invoke(runId);
+        else entry.Source.Cancel();
     }
 
     private void Complete(Guid runId, Entry entry)

@@ -32,6 +32,8 @@ internal interface IProviderTurnExecutor
     // True when the provider's wire request carries HarnessTurnRequest.SamplingSeed.
     // Otherwise ValidateCore refuses a seed instead of ignoring it.
     bool SupportsSamplingSeed => false;
+    // True when the provider continues a final assistant message (HarnessTurnRequest.ContinueFinalMessage).
+    bool SupportsAssistantContinuation => false;
 
     // Resolve once for the immutable run/model snapshot, before media tool
     // execution. Transport support alone does not establish model modalities.

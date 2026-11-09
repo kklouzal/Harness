@@ -8,6 +8,11 @@
 // retries instead of retrying earlier than the provider asked. Everything else
 // (other 4xx, protocol and schema failures, context admission refusals, output
 // limits, the provider's own stream error events) is not retried.
+//
+// Classify is also the one definition of "provider down" for the outage pause
+// (ProviderOutage.cs): the same failures, plus a stream that disconnects after
+// output (a Connection failure carrying a partial turn). A timeout after output
+// is not an outage: a model that stalls mid-turn would stall again.
 internal static class ProviderTransientRetry
 {
     internal const int MaxRetries = 3;
@@ -32,14 +37,40 @@ internal static class ProviderTransientRetry
         ProviderHttpStatusException { StatusCode: >= 500 and <= 599 } status =>
             new(FailureKind.ServerError, status.StatusCode, status.RetryAfter),
         ProviderHttpStatusException => null,
+        // Exact counting, metadata and template requests (OpenAiCompatibleContextService) keep the status they were refused with.
+        ProviderContextDiagnosticException { StatusCode: System.Net.HttpStatusCode.TooManyRequests } =>
+            new(FailureKind.RateLimited, 429, null),
+        ProviderContextDiagnosticException { StatusCode: { } status } when (int)status is >= 500 and <= 599 =>
+            new(FailureKind.ServerError, (int)status, null),
+        ProviderContextDiagnosticException { StatusCode: not null } => null,
+        // Non-streaming maintenance completions (OpenAiChatTransport.CompleteNonStreamingAsync).
+        ProviderTransientCompletionException { StatusCode: 429 } => new(FailureKind.RateLimited, 429, null),
+        ProviderTransientCompletionException transient => new(FailureKind.ServerError, transient.StatusCode, null),
         OperationCanceledException when providerDeadlineExpired => new(FailureKind.Timeout, null, null),
         ProviderUnavailableException { InnerException: OperationCanceledException or TimeoutException } =>
             new(FailureKind.Timeout, null, null),
         // The transport boundary wraps connect/send failures; the stream parser
-        // reports a read disconnect with its (here empty) partial output.
-        ProviderUnavailableException { InnerException: HttpRequestException or IOException } =>
+        // reports a read disconnect with its partial output (empty before output).
+        ProviderUnavailableException { InnerException: { } inner } when Unreachable(inner) =>
             new(FailureKind.Connection, null, null),
         _ => null
+    };
+
+    // DNS, connect, reset and a response that ended early. A TLS, protocol or proxy
+    // failure is a configuration fault that waiting does not cure.
+    internal static bool IsUnreachable(Exception inner) => Unreachable(inner);
+
+    private static bool Unreachable(Exception inner) => inner switch
+    {
+        HttpRequestException
+        {
+            HttpRequestError: HttpRequestError.SecureConnectionError or HttpRequestError.HttpProtocolError
+            or HttpRequestError.ProxyTunnelError or HttpRequestError.UserAuthenticationError
+            or HttpRequestError.ConfigurationLimitExceeded or HttpRequestError.InvalidResponse
+            or HttpRequestError.VersionNegotiationError
+        } => false,
+        HttpRequestException or IOException => true,
+        _ => false
     };
 
     // previousRetries counts earlier retries of this same provider call.

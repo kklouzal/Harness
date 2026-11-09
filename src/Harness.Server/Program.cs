@@ -137,7 +137,16 @@ builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<TensorFoldContextService>();
 builder.Services.AddSingleton<TensorFoldServerStatsReader>();
-builder.Services.AddSingleton<BackgroundProviderLoadGate>();
+builder.Services.AddSingleton(sp => new BackgroundProviderLoadGate(sp.GetRequiredService<TensorFoldServerStatsReader>(),
+    sp.GetRequiredService<ILogger<BackgroundProviderLoadGate>>(), sp.GetRequiredService<TimeProvider>(),
+    sp.GetRequiredService<ProviderOutageTracker>()));
+// Pause on provider outage (ProviderOutage.cs): one tracker per provider, shared by runs and background work.
+builder.Services.AddSingleton<IProviderOutageStore, ProviderOutageStore>();
+builder.Services.AddSingleton<IProviderOutageProbe, ProviderOutageProbe>();
+builder.Services.AddSingleton(sp => new ProviderOutageTracker(sp.GetRequiredService<IProviderOutageProbe>(),
+    sp.GetRequiredService<IProviderOutageStore>(), sp.GetRequiredService<ILogger<ProviderOutageTracker>>(),
+    sp.GetRequiredService<TimeProvider>()));
+builder.Services.AddSingleton<RunProviderPauses>();
 builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
@@ -234,6 +243,9 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>(
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelActivityWorker>();
+// Cloak notices for runs paused on a provider outage (ChannelOutageNotices.cs); it attaches to RunProviderPauses.
+builder.Services.AddSingleton<ChannelOutageNotices>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ChannelOutageNotices>());
 builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();
@@ -701,6 +713,7 @@ app.MapCommandEndpoints();
 app.MapConversationTurnEdits();
 app.MapToolCallDetails();
 app.MapGoalLedger();
+app.MapProviderOutages();
 app.MapSkills();
 app.MapWebSearch();
 app.MapPersistentGoals();
