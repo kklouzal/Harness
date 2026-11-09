@@ -200,7 +200,8 @@ internal static class ActiveMemorySchema
             $fn$
             SELECT account.id FROM users account
             WHERE account.state='active'
-              AND EXISTS (SELECT 1 FROM agents agent WHERE agent.owner_user_id=account.id AND agent.active_memory)
+              AND (EXISTS (SELECT 1 FROM agents agent WHERE agent.owner_user_id=account.id AND agent.active_memory)
+                OR EXISTS (SELECT 1 FROM channel_bindings binding WHERE binding.owner_user_id=account.id AND binding.active_memory))
             ORDER BY account.id
             $fn$;
         """;

@@ -113,6 +113,7 @@ builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IC
 builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
+builder.Services.AddHostedService<ActiveMemoryCalibrationWorker>();
 builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();

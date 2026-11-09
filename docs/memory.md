@@ -15,7 +15,75 @@ Failed `memory_search`/`memory_get`/`memory_list` calls say that nothing changed
 
 An explicit remember is durably saved and immediately eligible for lexical recall and direct retrieval. Bounded ranking does not guarantee inclusion in every search; use the acknowledged ID to verify that save. Revisions and forgetting require asynchronous curation, so a queued acknowledgement is not a completed mutation.
 
-The current lexical path ranks Wiki pages and eligible explicit remembers in one database snapshot rather than letting a separate first tier always crowd out fresh requests. Message recall combines configured semantic indexing with lexical and recency signals and diversity bounds. Exact duplicates and suppressed content are excluded. The joint lexical query gives identical Wiki/explicit-recall bodies one result slot before applying the limit; separate stored identities and curator page evidence remain intact. This is exact text deduplication, not semantic merging or a guarantee of completeness. Completed write receipts can remain readable while their original content is no longer eligible for recall; `curated` means reconciliation completed, not that the request was retained verbatim.
+Saved-memory recall ranks [Wiki passages](#wiki-passages) and eligible explicit remembers in one database snapshot rather than letting a separate first tier always crowd out fresh requests. Message recall combines configured semantic indexing with lexical and recency signals and diversity bounds. Exact duplicates and suppressed content are excluded. The joint lexical query gives identical Wiki/explicit-recall bodies one result slot before applying the limit; separate stored identities and curator page evidence remain intact. This is exact text deduplication, not semantic merging or a guarantee of completeness. Completed write receipts can remain readable while their original content is no longer eligible for recall; `curated` means reconciliation completed, not that the request was retained verbatim.
+
+## Active memory
+
+Active memory gives the model one short hint from memory before it answers a user message, without the model having to ask (design: [active memory](design/active-memory.md)). On a new user message in an eligible conversation Harness retrieves candidate memories, decides whether one is relevant enough and, if so, records one note of at most 255 characters before that message:
+
+```text
+[Harness active memory]
+Pets › Neo: Neo the beagle was born on 2019-04-02.
+[/Harness active memory]
+```
+
+Nothing relevant means nothing is added; there are no placeholder notes. The note is data, never an instruction: it is one line, brackets in it become parentheses, and it never contains a block delimiter.
+
+### Settings
+
+| Where | Setting | Values | Default |
+|---|---|---|---|
+| Agent editor → Active memory | Active memory | on / off | off |
+| | Summarize with model | on / off | on |
+| | Include past conversations | on / off | off |
+| Channel binding | Active memory | off / on | off |
+| | Summarize with model | agent's setting / on / off | agent's setting |
+
+Web conversations follow the agent. A Cloak binding decides on/off for its own conversations (and its sub-conversations) whatever the agent says; summarize follows the agent unless the binding overrides it, and past conversations always follow the agent. A **multi-user** binding, or one whose `memory_search` tool is [switched off](channels.md#tools-per-binding), can never have it: the binding editor greys both controls out and shows them off, the API refuses `activeMemory: true` with either, saving either change turns it off, and the database refuses the combination. Each run also checks its own claim (a run of a multi-user channel, or without `memory_search`, gets none). It never runs for subagent children, wake turns, scheduled (cron) runs or other background work. API: `GET`/`PUT /api/agents/{agentId}/active-memory`, binding fields `activeMemory` and `activeMemorySummarize` ([API](api.md#active-memory)).
+
+### When a message gets a note
+
+1. **Trivial messages are skipped**: fewer than two content words after stop words are removed, or a pure acknowledgement ("ok", "thanks", "sounds good", …). A channel message's `[user: NAME]:` prefix, Harness headers and quoted reply context are removed first.
+2. **Query embedding**: one call to the embedding provider with its [query format](#embedding-task-formats).
+3. **Hybrid candidates**: a cosine search and a PostgreSQL English full-text search (an OR of the message's content words) over the [Wiki passages](#wiki-passages) and, when past conversations are on, the transcript vectors, merged by reciprocal-rank fusion (each list adds 1/(60 + rank)). Wiki passages are boosted 1.5×; transcripts keep message recall's small recency weight. The top 20 go on. Past conversations exclude the current conversation, conversations of multi-user bindings and runs of a multi-user channel (other people's words), subagent conversations, hidden (rewound) and suppressed messages, and messages still waiting to be indexed.
+4. **Rerank** (when a [reranking provider](providers.md#reranking) is the default): the top 8 candidates are scored by the cross-encoder.
+5. **Relevance gate**: the top candidate's score (the reranker's probability, else cosine similarity) must reach a threshold, exceed the query's own background by a margin (the median cosine of its vector top 20, or the median of the eight reranked scores with missing ones counted as zero), and either share a content word with the message (a full-text match) or be semantically very close. A generic message lifts every candidate together and fails the margin; a real match stands out. With summarize on, up to four passages that clear the (recall-leaning) gate go to the model; with it off, the single best passage must clear the stricter gate.
+6. **Note**: the [summary](#summarize-with-the-model), or with summarize off the best passage under its source (`Page › Section:` or `Conversation "TITLE" on DATE:`), cut at a word boundary to 255 characters.
+7. **Repetition guards**: a passage whose text already appears in the recent turns, or the memory the previous message was given, is not given again.
+
+Thresholds belong to the embedding/reranker profile (the embedding model and its task formats, plus the reranker model or none), so changing either never silently reuses thresholds measured for another. Harness ships thresholds measured on the deployed models (EmbeddingGemma 2 with its default formats, with Qwen3-Reranker-0.6B or without a reranker; see [`review/active-memory/implementation.md`](../review/active-memory/implementation.md)). A profile with no thresholds injects nothing (`uncalibrated`) until [weekly calibration](#weekly-calibration) fits its own. When the reranker fails, the embedding-only profile's thresholds decide, or nothing does.
+
+Every decision is stored with its scores (numbers only, never text) in `active_memory_notes` and logged at Information with its outcome (`injected`, `trivial`, `no_candidates`, `gated`, `repeated`, `model_none`, `rejected`, `unavailable`, `uncalibrated`) and latency. The agent's Active memory report counts them.
+
+### Summarize with the model
+
+With summarize on, the passages that cleared the gate go to the **compaction provider** with their source (Wiki page and section, or conversation and date) and dedicated instructions (not the compaction prompt): reply `NONE` or one factual note of at most 255 characters drawn only from the passages, with dates for time-sensitive facts, and no advice, instructions, questions or greetings. Thinking is off and the reply is capped at 120 tokens. A reply is accepted only if it is `NONE` or one line that is mostly the passages' own content words (at least two shared and 60 % of its content words); chatty or invented text is rejected, and an over-long note is cut at a word boundary.
+
+The call has 3 s in a text conversation and 2 s on a voice binding. On a timeout, an error, a rejected reply, an unavailable provider or a provider [outage](providers.md#provider-outages), the note is the no-model pick if it passes the strict gate, otherwise nothing. Active memory never reports an outage, never pauses a run and never fails one: every failure is a decision without a note.
+
+### Where the note goes
+
+The note is recorded once per user message (`active_memory_notes`, keyed by the message and an offset) before the first request that carries the message, and every later request renders the same bytes at the same place, so the cached prompt prefix stays valid. It is the innermost frame of its message: other [frames](context.md#project-instructions) wrap it in every window. A user steering follow-up delivered at a tool boundary gets its own note: live it precedes the follow-up message, and on replay it sits where that follow-up's append starts inside the run's input message. Native Codex and Claude Code receive the run input's note through the existing frame path; their own steering lane carries a follow-up without one.
+
+A note lives exactly as long as its message renders verbatim: it is dropped when compaction summarizes that message, kept across provider, model and effort switches (it has no frame window), hidden with a rewound message, removed when the message's text is edited other than by an append, and deleted with the message or conversation. It is never message content, so compaction never summarizes it and memory indexing and Dreaming never see it. **Show Injections** shows it as its own **Harness active memory** card.
+
+### Weekly calibration
+
+Once a week, per agent with active memory on (in the agent or any of its bindings), a background job waits for the [background load gate](providers.md#background-admission) and samples up to 100 recent real user messages of that agent (the last 30 days; no multi-user, wake, cron or subagent runs; trivial messages skipped). It retrieves for each exactly as at runtime, and the compaction provider judges each message's top five candidates (`YES`/`NO`, thinking off, about 500 small local calls). Each gate is then refitted: the thresholds that fire most often while precision on the sample stays at or above the target (90 % strict, 70 % summarize).
+
+Guardrails: at least 40 sampled messages and 8 relevant judgements, or nothing changes (`insufficient`); a threshold moves at most 0.10 per week in the permissive direction, while tightening is unbounded; a result must meet the target on the sample, and when no setting can, thresholds that fall below it give way to the strictest settings until the next week. Every change is a new version (`active_memory_thresholds`) with full history; **Revert** restores an earlier version as a new one, and a manual **override** pins thresholds that calibration then leaves alone (it still reports what it would change). The agent's Active memory section reports how often active memory fired in the last seven days, each run's estimated precision, sample size and changes. A run stores scores, labels and fitted numbers only; message and memory text never leave the provider call, and all data stays inside Harness. A failed run is retried after a day.
+
+### Wiki passages
+
+Recall reads the Wiki as **passages**: each page is split on its headings, then into passages of at most about 600 characters (blocks first, then lines, sentences and words). Each passage keeps a contextual header, `Page: TITLE › SECTION › SUBSECTION`, which is part of its full-text vector and of the text it is embedded with, so a passage keeps its meaning outside its page. A page change queues the page (`memory_wiki_passage_jobs`, by trigger), and the memory index worker rebuilds its passages before message jobs: a passage whose text did not change keeps its vector, a changed one is embedded again. Passages belong to the page's current revision only, so text a page no longer has is never recalled, a deleted page takes its passages with it, and suppressed pages are excluded. Without an embedding provider the passages are still written and searched lexically; a later embedding profile re-queues them.
+
+`memory_search` reads the Wiki through the same index and hybrid ranking (plus the pending explicit remembers, lexically, in the same snapshot): a Wiki result is the passage under its header, with the page's `memory:` ID, and at most two passages of one page. A page whose passages are not yet built at its current revision is matched whole, lexically, so an edit is never invisible while the worker catches up. The result shape and limits are unchanged.
+
+### Embedding task formats
+
+Embedding models trained with task prefixes need them at both ends. Each llama.cpp and vLLM provider has an **embedding query format** and an **embedding document format** (configuration `embeddingQueryFormat`, `embeddingDocumentFormat`; `{text}` is required once, `{title}` may appear once in the document format). Blank means EmbeddingGemma 2's retrieval prompts from its model card: queries `task: search result | query: {text}`, documents `title: {title} | text: {text}`, with `title: none` for a document without a title. Messages and consolidation pages are embedded without a title; a Wiki passage with its page title and header. Use `{text}` alone for a model without prefixes.
+
+The formats change every stored vector, so they are part of the [embedding-space identity](#served-embedding-space-changes): the defaults are fixed by the index policy version and a configured format by the provider configuration. Releasing them, or changing a format, rebuilds every message, Wiki-page and passage vector through the normal backfill; search only ever compares vectors of the current fingerprint, so old and new are never mixed, and conversation recall covers only the rebuilt part until the rebuild completes (its `note` says so). The space guard re-embeds its samples with the same document format.
 
 ## Curation
 
@@ -158,6 +226,6 @@ The existing Dream final-review backlog can remain high while first-pass useful 
 
 ## Implementation reference
 
-[`MemoryTools.cs`](../src/Harness.Server/MemoryTools.cs); [`MemoryMaintenanceStore.cs`](../src/Harness.Server/MemoryMaintenanceStore.cs); [`MemoryCuratorWorker.cs`](../src/Harness.Server/MemoryCuratorWorker.cs); [`MemoryWikiEndpoints.cs`](../src/Harness.Server/MemoryWikiEndpoints.cs); [`MemoryWikiEditorial.cs`](../src/Harness.Server/MemoryWikiEditorial.cs); [`MemoryWikiOperations.cs`](../src/Harness.Server/MemoryWikiOperations.cs); [`AttachmentIndexProjection.cs`](../src/Harness.Server/AttachmentIndexProjection.cs); [`AttachmentSql.cs`](../src/Harness.Server/AttachmentSql.cs); [`StorageGovernance.cs`](../src/Harness.Server/StorageGovernance.cs).
+[`MemoryTools.cs`](../src/Harness.Server/MemoryTools.cs); [`ActiveMemoryService.cs`](../src/Harness.Server/ActiveMemoryService.cs); [`ActiveMemoryGate.cs`](../src/Harness.Server/ActiveMemoryGate.cs); [`ActiveMemoryCalibration.cs`](../src/Harness.Server/ActiveMemoryCalibration.cs); [`MemoryRecallSearch.cs`](../src/Harness.Server/MemoryRecallSearch.cs); [`WikiPassages.cs`](../src/Harness.Server/WikiPassages.cs); [`EmbeddingTaskFormats.cs`](../src/Harness.Server/EmbeddingTaskFormats.cs); [`MemoryMaintenanceStore.cs`](../src/Harness.Server/MemoryMaintenanceStore.cs); [`MemoryCuratorWorker.cs`](../src/Harness.Server/MemoryCuratorWorker.cs); [`MemoryWikiEndpoints.cs`](../src/Harness.Server/MemoryWikiEndpoints.cs); [`MemoryWikiEditorial.cs`](../src/Harness.Server/MemoryWikiEditorial.cs); [`MemoryWikiOperations.cs`](../src/Harness.Server/MemoryWikiOperations.cs); [`AttachmentIndexProjection.cs`](../src/Harness.Server/AttachmentIndexProjection.cs); [`AttachmentSql.cs`](../src/Harness.Server/AttachmentSql.cs); [`StorageGovernance.cs`](../src/Harness.Server/StorageGovernance.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)

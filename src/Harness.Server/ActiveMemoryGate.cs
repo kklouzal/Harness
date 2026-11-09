@@ -221,8 +221,8 @@ internal sealed record ActiveMemoryGateResult(bool Passed, IReadOnlyList<ActiveM
 
 /// <summary>
 /// The relevance gate (section 7). The top candidate's score (reranker when present, else cosine) must reach the
-/// threshold and exceed the query's own background (the median of its top 20, missing ranks counted as zero for a
-/// reranker) by the margin, and either share a content word with the query (a full-text match) or be semantically very
+/// threshold and exceed the query's own background by the margin: the median cosine of its vector top 20, or, reranked,
+/// the median of the reranked top <see cref="ActiveMemoryService.RerankDepth"/> (missing ranks counted as zero), and either share a content word with the query (a full-text match) or be semantically very
 /// close (a paraphrase). The summarize gate passes up to four candidates that clear it; the strict gate passes one.
 /// </summary>
 internal static class ActiveMemoryGate
@@ -237,8 +237,10 @@ internal static class ActiveMemoryGate
         double Score(ActiveMemoryCandidate candidate) => reranked ? candidate.Rerank ?? 0 : candidate.Cosine ?? -1;
         var ordered = candidates.OrderByDescending(Score).ThenByDescending(candidate => candidate.Fused)
             .ThenBy(candidate => candidate.Key, StringComparer.Ordinal).ToArray();
+        // The reranker scores only the top RerankDepth of the fused list; a missing one counts as irrelevant (zero).
         var background = reranked
-            ? Median(ordered.Take(BackgroundSize).Select(Score).Concat(Enumerable.Repeat(0.0, Math.Max(0, BackgroundSize - ordered.Length))))
+            ? Median(ordered.Take(ActiveMemoryService.RerankDepth).Select(Score)
+                .Concat(Enumerable.Repeat(0.0, Math.Max(0, ActiveMemoryService.RerankDepth - ordered.Length))))
             : Median(vectorBackground.Take(BackgroundSize));
         bool Clears(ActiveMemoryCandidate candidate) => Score(candidate) >= thresholds.MinScore
             && Score(candidate) - background >= thresholds.MinMargin

@@ -403,6 +403,18 @@ The `conversation-state` snapshot lists pending requests as `mcpElicitations: [{
 | `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 | `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 
+### Active memory
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/agents/{agentId}/active-memory` | — | The owned agent's [active memory](memory.md#active-memory) settings and report: `{ enabled, summarize, pastConversations, profile, usage, calibrations }`. `profile` is `null` without an enabled embedding default, else `{ key, calibrated, source ("none", "built_in", "calibration", "override", "revert", "reset"), version, pinned, thresholds, history }` for the current embedding/reranker profile; `thresholds` is `{ strict, summarize }`, each `{ minScore, minMargin, semanticBypass }`, and `history` the newest 20 stored versions. `usage` counts the last seven days' decisions (`{ since, evaluated, injected, outcomes }`); `calibrations` are the newest five weekly runs with their numeric report. `404` for a missing or foreign agent. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
+| `PUT /api/agents/{agentId}/active-memory` | `{ enabled, summarize, pastConversations }`, all required booleans | Saves the agent settings and returns the view. No provider continuation is reset. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
+| `PUT /api/agents/{agentId}/active-memory/override` | `{ thresholds: { strict, summarize } }` | A pinned manual override for the current profile, as a new version; weekly calibration leaves it unchanged. `400` for non-finite or out-of-range values (`minScore` and `semanticBypass` −1..1, `minMargin` 0..2); `409` without an embedding default. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
+| `DELETE /api/agents/{agentId}/active-memory/override` | — | A new unpinned version with the latest calibrated thresholds, else the built-in ones; `409` when the profile has neither. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
+| `POST /api/agents/{agentId}/active-memory/revert` | `{ version }` | A new version with that version's thresholds and pin; `404` when the version does not exist for the current profile. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
+
+Channel binding create and update accept `activeMemory` (boolean) and `activeMemorySummarize` (`"agent"`, `"on"`, `"off"`), both optional (omitted keeps the current values; a new binding is off and follows the agent), and binding responses return both. `activeMemory: true` with `multiUser: true` or with `memory_search` in `disabledTools` is `400`; a binding that becomes multi-user or loses `memory_search` is turned off.
+
 ### Commands and templates
 
 Command semantics, template format, precedence and expansion are in [Commands and templates](commands.md).

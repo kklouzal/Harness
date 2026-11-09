@@ -97,44 +97,60 @@ internal sealed partial class ActiveMemoryService(
     private async Task<Decision> DecideAsync(Input input, Eligibility eligibility, CancellationToken cancellationToken)
     {
         var mode = eligibility.Summarize ? "summarize" : "strict";
+        var owner = input.Claim.OwnerUserId;
         var query = ActiveMemoryText.Query(input.Text);
         if (ActiveMemoryText.IsTrivial(query)) return new(ActiveMemoryOutcomes.Trivial, null, [], "{}", mode);
-        var words = ActiveMemoryText.ContentWords(query);
+        // Thresholds first: an uncalibrated profile costs no provider call.
+        var embeddingProvider = await providerRegistry.GetDefaultEmbeddingAsync(owner, cancellationToken);
+        if (embeddingProvider is not { Enabled: true }) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"embedding"}""", mode);
+        var reranker = await ResolveRerankerAsync(owner, cancellationToken);
+        var withoutReranker = await ReadThresholdsAsync(owner, eligibility.AgentId, ActiveMemoryProfile.Key(embeddingProvider, null), cancellationToken);
+        var thresholds = reranker is null ? null
+            : await ReadThresholdsAsync(owner, eligibility.AgentId, ActiveMemoryProfile.Key(embeddingProvider, reranker.Value.Provider), cancellationToken);
+        if (thresholds is null) reranker = null;
+        thresholds ??= withoutReranker;
+        if (thresholds is null) return new(ActiveMemoryOutcomes.Uncalibrated, null, [], "{}", mode);
+        var retrieval = await RetrieveAsync(owner, eligibility.AgentId, input.Claim.ConversationId, query, eligibility.PastConversations,
+            reranker, cancellationToken);
+        if (retrieval is null) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"embedding"}""", mode);
+        if (retrieval.Candidates.Count == 0) return new(ActiveMemoryOutcomes.NoCandidates, null, [], ActiveMemoryGate.ScoresJson(null, 0, false), mode);
+        if (reranker is not null && !retrieval.Reranked)
+        {
+            // The reranker failed: the embedding-only profile's thresholds decide, or nothing does.
+            if (withoutReranker is null) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"rerank"}""", mode);
+            thresholds = withoutReranker;
+        }
+        return await ConcludeAsync(input, eligibility, query, retrieval.Candidates, retrieval.Background, retrieval.Reranked, thresholds, cancellationToken);
+    }
+
+    /// <summary>Candidates for one query as the gate sees them; null when the query cannot be embedded.</summary>
+    internal sealed record Retrieval(IReadOnlyList<ActiveMemoryCandidate> Candidates, IReadOnlyList<double> Background, bool Reranked,
+        ProviderConfig Embedding);
+
+    /// <summary>
+    /// Query embedding, hybrid search and, with a reranker, reranking of the top <see cref="RerankDepth"/> (which then become
+    /// the candidate list). Shared by the per-message decision and weekly calibration, so both measure the same thing.
+    /// </summary>
+    internal async Task<Retrieval?> RetrieveAsync(Guid owner, Guid agent, Guid? excludeConversation, string query, bool pastConversations,
+        (ProviderConfig Provider, IProviderRerankingCapability Capability)? reranker, CancellationToken cancellationToken)
+    {
         MemoryStore.QueryEmbedding embedding;
         using (var embed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
             embed.CancelAfter(EmbeddingBudget);
-            try { embedding = await memoryStore.EmbedQueryAsync(input.Claim.OwnerUserId, query, embed.Token); }
+            try { embedding = await memoryStore.EmbedQueryAsync(owner, query, embed.Token); }
             catch (ConversationRecallUnavailableException) when (!cancellationToken.IsCancellationRequested)
             {
-                return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"embedding"}""", mode);
+                return null;
             }
         }
-        var reranker = await ResolveRerankerAsync(input.Claim.OwnerUserId, cancellationToken);
-        var thresholds = reranker is null ? null
-            : await ReadThresholdsAsync(input.Claim.OwnerUserId, eligibility.AgentId, ActiveMemoryProfile.Key(embedding.Provider, reranker.Value.Provider), cancellationToken);
-        if (thresholds is null) reranker = null;
-        thresholds ??= await ReadThresholdsAsync(input.Claim.OwnerUserId, eligibility.AgentId, ActiveMemoryProfile.Key(embedding.Provider, null), cancellationToken);
-        if (thresholds is null) return new(ActiveMemoryOutcomes.Uncalibrated, null, [], "{}", mode);
-        var search = await new MemoryRecallSearch(connectionString).SearchAsync(input.Claim.OwnerUserId, eligibility.AgentId, words, embedding,
-            new(eligibility.PastConversations, input.Claim.ConversationId, ExplicitRemembers: false, WholePageFallback: false),
+        var search = await new MemoryRecallSearch(connectionString).SearchAsync(owner, agent, ActiveMemoryText.ContentWords(query), embedding,
+            new(pastConversations, excludeConversation, ExplicitRemembers: false, WholePageFallback: false),
             MemoryRecallSearch.ListSize, cancellationToken);
-        if (search.Candidates.Count == 0) return new(ActiveMemoryOutcomes.NoCandidates, null, [], ActiveMemoryGate.ScoresJson(null, 0, false), mode);
-        var candidates = search.Candidates;
-        var reranked = false;
-        if (reranker is { } rerank)
-        {
-            var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, candidates, cancellationToken);
-            if (scored is not null) (candidates, reranked) = (scored, true);
-            else
-            {
-                // The reranker failed: the embedding-only profile's thresholds decide, or nothing does.
-                thresholds = await ReadThresholdsAsync(input.Claim.OwnerUserId, eligibility.AgentId,
-                    ActiveMemoryProfile.Key(embedding.Provider, null), cancellationToken);
-                if (thresholds is null) return new(ActiveMemoryOutcomes.Unavailable, null, [], """{"stage":"rerank"}""", mode);
-            }
-        }
-        return await ConcludeAsync(input, eligibility, query, candidates, search.VectorBackground, reranked, thresholds, cancellationToken);
+        if (search.Candidates.Count == 0 || reranker is not { } rerank) return new(search.Candidates, search.VectorBackground, false, embedding.Provider);
+        var scored = await TryRerankAsync(rerank.Provider, rerank.Capability, query, search.Candidates, cancellationToken);
+        return scored is null ? new(search.Candidates, search.VectorBackground, false, embedding.Provider)
+            : new(scored, search.VectorBackground, true, embedding.Provider);
     }
 
     // Gate, repetition guards, note. Shared by DecideAsync and the calibration harness's offline replay.
@@ -209,7 +225,7 @@ internal sealed partial class ActiveMemoryService(
 
     internal static string Block(string note) => BlockOpen + "\n" + note + "\n" + BlockClose;
 
-    private async Task<(ProviderConfig Provider, IProviderRerankingCapability Capability)?> ResolveRerankerAsync(Guid owner, CancellationToken cancellationToken)
+    internal async Task<(ProviderConfig Provider, IProviderRerankingCapability Capability)?> ResolveRerankerAsync(Guid owner, CancellationToken cancellationToken)
     {
         var provider = await providerRegistry.GetDefaultRerankingAsync(owner, cancellationToken);
         if (provider is null || !provider.Enabled || outages?.Get(provider.Id) is not null
