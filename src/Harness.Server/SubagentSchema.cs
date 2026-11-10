@@ -306,11 +306,15 @@ internal static class SubagentSchema
     /// Schema 15 (review/subagents/plan-audit-fixes.md): a member's background job notifies the member, which it wakes (plan
     /// section 8), instead of being moved to its parent once the member's run had ended. Notices schema 14 moved to a parent
     /// and that are still undelivered and unreserved go back to a live member (under its own execution scope); a retired
-    /// member's are deleted (it never runs again; its parent had its report). The release's function changes (the wake
+    /// member's are deleted (it never runs again; its parent had its report). team_members.retire_deferred_at marks an
+    /// inactivity retirement waiting for cancelled jobs. The release's function changes (the wake
     /// predicates, harness_team_turn_start, harness_owners_with_subagent_work) are rewritten by the steps that define them.
     /// Applied after the schema-14 step; idempotent.
     /// </summary>
     internal const string MemberJobNoticesSql = """
+        -- An inactivity retirement waiting for the member's cancelled jobs to settle (the parent's own retire request is
+        -- retire_requested_at, which stands); a new activation of the member clears it.
+        ALTER TABLE team_members ADD COLUMN IF NOT EXISTS retire_deferred_at timestamptz;
         WITH routed AS (
             SELECT wake.id, job.conversation_id, origin.execution_scope_id, origin.channel_origin_event_id,
                 member.retired_at IS NOT NULL AS retired

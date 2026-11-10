@@ -49,8 +49,9 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
    waking message and no report or job notice about to wake it retires when its last activity is older than the setting,
    when retirement was requested, or when its creation receipt is hidden. Its background jobs are cancelled first, through
    the job store's own cancellation path (`ExecJobStore.CancelAsync`, after the retirement decision commits; the member is
-   marked `retire_requested_at`, so the cancellation notices wake nobody), and it retires on a later pass once they have
-   settled. Retirement deletes every undelivered wake of its conversation (held messages, its wait and timeout, notices
+   marked `retire_deferred_at`, or keeps the parent's `retire_requested_at`, so the cancellation notices wake nobody), and
+   it retires on a later pass once they have settled. A new activation in the meantime clears `retire_deferred_at` (it is
+   activity); the parent's request stands. The decision, the mark and the wake deletion are one statement. Retirement deletes every undelivered wake of its conversation (held messages, its wait and timeout, notices
    from its children, its jobs' notices: nobody can act on them) and sets `retired_at`; the conversation stays (owner rule,
    plan revision 4). The worker sleeps until the next retirement or reminder is due (`ReconcileAsync` returns the delay).
 6. **Background jobs** (schema 15). A member's job notifies the member: at its next boundary while it runs, and as a wake
