@@ -1595,13 +1595,81 @@ internal sealed partial class CodingService(
             branch.DefaultBranch, project, branch.SyncOperation, cancellationToken);
     }
 
+    /// <summary>
+    /// An isolated member's view of its source (parent's) branch between guard checks: the tip last seen there and when
+    /// (database time). Held by the member's run session (CodingRunSession) for the source-branch guard rule.
+    /// </summary>
+    internal sealed class SourceWatch(string tip, DateTime at)
+    {
+        internal string Tip { get; set; } = tip;
+        internal DateTime At { get; set; } = at;
+    }
+
+    /// <summary>The source branch's tip now, for an isolated member's run (null for any other conversation).</summary>
+    internal async Task<SourceWatch?> WatchSourceAsync(CodingWorktree worktree, CancellationToken cancellationToken)
+    {
+        var branch = worktree.Branch;
+        if (branch.SourceConversationId is null
+            || await engine.ResolveAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}^{{commit}}", cancellationToken) is not { } tip)
+            return null;
+        var (now, _) = await SourceActivityAsync(branch, null, cancellationToken);
+        return new(tip, now);
+    }
+
+    // The database time, and whether the source conversation worked since `since`: a run queued or running now, one that
+    // overlapped the interval, or an open terminal (its row lives until the PTY's cleanup is confirmed).
+    private async Task<(DateTime Now, bool Active)> SourceActivityAsync(CodingBranch member, DateTime? since,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT clock_timestamp(),
+                EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=@source AND r.owner_user_id=@owner
+                    AND (r.status IN ('queued','running') OR r.completed_at IS NULL OR r.completed_at >= @since))
+                OR EXISTS(SELECT 1 FROM coding_terminals t WHERE t.conversation_id=@source AND t.owner_user_id=@owner);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("source", member.SourceConversationId!.Value);
+        command.Parameters.AddWithValue("owner", member.OwnerUserId);
+        command.Parameters.Add(new NpgsqlParameter("since", NpgsqlTypes.NpgsqlDbType.TimestampTz) { Value = (object?)since ?? DateTime.UnixEpoch });
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.GetDateTime(0), reader.GetBoolean(1));
+    }
+
+    /// <summary>
+    /// The source-branch rule for an isolated member (implementation-r4 O4): its parent's branch moved since the last check
+    /// to a commit of the member's own history (not back to an earlier tip of its own, a restore or rewind), while the parent
+    /// conversation did not work at all in that interval (no run, no open terminal). Only the member's raw git (or another
+    /// agent's, also not its parent's) can have done that: the parent's own writes need its run or terminal, and Harness's
+    /// writes for the user (a parked-branch merge, a restore) make new commits or move back. While the branch stays moved the
+    /// rule keeps reporting the tip it expects; once it is restored, or the parent moves on, the watch follows.
+    /// </summary>
+    private async Task<GitInvariantViolation?> SourceMovedAsync(CodingWorktree worktree, SourceWatch watch, CancellationToken cancellationToken)
+    {
+        var branch = worktree.Branch;
+        var current = await engine.ResolveAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}^{{commit}}", cancellationToken);
+        var (now, active) = await SourceActivityAsync(branch, watch.At, cancellationToken);
+        var previous = watch.Tip;
+        if (current is null || current == previous) { watch.At = now; return null; }
+        if (!active && !await engine.IsAncestorAsync(worktree.Root, current, previous, cancellationToken)
+            && await engine.IsAncestorAsync(worktree.Root, current, "HEAD", cancellationToken))
+            return new("source_branch_moved",
+                $"Your parent's branch {branch.BaseBranch} was moved from {previous[..12]} to {current[..12]}, a commit of your own branch. " +
+                $"Only your parent changes its branch (it merges your work with git_sync source). Put it back with " +
+                $"`git update-ref refs/heads/{branch.BaseBranch} {previous} {current}`.");
+        (watch.Tip, watch.At) = (current, now);
+        return null;
+    }
+
     /// <summary>Runs the guard and records/resolves its diagnostics; returns the violations (never throws).</summary>
     internal async Task<IReadOnlyList<GitInvariantViolation>> GuardAsync(CodingWorktree worktree, Guid? runId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, SourceWatch? source = null)
     {
         try
         {
             var violations = await CheckInvariantsAsync(worktree, cancellationToken);
+            if (source is not null && await SourceMovedAsync(worktree, source, cancellationToken) is { } moved)
+                violations = [.. violations, moved];
             foreach (var violation in violations)
                 await DiagnoseAsync(worktree.Branch, runId, "invariant_violation", violation.Code, violation.Message);
             await Store.ResolveDiagnosticsAsync(worktree.Branch.OwnerUserId, worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
