@@ -1625,11 +1625,11 @@ internal sealed partial class CodingService(
     internal async Task<SourceWatch?> WatchSourceAsync(CodingWorktree worktree, CancellationToken cancellationToken)
     {
         var branch = worktree.Branch;
-        if (branch.SourceConversationId is null
-            || await engine.ResolveAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}^{{commit}}", cancellationToken) is not { } tip)
-            return null;
+        if (branch.SourceConversationId is null) return null;
+        // The time first, then the tip: a move between the two is then inside the next interval, not before the watch.
         var (now, _) = await SourceActivityAsync(branch, null, cancellationToken);
-        return new(tip, now);
+        return await engine.ResolveAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}^{{commit}}", cancellationToken) is { } tip
+            ? new(tip, now) : null;
     }
 
     // The database time, and whether the source conversation worked since `since`: a run queued or running now, one that
@@ -1655,20 +1655,25 @@ internal sealed partial class CodingService(
     /// <summary>
     /// The source-branch rule for an isolated member (implementation-r4 O4): its parent's branch moved since the last check
     /// to a commit of the member's own history (not back to an earlier tip of its own, a restore or rewind), while the parent
-    /// conversation did not work at all in that interval (no run, no open terminal). Only the member's raw git (or another
-    /// agent's, also not its parent's) can have done that: the parent's own writes need its run or terminal, and Harness's
-    /// writes for the user (a parked-branch merge, a restore) make new commits or move back. While the branch stays moved the
+    /// conversation did not work at all in that interval (no run, no open terminal), and not by Harness (its reflog entry:
+    /// every server move of a branch goes through GitEngine.MoveRefAsync, a user's redo of a rewind among them). Only the
+    /// member's raw git (or another agent's, also not its parent's) can have done that: the parent's own writes need its run
+    /// or terminal. While the branch stays moved the
     /// rule keeps reporting the tip it expects; once it is restored, or the parent moves on, the watch follows.
     /// </summary>
     private async Task<GitInvariantViolation?> SourceMovedAsync(CodingWorktree worktree, SourceWatch watch, CancellationToken cancellationToken)
     {
         var branch = worktree.Branch;
-        var current = await engine.ResolveAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}^{{commit}}", cancellationToken);
+        // The time first (and the parent's activity up to it), then the tip: a parent move that lands between the two
+        // belongs to the next interval, whose activity check then sees the parent's run.
         var (now, active) = await SourceActivityAsync(branch, watch.At, cancellationToken);
+        var reference = $"refs/heads/{branch.BaseBranch}";
+        var current = await engine.ResolveAsync(worktree.Root, reference + "^{commit}", cancellationToken);
         var previous = watch.Tip;
         if (current is null || current == previous) { watch.At = now; return null; }
         if (!active && !await engine.IsAncestorAsync(worktree.Root, current, previous, cancellationToken)
-            && await engine.IsAncestorAsync(worktree.Root, current, "HEAD", cancellationToken))
+            && await engine.IsAncestorAsync(worktree.Root, current, "HEAD", cancellationToken)
+            && !await engine.MovedByHarnessAsync(worktree.Root, reference, current, cancellationToken))
             return new("source_branch_moved",
                 $"Your parent's branch {branch.BaseBranch} was moved from {previous[..12]} to {current[..12]}, a commit of your own branch. " +
                 $"Only your parent changes its branch (it merges your work with git_sync source). Put it back with " +

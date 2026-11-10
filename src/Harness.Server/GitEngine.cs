@@ -214,9 +214,28 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal Task SetRefAsync(ExecRootDescriptor root, string reference, string commit, CancellationToken token) =>
         RequireAsync(root, ["update-ref", reference, commit], token: token);
 
-    /// <summary>Compare-and-swap of a branch or ref from <paramref name="expected"/> to <paramref name="commit"/>.</summary>
+    /// <summary>
+    /// Compare-and-swap of a branch or ref from <paramref name="expected"/> to <paramref name="commit"/>. The reflog entry
+    /// says Harness made the move (<see cref="HarnessMoveMessage"/>), which the source-branch guard rule reads
+    /// (<see cref="MovedByHarnessAsync"/>).
+    /// </summary>
     internal Task MoveRefAsync(ExecRootDescriptor root, string reference, string commit, string expected, CancellationToken token) =>
-        RequireAsync(root, ["update-ref", reference, commit, expected], token: token);
+        RequireAsync(root, ["update-ref", "-m", HarnessMoveMessage, reference, commit, expected], token: token);
+
+    internal const string HarnessMoveMessage = "harness: moved by Harness";
+
+    /// <summary>
+    /// Whether the newest reflog entry of <paramref name="reference"/> is Harness's move to <paramref name="commit"/>: a turn
+    /// commit, a milestone, a restore or redo, a merge. An agent can write the same message with raw git, which only hides
+    /// its own move from the guard (the rule is best effort, not a boundary).
+    /// </summary>
+    internal async Task<bool> MovedByHarnessAsync(ExecRootDescriptor root, string reference, string commit, CancellationToken token)
+    {
+        var result = await RunAsync(root, ["log", "-g", "-1", "--format=%H%x00%gs", reference, "--"], token: token);
+        if (result.Status != "succeeded") return false;
+        var entry = Encoding.UTF8.GetString(result.Stdout).TrimEnd('\n').Split('\0');
+        return entry is [var sha, var message] && sha == commit && message == HarnessMoveMessage;
+    }
 
     /// <summary>Deletes refs in one transaction (<c>update-ref --stdin</c>); absent refs are fine.</summary>
     internal async Task DeleteRefsAsync(ExecRootDescriptor root, IReadOnlyList<string> references, CancellationToken token)
@@ -526,10 +545,13 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     /// unlinkat on the worktree's git directory, reached from the owner's root through the same no-follow chain the sandbox
     /// opens (ExecSandboxRoots: projects/&lt;project&gt;/repo.git/worktrees/&lt;conversation&gt;), so the unlink is confined by itself;
     /// the entry may be anything, and unlinking removes only the entry. The caller holds the worktree's git lane.
+    /// <paramref name="completed"/>: git_sync's rebase just finished. Every commit it picked wrote CHERRY_PICK_HEAD and
+    /// failed to delete it the same way, a clean rebase included, so the guard reported a cherry-pick in progress after it;
+    /// nothing else can have written it (a rebase refuses to start during a cherry-pick, and the lane excludes the rest).
     /// </summary>
-    private static void RemoveCherryPickHead(ExecRootDescriptor root, string serverAdministration)
+    private static void RemoveCherryPickHead(ExecRootDescriptor root, string serverAdministration, bool completed = false)
     {
-        if (!SyncInProgress(serverAdministration, merge: false)) return;
+        if (!completed && !SyncInProgress(serverAdministration, merge: false)) return;
         if (root.ProjectId is not { } project || root.ConversationId is not { } conversation)
             throw new InvalidOperationException("A rebase's CHERRY_PICK_HEAD is removed only in a coding worktree.");
         string[] segments = [.. ExecutionRootLayout.ProjectSegments(project), ExecutionRootLayout.RepositoryDirectory,
@@ -673,7 +695,11 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         if (!SyncInProgress(serverAdministration, merge))
         {
-            if (result.Status == "succeeded") return new("completed", [], null);
+            if (result.Status == "succeeded")
+            {
+                if (!merge) RemoveCherryPickHead(root, serverAdministration, completed: true);
+                return new("completed", [], null);
+            }
             throw Failure(merge ? "merge" : "rebase", result);
         }
         if (!merge) RemoveCherryPickHead(root, serverAdministration);
