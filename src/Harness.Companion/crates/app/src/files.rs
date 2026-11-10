@@ -14,7 +14,7 @@ use std::time::Instant;
 pub const READ_MAX_BYTES: usize = FILE_READ_BYTES_MAX as usize;
 /// Largest `file.write` body the control-message limit allows after base64.
 pub const WRITE_MAX_BYTES: usize = FILE_WRITE_BYTES_MAX as usize;
-/// Whole-file digests are computed up to this size; above it `sha256` is empty.
+/// `file.read` digests the whole file up to this size; above it `sha256` is empty.
 pub const DIGEST_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const LIST_DEFAULT: i32 = 1000;
 const SEARCH_DEFAULT: i32 = 200;
@@ -72,15 +72,12 @@ pub fn regular_file(path: &Path) -> Result<std::fs::Metadata, CallError> {
     Ok(metadata)
 }
 
-fn digest_within(path: &Path, size: u64) -> Option<String> {
-    (size <= DIGEST_MAX_BYTES).then(|| crate::artifacts::digest_file(path).ok().map(|(_, d)| d)).flatten()
-}
-
+/// Metadata only. The protocol's optional `sha256` is left empty: Harness never read it (its edits take the
+/// digest of the version `file.read` or an artifact returned), and computing it read up to 64 MiB per call.
 pub fn stat(params: &StatParams) -> Result<StatResult, CallError> {
     let path = absolute(&params.path)?;
     let metadata = std::fs::metadata(&path).map_err(|e| io_error(&path, e))?;
-    let sha256 = if metadata.is_file() { digest_within(&path, metadata.len()) } else { None };
-    Ok(StatResult { path: params.path.clone(), kind: kind_of(&metadata).to_string(), size: metadata.len() as i64, modified_at: modified(&metadata), sha256 })
+    Ok(StatResult { path: params.path.clone(), kind: kind_of(&metadata).to_string(), size: metadata.len() as i64, modified_at: modified(&metadata), sha256: None })
 }
 
 /// A range of a file, with the whole file's size and digest (empty above DIGEST_MAX_BYTES).
@@ -492,7 +489,7 @@ mod tests {
         assert_eq!(read_back.sha256, written.sha256, "the digest covers the whole file");
         let info = stat(&StatParams { path: path.display().to_string() }).unwrap();
         assert_eq!((info.kind.as_str(), info.size), ("file", 11));
-        assert_eq!(info.sha256.as_deref(), Some(written.sha256.as_str()));
+        assert_eq!(info.sha256, None, "stat reads no file content");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
