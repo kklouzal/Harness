@@ -430,6 +430,7 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
     public void RemoteProjectStorageConfinesPrivilegeToTheHelperAndPropagatesMountsToBothContainers()
     {
         string Read(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes", file));
@@ -487,6 +488,18 @@ public sealed class DeploymentConfigurationTests
         var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.StorageHelper/Dockerfile"));
         Assert.Contains("nfs-common cifs-utils", dockerfile, StringComparison.Ordinal);
         Assert.Contains("harness-record-container-packages apt", dockerfile, StringComparison.Ordinal);
+
+        // The image is the one source of the helper's paths (scripts/test-storage-helper runs it with no environment): the manifest
+        // restates none of them, and the image's paths are where the manifest mounts the workspace, control and credential directories.
+        foreach (var restated in new[] { "HARNESS_STORAGE_WORKSPACE_ROOT", "HARNESS_STORAGE_SOCKET", "HARNESS_STORAGE_TOKEN",
+                     "HARNESS_STORAGE_CREDENTIAL_DIRECTORY", "DOTNET_EnableDiagnostics" })
+            Assert.DoesNotContain(restated, helper, StringComparison.Ordinal);
+        Assert.Contains("HARNESS_STORAGE_WORKSPACE_ROOT=/srv/harness/workspaces", dockerfile, StringComparison.Ordinal);
+        Assert.Contains("DOTNET_EnableDiagnostics=0", dockerfile, StringComparison.Ordinal);
+        Assert.Equal("/run/harness-storage", Path.GetDirectoryName(global::Harness.Storage.StorageHelperProtocol.DefaultSocketPath));
+        Assert.Equal("/run/harness-storage", Path.GetDirectoryName(global::Harness.Storage.StorageHelperProtocol.DefaultTokenPath));
+        Assert.Matches(@"name: control\s+mountPath: /run/harness-storage\n", helper);
+        Assert.Matches($@"name: credentials\s+mountPath: {Regex.Escape(global::Harness.StorageHelper.StorageHelperHost.DefaultCredentialDirectory)}\n", helper);
     }
 
     [Fact]

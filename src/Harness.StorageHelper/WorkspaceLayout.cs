@@ -41,13 +41,7 @@ internal static class WorkspaceLayout
     /// </summary>
     internal static SafeFileHandle OpenOwnerProjects(StorageHelperOptions options, Guid ownerId)
     {
-        using var root = OpenRoot(options);
-        if (Native.TryGetMetadataAt(root, StoreLayout.BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
-            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
-                $"{options.WorkspaceRoot} has no {StoreLayout.BackingMarkerName} marker, so the workspace store is not mounted here; nothing was mounted or unmounted.");
-        RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
-        using var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
-        RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
+        using var users = OpenSecuredUsers(options, "nothing was mounted or unmounted.");
         var ownerName = ownerId.ToString("D");
         using var owner = OpenChild(users, ownerName, "The owner's workspace directory");
         SecureOpened(options, users, owner, ownerName, "The owner's workspace directory");
@@ -59,6 +53,26 @@ internal static class WorkspaceLayout
             return projects;
         }
         catch { projects.Dispose(); throw; }
+    }
+
+    /// <summary>
+    /// Opens <c>users</c> once the backing marker is present and the workspace root and <c>users</c> still have the secured owner and
+    /// mode; <paramref name="nothingDone"/> ends the refusal when the store is not mounted. The caller owns the returned descriptor.
+    /// </summary>
+    private static SafeFileHandle OpenSecuredUsers(StorageHelperOptions options, string nothingDone)
+    {
+        using var root = OpenRoot(options);
+        if (Native.TryGetMetadataAt(root, StoreLayout.BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
+            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
+                $"{options.WorkspaceRoot} has no {StoreLayout.BackingMarkerName} marker, so the workspace store is not mounted here; {nothingDone}");
+        RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
+        var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
+        try
+        {
+            RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
+            return users;
+        }
+        catch { users.Dispose(); throw; }
     }
 
     // An owner's directory and projects start out belonging to the workspace user. A workspace-owned name
@@ -116,13 +130,7 @@ internal static class WorkspaceLayout
     /// </summary>
     internal static int RemoveOwnerSkeleton(StorageHelperOptions options, Guid ownerId)
     {
-        using var root = OpenRoot(options);
-        if (Native.TryGetMetadataAt(root, StoreLayout.BackingMarkerName) is not { IsDirectory: false, IsSymbolicLink: false })
-            throw new StorageOperationException(Harness.Storage.StorageHelperProtocol.WorkspaceUnsafe, 503,
-                $"{options.WorkspaceRoot} has no {StoreLayout.BackingMarkerName} marker, so the workspace store is not mounted here; nothing was removed.");
-        RequireSecured(options, Native.GetMetadata(root), options.WorkspaceRoot);
-        using var users = OpenChild(root, StoreLayout.UsersDirectory, "The workspace users directory");
-        RequireSecured(options, Native.GetMetadata(users), options.UsersDirectory);
+        using var users = OpenSecuredUsers(options, "nothing was removed.");
         var ownerName = ownerId.ToString("D");
         if (Native.TryGetMetadataAt(users, ownerName) is null) return 0;
         using var owner = OpenChild(users, ownerName, "The owner's workspace directory");

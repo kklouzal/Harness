@@ -72,7 +72,6 @@ internal sealed class MountManager(
     ILogger logger)
 {
     private const int MaximumStackedUnmounts = 4;
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _operations = new();
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), SemaphoreSlim> _probes = new();
     private readonly ConcurrentDictionary<(Guid Owner, Guid Project), Task> _blocked = new();
@@ -369,7 +368,7 @@ internal sealed class MountManager(
                     : new StorageOperationException(StorageHelperProtocol.ProbeFailed, 502, $"The git compatibility probe failed: {Detail(result)}");
             try
             {
-                return JsonSerializer.Deserialize<GitCompatibilityReport>(result.StandardOutput, Json)
+                return JsonSerializer.Deserialize<GitCompatibilityReport>(result.StandardOutput, StorageHelperHost.Json)
                        ?? throw new JsonException("empty report");
             }
             catch (JsonException failure)

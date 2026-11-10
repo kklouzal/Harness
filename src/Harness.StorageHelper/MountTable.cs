@@ -3,7 +3,7 @@ using System.Text;
 
 namespace Harness.StorageHelper;
 
-internal sealed record MountEntry(int Id, int ParentId, string MountPoint, string FileSystemType, string Source, string SuperOptions);
+internal sealed record MountEntry(string MountPoint, string FileSystemType, string Source, string SuperOptions);
 
 /// <summary>
 /// <c>/proc/self/mountinfo</c> of the helper's mount namespace. Reading it never touches a
@@ -25,10 +25,10 @@ internal static class MountTable
             var fields = line.Split(' ');
             var separator = fields.Length < 10 ? -1 : Array.IndexOf(fields, "-", 6);
             if (separator < 0 || separator + 3 > fields.Length
-                || !int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out var id)
-                || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out var parent))
+                || !int.TryParse(fields[0], NumberStyles.None, CultureInfo.InvariantCulture, out _)
+                || !int.TryParse(fields[1], NumberStyles.None, CultureInfo.InvariantCulture, out _))
                 throw new FormatException("The kernel mount table has an unexpected line format.");
-            entries.Add(new(id, parent, Unescape(fields[4]), Unescape(fields[separator + 1]),
+            entries.Add(new(Unescape(fields[4]), Unescape(fields[separator + 1]),
                 Unescape(fields[separator + 2]), separator + 3 < fields.Length ? Unescape(fields[separator + 3]) : ""));
         }
         return entries;

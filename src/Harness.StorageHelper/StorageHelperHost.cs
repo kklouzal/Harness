@@ -20,7 +20,8 @@ internal static class StorageHelperHost
 {
     internal const string CompatibilityProbeArgument = "--git-compatibility-probe";
     internal const string DefaultCredentialDirectory = "/run/harness-storage-helper/credentials";
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    // Also reads the compatibility probe child's report, which this same instance wrote.
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict,
         UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow,

@@ -81,14 +81,7 @@ internal static class GitCompatibilityProbe
                            && Native.TryReadLinkAt(directory, Link) == "probe-target";
 
                 using (var executable = Native.OpenBeneath(directory, ModeFile, Native.OpenWriteOnly | Native.OpenCreateExclusive, PlainFile))
-                    try
-                    {
-                        Native.SetMode(executable, ExecutableFile);
-                        var set = (Native.GetMetadata(executable, synchronize: true).Mode & UserExecute) != 0;
-                        Native.SetMode(executable, PlainFile);
-                        mode = set && (Native.GetMetadata(executable, synchronize: true).Mode & UserExecute) == 0;
-                    }
-                    catch (IOException) { }
+                    mode = StoresFileMode(executable);
 
                 Create(directory, Case, ""u8);
                 caseSensitive = !Exists(directory, "caseprobe");
@@ -116,6 +109,30 @@ internal static class GitCompatibilityProbe
             catch (IOException failure) { cleanupFailure = $"The probe directory {name} could not be removed: {failure.Message}"; }
             return new(setupFailure, exclusive, rename, symlinks, mode, caseSensitive, hardLinks, noReplace, cleanupFailure);
         }
+    }
+
+    /// <summary>
+    /// Whether the executable bit of <paramref name="file"/> can be set and cleared and is kept, as the server reports it. A share
+    /// that accepts chmod and keeps no bit (SMB without POSIX extensions or cifsacl), or refuses it (EPERM, EACCES, EOPNOTSUPP),
+    /// does not store modes. Any other failure (EIO, ETIMEDOUT, ESTALE from a share that stopped answering) is not an answer about
+    /// modes, so it propagates and fails the probe instead of turning into core.filemode=false.
+    /// </summary>
+    internal static bool StoresFileMode(SafeFileHandle file)
+    {
+        if (!TrySetMode(file, ExecutableFile)) return false;
+        var set = (Native.GetMetadata(file, synchronize: true).Mode & UserExecute) != 0;
+        if (!TrySetMode(file, PlainFile)) return false;
+        return set && (Native.GetMetadata(file, synchronize: true).Mode & UserExecute) == 0;
+    }
+
+    private static bool TrySetMode(SafeFileHandle file, uint mode)
+    {
+        try { Native.SetMode(file, mode); }
+        catch (IOException refused) when (refused.HResult is Native.ErrorNotPermitted or Native.ErrorAccessDenied or Native.ErrorNotSupported)
+        {
+            return false;
+        }
+        return true;
     }
 
     private static void Create(SafeFileHandle directory, string name, ReadOnlySpan<byte> content)

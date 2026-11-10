@@ -19,8 +19,11 @@ internal static class Native
     internal const uint FileTypeMask = 0xf000;
     internal const uint DirectoryType = 0x4000;
     internal const uint SymbolicLinkType = 0xa000;
+    internal const int ErrorNotPermitted = 1;
     internal const int ErrorNotFound = 2;
+    internal const int ErrorAccessDenied = 13;
     internal const int ErrorExists = 17;
+    internal const int ErrorNotSupported = 95; // EOPNOTSUPP, which is also ENOTSUP on Linux
     private const int ErrorInvalidArgument = 22;
     private const uint RenameNoReplace = 0x01;
 
@@ -214,8 +217,9 @@ internal static class Native
         throw Failure($"Could not remove {name}", error);
     }
 
+    // The errno is also the exception's HResult, for the callers that tell one refusal from other failures.
     private static IOException Failure(string message, int error) =>
-        new($"{message}: {new Win32Exception(error).Message} (errno {error}).");
+        new($"{message}: {new Win32Exception(error).Message} (errno {error}).", error);
 
     [DllImport("libc", EntryPoint = "syscall", SetLastError = true, CharSet = CharSet.Ansi, BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern long openat2(long number, int directory, string path, ref OpenHow how, nuint size);

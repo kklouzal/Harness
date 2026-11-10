@@ -69,15 +69,9 @@ spec:
         - name: storage-helper
           image: harness-storage-helper:4e198f7398fc
           imagePullPolicy: IfNotPresent
+          # The workspace root, socket, token and credential directory are the image's (its Dockerfile ENV and the
+          # helper's built-in defaults); the volume mounts below place the host directories there.
           env:
-            - name: HARNESS_STORAGE_WORKSPACE_ROOT
-              value: /srv/harness/workspaces
-            - name: HARNESS_STORAGE_SOCKET
-              value: /run/harness-storage/helper.sock
-            - name: HARNESS_STORAGE_TOKEN
-              value: /run/harness-storage/token
-            - name: HARNESS_STORAGE_CREDENTIAL_DIRECTORY
-              value: /run/harness-storage-helper/credentials
             # Share servers are refused in these networks (this cluster's pod and service CIDRs),
             # besides loopback, link-local, unspecified, multicast and broadcast; must equal the
             # server's ProjectStorage__DeniedNetworks (docs/remote-storage.md "Server addresses").
@@ -88,8 +82,6 @@ spec:
             # here also refuses shares that name another node.
             - name: HARNESS_STORAGE_NODE_ADDRESSES
               value: 172.16.0.10,172.16.0.11,172.16.0.12
-            - name: DOTNET_EnableDiagnostics
-              value: "0"
           resources:
             requests:
               cpu: 10m

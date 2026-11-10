@@ -724,6 +724,27 @@ public sealed class StorageHelperTests : IDisposable
         Assert.Equal(["index"], Directory.EnumerateFileSystemEntries(victim).Select(Path.GetFileName));
     }
 
+    // Only a share that keeps no executable bit, or refuses chmod, stores no modes; any other failure (EIO, ETIMEDOUT or ESTALE from a
+    // share that stopped answering) must fail the probe instead of being persisted as core.filemode=false.
+    [Fact]
+    public void CompatibilityModeProbeTellsARefusedChmodFromAFailedOne()
+    {
+        var path = Path.Combine(_root, "mode");
+        File.WriteAllText(path, "");
+        using (var file = Native.OpenBeneath(null, path, Native.OpenWriteOnly))
+            Assert.True(GitCompatibilityProbe.StoresFileMode(file));
+
+        // procfs refuses every mode change with EPERM (fs/proc/base.c, proc_setattr).
+        using (var refusing = Native.OpenBeneath(null, $"/proc/{Environment.ProcessId}/status", Native.OpenReadOnly))
+            Assert.False(GitCompatibilityProbe.StoresFileMode(refusing));
+
+        // fchmod of an O_PATH descriptor fails with EBADF (open(2)): an error, not an answer about modes.
+        const int pathOnly = 0x200000; // O_PATH
+        using var failing = Native.OpenBeneath(null, path, pathOnly);
+        var failure = Assert.Throws<IOException>(() => GitCompatibilityProbe.StoresFileMode(failing));
+        Assert.Contains("(errno 9)", failure.Message, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void CompatibilityProbeRefusesAnUnwritableShare()
     {
@@ -889,7 +910,7 @@ public sealed class StorageHelperTests : IDisposable
         internal void RemoveAt(string target) => _table.TryRemove(target, out _);
 
         internal void AddAt(string target, string type, string source) =>
-            _table[target] = new(_table.Count + 100, 1, target, type, source, "rw");
+            _table[target] = new(target, type, source, "rw");
 
         public Task<ChildProcessResult> RunAsync(ChildProcessSpec spec, CancellationToken cancellationToken)
         {
@@ -905,7 +926,7 @@ public sealed class StorageHelperTests : IDisposable
                     break;
                 case "mount.cifs":
                     result = OnCifs is null ? Mounted(target, "cifs", call[1]) : OnCifs(call, call[5]);
-                    if (result.Succeeded && OnCifs is not null) _table[target] = new(7, 1, target, "cifs", call[1], "rw");
+                    if (result.Succeeded && OnCifs is not null) _table[target] = new(target, "cifs", call[1], "rw");
                     break;
                 case "umount":
                     var mountPoint = call[^1];
@@ -927,7 +948,7 @@ public sealed class StorageHelperTests : IDisposable
 
         private ChildProcessResult Mounted(string target, string type, string source)
         {
-            _table[target] = new(_table.Count + 100, 1, target, type, source, "rw");
+            _table[target] = new(target, type, source, "rw");
             return Ok();
         }
     }
