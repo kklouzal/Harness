@@ -77,7 +77,23 @@ The correction is not a fabricated tool receipt or user request. The output-limi
 
 ## Verification
 
-Run from the repository root on the actual intended checkout:
+Run from the repository root on the actual intended checkout. Install the JavaScript dependencies first (`npm ci` in `web/`, `src/Harness.CloakAdapter/` and `src/Harness.BrowserRuntime/`; CloakBridgeLifecycleTests drive the actual Cloak SDK). Then one command runs the whole gate:
+
+```bash
+node scripts/gates.mjs                 # local disposable PostgreSQL
+node scripts/gates.mjs --db kubernetes # the cluster test database
+```
+
+It restores and builds once, then runs the backend suite and the web checks (`scripts/run-web-checks.mjs`: web unit tests, the production build and every `test:*` browser smoke, two at a time) beside each other, with the light checks below sharing two more slots. Each check writes its full output to its own log, and the summary lists every check with its exit status and duration. The gate fails when any check fails or a prerequisite is missing; `--db none` skips the database tests and is reported as incomplete.
+
+`scripts/run-web-checks.mjs` builds the production app once with `scripts/web-build-fixture.mjs`, makes the output read-only and passes it to the smokes that use exactly that build in `HARNESS_WEB_PREBUILT`; a smoke run alone builds its own. Long smokes run their independent sections, each in its own browser context, up to three at a time (`scripts/smoke-pool-fixture.mjs`); `HARNESS_SMOKE_CONCURRENCY=1` runs them one at a time, for debugging.
+
+Testing is tiered:
+
+- While developing, run what the change can affect: `--filter-class Harness.Server.Tests.SomeTests` on the backend test application (`tests/Harness.Server.Tests/bin/Debug/net10.0/Harness.Server.Tests`, under `scripts/with-local-test-postgres` for database tests), a single smoke with `npm run test:NAME` in `web/`, or `node scripts/gates.mjs --changed`, which runs only the checks the files changed since the merge base with `master` can affect (only the changed test classes when only backend test files changed). `--only REGEX` selects checks by name, and `--backend-args` passes arguments to the backend test application. A targeted run is not a release gate.
+- Before a release, run the full gate once on the integrated revision, with `--db kubernetes`.
+
+The gate runs these, which can also be run one by one:
 
 ```bash
 dotnet restore Harness.slnx
@@ -171,7 +187,16 @@ From `src/Harness.Companion`: `cargo test --workspace`, and `cargo clippy --work
 
 The full backend integration suite requires a disposable **`harness_test`** database. Never use the production `harness` database or its `harness-postgres-client` secret. Without `HARNESS_TEST_POSTGRES`, database-backed facts are skipped and must be reported as such.
 
-For the checked-in Kubernetes test environment:
+For everyday runs, use a local disposable database:
+
+```bash
+scripts/with-local-test-postgres \
+  dotnet test --solution Harness.slnx --no-build
+```
+
+It starts (or reuses) the container `harness-local-test-postgres` from `pgvector/pgvector:0.8.2-pg17`, pinned by digest (PostgreSQL 17.10 with pgvector 0.8.2, the cluster's versions), listening on an ephemeral `127.0.0.1` port with its data on tmpfs and `fsync`, `synchronous_commit` and `full_page_writes` off. It creates the same database, roles and extension as the cluster test database (`harness_test` owned by the `LOGIN`, `NOBYPASSRLS` role `harness_test`; the `NOLOGIN` role `harness_test_runtime` granted to it; `vector`), runs the command with `HARNESS_TEST_POSTGRES` and a fresh `HARNESS_TEST_SCHEMA`, and drops every schema of that run afterwards. Separate checkouts and concurrent runs do not interfere. `scripts/with-local-test-postgres --remove` deletes the container. It needs Docker.
+
+The Kubernetes test database is the fidelity option, for the release gate and whenever the cluster's configuration matters:
 
 ```bash
 scripts/test-with-kubernetes-test-postgres
@@ -179,9 +204,11 @@ scripts/with-kubernetes-test-postgres \
   dotnet test --solution Harness.slnx --no-build
 ```
 
-Run one database test process at a time against this shared test database. Separate test processes can conflict during fixture setup and cleanup, leaving rows that interfere with tests of global work selection.
+It lives on the same PostgreSQL instance as production Harness, so run one database test process at a time against it, and do not raise the suite's parallelism there.
 
 The wrapper validates the test-only secret’s host, port, database, username and password selectors against its metadata, refuses the production secret, and supplies credentials to the validator over standard input rather than printing them. Use nonsecret namespace/secret-name overrides only when they select another deliberately provisioned test target. Do not place a test connection string in `.env`, shell startup, history or committed fixtures.
+
+The suite runs test classes in parallel (`tests/Harness.Server.Tests/xunit.runner.json`: one class per CPU thread); tests within a class run one at a time. Each test class gets its own schema, `HARNESS_TEST_SCHEMA` followed by a digest of the class name, created empty when the class first uses the database and dropped when the run ends, so tests of work selection across every owner (queues, workers, retention) see only their own class's rows. Its sessions carry that schema name as `application_name`, so a barrier that waits for "a session blocked on X" filters on `application_name = current_setting('application_name')` (or on its own blocking pid) instead of matching another class's session. Tests of what exists once per instance use `InstanceScope.ConnectionString`, a second schema of the class's own that each test starts from empty. Tests that change process-wide state (environment variables such as `PATH`, the current directory) join the `Process environment tests` collection, which runs alone. A class must not depend on another class's rows or on running alone in the process. Large classes are split into nested test classes (for example `RunWorkerPostgreSqlTests+RunWorkerNodeCases`) that share the outer class's static helpers, so no single class holds up the end of the run. `node scripts/gates.mjs --db kubernetes` runs the suite with `--max-threads 4` there, about half the connections of the default.
 
 Test fresh bootstrap and repeat upgrades, active-run exclusion, request/attachment identity, scope isolation, source/version races, cancellation/settlement, summary input/admission, and role-specific providers. Use deterministic barriers instead of sleeps for lock races, controlled clocks for retention, and real saved output for outcome checks. A mock response proves only the mocked contract.
 
