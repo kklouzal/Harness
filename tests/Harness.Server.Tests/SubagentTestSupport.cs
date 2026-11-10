@@ -24,7 +24,7 @@ internal static class SubagentTestSupport
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand(
-            "SELECT conversation_id FROM team_members WHERE team_conversation_id=@team AND handle=@handle", connection);
+            "SELECT conversation_id FROM team_members WHERE parent_conversation_id=@team AND handle=@handle", connection);
         command.Parameters.AddWithValue("team", parent.ConversationId);
         command.Parameters.AddWithValue("handle", handle);
         return ((Guid)(await command.ExecuteScalarAsync(token))!, handle);

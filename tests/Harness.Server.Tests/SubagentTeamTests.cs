@@ -65,7 +65,8 @@ public sealed partial class SubagentStoreTests
         {
             var child = await f.Create();
             var member = await f.Running(child);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Send(member, "boundary-audit-1", "Siblings are release 2."));
+            using (var self = JsonDocument.Parse(await f.Send(member, "boundary-audit-1", "Talking to myself.")))
+                Assert.Equal("yourself", self.RootElement.GetProperty("not_sent").GetProperty("boundary-audit-1").GetString());
             await f.Send(member, "parent", "Should I also cover the legacy parser?");
             Assert.Equal("[Harness agent message] From: boundary-audit-1 (your child)\nShould I also cover the legacy parser?",
                 await f.Scalar("SELECT content FROM conversation_wakes WHERE conversation_id=@conversation AND kind='agent_message'"));

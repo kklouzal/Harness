@@ -1,0 +1,367 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Releases 2 and 3 of subagent teams (review/subagents/plan.md section 11, review/subagents/implementation-r23.md): siblings,
+// the board and its digests, budgets, nesting, recursive cancellation, the team cap, the root's Stop and the token budget.
+public sealed partial class SubagentStoreTests
+{
+    // Tests that change the instance-wide settings run in a private schema, so parallel tests keep the defaults.
+    private static async Task WithSettings(string assignments, Func<Fixture, Task> test)
+    {
+        await using var schema = new PrivatePostgresSchema();
+        await schema.InitializeAsync();
+        await WithStore(async f =>
+        {
+            await f.Execute($"UPDATE subagent_settings SET {assignments}");
+            await test(f);
+        }, schema.ConnectionString);
+    }
+
+    private static RunWorker.RunClaim Below(RunWorker.RunClaim parent, Child child, bool delegates = false) =>
+        parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = parent.ConversationId, MemberDelegates = delegates };
+
+    private static async Task<string> Board(Fixture f, RunWorker.RunClaim caller, string? message = null, int? replyTo = null, bool? wake = null) =>
+        await f.Store.BoardAsync(caller, await f.Tool(caller, "team"), new(SubagentTools.Board, Message: message, Wake: wake, ReplyTo: replyTo), f.Token);
+
+    private static async Task<string?> TeamLines(Fixture f, RunWorker.RunClaim claim) =>
+        (await SubagentStore.TeamStatusAsync(f.ConnectionString, claim, f.Token))?.Lines;
+
+    [PostgreSqlFact]
+    public async Task SiblingsMessageEachOtherUnderTheirSharedParentsAuthority()
+    {
+        await WithStore(async f =>
+        {
+            var alpha = await f.Create("Alpha part");
+            var beta = await f.Create("Beta part");
+            var sender = await f.Running(alpha);
+            using (var sent = JsonDocument.Parse(await f.Send(sender, beta.Handle + ",ghost-9", "The schema moved to v2.")))
+            {
+                Assert.Equal(beta.Handle, Assert.Single(sent.RootElement.GetProperty("sent").EnumerateArray()).GetString());
+                Assert.Equal("unknown", sent.RootElement.GetProperty("not_sent").GetProperty("ghost-9").GetString());
+            }
+            Assert.Equal($"[Harness agent message] From: {alpha.Handle} (your sibling)\nThe schema moved to v2.", await f.Scalar(
+                "SELECT content FROM conversation_wakes WHERE conversation_id=@c AND kind='agent_message' AND delivered_at IS NULL",
+                ("c", beta.Conversation)));
+            // The run that authorized the sender's activation (in the shared parent's conversation) is the authority.
+            Assert.Equal(f.Parent.Id, await f.Scalar("""
+                SELECT d.authority_run_id FROM team_message_deliveries d JOIN team_messages m ON m.id=d.message_id
+                WHERE m.kind='message' AND d.recipient_conversation_id=@c
+                """, ("c", beta.Conversation)));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task SeveralPendingMessagesReachAMemberInOneActivation()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            await f.Complete(child, "Done.");
+            await f.NextParentRun();
+            await f.Send(f.Parent, child.Handle, "First follow-up.");
+            await f.Send(f.Parent, child.Handle, "Second follow-up.");
+            var resumed = (await f.Activate(child.Conversation))!;
+            var input = (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", resumed.Id)))!;
+            Assert.Contains("First follow-up.", input, StringComparison.Ordinal);
+            Assert.Contains("Second follow-up.", input, StringComparison.Ordinal);
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE child_conversation_id=@c AND id<>@first",
+                ("c", child.Conversation), ("first", child.Id)));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task BoardPostsAreNumberedRepliesArePushedToTheirAuthorAndOthersReadADigestOnce()
+    {
+        await WithStore(async f =>
+        {
+            var alpha = await f.Create("Alpha part");
+            var beta = await f.Create("Beta part");
+            var (alphaClaim, betaClaim) = (await f.Running(alpha), await f.Running(beta));
+            using (var posted = JsonDocument.Parse(await Board(f, alphaClaim, "Found the race in the cache layer.")))
+                Assert.Equal(1, posted.RootElement.GetProperty("posted").GetInt32());
+            // A post has no recipients: it wakes nobody and is pushed to nobody.
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM team_message_deliveries d JOIN team_messages m ON m.id=d.message_id WHERE m.kind='post'"));
+            using (var reply = JsonDocument.Parse(await Board(f, betaClaim, "Confirmed; it also hits the writer.", replyTo: 1)))
+            {
+                Assert.Equal(2, reply.RootElement.GetProperty("posted").GetInt32());
+                Assert.Equal(alpha.Handle, reply.RootElement.GetProperty("pushed_to").GetString());
+            }
+            // The reply reaches its author inline, without waking it (wake was not set).
+            Assert.Equal($"[Harness agent message] From: {beta.Handle} (board reply to #1)\nConfirmed; it also hits the writer.",
+                await f.Scalar("SELECT content FROM conversation_wakes WHERE conversation_id=@c AND kind='agent_message' AND delivered_at IS NULL",
+                    ("c", alpha.Conversation)));
+            Assert.False((bool)(await f.Scalar("""
+                SELECT d.wake FROM team_message_deliveries d JOIN team_messages m ON m.id=d.message_id
+                WHERE d.recipient_conversation_id=@c AND m.kind='post'
+                """, ("c", alpha.Conversation)))!);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => Board(f, betaClaim, "Dangling.", replyTo: 9));
+
+            // The root reads both as one digest line each, once.
+            var lines = (await TeamLines(f, f.Parent))!;
+            Assert.Contains($"Board #1 {alpha.Handle}: Found the race in the cache layer.", lines, StringComparison.Ordinal);
+            Assert.Contains($"Board #2 {beta.Handle} (re #1): Confirmed; it also hits the writer.", lines, StringComparison.Ordinal);
+            await SubagentStore.RecordDigestAsync(f.ConnectionString, f.Parent,
+                (await SubagentStore.TeamStatusAsync(f.ConnectionString, f.Parent, f.Token))!, f.Token);
+            Assert.Null(await TeamLines(f, f.Parent));
+            // The author's own post and the reply pushed to it are not digested again.
+            Assert.Null(await TeamLines(f, alphaClaim));
+
+            // Reading: new posts once (not one's own), then the latest; a thread by its first post.
+            using (var read = JsonDocument.Parse(await Board(f, betaClaim)))
+                Assert.Equal(1, Assert.Single(read.RootElement.GetProperty("posts").EnumerateArray()).GetProperty("n").GetInt32());
+            using (var again = JsonDocument.Parse(await Board(f, betaClaim)))
+                Assert.Equal("No new posts; these are the latest.", again.RootElement.GetProperty("note").GetString());
+            using (var thread = JsonDocument.Parse(await Board(f, f.Parent, replyTo: 1)))
+                Assert.Equal([1, 2], thread.RootElement.GetProperty("posts").EnumerateArray().Select(post => post.GetProperty("n").GetInt32()));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task TheTeamTabReadsTasksMessagesAndPostsOldestFirst()
+    {
+        await WithStore(async f =>
+        {
+            var alpha = await f.Create("Alpha part");
+            var alphaClaim = await f.Running(alpha);
+            await f.Send(alphaClaim, "parent", "Question?");
+            await Board(f, alphaClaim, "A finding.");
+            await Board(f, f.Parent, "Noted.", replyTo: 1);
+            var page = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, alpha.Conversation, null, f.Token))!;
+            Assert.False(page.HasMore);
+            Assert.Equal(["task", "message", "post", "post"], page.Items.Select(item => item.Kind));
+            Assert.Equal(("main", $"[{alpha.Handle}]"), (page.Items[0].Sender, $"[{string.Join(',', page.Items[0].Recipients)}]"));
+            Assert.Equal((alpha.Handle, "[main]"), (page.Items[1].Sender, $"[{string.Join(',', page.Items[1].Recipients)}]"));
+            Assert.Equal((2, 1, $"[{alpha.Handle}]"), (page.Items[3].Number!.Value, page.Items[3].ReplyTo!.Value,
+                $"[{string.Join(',', page.Items[3].Recipients)}]"));
+            var older = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, page.Items[2].CreatedAt, f.Token))!;
+            Assert.Equal(["task", "message"], older.Items.Select(item => item.Kind));
+            Assert.Null(await f.Store.ReadTeamMessagesAsync(Guid.NewGuid(), f.Parent.ConversationId, null, f.Token));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task TheParentsStatusListsChildrenWaitingForItsReply()
+    {
+        await WithStore(async f =>
+        {
+            Assert.Null(await TeamLines(f, f.Parent)); // No team: nothing is added to the status.
+            var child = await f.Create();
+            var member = await f.Running(child);
+            await f.Send(member, "parent", "Which branch?");
+            await f.Wait(member);
+            Assert.Equal($"Team: waiting for your reply: {child.Handle} (answer with team send).", await TeamLines(f, f.Parent));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task MessageBudgetsRefuseBeforeAnythingIsWritten()
+    {
+        await WithSettings("messages_per_activation=1,messages_per_turn=10", async f =>
+        {
+            var child = await f.Create();
+            var member = await f.Running(child);
+            await f.Send(member, "parent", "One.");
+            var perRun = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Send(member, "parent", "Two."));
+            Assert.StartsWith("Message budget reached: 1 messages", perRun.Message, StringComparison.Ordinal);
+            for (var index = 0; index < 9; index++) await f.Send(f.Parent, child.Handle, $"FYI {index}.", wake: false);
+            var perTurn = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Send(f.Parent, child.Handle, "One too many."));
+            Assert.StartsWith("Team message budget reached: 10", perTurn.Message, StringComparison.Ordinal);
+            Assert.Equal(10L, await f.Scalar("SELECT count(*) FROM team_messages WHERE kind='message'"));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task AMemberBelowTheDepthLimitDelegatesAndReportsOnlyAfterItsChildren()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var lead = await f.Create("Lead part");
+            Assert.True((bool)(await f.Scalar("SELECT delegates FROM team_members WHERE conversation_id=@c", ("c", lead.Conversation)))!);
+            var leadClaim = Below(f.Parent, lead, delegates: true);
+            await f.Running(lead);
+            var started = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, leadClaim,
+                await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
+            var leaf = new Child(started.RunId, started.ConversationId, started.Handle);
+            Assert.Equal((2, false, f.Parent.ConversationId), await ReadMember(f, leaf.Conversation));
+            // At the limit: no further level, and the leaf is no sibling or child of the lead's sibling.
+            var leafClaim = Below(leadClaim, leaf);
+            await f.Running(leaf);
+            var deepTool = await f.Tool(leafClaim);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.CreateAsync(leafClaim, deepTool,
+                SubagentTestSupport.CreateArguments("Too deep", "No."), null, f.Token));
+            var uncle = await f.Create("Other part");
+            using (var refused = JsonDocument.Parse(await f.Send(leafClaim, uncle.Handle, "Hi.")))
+                Assert.StartsWith("not your parent, child or sibling", refused.RootElement.GetProperty("not_sent").GetProperty(uncle.Handle).GetString(),
+                    StringComparison.Ordinal);
+
+            // The lead's run ends while its leaf works: it reports nothing yet and waits for it.
+            await f.Complete(lead, "Delegated the file check.");
+            Assert.Equal(0L, await f.WakeCount(lead.Id));
+            Assert.True((bool)(await f.Scalar("SELECT on_children AND tool_execution_id IS NULL FROM team_waits WHERE conversation_id=@c",
+                ("c", lead.Conversation)))!);
+            Assert.Equal("waiting", await f.State(lead.Handle));
+            // ...and stays outstanding for its own parent.
+            Assert.True((bool)(await f.Scalar($"SELECT {SubagentStore.OutstandingSql("m")} FROM team_members m WHERE m.conversation_id=@c",
+                ("c", lead.Conversation)))!);
+
+            // The leaf's report wakes the lead, whose next activation reports to the root.
+            await f.Complete(leaf, "File checked: clean.");
+            Assert.Equal(1L, await f.AutonomousWakes(lead.Conversation));
+            var again = (await f.Activate(lead.Conversation))!;
+            Assert.Contains("File checked: clean.", (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'", ("r", again.Id)))!);
+            await f.Complete(again, "Everything checked.");
+            Assert.Contains("Everything checked.", (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r",
+                ("r", again.Id)))!);
+        });
+    }
+
+    private static async Task<(int Depth, bool Delegates, Guid Team)> ReadMember(Fixture f, Guid conversation)
+    {
+        await using var connection = await f.Open();
+        await using var command = new Npgsql.NpgsqlCommand("SELECT depth,delegates,team_conversation_id FROM team_members WHERE conversation_id=@c", connection);
+        command.Parameters.AddWithValue("c", conversation);
+        await using var reader = await command.ExecuteReaderAsync(f.Token);
+        Assert.True(await reader.ReadAsync(f.Token));
+        return (reader.GetInt16(0), reader.GetBoolean(1), reader.GetGuid(2));
+    }
+
+    // A two-level team with the lead idle (waiting for its leaf) and the leaf running.
+    private static async Task<(Child Lead, Child Leaf)> TwoLevels(Fixture f)
+    {
+        var lead = await f.Create("Lead part");
+        var leadClaim = Below(f.Parent, lead, delegates: true);
+        await f.Running(lead);
+        var started = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, leadClaim,
+            await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
+        var leaf = new Child(started.RunId, started.ConversationId, started.Handle);
+        await f.Running(leaf);
+        await f.Complete(lead, "Delegated.");
+        return (lead, leaf);
+    }
+
+    [PostgreSqlFact]
+    public async Task CancellingAMemberCancelsItsWholeSubtreeSilently()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var (lead, leaf) = await TwoLevels(f);
+            using (var cancelled = JsonDocument.Parse(await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [lead.Handle], f.Token)))
+                Assert.Equal("cancelled, with 1 of its subagents", cancelled.RootElement.GetProperty(lead.Handle).GetString());
+            Assert.Equal(("cancelled", SubagentStore.ParentCancelledReason), await RunAndReason(f, leaf.Id));
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, leaf.Id, f.Token);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal(0L, await f.WakeCount(leaf.Id)); // Its parent asked for the end: no report.
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task StoppingTheRootEndsTheWholeTeamThroughAnIdleMiddle()
+    {
+        await WithSettings("max_depth=2", async f =>
+        {
+            var (_, leaf) = await TwoLevels(f);
+            // A Stop of the root advances its scope's epoch; the lead between them is idle, waiting for the leaf.
+            await f.Execute("UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch+1 WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run)");
+            Assert.False((bool)(await f.Scalar("SELECT harness_activation_live(@r)", ("r", leaf.Id)))!);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("cancelled", (await RunAndReason(f, leaf.Id)).Status);
+        });
+    }
+
+    private static async Task<(string Status, string? Reason)> RunAndReason(Fixture f, Guid run)
+    {
+        await using var connection = await f.Open();
+        await using var command = new Npgsql.NpgsqlCommand(
+            "SELECT r.status,t.cancellation_reason FROM runs r JOIN subagent_tasks t ON t.id=r.id WHERE r.id=@r", connection);
+        command.Parameters.AddWithValue("r", run);
+        await using var reader = await command.ExecuteReaderAsync(f.Token);
+        Assert.True(await reader.ReadAsync(f.Token));
+        return (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+    }
+
+    [PostgreSqlFact]
+    public async Task TheTeamWideActiveLimitQueuesMembersAtEveryDepth()
+    {
+        await WithSettings("active_members_per_team=1", async f =>
+        {
+            var first = await f.Create("First part");
+            await f.Running(first);
+            using (var created = JsonDocument.Parse(await f.Store.CreateAsync(f.Parent, await f.Tool(f.Parent),
+                SubagentTestSupport.CreateArguments("Second part", "Wait for a slot."), null, f.Token)))
+                Assert.Equal("queued", created.RootElement.GetProperty("state").GetString());
+            var second = (Guid)(await f.Scalar("SELECT conversation_id FROM team_members WHERE handle='second-part-2'"))!;
+            Assert.Null(await f.Activate(second));
+            Assert.Equal(0L, await f.AutonomousWakes(second));
+            await f.Complete(first, "Done.");
+            Assert.NotNull(await f.Activate(second));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task TheTeamTokenBudgetStopsRunningMembersWithAReportAndRefusesNewWork()
+    {
+        await WithSettings("team_token_budget=50000", async f =>
+        {
+            var child = await f.Create();
+            await f.Running(child);
+            await f.Execute("UPDATE runs SET prompt_tokens=45000,completion_tokens=4000,total_tokens=49000 WHERE id=@r", ("r", child.Id));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("running", (await RunAndReason(f, child.Id)).Status); // Below the budget.
+            Assert.Contains("Team tokens this turn: 49k of the 50k budget.", (await TeamLines(f, f.Parent))!, StringComparison.Ordinal);
+            await f.Execute("UPDATE runs SET completion_tokens=6000,total_tokens=51000 WHERE id=@r", ("r", child.Id));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal(("cancelled", SubagentStore.BudgetReason), await RunAndReason(f, child.Id));
+            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
+            await f.Store.ReconcileAsync(f.Token);
+            // Reported, so the parent learns why the work stopped.
+            Assert.Contains(SubagentStore.BudgetReason, (string)(await f.Scalar(
+                "SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r", ("r", child.Id)))!, StringComparison.Ordinal);
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Create("More work"));
+            Assert.Contains("token budget for this turn is used up (51k of 50k tokens)", refused.Message, StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
+    public void AMemberBelowTheLimitKeepsTheSubagentToolAndALeafDoesNot()
+    {
+        var delegating = HarnessToolCatalog.ForConversation(true, false, delegates: true).Select(tool => tool.Name).ToArray();
+        var leaf = HarnessToolCatalog.ForConversation(true, false).Select(tool => tool.Name).ToArray();
+        Assert.Contains(SubagentTools.SubagentName, delegating);
+        Assert.Contains(SubagentTools.TeamName, delegating);
+        Assert.DoesNotContain(SubagentTools.SubagentName, leaf);
+        foreach (var names in new[] { delegating, leaf })
+        {
+            Assert.DoesNotContain(AskUserTool.Name, names);
+            Assert.DoesNotContain(YieldUntilTool.Name, names);
+        }
+        // The flag means nothing for a root.
+        Assert.Same(HarnessToolCatalog.ForConversation(false, false), HarnessToolCatalog.ForConversation(false, false, delegates: true));
+        Assert.NotEqual(SubagentTools.MemberSystemPrompt(true), SubagentTools.MemberSystemPrompt(false));
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"board\",\"message\":\"Found it.\"}", "Found it.", null, null)]
+    [InlineData("{\"action\":\"board\",\"message\":\"Agreed.\",\"reply_to\":\"#7\",\"wake\":true}", "Agreed.", 7, true)]
+    [InlineData("{\"action\":\"board\",\"reply_to\":3}", null, 3, null)]
+    [InlineData("{\"action\":\"board\"}", null, null, null)]
+    [InlineData("{\"reply_to\":3}", null, 3, null)]
+    [InlineData("{\"action\":\"board\",\"to\":\"#3\"}", null, 3, null)]
+    [InlineData("{\"to\":\"#3\",\"message\":\"Same here.\"}", "Same here.", 3, null)]
+    public void BoardPostsRepliesAndReadsParse(string json, string? message, int? replyTo, bool? wake)
+    {
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, json, out var arguments, out var error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Board, Message: message, Wake: wake, ReplyTo: replyTo), arguments);
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"board\",\"wake\":true}")]
+    [InlineData("{\"action\":\"board\",\"reply_to\":0}")]
+    [InlineData("{\"action\":\"board\",\"reply_to\":\"seven\"}")]
+    [InlineData("{\"action\":\"board\",\"to\":\"parent\",\"message\":\"x\"}")]
+    [InlineData("{\"action\":\"board\",\"to\":\"#2\",\"for\":\"all\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"parent\",\"message\":\"x\",\"reply_to\":2}")]
+    public void MalformedBoardCallsAreRefused(string json) =>
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, json, out _, out _));
+}

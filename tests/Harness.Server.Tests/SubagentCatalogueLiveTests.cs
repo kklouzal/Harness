@@ -43,8 +43,16 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         var (rootBefore, rootAfter) = (await Count(before), await Count(after));
         var (childOld, childNew) = (await Count(childBefore), await Count(HarnessToolCatalog.ChildTools));
         var (fourTools, twoTools) = (await Count(SubagentToolsTests.ScheduleTenDelegationTools), await Count(SubagentTools.ToolDefinitions));
+        // Releases 2 and 3 against release 1 (the board, siblings and nesting must not cost a non-delegating agent more).
+        var rootReleaseOne = await Count(withoutDelegation.Concat(SubagentToolsTests.ReleaseOneDelegationTools).ToArray());
+        var childReleaseOne = await Count(HarnessToolCatalog.ChildTools.Where(tool => tool.Name != SubagentTools.TeamName)
+            .Append(SubagentToolsTests.ReleaseOneDelegationTools[1]).ToArray());
+        var delegatingChild = await Count(HarnessToolCatalog.DelegatingChildTools);
         SubagentLiveScenarioTests.Record(output, $"model {model}: no tools {none}; root catalogue {rootBefore} -> {rootAfter} ({rootAfter - rootBefore:+#;-#;0}); " +
-            $"child catalogue {childOld} -> {childNew} ({childNew - childOld:+#;-#;0}); delegation tools alone {fourTools - none} -> {twoTools - none}");
+            $"child catalogue {childOld} -> {childNew} ({childNew - childOld:+#;-#;0}); delegation tools alone {fourTools - none} -> {twoTools - none}; " +
+            $"release 1 -> now: root {rootReleaseOne} -> {rootAfter} ({rootAfter - rootReleaseOne:+#;-#;0}), " +
+            $"leaf member {childReleaseOne} -> {childNew} ({childNew - childReleaseOne:+#;-#;0}), delegating member {delegatingChild}");
         Assert.True(rootAfter <= rootBefore, $"The root catalogue grew from {rootBefore} to {rootAfter} tokens.");
+        Assert.True(rootAfter <= rootReleaseOne, $"The root catalogue grew from {rootReleaseOne} (release 1) to {rootAfter} tokens.");
     }
 }

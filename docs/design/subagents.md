@@ -1,7 +1,8 @@
-# Subagent teams: as-built design (release 1)
+# Subagent teams: as-built design (releases 1-3)
 
-Status: release 1 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
-schema 11. User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
+Status: releases 1-3 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
+schema 11 (release 1) and 13 (releases 2 and 3; implementation record
+[`review/subagents/implementation-r23.md`](../../review/subagents/implementation-r23.md)). User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
 implementation record, deviations and measurements: [`review/subagents/implementation-r1.md`](../../review/subagents/implementation-r1.md).
 Later releases (siblings and the board, nesting, isolated worktrees) build on the structures below.
 
@@ -67,15 +68,47 @@ context (never the system prompt or tool list), so provider prefix caches keep h
 
 ## Tools and catalogue
 
-Two tools, fixed per role: `subagent` (root only in release 1) and `team` (every agent). Their schemas are static: the
+Two tools, fixed per role: `subagent` (the root, and members created below the depth limit) and `team` (every agent:
+`send`, `board`, `wait`). Their schemas are static: the
 reasoning effort is a validated string, not a per-provider enum (deviation D3 in the implementation record), so the
 catalogue, its continuation fingerprint and context counting stay identical everywhere and cache-stable. Members lose
-`subagent`, `yield_until` and `ask_user`. The constant member system block (`SubagentTools.SystemPrompt`) is one text.
+`yield_until` and `ask_user`, and `subagent` unless they may delegate. The member system block is one constant text per
+depth class (`SubagentTools.MemberSystemPrompt`).
+
+## Releases 2 and 3 (schema 13)
+
+| Addition | Where |
+|---|---|
+| Message kinds (`task`, `message`, `post`), post numbers per team (assigned under the team lock, so they commit in order) | `team_messages.kind`, `.number` |
+| Each agent's board read position (digests and `team board` reads advance it) | `team_board_reads` |
+| Depth class fixed at creation (below the depth limit then: it keeps `subagent`) | `team_members.delegates`; `HarnessToolCatalog.DelegatingChildTools`; `SubagentTools.MemberSystemPrompt` |
+| Implicit wait: a member's run that ends while its own children are out (or their reports undelivered) reports nothing and waits for all of them | trigger `runs_member_waits_for_children`; `team_waits.on_children`, nullable `tool_execution_id` |
+| An activation stands while every run above it does (a failed, cancelled or stopped ancestor, the root's Stop included, ends the subtree) | `harness_activation_live(run)`: claim, execution authority, reconcile, agent-message and report wakes |
+| Team turn and token use | `harness_team_turn_start(team)` (latest root run not started by a wake), `harness_team_turn_tokens(team)` |
+| Limits | `subagent_settings.max_depth`, `active_members_per_team`, `messages_per_turn`, `messages_per_activation`, `team_token_budget` |
+
+**Messaging.** `team send` reaches the sender's parent (`parent` or its handle), children (`children` = active ones, or
+handles) and siblings (handles; authority: the run that authorized the sender's activation, which is in the shared
+parent's conversation). Anyone else is refused per recipient (`not_sent`) and pointed at the board. `team board` posts to
+the whole team (numbered); a reply (`reply_to`) is also delivered to the post's author as an agent message, without a wake
+unless `wake: true`. Posts are never pushed otherwise: an agent's next status frame carries one line per new post (at most
+8, then a count), the children waiting for its reply, and the team's token use when a budget is set
+(`SubagentStore.TeamStatusAsync`, appended to the frame that is recorded with the run's input; the read position advances
+only once the frame is recorded). Several pending items reach an agent in one delivery (the scheduler's batch).
+
+**Budgets.** Messages and posts per root turn (team-wide) and per member run are checked under the team lock before
+anything is written. The token budget sums the input and output tokens of the team's member runs created since the root's
+turn began: creation refuses once it is used up, the claim does not start an activation, and the reconcile pass cancels
+running activations with a reported reason (one provider call may overshoot: usage is persisted per call).
+
+**Nesting.** Creation takes the team, depth and parent member from the creating member, checks the current depth limit,
+and records `delegates`. Admission (scheduler and `AdmitActivationAsync`, under the team lock) checks the parent's
+active-children limit and the team's active-members limit. Cancel and retire act on the whole subtree (cancel silently;
+retire refuses while anything below is running); the sweep retires a member only after its children. A member woken by its
+children's reports is admitted like a message. The team's root lists the whole tree (`ParentHandle`, relative `Depth`,
+`WaitingFor`); the Team tab reads `GET /api/conversations/{id}/team/messages`.
 
 ## Later releases
 
-- Release 2 (siblings, board, budgets): `team_messages.reply_to`, messages without deliveries, digests in status frames.
-- Release 3 (nesting): `parent_member_id`, `depth`, the team lock already keyed by team; members whose depth allows it get
-  `subagent`; `harness_owners_with_subagent_work` and the recursive ancestor walks already follow `team_members`.
 - Release 4 (isolated worktrees): `team_members.isolation`; retirement removes the worktree directory and parks or
   deletes the branch.

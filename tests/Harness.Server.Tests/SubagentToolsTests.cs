@@ -47,6 +47,48 @@ public sealed class SubagentToolsTests
         "choices; free-form optional). Final tool: end this child. The parent receives the blocker; do not " +
         "assume direct user interaction or new authority.";
 
+    // The two tools as release 1 shipped them (b1e32b28): releases 2 and 3 must not cost an agent that never delegates more.
+    internal static readonly HarnessToolDefinition[] ReleaseOneDelegationTools =
+    [
+        new(SubagentTools.SubagentName,
+            "Delegate scoped work to helper agents that share your workspace and tools, not your history. create returns a " +
+            "handle; past the active limit it queues. Reports arrive automatically; verify them. To continue a finished agent, " +
+            "team send to it rather than briefing a new one. status, cancel and retire take handles.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new
+                {
+                    action = new { type = "string", @enum = new[] { "create", "status", "cancel", "retire" } },
+                    title = new { type = "string", maxLength = 100 },
+                    prompt = new { type = "string", maxLength = 16_000, description = "Task, scope, facts, expected result; grants no new authority." },
+                    handles = new { type = "string", description = "Comma-separated." },
+                    reasoning_effort = new { type = "string" }
+                },
+                required = new[] { "action" },
+                additionalProperties = false
+            }), RequiresStrictArguments: false),
+        new(SubagentTools.TeamName,
+            "send: to parent, children (active ones) or handles; reaches a running agent between its calls, wakes an idle one " +
+            "unless wake is false; needs no reply. wait: final call; resumes you on the next report (for any) or when all " +
+            "children reported (for all), on a message, or after timeout minutes.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new
+                {
+                    action = new { type = "string", @enum = new[] { "send", "wait" } },
+                    to = new { type = "string" },
+                    message = new { type = "string", maxLength = 4_000 },
+                    wake = new { type = "boolean" },
+                    @for = new { type = "string", @enum = new[] { "any", "all" } },
+                    timeout = new { type = "integer", minimum = 1 }
+                },
+                required = new[] { "action" },
+                additionalProperties = false
+            }), RequiresStrictArguments: false),
+    ];
+
     internal static readonly HarnessToolDefinition[] ScheduleTenDelegationTools =
     [
         new("subagent_create",
@@ -103,6 +145,10 @@ public sealed class SubagentToolsTests
         var before = ToolBytes(ScheduleTenDelegationTools);
         var after = ToolBytes(SubagentTools.ToolDefinitions);
         Assert.True(after <= before, $"subagent+team serialize to {after} bytes; the four subagent_* tools took {before}.");
+        // The board and nesting added nothing for an agent that never delegates (measured in tokens on GB10:
+        // implementation-r23.md section 4).
+        var releaseOne = ToolBytes(ReleaseOneDelegationTools);
+        Assert.True(after <= releaseOne, $"subagent+team serialize to {after} bytes; release 1's took {releaseOne}.");
         // The whole root catalogue therefore does not grow either; a child's has team and no longer ask_user.
         Assert.True(ToolBytes(HarnessToolCatalog.ChildTools) < ToolBytes(HarnessToolCatalog.All));
     }

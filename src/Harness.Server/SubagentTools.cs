@@ -53,8 +53,8 @@ internal static partial class SubagentTools
         {
             action = new { type = "string", @enum = new[] { Create, Status, Cancel, Retire } },
             title = new { type = "string", maxLength = MaxTitleCharacters },
-            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result; grants no new authority." },
-            handles = new { type = "string", description = "Comma-separated." },
+            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result." },
+            handles = new { type = "string" },
             reasoning_effort = new { type = "string" }
         },
         required = new[] { "action" },
@@ -69,26 +69,25 @@ internal static partial class SubagentTools
             action = new { type = "string", @enum = new[] { Send, Board, Wait } },
             to = new { type = "string" },
             message = new { type = "string", maxLength = SubagentSchema.MaximumMessageCharacters },
-            reply_to = new { type = "integer", minimum = 1 },
             wake = new { type = "boolean" },
             @for = new { type = "string", @enum = new[] { "any", "all" } },
-            timeout = new { type = "integer", minimum = 1 }
+            timeout = new { type = "integer" }
         },
         required = new[] { "action" },
         additionalProperties = false
     });
 
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
-        "Delegate scoped work to helper agents that share your workspace and tools, not your history. create returns a " +
-        "handle; past the active limit it queues. Reports arrive automatically; verify them. To continue a finished agent, " +
-        "team send to it rather than briefing a new one. status, cancel and retire take handles.",
+        "Delegate scoped work to helpers that share your workspace and tools, not your history. create returns a handle " +
+        "(queued past the active limit). Reports arrive by themselves; verify them. Resume a finished helper with team send " +
+        "instead of a new one.",
         SubagentInput, RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
-        "send: to parent, children (active ones) or handles of children and siblings; reaches a running agent between its " +
-        "calls, wakes an idle one unless wake is false; needs no reply. board: post message to the whole team (reply_to: a " +
-        "post number; its author gets the reply), or read new posts or the reply_to thread. wait: final call; resumes you on " +
-        "the next report (for any) or when all children reported (for all), on a message, or after timeout minutes.",
+        "send: to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
+        "false; needs no reply. board: post message to all (to: #n replies to post n, telling its author); without " +
+        "message, read new posts or thread #n. wait: final call; resumes you on a message, the next report (for any) or " +
+        "all reports (for all), or after timeout minutes.",
         TeamInput, RequiresStrictArguments: false);
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions = [SubagentDefinition, TeamDefinition];
@@ -106,7 +105,7 @@ internal static partial class SubagentTools
         [Cancel] = ["handles"],
         [Retire] = ["handles"],
         [Send] = ["to", "message", "wake"],
-        [Board] = ["message", "reply_to", "wake"],
+        [Board] = ["to", "message", "wake", "reply_to"],
         [Wait] = ["for", "timeout"],
     };
 
@@ -167,6 +166,10 @@ internal static partial class SubagentTools
         if (present.Length == 0) return null;
         string[] candidates = name == SubagentName ? [Create, Status] : [Send, Board, Wait];
         var matches = candidates.Where(action => present.All(property => ActionProperties[action].Contains(property, StringComparer.Ordinal))).ToArray();
+        // to and message fit both send and board: a post number (#n) means the board, anything else a send.
+        if (matches is [Send, Board])
+            return root.TryGetProperty("to", out var to) && to.ValueKind == JsonValueKind.String && to.GetString()!.TrimStart().StartsWith('#')
+                ? Board : Send;
         return matches.Length == 1 ? matches[0] : null;
     }
 
@@ -211,8 +214,10 @@ internal static partial class SubagentTools
                 if (!TryText(root, "message", SubagentSchema.MaximumMessageCharacters, false, out var post, out error)
                     || !TryWake(root, out var replyWake, out error))
                     return false;
+                // The post replied to or read: to "#n" (as advertised), or reply_to (a common spelling, accepted unadvertised).
                 int? replyTo = null;
-                if (root.TryGetProperty("reply_to", out var replyValue) && replyValue.ValueKind != JsonValueKind.Null)
+                if ((root.TryGetProperty("to", out var replyValue) && replyValue.ValueKind != JsonValueKind.Null)
+                    || (root.TryGetProperty("reply_to", out replyValue) && replyValue.ValueKind != JsonValueKind.Null))
                 {
                     // A model may quote the number as "#7" or "7".
                     var number = 0;
@@ -225,7 +230,7 @@ internal static partial class SubagentTools
                     };
                     if (!valid || number < 1)
                     {
-                        error = "team reply_to must be a board post number.";
+                        error = "team board to must be a board post number such as #7.";
                         return false;
                     }
                     replyTo = number;

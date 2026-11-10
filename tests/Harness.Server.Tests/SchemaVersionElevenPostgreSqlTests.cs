@@ -14,7 +14,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionElevenPostgreSqlTests
 {
-    internal const string RestoreSchemaTenSql = """
+    // Starts from this build's schema: schema 13's down-SQL first (schema 12, on another branch, chains in between).
+    internal const string RestoreSchemaTenSql = SchemaVersionThirteenPostgreSqlTests.RestoreSchemaTwelveSql + """
         UPDATE harness_schema_version SET version = 10;
         -- The child lookups that triggers and owner listings run get their schema-10 text back (one task row per child
         -- conversation then), so inserts work before the schema-10 migration job rewrites every function anyway (functions
@@ -132,7 +133,6 @@ public sealed class SchemaVersionElevenPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(11, DatabaseInitializer.SchemaVersion);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal("task-1", await ScalarAsync<string>(cs, "SELECT handle FROM team_members WHERE conversation_id=@c", ("c", started)));
         Assert.Equal(firstRun, await ScalarAsync<Guid>(cs, "SELECT member_id FROM subagent_tasks WHERE id=@r", ("r", firstRun)));

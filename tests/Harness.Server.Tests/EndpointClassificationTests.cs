@@ -113,6 +113,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/runs",
         "GET /api/conversations/{conversationId}/runs/{runId}/interactive-sessions/{sessionId}/events",
         "GET /api/conversations/{conversationId}/subagents",
+        "GET /api/conversations/{conversationId}/team/messages",
         "GET /api/conversations/{conversationId}/terminals",
         "GET /api/conversations/{conversationId}/terminals/{terminalId}/events",
         "GET /api/conversations/{conversationId}/tool-executions",

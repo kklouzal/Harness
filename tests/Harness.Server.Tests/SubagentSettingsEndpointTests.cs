@@ -25,18 +25,22 @@ public sealed class SubagentSettingsEndpointTests
             Assert.Equal(SubagentSettings.Defaults with { Revision = current.Revision }, current);
 
             foreach (var invalid in new[] { current with { ActiveChildrenPerAgent = 17 }, current with { RetirementMinutes = 4 },
-                current with { ActivationMinutes = 241 }, current with { WaitTimeoutMinutes = 0 }, current with { CreationsPerRun = 129 } })
+                current with { ActivationMinutes = 241 }, current with { WaitTimeoutMinutes = 0 }, current with { CreationsPerRun = 129 },
+                current with { MaxDepth = 5 }, current with { ActiveMembersPerTeam = 0 }, current with { MessagesPerTurn = 9 },
+                current with { MessagesPerActivation = 201 }, current with { TeamTokenBudget = 49_999 },
+                current with { TeamTokenBudget = 50_000_001 } })
             {
                 using var refused = await client.PutAsJsonAsync("/api/settings/subagents", invalid, token);
                 Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
             }
             using (var stale = await client.PutAsJsonAsync("/api/settings/subagents", current with { Revision = current.Revision + 7 }, token))
                 Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-            using (var saved = await client.PutAsJsonAsync("/api/settings/subagents", current with { ActiveChildrenPerAgent = 6 }, token))
+            using (var saved = await client.PutAsJsonAsync("/api/settings/subagents",
+                current with { ActiveChildrenPerAgent = 6, MaxDepth = 3, TeamTokenBudget = 50_000 }, token))
             {
                 Assert.Equal(HttpStatusCode.OK, saved.StatusCode);
                 var body = (await saved.Content.ReadFromJsonAsync<SubagentSettings>(token))!;
-                Assert.Equal((6, current.Revision + 1), (body.ActiveChildrenPerAgent, body.Revision));
+                Assert.Equal((6, 3, 50_000L, current.Revision + 1), (body.ActiveChildrenPerAgent, body.MaxDepth, body.TeamTokenBudget, body.Revision));
             }
             var restored = (await client.GetFromJsonAsync<SubagentSettings>("/api/settings/subagents", token))!;
             using (var reset = await client.PutAsJsonAsync("/api/settings/subagents", SubagentSettings.Defaults with { Revision = restored.Revision }, token))
