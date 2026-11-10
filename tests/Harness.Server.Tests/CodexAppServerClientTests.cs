@@ -412,14 +412,24 @@ public sealed partial class CodexAppServerClientTests
     [Fact]
     public async Task CancellationIgnoringWriteTimesOutTerminallyAndCleansUpOnlyAfterLateCompletion()
     {
-        var process = new CancellationIgnoringWriteProcess();
-        var connection = new CodexAppServerConnection(process);
-        var request = connection.RequestAsync<JsonElement>(
-            "blocked-write", timeout: TimeSpan.FromMilliseconds(50));
-        await process.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // As in TimeoutBoundsBlockingWriteAndTerminatesPotentiallyCorruptedConnection: the timeout can expire before
+        // the write begins. That case is benign (no byte written, the process is not stopped); the timeout then
+        // doubles until the write begins, so the terminal contract below is asserted in every run.
+        CancellationIgnoringWriteProcess process;
+        CodexAppServerConnection connection;
+        for (var timeout = TimeSpan.FromMilliseconds(50); ; timeout *= 2)
+        {
+            process = new CancellationIgnoringWriteProcess();
+            connection = new CodexAppServerConnection(process);
+            var timedOut = await Assert.ThrowsAsync<TimeoutException>(() =>
+                connection.RequestAsync<JsonElement>("blocked-write", timeout: timeout));
+            Assert.Contains("blocked-write", timedOut.Message, StringComparison.Ordinal);
+            if (process.WriteStarted.Task.IsCompleted) break;
+            Assert.False(process.HasExited);
+            await connection.DisposeAsync();
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the request's write never began");
+        }
 
-        var exception = await Assert.ThrowsAsync<TimeoutException>(() => request);
-        Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
         await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
             connection.RequestAsync<JsonElement>("after-terminal", timeout: TimeSpan.FromSeconds(5)));
 
