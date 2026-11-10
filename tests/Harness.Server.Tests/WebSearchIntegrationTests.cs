@@ -10,20 +10,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public Task DeferredWebSearchReturnsPairedSuccessfulEvidence() => ExerciseWebSearch(false, false);
-    [PostgreSqlFact]
-    public Task DeferredWebSearchFailureIsAToolResultNotANewUserMessage() => ExerciseWebSearch(false, true);
-    [PostgreSqlFact]
-    public Task InlineWebSearchReturnsSuccessfulCallbackEvidence() => ExerciseWebSearch(true, false);
-    [PostgreSqlFact]
-    public Task InlineWebSearchFailurePreservesTheFailedCallbackFlag() => ExerciseWebSearch(true, true);
-
-    [PostgreSqlFact]
-    public Task DeferredTransportCancellationIsAFailedToolReplyAndTheRunContinues() => ExerciseWebSearch(false, true, true);
-    [PostgreSqlFact]
-    public Task InlineTransportCancellationIsAFailedCallbackAndTheRunContinues() => ExerciseWebSearch(true, true, true);
-
     private static async Task ExerciseWebSearch(bool inline, bool fail, bool transportCancellation = false)
     {
         var fixture = await CreateFixture();
@@ -111,6 +97,28 @@ public sealed partial class RunWorkerPostgreSqlTests
         { token.ThrowIfCancellationRequested(); HarnessTranscript.Validate(messages); return Task.FromResult(200 + HarnessTranscript.MeasureUtf8(messages) / 4); }
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token) =>
             CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, [], token);
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class WebSearchIntegrationCases
+    {
+        [PostgreSqlFact]
+        public Task DeferredWebSearchReturnsPairedSuccessfulEvidence() => ExerciseWebSearch(false, false);
+
+        [PostgreSqlFact]
+        public Task DeferredWebSearchFailureIsAToolResultNotANewUserMessage() => ExerciseWebSearch(false, true);
+
+        [PostgreSqlFact]
+        public Task InlineWebSearchReturnsSuccessfulCallbackEvidence() => ExerciseWebSearch(true, false);
+
+        [PostgreSqlFact]
+        public Task InlineWebSearchFailurePreservesTheFailedCallbackFlag() => ExerciseWebSearch(true, true);
+
+        [PostgreSqlFact]
+        public Task DeferredTransportCancellationIsAFailedToolReplyAndTheRunContinues() => ExerciseWebSearch(false, true, true);
+
+        [PostgreSqlFact]
+        public Task InlineTransportCancellationIsAFailedCallbackAndTheRunContinues() => ExerciseWebSearch(true, true, true);
     }
 }
 

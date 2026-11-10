@@ -10,803 +10,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task AccountsBindingsAndAllowedUsersEnforceExactOwnerScopedRouting()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var ownerConfiguration = PostgresTestSupport.Configuration(
-            connectionString, $"channels-owner-{Guid.NewGuid():N}", "Channels Owner");
-        var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
-        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"channels-other-{Guid.NewGuid():N}", "Channels Other"));
-        var plugin = new TestChannelPlugin();
-
-        try
-        {
-            var modelCatalog = new ModelCatalogHandler();
-            await using var factory = new DatabaseApplicationFactory(
-                connectionString, owner,
-                configureServices: services =>
-                {
-                    services.AddSingleton<IChannelPlugin>(plugin);
-                    services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
-                        .ConfigurePrimaryHttpMessageHandler(() => modelCatalog);
-                });
-            using var client = factory.CreateClient();
-            var provider = await new ProviderRegistryStore(ownerConfiguration)
-                .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);
-            Assert.NotNull(provider);
-
-            using var createAccount = await client.PostAsJsonAsync(
-                "/api/channel-accounts", new
-                {
-                    name = "Community bot",
-                    type = TestChannelPlugin.Type,
-                    configuration = new { endpoint = "https://channels.example/api/" }
-                });
-            Assert.Equal(HttpStatusCode.Created, createAccount.StatusCode);
-            var account = await Json(createAccount);
-            var accountId = account.GetProperty("id").GetGuid();
-            Assert.Equal("unconfigured",
-                account.GetProperty("authenticationState").GetString());
-            Assert.False(account.GetProperty("enabled").GetBoolean());
-            Assert.False(account.GetProperty("configuration").TryGetProperty("token", out _));
-
-            using var prematureEnable = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}", new
-                {
-                    name = "Community bot",
-                    configuration = new { endpoint = "https://channels.example/api/" },
-                    enabled = true,
-                    expectedRevision = account.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.Conflict, prematureEnable.StatusCode);
-
-            using var rejectedAuthentication = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/authentication", new
-                {
-                    credentials = new { token = "rejected-token" }
-                });
-            Assert.Equal(HttpStatusCode.BadRequest, rejectedAuthentication.StatusCode);
-            var afterRejection = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
-                item => item.GetProperty("id").GetGuid() == accountId);
-            Assert.Equal("invalid",
-                afterRejection.GetProperty("authenticationState").GetString());
-            Assert.False(afterRejection.GetProperty("enabled").GetBoolean());
-
-            using var authenticate = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/authentication", new
-                {
-                    credentials = new { token = "opaque-test-token" }
-                });
-            Assert.Equal(HttpStatusCode.OK, authenticate.StatusCode);
-            Assert.Equal("no-store", authenticate.Headers.CacheControl?.ToString());
-            var authenticationText = await authenticate.Content.ReadAsStringAsync();
-            Assert.DoesNotContain("opaque-test-token", authenticationText,
-                StringComparison.Ordinal);
-            var authentication = JsonDocument.Parse(authenticationText).RootElement.Clone();
-            Assert.True(authentication.GetProperty("authenticated").GetBoolean());
-
-            using var changeConfiguration = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}", new
-                {
-                    name = "Community bot",
-                    configuration = new { endpoint = "https://channels.example/v2/" },
-                    enabled = false,
-                    expectedRevision = authentication.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.OK, changeConfiguration.StatusCode);
-            var changedAccount = await Json(changeConfiguration);
-            Assert.Equal("unconfigured",
-                changedAccount.GetProperty("authenticationState").GetString());
-            Assert.False(changedAccount.GetProperty("enabled").GetBoolean());
-            Assert.True(plugin.WasCleared(accountId));
-
-            using var reauthenticate = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/authentication", new
-                {
-                    credentials = new { token = "opaque-test-token" }
-                });
-            Assert.Equal(HttpStatusCode.OK, reauthenticate.StatusCode);
-            var reauthentication = await Json(reauthenticate);
-            var authenticatedRevision = reauthentication.GetProperty("revision").GetInt64();
-            using var enable = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}", new
-                {
-                    name = "Community bot",
-                    configuration = new { endpoint = "https://channels.example/v2/" },
-                    enabled = true,
-                    expectedRevision = authenticatedRevision
-                });
-            Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-            using var rejectEnabledCredentialReplacement = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/authentication", new
-                {
-                    credentials = new { token = "opaque-test-token" }
-                });
-            Assert.Equal(HttpStatusCode.Conflict,
-                rejectEnabledCredentialReplacement.StatusCode);
-
-            var firstAgent = await CreateAgent(client, "Channel helper one");
-            var secondAgent = await CreateAgent(client, "Channel helper two");
-            using var createBinding = await client.PostAsJsonAsync(
-                "/api/channel-bindings", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / support / triage",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = provider.Model,
-                    reasoningEffort = (string?)null,
-                    showThinking = false,
-                    showTokenUsage = true,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true },
-                        new { nativeUserId = "user-disabled", displayName = "Disabled user", enabled = false }
-                    }
-                });
-            Assert.Equal(HttpStatusCode.Created, createBinding.StatusCode);
-            var binding = await Json(createBinding);
-            var bindingId = binding.GetProperty("id").GetGuid();
-            var firstConversation = binding.GetProperty("conversationId").GetGuid();
-            Assert.Equal(2, binding.GetProperty("allowedUsers").GetArrayLength());
-            Assert.Equal(provider.Id, binding.GetProperty("providerId").GetGuid());
-            Assert.Equal(provider.Name, binding.GetProperty("providerName").GetString());
-            Assert.Equal(provider.Model, binding.GetProperty("selectedModel").GetString());
-            Assert.Equal(JsonValueKind.Null,
-                binding.GetProperty("reasoningEffort").ValueKind);
-            Assert.Equal("text", binding.GetProperty("channelMode").GetString());
-            Assert.False(binding.GetProperty("showThinking").GetBoolean());
-            Assert.True(binding.GetProperty("showTokenUsage").GetBoolean());
-            Assert.StartsWith("Guild / support / triage · ",
-                await ConversationTitle(connectionString, owner.Id, firstConversation));
-
-            var router = factory.Services.GetRequiredService<ChannelSubconversationRouter>();
-            // A receipt as admission would have written it: the address's current route and connection generation.
-            async Task<ChannelRoutePreparation> PrepareRouteAsync(
-                ChannelNativeAddress address, string nativeUserId,
-                Guid? ownerId = null, Guid? routeAccountId = null)
-            {
-                var normalized = ChannelManagementValidation.ValidateNativeAddress(address);
-                await using var generations = new NpgsqlConnection(connectionString);
-                await generations.OpenAsync();
-                var route = await ChannelRouteAdmission.ResolveAsync(generations, null, accountId, normalized, CancellationToken.None);
-                await using var generation = new NpgsqlCommand("SELECT connection_generation FROM channel_accounts WHERE id=@id", generations);
-                generation.Parameters.AddWithValue("id", accountId);
-                return await router.EnsureAsync(new ChannelInboundReceipt(
-                    Guid.NewGuid(), ownerId ?? owner.Id, routeAccountId ?? accountId,
-                    "message:route-fixture", "message", "group",
-                    normalized,
-                    ChannelManagementValidation.ValidateNativeIdentifier(nativeUserId, "Native user ID"),
-                    null, "route-fixture", null, "Routing fixture", DateTime.UtcNow,
-                    "text", null, [], [], 1, 0, BindingId: route?.BindingId, RouteGeneration: route?.Generation,
-                    ConnectionGeneration: (long?)await generation.ExecuteScalarAsync()), CancellationToken.None);
-            }
-
-            var allowed = await PrepareRouteAsync(
-                new("guild-1", "channel-9", "thread-4"), "user-7");
-            Assert.Equal(ChannelRoutePreparationStatus.Ready, allowed.Status);
-            Assert.Equal(firstAgent, allowed.AgentId);
-            Assert.Equal(firstConversation, allowed.ConversationId);
-            Assert.Equal(allowed, await PrepareRouteAsync(
-                new(" guild-1 ", " channel-9 ", " thread-4 "), " user-7 "));
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
-                    "user-7", ownerId: other.Id)).Status);
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
-                    "user-7", routeAccountId: Guid.NewGuid())).Status);
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "stranger")).Status);
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-disabled")).Status);
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", null), "user-7")).Status);
-
-            var conversationControl = factory.Services
-                .GetRequiredService<IChannelConversationControl>();
-            var deniedRotation = await conversationControl.StartFreshFromChannelAsync(
-                new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
-                    "stranger", "message:denied"), CancellationToken.None);
-            Assert.Equal(ChannelConversationRotationStatus.DeniedOrNotFound,
-                deniedRotation.Status);
-
-            var concurrentRotations = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
-                conversationControl.StartFreshFromChannelAsync(
-                    new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
-                        "user-7", "message:new-1"), CancellationToken.None)));
-            var channelRotation = Assert.Single(concurrentRotations,
-                outcome => outcome.Status == ChannelConversationRotationStatus.Started);
-            var concurrentReplay = Assert.Single(concurrentRotations,
-                outcome => outcome.Status == ChannelConversationRotationStatus.Replayed);
-            Assert.Equal(ChannelConversationRotationStatus.Started, channelRotation.Status);
-            var channelConversation = channelRotation.Rotation!.ConversationId;
-            Assert.Equal(firstConversation,
-                channelRotation.Rotation.PreviousConversationId);
-            Assert.NotEqual(firstConversation, channelConversation);
-            Assert.Equal(channelConversation, (await PrepareRouteAsync(
-                new("guild-1", "channel-9", "thread-4"), "user-7")).ConversationId);
-            Assert.Equal(channelConversation,
-                concurrentReplay.Rotation!.ConversationId);
-            await AssertConversationSelection(
-                connectionString, owner.Id, channelConversation,
-                provider.Id, provider.Model, null);
-
-            var replayedChannelRotation = await conversationControl
-                .StartFreshFromChannelAsync(
-                    new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
-                        "user-7", "message:new-1"), CancellationToken.None);
-            Assert.Equal(ChannelConversationRotationStatus.Replayed,
-                replayedChannelRotation.Status);
-            Assert.Equal(channelConversation,
-                replayedChannelRotation.Rotation!.ConversationId);
-
-            using var rejectBoundDeletion = await client.DeleteAsync(
-                $"/api/conversations/{channelConversation}");
-            Assert.Equal(HttpStatusCode.Conflict, rejectBoundDeletion.StatusCode);
-
-            var busyRun = await InsertQueuedRun(
-                connectionString, owner.Id, channelConversation);
-            using var rejectBusyRotation = await client.PostAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}/conversation", new
-                {
-                    requestId = "management:busy",
-                    expectedRevision = channelRotation.Rotation.BindingRevision
-                });
-            Assert.Equal(HttpStatusCode.Conflict, rejectBusyRotation.StatusCode);
-            await DeleteRun(connectionString, busyRun);
-
-            using var changeSourceSelection = await client.PutAsJsonAsync(
-                $"/api/conversations/{channelConversation}/provider-selection", new
-                {
-                    providerId = provider.Id,
-                    model = "alternate-model",
-                    reasoningEffort = (string?)null
-                });
-            Assert.Equal(HttpStatusCode.OK, changeSourceSelection.StatusCode);
-
-            const string managementRequestId = "management:new-1";
-            using var managementRotationResponse = await client.PostAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}/conversation", new
-                {
-                    requestId = managementRequestId,
-                    expectedRevision = channelRotation.Rotation.BindingRevision
-                });
-            Assert.Equal(HttpStatusCode.OK, managementRotationResponse.StatusCode);
-            var managementRotation = await Json(managementRotationResponse);
-            var managedConversation = managementRotation
-                .GetProperty("conversationId").GetGuid();
-            Assert.Equal(channelConversation, managementRotation
-                .GetProperty("previousConversationId").GetGuid());
-            Assert.False(managementRotation.GetProperty("replayed").GetBoolean());
-            var managedRevision = managementRotation
-                .GetProperty("bindingRevision").GetInt64();
-            await AssertConversationSelection(
-                connectionString, owner.Id, managedConversation,
-                provider.Id, "alternate-model", null);
-
-            // HTTP retries retain the original optimistic revision and must not create
-            // another conversation.
-            using var replayManagementResponse = await client.PostAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}/conversation", new
-                {
-                    requestId = managementRequestId,
-                    expectedRevision = channelRotation.Rotation.BindingRevision
-                });
-            Assert.Equal(HttpStatusCode.OK, replayManagementResponse.StatusCode);
-            var replayManagement = await Json(replayManagementResponse);
-            Assert.True(replayManagement.GetProperty("replayed").GetBoolean());
-            Assert.Equal(managedConversation,
-                replayManagement.GetProperty("conversationId").GetGuid());
-            using var rejectRequestIdReuse = await client.PostAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}/conversation", new
-                {
-                    requestId = managementRequestId,
-                    expectedRevision = managedRevision
-                });
-            Assert.Equal(HttpStatusCode.Conflict, rejectRequestIdReuse.StatusCode);
-            await AssertConversationExists(
-                connectionString, owner.Id, firstConversation, firstAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, channelConversation, firstAgent);
-
-            using var renameBinding = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / support / renamed",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = provider.Model,
-                    reasoningEffort = (string?)null,
-                    showThinking = true,
-                    showTokenUsage = false,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true },
-                        new { nativeUserId = "user-disabled", displayName = "Disabled user", enabled = false }
-                    },
-                    expectedRevision = managedRevision
-                });
-            Assert.Equal(HttpStatusCode.OK, renameBinding.StatusCode);
-            var renamedBinding = await Json(renameBinding);
-            Assert.StartsWith("Guild / support / renamed · ",
-                await ConversationTitle(connectionString, owner.Id, managedConversation));
-            Assert.Equal(provider.Model,
-                renamedBinding.GetProperty("selectedModel").GetString());
-            Assert.True(renamedBinding.GetProperty("showThinking").GetBoolean());
-            Assert.False(renamedBinding.GetProperty("showTokenUsage").GetBoolean());
-            await AssertConversationSelection(
-                connectionString, owner.Id, managedConversation,
-                provider.Id, provider.Model, null);
-
-            using var duplicate = await client.PostAsJsonAsync(
-                "/api/channel-bindings", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Duplicate label",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = "alternate-model",
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = Array.Empty<object>()
-                });
-            Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
-
-            var reassignBusyRun = await InsertQueuedRun(
-                connectionString, owner.Id, managedConversation);
-            using var rejectBusySelectionChange = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / support / renamed",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = "alternate-model",
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
-                    },
-                    expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.Conflict,
-                rejectBusySelectionChange.StatusCode);
-            using var rejectBusyReassign = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}", new
-                {
-                    accountId,
-                    agentId = secondAgent,
-                    displayName = "Guild / support / renamed",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = "alternate-model",
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
-                    },
-                    expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.Conflict, rejectBusyReassign.StatusCode);
-            await DeleteRun(connectionString, reassignBusyRun);
-
-            using var successfulReassign = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{bindingId}", new
-                {
-                    accountId,
-                    agentId = secondAgent,
-                    displayName = "Guild / support / renamed",
-                    conversationKind = "group",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "channel-9",
-                    nativeThreadId = "thread-4",
-                    providerId = provider.Id,
-                    model = "alternate-model",
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
-                    },
-                    expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.OK, successfulReassign.StatusCode);
-            var reassigned = await Json(successfulReassign);
-            Assert.True(reassigned.GetProperty("showThinking").GetBoolean());
-            Assert.False(reassigned.GetProperty("showTokenUsage").GetBoolean());
-            var secondConversation = reassigned.GetProperty("conversationId").GetGuid();
-            Assert.NotEqual(firstConversation, secondConversation);
-            await AssertConversationSelection(
-                connectionString, owner.Id, secondConversation,
-                provider.Id, "alternate-model", null);
-            Assert.Equal(secondAgent, (await PrepareRouteAsync(
-                new("guild-1", "channel-9", "thread-4"), "user-7")).AgentId);
-            await AssertConversationExists(
-                connectionString, owner.Id, managedConversation, firstAgent);
-
-            await using (var otherFactory = new DatabaseApplicationFactory(
-                connectionString, other,
-                configureServices: services =>
-                    services.AddSingleton<IChannelPlugin>(plugin)))
-            using (var otherClient = otherFactory.CreateClient())
-            {
-                var otherAccounts = await otherClient.GetFromJsonAsync<JsonElement[]>(
-                    "/api/channel-accounts");
-                var otherBindings = await otherClient.GetFromJsonAsync<JsonElement[]>(
-                    "/api/channel-bindings");
-                // The connection is shared configuration; another administrator's bindings are not.
-                var sharedAccount = Assert.Single(otherAccounts!, item => item.GetProperty("id").GetGuid() == accountId);
-                Assert.Equal(0, sharedAccount.GetProperty("bindingCount").GetInt32());
-                Assert.DoesNotContain(otherBindings!, item => item.GetProperty("accountId").GetGuid() == accountId);
-                using var otherDelete = await otherClient.DeleteAsync(
-                    $"/api/channel-bindings/{bindingId}");
-                Assert.Equal(HttpStatusCode.NotFound, otherDelete.StatusCode);
-                using var otherRotation = await otherClient.PostAsJsonAsync(
-                    $"/api/channel-bindings/{bindingId}/conversation", new
-                    {
-                        requestId = "other-owner",
-                        expectedRevision = reassigned.GetProperty("revision").GetInt64()
-                    });
-                Assert.Equal(HttpStatusCode.NotFound, otherRotation.StatusCode);
-            }
-
-            using var deleteBinding = await client.DeleteAsync(
-                $"/api/channel-bindings/{bindingId}");
-            Assert.Equal(HttpStatusCode.NoContent, deleteBinding.StatusCode);
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-7")).Status);
-            await AssertConversationExists(
-                connectionString, owner.Id, secondConversation, secondAgent);
-
-            using var createForumBinding = await client.PostAsJsonAsync(
-                "/api/channel-bindings", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / forum",
-                    conversationKind = "group",
-                    routingMode = "subconversation",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "forum-1",
-                    nativeThreadId = (string?)null,
-                    providerId = provider.Id,
-                    model = provider.Model,
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "forum-user", displayName = "Forum user", enabled = true }
-                    }
-                });
-            Assert.Equal(HttpStatusCode.Created, createForumBinding.StatusCode);
-            var forumBinding = await Json(createForumBinding);
-            var forumBindingId = forumBinding.GetProperty("id").GetGuid();
-            var forumTemplate = forumBinding.GetProperty("conversationId").GetGuid();
-            Assert.Equal("subconversation",
-                forumBinding.GetProperty("routingMode").GetString());
-            using var ambiguousForumRotation = await client.PostAsJsonAsync(
-                $"/api/channel-bindings/{forumBindingId}/conversation", new
-                {
-                    requestId = "management:forum",
-                    expectedRevision = forumBinding.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.Conflict, ambiguousForumRotation.StatusCode);
-
-            using var createVoiceBinding = await client.PostAsJsonAsync(
-                "/api/channel-bindings", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Guild / voice",
-                    conversationKind = "group",
-                    channelMode = "voice",
-                    routingMode = "single",
-                    nativeScopeId = "guild-1",
-                    nativeConversationId = "voice-1",
-                    nativeThreadId = (string?)null,
-                    providerId = provider.Id,
-                    model = provider.Model,
-                    reasoningEffort = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
-                    }
-                });
-            Assert.Equal(HttpStatusCode.Created, createVoiceBinding.StatusCode);
-            var voiceBinding = await Json(createVoiceBinding);
-            var voiceBindingId = voiceBinding.GetProperty("id").GetGuid();
-            Assert.Equal("voice", voiceBinding.GetProperty("channelMode").GetString());
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new("guild-1", "voice-1", null), "voice-user")).Status);
-            var disconnectedVoice = await client.GetFromJsonAsync<JsonElement>(
-                $"/api/channel-bindings/{voiceBindingId}/voice");
-            Assert.Equal("disconnected",
-                disconnectedVoice.GetProperty("status").GetString());
-            using var joinVoice = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal(HttpStatusCode.OK, joinVoice.StatusCode);
-            var joinedVoice = await Json(joinVoice);
-            Assert.Equal("connected", joinedVoice.GetProperty("status").GetString());
-            Assert.Equal("guild-1", joinedVoice.GetProperty("scopeId").GetString());
-            Assert.Equal("voice-1", joinedVoice.GetProperty("conversationId").GetString());
-            Assert.False(joinedVoice.GetProperty("mediaReady").GetBoolean());
-            Assert.Equal("unavailable",
-                joinedVoice.GetProperty("mediaState").GetString());
-            using var leaveVoice = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/leave", null);
-            Assert.Equal(HttpStatusCode.OK, leaveVoice.StatusCode);
-            Assert.Equal("disconnected",
-                (await Json(leaveVoice)).GetProperty("status").GetString());
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var unavailable = new NpgsqlCommand("""
-                    UPDATE channel_bindings
-                    SET native_conversation_available=FALSE
-                    WHERE id=@id;
-                    """, connection);
-                unavailable.Parameters.AddWithValue("id", voiceBindingId);
-                Assert.Equal(1, await unavailable.ExecuteNonQueryAsync());
-            }
-            using var unavailableJoin = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal(HttpStatusCode.Conflict, unavailableJoin.StatusCode);
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var available = new NpgsqlCommand("""
-                    UPDATE channel_bindings
-                    SET native_conversation_available=TRUE
-                    WHERE id=@id;
-                    """, connection);
-                available.Parameters.AddWithValue("id", voiceBindingId);
-                Assert.Equal(1, await available.ExecuteNonQueryAsync());
-            }
-            using var rejoinVoice = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
-            Assert.True(plugin.IsVoiceConnected(accountId));
-            object MoveVoiceRequest() => new
-            {
-                accountId,
-                agentId = firstAgent,
-                displayName = "Guild / moved voice",
-                conversationKind = "group",
-                channelMode = "voice",
-                routingMode = "single",
-                nativeScopeId = "guild-1",
-                nativeConversationId = "voice-2",
-                nativeThreadId = (string?)null,
-                providerId = provider.Id,
-                model = provider.Model,
-                reasoningEffort = (string?)null,
-                enabled = true,
-                expectedRevision = voiceBinding.GetProperty("revision").GetInt64(),
-                allowedUsers = new[]
-                {
-                    new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
-                }
-            };
-            // A change while the session is being left refuses the update; the binding stays as it was.
-            plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
-                "UPDATE channel_bindings SET revision=revision+1 WHERE id=@id", voiceBindingId);
-            using var racedMove = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
-            Assert.Equal(HttpStatusCode.Conflict, racedMove.StatusCode);
-            await ExecuteBindingSqlAsync(connectionString,
-                "UPDATE channel_bindings SET revision=revision-1 WHERE id=@id AND native_conversation_id='voice-1'", voiceBindingId);
-            using var rejoinAfterRace = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal("voice-1",
-                (await Json(rejoinAfterRace)).GetProperty("conversationId").GetString());
-
-            // The bridge wait holds no row: another transaction can lock the binding and its account.
-            plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
-            using var moveVoice = await client.PutAsJsonAsync(
-                $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
-            Assert.Equal(HttpStatusCode.OK, moveVoice.StatusCode);
-            Assert.False(plugin.IsVoiceConnected(accountId));
-            using var joinMovedVoice = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal(HttpStatusCode.OK, joinMovedVoice.StatusCode);
-            Assert.Equal("voice-2",
-                (await Json(joinMovedVoice)).GetProperty("conversationId").GetString());
-            // Deleting revalidates the channel it left: a binding moved meanwhile survives.
-            plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
-                "UPDATE channel_bindings SET native_conversation_id='voice-3' WHERE id=@id", voiceBindingId);
-            using var racedDelete = await client.DeleteAsync(
-                $"/api/channel-bindings/{voiceBindingId}");
-            Assert.Equal(HttpStatusCode.Conflict, racedDelete.StatusCode);
-            await ExecuteBindingSqlAsync(connectionString,
-                "UPDATE channel_bindings SET native_conversation_id='voice-2' WHERE id=@id", voiceBindingId);
-            await ExecuteBindingSqlAsync(connectionString,
-                "UPDATE channel_bindings SET native_scope_available=TRUE, native_conversation_available=TRUE, native_subconversation_available=TRUE, native_type_matches=TRUE WHERE id=@id", voiceBindingId);
-            using var rejoinBeforeDelete = await client.PostAsync(
-                $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
-            Assert.Equal(HttpStatusCode.OK, rejoinBeforeDelete.StatusCode);
-            plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
-            using var deleteVoice = await client.DeleteAsync(
-                $"/api/channel-bindings/{voiceBindingId}");
-            Assert.Equal(HttpStatusCode.NoContent, deleteVoice.StatusCode);
-            Assert.False(plugin.IsVoiceConnected(accountId));
-            plugin.DuringVoiceLeave = null;
-
-            using var createUnscopedBinding = await client.PostAsJsonAsync(
-                "/api/channel-bindings", new
-                {
-                    accountId,
-                    agentId = firstAgent,
-                    displayName = "Unscoped room",
-                    conversationKind = "group",
-                    nativeScopeId = (string?)null,
-                    nativeConversationId = "room-without-scope",
-                    nativeThreadId = (string?)null,
-                    enabled = true,
-                    allowedUsers = new[]
-                    {
-                        new { nativeUserId = "unscoped-user", displayName = (string?)null, enabled = true }
-                    }
-                });
-            Assert.Equal(HttpStatusCode.Created, createUnscopedBinding.StatusCode);
-            var unscopedBinding = await Json(createUnscopedBinding);
-            var unscopedConversation = unscopedBinding
-                .GetProperty("conversationId").GetGuid();
-            Assert.Equal(ChannelRoutePreparationStatus.Ready,
-                (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
-
-            plugin.FailClear = true;
-            using var failedClear = await client.DeleteAsync(
-                $"/api/channel-accounts/{accountId}/authentication");
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, failedClear.StatusCode);
-            var failedClosedAccount = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
-                item => item.GetProperty("id").GetGuid() == accountId);
-            Assert.False(failedClosedAccount.GetProperty("enabled").GetBoolean());
-            Assert.Equal("unconfigured",
-                failedClosedAccount.GetProperty("authenticationState").GetString());
-            plugin.FailClear = false;
-
-            using var deleteAccount = await client.DeleteAsync(
-                $"/api/channel-accounts/{accountId}");
-            Assert.Equal(HttpStatusCode.NoContent, deleteAccount.StatusCode);
-            Assert.True(plugin.WasCleared(accountId));
-            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
-                (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
-            await AssertConversationExists(
-                connectionString, owner.Id, firstConversation, firstAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, channelConversation, firstAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, managedConversation, firstAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, secondConversation, secondAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, unscopedConversation, firstAgent);
-            await AssertConversationExists(
-                connectionString, owner.Id, forumTemplate, firstAgent);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task CloakVoiceFollowTargetIsAccountScopedAndDoesNotInvalidateAuthentication()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var ownerConfiguration = PostgresTestSupport.Configuration(
-            connectionString, $"cloak-follow-{Guid.NewGuid():N}", "Cloak Follow Owner");
-        var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
-        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"cloak-follow-other-{Guid.NewGuid():N}",
-            "Cloak Follow Other"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(
-                connectionString, owner);
-            using var client = factory.CreateClient();
-            using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
-            {
-                name = "Cloak bot",
-                type = "cloak",
-                configuration = new { }
-            });
-            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-            var account = await Json(create);
-            var accountId = account.GetProperty("id").GetGuid();
-            Assert.Equal(JsonValueKind.Null,
-                account.GetProperty("voiceFollowTargetUserId").ValueKind);
-
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var authenticate = new NpgsqlCommand("""
-                    UPDATE channel_accounts
-                    SET authentication_state='authenticated',
-                        authentication_display_name='Cloak bot', enabled=TRUE
-                    WHERE id=@id;
-                    """, connection);
-                authenticate.Parameters.AddWithValue("id", accountId);
-                Assert.Equal(1, await authenticate.ExecuteNonQueryAsync());
-            }
-
-            using var save = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/voice-follow-target", new
-                {
-                    userId = "  cloak-user-id  ",
-                    expectedRevision = account.GetProperty("revision").GetInt64()
-                });
-            Assert.Equal(HttpStatusCode.OK, save.StatusCode);
-            var saved = await Json(save);
-            Assert.Equal("cloak-user-id",
-                saved.GetProperty("voiceFollowTargetUserId").GetString());
-            Assert.Equal("authenticated",
-                saved.GetProperty("authenticationState").GetString());
-            Assert.True(saved.GetProperty("enabled").GetBoolean());
-            Assert.Equal(1, saved.GetProperty("revision").GetInt64());
-
-            await using (var otherFactory = new DatabaseApplicationFactory(
-                             connectionString, other))
-            using (var otherClient = otherFactory.CreateClient())
-            using (var shared = await otherClient.PutAsJsonAsync(
-                       $"/api/channel-accounts/{accountId}/voice-follow-target", new
-                       { userId = "from-another-administrator", expectedRevision = 0 }))
-                // Another administrator manages the connection too, under the same revision check (spec 10.1).
-                Assert.Equal(HttpStatusCode.Conflict, shared.StatusCode);
-
-            using var stale = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/voice-follow-target", new
-                { userId = "other", expectedRevision = 0 });
-            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-
-            var listed = Assert.Single(
-                (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
-                item => item.GetProperty("id").GetGuid() == accountId);
-            Assert.Equal("cloak-user-id",
-                listed.GetProperty("voiceFollowTargetUserId").GetString());
-
-            using var clear = await client.PutAsJsonAsync(
-                $"/api/channel-accounts/{accountId}/voice-follow-target", new
-                { userId = "", expectedRevision = 1 });
-            Assert.Equal(HttpStatusCode.OK, clear.StatusCode);
-            Assert.Equal(JsonValueKind.Null,
-                (await Json(clear)).GetProperty("voiceFollowTargetUserId").ValueKind);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
-        }
-    }
-
     private static async Task<Guid> CreateAgent(HttpClient client, string name)
     {
         using var response = await client.PostAsJsonAsync(
@@ -1059,6 +262,807 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 return new(false, session);
             var left = _voice.TryRemove(account.Id, out _);
             return new(left, new ChannelVoiceSession("disconnected"));
+        }
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelManagementPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task AccountsBindingsAndAllowedUsersEnforceExactOwnerScopedRouting()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var ownerConfiguration = PostgresTestSupport.Configuration(
+                connectionString, $"channels-owner-{Guid.NewGuid():N}", "Channels Owner");
+            var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
+            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channels-other-{Guid.NewGuid():N}", "Channels Other"));
+            var plugin = new TestChannelPlugin();
+
+            try
+            {
+                var modelCatalog = new ModelCatalogHandler();
+                await using var factory = new DatabaseApplicationFactory(
+                    connectionString, owner,
+                    configureServices: services =>
+                    {
+                        services.AddSingleton<IChannelPlugin>(plugin);
+                        services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                            .ConfigurePrimaryHttpMessageHandler(() => modelCatalog);
+                    });
+                using var client = factory.CreateClient();
+                var provider = await new ProviderRegistryStore(ownerConfiguration)
+                    .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken);
+                Assert.NotNull(provider);
+
+                using var createAccount = await client.PostAsJsonAsync(
+                    "/api/channel-accounts", new
+                    {
+                        name = "Community bot",
+                        type = TestChannelPlugin.Type,
+                        configuration = new { endpoint = "https://channels.example/api/" }
+                    });
+                Assert.Equal(HttpStatusCode.Created, createAccount.StatusCode);
+                var account = await Json(createAccount);
+                var accountId = account.GetProperty("id").GetGuid();
+                Assert.Equal("unconfigured",
+                    account.GetProperty("authenticationState").GetString());
+                Assert.False(account.GetProperty("enabled").GetBoolean());
+                Assert.False(account.GetProperty("configuration").TryGetProperty("token", out _));
+
+                using var prematureEnable = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}", new
+                    {
+                        name = "Community bot",
+                        configuration = new { endpoint = "https://channels.example/api/" },
+                        enabled = true,
+                        expectedRevision = account.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, prematureEnable.StatusCode);
+
+                using var rejectedAuthentication = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/authentication", new
+                    {
+                        credentials = new { token = "rejected-token" }
+                    });
+                Assert.Equal(HttpStatusCode.BadRequest, rejectedAuthentication.StatusCode);
+                var afterRejection = Assert.Single(
+                    (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                    item => item.GetProperty("id").GetGuid() == accountId);
+                Assert.Equal("invalid",
+                    afterRejection.GetProperty("authenticationState").GetString());
+                Assert.False(afterRejection.GetProperty("enabled").GetBoolean());
+
+                using var authenticate = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/authentication", new
+                    {
+                        credentials = new { token = "opaque-test-token" }
+                    });
+                Assert.Equal(HttpStatusCode.OK, authenticate.StatusCode);
+                Assert.Equal("no-store", authenticate.Headers.CacheControl?.ToString());
+                var authenticationText = await authenticate.Content.ReadAsStringAsync();
+                Assert.DoesNotContain("opaque-test-token", authenticationText,
+                    StringComparison.Ordinal);
+                var authentication = JsonDocument.Parse(authenticationText).RootElement.Clone();
+                Assert.True(authentication.GetProperty("authenticated").GetBoolean());
+
+                using var changeConfiguration = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}", new
+                    {
+                        name = "Community bot",
+                        configuration = new { endpoint = "https://channels.example/v2/" },
+                        enabled = false,
+                        expectedRevision = authentication.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.OK, changeConfiguration.StatusCode);
+                var changedAccount = await Json(changeConfiguration);
+                Assert.Equal("unconfigured",
+                    changedAccount.GetProperty("authenticationState").GetString());
+                Assert.False(changedAccount.GetProperty("enabled").GetBoolean());
+                Assert.True(plugin.WasCleared(accountId));
+
+                using var reauthenticate = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/authentication", new
+                    {
+                        credentials = new { token = "opaque-test-token" }
+                    });
+                Assert.Equal(HttpStatusCode.OK, reauthenticate.StatusCode);
+                var reauthentication = await Json(reauthenticate);
+                var authenticatedRevision = reauthentication.GetProperty("revision").GetInt64();
+                using var enable = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}", new
+                    {
+                        name = "Community bot",
+                        configuration = new { endpoint = "https://channels.example/v2/" },
+                        enabled = true,
+                        expectedRevision = authenticatedRevision
+                    });
+                Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
+                using var rejectEnabledCredentialReplacement = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/authentication", new
+                    {
+                        credentials = new { token = "opaque-test-token" }
+                    });
+                Assert.Equal(HttpStatusCode.Conflict,
+                    rejectEnabledCredentialReplacement.StatusCode);
+
+                var firstAgent = await CreateAgent(client, "Channel helper one");
+                var secondAgent = await CreateAgent(client, "Channel helper two");
+                using var createBinding = await client.PostAsJsonAsync(
+                    "/api/channel-bindings", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Guild / support / triage",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = provider.Model,
+                        reasoningEffort = (string?)null,
+                        showThinking = false,
+                        showTokenUsage = true,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true },
+                            new { nativeUserId = "user-disabled", displayName = "Disabled user", enabled = false }
+                        }
+                    });
+                Assert.Equal(HttpStatusCode.Created, createBinding.StatusCode);
+                var binding = await Json(createBinding);
+                var bindingId = binding.GetProperty("id").GetGuid();
+                var firstConversation = binding.GetProperty("conversationId").GetGuid();
+                Assert.Equal(2, binding.GetProperty("allowedUsers").GetArrayLength());
+                Assert.Equal(provider.Id, binding.GetProperty("providerId").GetGuid());
+                Assert.Equal(provider.Name, binding.GetProperty("providerName").GetString());
+                Assert.Equal(provider.Model, binding.GetProperty("selectedModel").GetString());
+                Assert.Equal(JsonValueKind.Null,
+                    binding.GetProperty("reasoningEffort").ValueKind);
+                Assert.Equal("text", binding.GetProperty("channelMode").GetString());
+                Assert.False(binding.GetProperty("showThinking").GetBoolean());
+                Assert.True(binding.GetProperty("showTokenUsage").GetBoolean());
+                Assert.StartsWith("Guild / support / triage · ",
+                    await ConversationTitle(connectionString, owner.Id, firstConversation));
+
+                var router = factory.Services.GetRequiredService<ChannelSubconversationRouter>();
+                // A receipt as admission would have written it: the address's current route and connection generation.
+                async Task<ChannelRoutePreparation> PrepareRouteAsync(
+                    ChannelNativeAddress address, string nativeUserId,
+                    Guid? ownerId = null, Guid? routeAccountId = null)
+                {
+                    var normalized = ChannelManagementValidation.ValidateNativeAddress(address);
+                    await using var generations = new NpgsqlConnection(connectionString);
+                    await generations.OpenAsync();
+                    var route = await ChannelRouteAdmission.ResolveAsync(generations, null, accountId, normalized, CancellationToken.None);
+                    await using var generation = new NpgsqlCommand("SELECT connection_generation FROM channel_accounts WHERE id=@id", generations);
+                    generation.Parameters.AddWithValue("id", accountId);
+                    return await router.EnsureAsync(new ChannelInboundReceipt(
+                        Guid.NewGuid(), ownerId ?? owner.Id, routeAccountId ?? accountId,
+                        "message:route-fixture", "message", "group",
+                        normalized,
+                        ChannelManagementValidation.ValidateNativeIdentifier(nativeUserId, "Native user ID"),
+                        null, "route-fixture", null, "Routing fixture", DateTime.UtcNow,
+                        "text", null, [], [], 1, 0, BindingId: route?.BindingId, RouteGeneration: route?.Generation,
+                        ConnectionGeneration: (long?)await generation.ExecuteScalarAsync()), CancellationToken.None);
+                }
+
+                var allowed = await PrepareRouteAsync(
+                    new("guild-1", "channel-9", "thread-4"), "user-7");
+                Assert.Equal(ChannelRoutePreparationStatus.Ready, allowed.Status);
+                Assert.Equal(firstAgent, allowed.AgentId);
+                Assert.Equal(firstConversation, allowed.ConversationId);
+                Assert.Equal(allowed, await PrepareRouteAsync(
+                    new(" guild-1 ", " channel-9 ", " thread-4 "), " user-7 "));
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
+                        "user-7", ownerId: other.Id)).Status);
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
+                        "user-7", routeAccountId: Guid.NewGuid())).Status);
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "stranger")).Status);
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-disabled")).Status);
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", null), "user-7")).Status);
+
+                var conversationControl = factory.Services
+                    .GetRequiredService<IChannelConversationControl>();
+                var deniedRotation = await conversationControl.StartFreshFromChannelAsync(
+                    new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
+                        "stranger", "message:denied"), CancellationToken.None);
+                Assert.Equal(ChannelConversationRotationStatus.DeniedOrNotFound,
+                    deniedRotation.Status);
+
+                var concurrentRotations = await Task.WhenAll(Enumerable.Range(0, 2).Select(_ =>
+                    conversationControl.StartFreshFromChannelAsync(
+                        new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
+                            "user-7", "message:new-1"), CancellationToken.None)));
+                var channelRotation = Assert.Single(concurrentRotations,
+                    outcome => outcome.Status == ChannelConversationRotationStatus.Started);
+                var concurrentReplay = Assert.Single(concurrentRotations,
+                    outcome => outcome.Status == ChannelConversationRotationStatus.Replayed);
+                Assert.Equal(ChannelConversationRotationStatus.Started, channelRotation.Status);
+                var channelConversation = channelRotation.Rotation!.ConversationId;
+                Assert.Equal(firstConversation,
+                    channelRotation.Rotation.PreviousConversationId);
+                Assert.NotEqual(firstConversation, channelConversation);
+                Assert.Equal(channelConversation, (await PrepareRouteAsync(
+                    new("guild-1", "channel-9", "thread-4"), "user-7")).ConversationId);
+                Assert.Equal(channelConversation,
+                    concurrentReplay.Rotation!.ConversationId);
+                await AssertConversationSelection(
+                    connectionString, owner.Id, channelConversation,
+                    provider.Id, provider.Model, null);
+
+                var replayedChannelRotation = await conversationControl
+                    .StartFreshFromChannelAsync(
+                        new(owner.Id, accountId, new("guild-1", "channel-9", "thread-4"),
+                            "user-7", "message:new-1"), CancellationToken.None);
+                Assert.Equal(ChannelConversationRotationStatus.Replayed,
+                    replayedChannelRotation.Status);
+                Assert.Equal(channelConversation,
+                    replayedChannelRotation.Rotation!.ConversationId);
+
+                using var rejectBoundDeletion = await client.DeleteAsync(
+                    $"/api/conversations/{channelConversation}");
+                Assert.Equal(HttpStatusCode.Conflict, rejectBoundDeletion.StatusCode);
+
+                var busyRun = await InsertQueuedRun(
+                    connectionString, owner.Id, channelConversation);
+                using var rejectBusyRotation = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}/conversation", new
+                    {
+                        requestId = "management:busy",
+                        expectedRevision = channelRotation.Rotation.BindingRevision
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, rejectBusyRotation.StatusCode);
+                await DeleteRun(connectionString, busyRun);
+
+                using var changeSourceSelection = await client.PutAsJsonAsync(
+                    $"/api/conversations/{channelConversation}/provider-selection", new
+                    {
+                        providerId = provider.Id,
+                        model = "alternate-model",
+                        reasoningEffort = (string?)null
+                    });
+                Assert.Equal(HttpStatusCode.OK, changeSourceSelection.StatusCode);
+
+                const string managementRequestId = "management:new-1";
+                using var managementRotationResponse = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}/conversation", new
+                    {
+                        requestId = managementRequestId,
+                        expectedRevision = channelRotation.Rotation.BindingRevision
+                    });
+                Assert.Equal(HttpStatusCode.OK, managementRotationResponse.StatusCode);
+                var managementRotation = await Json(managementRotationResponse);
+                var managedConversation = managementRotation
+                    .GetProperty("conversationId").GetGuid();
+                Assert.Equal(channelConversation, managementRotation
+                    .GetProperty("previousConversationId").GetGuid());
+                Assert.False(managementRotation.GetProperty("replayed").GetBoolean());
+                var managedRevision = managementRotation
+                    .GetProperty("bindingRevision").GetInt64();
+                await AssertConversationSelection(
+                    connectionString, owner.Id, managedConversation,
+                    provider.Id, "alternate-model", null);
+
+                // HTTP retries retain the original optimistic revision and must not create
+                // another conversation.
+                using var replayManagementResponse = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}/conversation", new
+                    {
+                        requestId = managementRequestId,
+                        expectedRevision = channelRotation.Rotation.BindingRevision
+                    });
+                Assert.Equal(HttpStatusCode.OK, replayManagementResponse.StatusCode);
+                var replayManagement = await Json(replayManagementResponse);
+                Assert.True(replayManagement.GetProperty("replayed").GetBoolean());
+                Assert.Equal(managedConversation,
+                    replayManagement.GetProperty("conversationId").GetGuid());
+                using var rejectRequestIdReuse = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}/conversation", new
+                    {
+                        requestId = managementRequestId,
+                        expectedRevision = managedRevision
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, rejectRequestIdReuse.StatusCode);
+                await AssertConversationExists(
+                    connectionString, owner.Id, firstConversation, firstAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, channelConversation, firstAgent);
+
+                using var renameBinding = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Guild / support / renamed",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = provider.Model,
+                        reasoningEffort = (string?)null,
+                        showThinking = true,
+                        showTokenUsage = false,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true },
+                            new { nativeUserId = "user-disabled", displayName = "Disabled user", enabled = false }
+                        },
+                        expectedRevision = managedRevision
+                    });
+                Assert.Equal(HttpStatusCode.OK, renameBinding.StatusCode);
+                var renamedBinding = await Json(renameBinding);
+                Assert.StartsWith("Guild / support / renamed · ",
+                    await ConversationTitle(connectionString, owner.Id, managedConversation));
+                Assert.Equal(provider.Model,
+                    renamedBinding.GetProperty("selectedModel").GetString());
+                Assert.True(renamedBinding.GetProperty("showThinking").GetBoolean());
+                Assert.False(renamedBinding.GetProperty("showTokenUsage").GetBoolean());
+                await AssertConversationSelection(
+                    connectionString, owner.Id, managedConversation,
+                    provider.Id, provider.Model, null);
+
+                using var duplicate = await client.PostAsJsonAsync(
+                    "/api/channel-bindings", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Duplicate label",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = "alternate-model",
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = Array.Empty<object>()
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, duplicate.StatusCode);
+
+                var reassignBusyRun = await InsertQueuedRun(
+                    connectionString, owner.Id, managedConversation);
+                using var rejectBusySelectionChange = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Guild / support / renamed",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = "alternate-model",
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
+                        },
+                        expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.Conflict,
+                    rejectBusySelectionChange.StatusCode);
+                using var rejectBusyReassign = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}", new
+                    {
+                        accountId,
+                        agentId = secondAgent,
+                        displayName = "Guild / support / renamed",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = "alternate-model",
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
+                        },
+                        expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, rejectBusyReassign.StatusCode);
+                await DeleteRun(connectionString, reassignBusyRun);
+
+                using var successfulReassign = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{bindingId}", new
+                    {
+                        accountId,
+                        agentId = secondAgent,
+                        displayName = "Guild / support / renamed",
+                        conversationKind = "group",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "channel-9",
+                        nativeThreadId = "thread-4",
+                        providerId = provider.Id,
+                        model = "alternate-model",
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "user-7", displayName = "Allowed user", enabled = true }
+                        },
+                        expectedRevision = renamedBinding.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.OK, successfulReassign.StatusCode);
+                var reassigned = await Json(successfulReassign);
+                Assert.True(reassigned.GetProperty("showThinking").GetBoolean());
+                Assert.False(reassigned.GetProperty("showTokenUsage").GetBoolean());
+                var secondConversation = reassigned.GetProperty("conversationId").GetGuid();
+                Assert.NotEqual(firstConversation, secondConversation);
+                await AssertConversationSelection(
+                    connectionString, owner.Id, secondConversation,
+                    provider.Id, "alternate-model", null);
+                Assert.Equal(secondAgent, (await PrepareRouteAsync(
+                    new("guild-1", "channel-9", "thread-4"), "user-7")).AgentId);
+                await AssertConversationExists(
+                    connectionString, owner.Id, managedConversation, firstAgent);
+
+                await using (var otherFactory = new DatabaseApplicationFactory(
+                    connectionString, other,
+                    configureServices: services =>
+                        services.AddSingleton<IChannelPlugin>(plugin)))
+                using (var otherClient = otherFactory.CreateClient())
+                {
+                    var otherAccounts = await otherClient.GetFromJsonAsync<JsonElement[]>(
+                        "/api/channel-accounts");
+                    var otherBindings = await otherClient.GetFromJsonAsync<JsonElement[]>(
+                        "/api/channel-bindings");
+                    // The connection is shared configuration; another administrator's bindings are not.
+                    var sharedAccount = Assert.Single(otherAccounts!, item => item.GetProperty("id").GetGuid() == accountId);
+                    Assert.Equal(0, sharedAccount.GetProperty("bindingCount").GetInt32());
+                    Assert.DoesNotContain(otherBindings!, item => item.GetProperty("accountId").GetGuid() == accountId);
+                    using var otherDelete = await otherClient.DeleteAsync(
+                        $"/api/channel-bindings/{bindingId}");
+                    Assert.Equal(HttpStatusCode.NotFound, otherDelete.StatusCode);
+                    using var otherRotation = await otherClient.PostAsJsonAsync(
+                        $"/api/channel-bindings/{bindingId}/conversation", new
+                        {
+                            requestId = "other-owner",
+                            expectedRevision = reassigned.GetProperty("revision").GetInt64()
+                        });
+                    Assert.Equal(HttpStatusCode.NotFound, otherRotation.StatusCode);
+                }
+
+                using var deleteBinding = await client.DeleteAsync(
+                    $"/api/channel-bindings/{bindingId}");
+                Assert.Equal(HttpStatusCode.NoContent, deleteBinding.StatusCode);
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-7")).Status);
+                await AssertConversationExists(
+                    connectionString, owner.Id, secondConversation, secondAgent);
+
+                using var createForumBinding = await client.PostAsJsonAsync(
+                    "/api/channel-bindings", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Guild / forum",
+                        conversationKind = "group",
+                        routingMode = "subconversation",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "forum-1",
+                        nativeThreadId = (string?)null,
+                        providerId = provider.Id,
+                        model = provider.Model,
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "forum-user", displayName = "Forum user", enabled = true }
+                        }
+                    });
+                Assert.Equal(HttpStatusCode.Created, createForumBinding.StatusCode);
+                var forumBinding = await Json(createForumBinding);
+                var forumBindingId = forumBinding.GetProperty("id").GetGuid();
+                var forumTemplate = forumBinding.GetProperty("conversationId").GetGuid();
+                Assert.Equal("subconversation",
+                    forumBinding.GetProperty("routingMode").GetString());
+                using var ambiguousForumRotation = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{forumBindingId}/conversation", new
+                    {
+                        requestId = "management:forum",
+                        expectedRevision = forumBinding.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.Conflict, ambiguousForumRotation.StatusCode);
+
+                using var createVoiceBinding = await client.PostAsJsonAsync(
+                    "/api/channel-bindings", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Guild / voice",
+                        conversationKind = "group",
+                        channelMode = "voice",
+                        routingMode = "single",
+                        nativeScopeId = "guild-1",
+                        nativeConversationId = "voice-1",
+                        nativeThreadId = (string?)null,
+                        providerId = provider.Id,
+                        model = provider.Model,
+                        reasoningEffort = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
+                        }
+                    });
+                Assert.Equal(HttpStatusCode.Created, createVoiceBinding.StatusCode);
+                var voiceBinding = await Json(createVoiceBinding);
+                var voiceBindingId = voiceBinding.GetProperty("id").GetGuid();
+                Assert.Equal("voice", voiceBinding.GetProperty("channelMode").GetString());
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new("guild-1", "voice-1", null), "voice-user")).Status);
+                var disconnectedVoice = await client.GetFromJsonAsync<JsonElement>(
+                    $"/api/channel-bindings/{voiceBindingId}/voice");
+                Assert.Equal("disconnected",
+                    disconnectedVoice.GetProperty("status").GetString());
+                using var joinVoice = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal(HttpStatusCode.OK, joinVoice.StatusCode);
+                var joinedVoice = await Json(joinVoice);
+                Assert.Equal("connected", joinedVoice.GetProperty("status").GetString());
+                Assert.Equal("guild-1", joinedVoice.GetProperty("scopeId").GetString());
+                Assert.Equal("voice-1", joinedVoice.GetProperty("conversationId").GetString());
+                Assert.False(joinedVoice.GetProperty("mediaReady").GetBoolean());
+                Assert.Equal("unavailable",
+                    joinedVoice.GetProperty("mediaState").GetString());
+                using var leaveVoice = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/leave", null);
+                Assert.Equal(HttpStatusCode.OK, leaveVoice.StatusCode);
+                Assert.Equal("disconnected",
+                    (await Json(leaveVoice)).GetProperty("status").GetString());
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var unavailable = new NpgsqlCommand("""
+                        UPDATE channel_bindings
+                        SET native_conversation_available=FALSE
+                        WHERE id=@id;
+                        """, connection);
+                    unavailable.Parameters.AddWithValue("id", voiceBindingId);
+                    Assert.Equal(1, await unavailable.ExecuteNonQueryAsync());
+                }
+                using var unavailableJoin = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal(HttpStatusCode.Conflict, unavailableJoin.StatusCode);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var available = new NpgsqlCommand("""
+                        UPDATE channel_bindings
+                        SET native_conversation_available=TRUE
+                        WHERE id=@id;
+                        """, connection);
+                    available.Parameters.AddWithValue("id", voiceBindingId);
+                    Assert.Equal(1, await available.ExecuteNonQueryAsync());
+                }
+                using var rejoinVoice = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal(HttpStatusCode.OK, rejoinVoice.StatusCode);
+                Assert.True(plugin.IsVoiceConnected(accountId));
+                object MoveVoiceRequest() => new
+                {
+                    accountId,
+                    agentId = firstAgent,
+                    displayName = "Guild / moved voice",
+                    conversationKind = "group",
+                    channelMode = "voice",
+                    routingMode = "single",
+                    nativeScopeId = "guild-1",
+                    nativeConversationId = "voice-2",
+                    nativeThreadId = (string?)null,
+                    providerId = provider.Id,
+                    model = provider.Model,
+                    reasoningEffort = (string?)null,
+                    enabled = true,
+                    expectedRevision = voiceBinding.GetProperty("revision").GetInt64(),
+                    allowedUsers = new[]
+                    {
+                        new { nativeUserId = "voice-user", displayName = "Future speaker", enabled = true }
+                    }
+                };
+                // A change while the session is being left refuses the update; the binding stays as it was.
+                plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
+                    "UPDATE channel_bindings SET revision=revision+1 WHERE id=@id", voiceBindingId);
+                using var racedMove = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
+                Assert.Equal(HttpStatusCode.Conflict, racedMove.StatusCode);
+                await ExecuteBindingSqlAsync(connectionString,
+                    "UPDATE channel_bindings SET revision=revision-1 WHERE id=@id AND native_conversation_id='voice-1'", voiceBindingId);
+                using var rejoinAfterRace = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal("voice-1",
+                    (await Json(rejoinAfterRace)).GetProperty("conversationId").GetString());
+
+                // The bridge wait holds no row: another transaction can lock the binding and its account.
+                plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
+                using var moveVoice = await client.PutAsJsonAsync(
+                    $"/api/channel-bindings/{voiceBindingId}", MoveVoiceRequest());
+                Assert.Equal(HttpStatusCode.OK, moveVoice.StatusCode);
+                Assert.False(plugin.IsVoiceConnected(accountId));
+                using var joinMovedVoice = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal(HttpStatusCode.OK, joinMovedVoice.StatusCode);
+                Assert.Equal("voice-2",
+                    (await Json(joinMovedVoice)).GetProperty("conversationId").GetString());
+                // Deleting revalidates the channel it left: a binding moved meanwhile survives.
+                plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
+                    "UPDATE channel_bindings SET native_conversation_id='voice-3' WHERE id=@id", voiceBindingId);
+                using var racedDelete = await client.DeleteAsync(
+                    $"/api/channel-bindings/{voiceBindingId}");
+                Assert.Equal(HttpStatusCode.Conflict, racedDelete.StatusCode);
+                await ExecuteBindingSqlAsync(connectionString,
+                    "UPDATE channel_bindings SET native_conversation_id='voice-2' WHERE id=@id", voiceBindingId);
+                await ExecuteBindingSqlAsync(connectionString,
+                    "UPDATE channel_bindings SET native_scope_available=TRUE, native_conversation_available=TRUE, native_subconversation_available=TRUE, native_type_matches=TRUE WHERE id=@id", voiceBindingId);
+                using var rejoinBeforeDelete = await client.PostAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/voice/join", null);
+                Assert.Equal(HttpStatusCode.OK, rejoinBeforeDelete.StatusCode);
+                plugin.DuringVoiceLeave = () => AssertBindingRowsFreeAsync(connectionString, voiceBindingId, accountId);
+                using var deleteVoice = await client.DeleteAsync(
+                    $"/api/channel-bindings/{voiceBindingId}");
+                Assert.Equal(HttpStatusCode.NoContent, deleteVoice.StatusCode);
+                Assert.False(plugin.IsVoiceConnected(accountId));
+                plugin.DuringVoiceLeave = null;
+
+                using var createUnscopedBinding = await client.PostAsJsonAsync(
+                    "/api/channel-bindings", new
+                    {
+                        accountId,
+                        agentId = firstAgent,
+                        displayName = "Unscoped room",
+                        conversationKind = "group",
+                        nativeScopeId = (string?)null,
+                        nativeConversationId = "room-without-scope",
+                        nativeThreadId = (string?)null,
+                        enabled = true,
+                        allowedUsers = new[]
+                        {
+                            new { nativeUserId = "unscoped-user", displayName = (string?)null, enabled = true }
+                        }
+                    });
+                Assert.Equal(HttpStatusCode.Created, createUnscopedBinding.StatusCode);
+                var unscopedBinding = await Json(createUnscopedBinding);
+                var unscopedConversation = unscopedBinding
+                    .GetProperty("conversationId").GetGuid();
+                Assert.Equal(ChannelRoutePreparationStatus.Ready,
+                    (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
+
+                plugin.FailClear = true;
+                using var failedClear = await client.DeleteAsync(
+                    $"/api/channel-accounts/{accountId}/authentication");
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, failedClear.StatusCode);
+                var failedClosedAccount = Assert.Single(
+                    (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                    item => item.GetProperty("id").GetGuid() == accountId);
+                Assert.False(failedClosedAccount.GetProperty("enabled").GetBoolean());
+                Assert.Equal("unconfigured",
+                    failedClosedAccount.GetProperty("authenticationState").GetString());
+                plugin.FailClear = false;
+
+                using var deleteAccount = await client.DeleteAsync(
+                    $"/api/channel-accounts/{accountId}");
+                Assert.Equal(HttpStatusCode.NoContent, deleteAccount.StatusCode);
+                Assert.True(plugin.WasCleared(accountId));
+                Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                    (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
+                await AssertConversationExists(
+                    connectionString, owner.Id, firstConversation, firstAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, channelConversation, firstAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, managedConversation, firstAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, secondConversation, secondAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, unscopedConversation, firstAgent);
+                await AssertConversationExists(
+                    connectionString, owner.Id, forumTemplate, firstAgent);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task CloakVoiceFollowTargetIsAccountScopedAndDoesNotInvalidateAuthentication()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var ownerConfiguration = PostgresTestSupport.Configuration(
+                connectionString, $"cloak-follow-{Guid.NewGuid():N}", "Cloak Follow Owner");
+            var owner = await TestDatabase.InitializeAsync(ownerConfiguration);
+            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"cloak-follow-other-{Guid.NewGuid():N}",
+                "Cloak Follow Other"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(
+                    connectionString, owner);
+                using var client = factory.CreateClient();
+                using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
+                {
+                    name = "Cloak bot",
+                    type = "cloak",
+                    configuration = new { }
+                });
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var account = await Json(create);
+                var accountId = account.GetProperty("id").GetGuid();
+                Assert.Equal(JsonValueKind.Null,
+                    account.GetProperty("voiceFollowTargetUserId").ValueKind);
+
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var authenticate = new NpgsqlCommand("""
+                        UPDATE channel_accounts
+                        SET authentication_state='authenticated',
+                            authentication_display_name='Cloak bot', enabled=TRUE
+                        WHERE id=@id;
+                        """, connection);
+                    authenticate.Parameters.AddWithValue("id", accountId);
+                    Assert.Equal(1, await authenticate.ExecuteNonQueryAsync());
+                }
+
+                using var save = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                    {
+                        userId = "  cloak-user-id  ",
+                        expectedRevision = account.GetProperty("revision").GetInt64()
+                    });
+                Assert.Equal(HttpStatusCode.OK, save.StatusCode);
+                var saved = await Json(save);
+                Assert.Equal("cloak-user-id",
+                    saved.GetProperty("voiceFollowTargetUserId").GetString());
+                Assert.Equal("authenticated",
+                    saved.GetProperty("authenticationState").GetString());
+                Assert.True(saved.GetProperty("enabled").GetBoolean());
+                Assert.Equal(1, saved.GetProperty("revision").GetInt64());
+
+                await using (var otherFactory = new DatabaseApplicationFactory(
+                                 connectionString, other))
+                using (var otherClient = otherFactory.CreateClient())
+                using (var shared = await otherClient.PutAsJsonAsync(
+                           $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                           { userId = "from-another-administrator", expectedRevision = 0 }))
+                    // Another administrator manages the connection too, under the same revision check (spec 10.1).
+                    Assert.Equal(HttpStatusCode.Conflict, shared.StatusCode);
+
+                using var stale = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                    { userId = "other", expectedRevision = 0 });
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+
+                var listed = Assert.Single(
+                    (await client.GetFromJsonAsync<JsonElement[]>("/api/channel-accounts"))!,
+                    item => item.GetProperty("id").GetGuid() == accountId);
+                Assert.Equal("cloak-user-id",
+                    listed.GetProperty("voiceFollowTargetUserId").GetString());
+
+                using var clear = await client.PutAsJsonAsync(
+                    $"/api/channel-accounts/{accountId}/voice-follow-target", new
+                    { userId = "", expectedRevision = 1 });
+                Assert.Equal(HttpStatusCode.OK, clear.StatusCode);
+                Assert.Equal(JsonValueKind.Null,
+                    (await Json(clear)).GetProperty("voiceFollowTargetUserId").ValueKind);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+            }
         }
     }
 }

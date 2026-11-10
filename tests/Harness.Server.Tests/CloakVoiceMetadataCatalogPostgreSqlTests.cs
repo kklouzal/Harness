@@ -12,135 +12,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task VoiceRosterMetadataUsesItsExactRuntimeCatalogWithoutWaitingForBindingDatabaseReads()
-    {
-        await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
-        {
-            fixture.RegisterRuntime();
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read()); // Native connection alone cannot invent an eligible binding.
-            await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
-
-            await using (var blocker = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!))
-            {
-                await blocker.OpenAsync();
-                await using var transaction = await blocker.BeginTransactionAsync();
-                await using (var command = new NpgsqlCommand(
-                    "LOCK channel_bindings IN ACCESS EXCLUSIVE MODE", blocker, transaction))
-                    await command.ExecuteNonQueryAsync();
-                await fixture.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Single(Assert.IsType<ChannelVoiceContextSnapshot>(fixture.Read()).Participants);
-                await using (var disable = new NpgsqlCommand(
-                    "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", blocker, transaction))
-                {
-                    disable.Parameters.AddWithValue("id", fixture.Binding);
-                    Assert.Equal(1, await disable.ExecuteNonQueryAsync());
-                }
-                await transaction.CommitAsync();
-            }
-            using var denied = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
-            Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
-            Assert.False((await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default)).CanCollect);
-
-            await fixture.InstallAsync([]);
-            Assert.Null(fixture.Read());
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-            await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")], overflowed: true);
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-        });
-    }
-
-    [PostgreSqlFact]
-    public async Task VoiceMetadataCatalogRetainsKnownNativeDenialsAndRejectsStaleRuntimeOwners()
-    {
-        await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
-        {
-            await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
-            // Permission loss can precede native process registration/readiness.
-            await fixture.PermissionAsync(viewText: false, listen: true);
-            fixture.RegisterRuntime();
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-            await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-
-            await fixture.PermissionAsync(viewText: true, listen: true);
-            await fixture.SnapshotAsync();
-            var current = Assert.IsType<ChannelVoiceContextSnapshot>(fixture.Read());
-            await fixture.SnapshotAsync(revision: 0, sessionId: Guid.NewGuid());
-            Assert.Equal(current.SessionId, fixture.Read()!.SessionId);
-            await fixture.SnapshotAsync(account: fixture.Account with { }, sessionId: Guid.NewGuid());
-            Assert.Equal(current.SessionId, fixture.Read()!.SessionId);
-
-            await fixture.PermissionAsync(viewText: true, listen: false);
-            Assert.Null(fixture.Read());
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-            await fixture.PermissionAsync(viewText: true, listen: true);
-            await fixture.SnapshotAsync();
-            Assert.NotNull(fixture.Read());
-
-            // The next control refresh can lag a rebind. API/STT authority still
-            // reads the current binding instead of exposing cached metadata.
-            await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
-            await connection.OpenAsync();
-            await using (var rebind = new NpgsqlCommand(
-                "UPDATE channel_bindings SET native_conversation_id='rebound-room' WHERE id=@id", connection))
-            {
-                rebind.Parameters.AddWithValue("id", fixture.Binding);
-                Assert.Equal(1, await rebind.ExecuteNonQueryAsync());
-            }
-            using var uncertified = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
-            Assert.Equal(HttpStatusCode.Conflict, uncertified.StatusCode);
-            var old = await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default);
-            Assert.False(old.CanCollect);
-            Assert.False(old.CanTrigger);
-
-            await ObserveContextBindingAvailabilityAsync(connection, fixture.Account, "rebound-room", true);
-            using var response = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal(JsonValueKind.Null, (await Json(response)).GetProperty("context").ValueKind);
-            old = await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default);
-            Assert.False(old.CanCollect);
-            Assert.False(old.CanTrigger);
-            await fixture.InstallAsync([new("voice-name-scope", "rebound-room")]);
-            Assert.Null(fixture.Read());
-            await fixture.SnapshotAsync();
-            Assert.Null(fixture.Read());
-        });
-    }
-
-    [PostgreSqlFact]
-    public async Task TimestampedNativeVoiceDenialRequiresAStrictlyNewerGrantBeforeRosterRevival()
-    {
-        await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
-        {
-            await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
-            fixture.RegisterRuntime();
-            var deniedAt = DateTime.UtcNow;
-            foreach (var denyListening in new[] { true, false })
-            {
-                await fixture.PermissionAsync(viewText: denyListening, listen: !denyListening, observedAt: deniedAt);
-                await fixture.SnapshotAsync();
-                Assert.Null(fixture.Read());
-                foreach (var grantAt in new DateTime?[] { deniedAt.AddSeconds(-1), deniedAt, null })
-                {
-                    await fixture.PermissionAsync(viewText: true, listen: true, observedAt: grantAt);
-                    await fixture.SnapshotAsync();
-                    Assert.Null(fixture.Read());
-                }
-                await fixture.PermissionAsync(viewText: true, listen: true, observedAt: deniedAt.AddSeconds(1));
-                await fixture.SnapshotAsync();
-                Assert.NotNull(fixture.Read());
-                deniedAt = deniedAt.AddSeconds(2);
-            }
-        });
-    }
-
     private static Task WithVoiceMetadataCatalogFixtureAsync(Func<VoiceMetadataCatalogFixture, Task> body) =>
         WithVoiceNameFixtureAsync(async routing =>
         {
@@ -253,6 +124,139 @@ public sealed partial class ChannelManagementPostgreSqlTests
         {
             _running.Remove(Account.Id); // Inert observation fixture never owns a native process.
             _contexts.RemoveAccount(Account.Id);
+        }
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class CloakVoiceMetadataCatalogPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task VoiceRosterMetadataUsesItsExactRuntimeCatalogWithoutWaitingForBindingDatabaseReads()
+        {
+            await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
+            {
+                fixture.RegisterRuntime();
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read()); // Native connection alone cannot invent an eligible binding.
+                await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
+
+                await using (var blocker = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!))
+                {
+                    await blocker.OpenAsync();
+                    await using var transaction = await blocker.BeginTransactionAsync();
+                    await using (var command = new NpgsqlCommand(
+                        "LOCK channel_bindings IN ACCESS EXCLUSIVE MODE", blocker, transaction))
+                        await command.ExecuteNonQueryAsync();
+                    await fixture.SnapshotAsync().WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Single(Assert.IsType<ChannelVoiceContextSnapshot>(fixture.Read()).Participants);
+                    await using (var disable = new NpgsqlCommand(
+                        "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", blocker, transaction))
+                    {
+                        disable.Parameters.AddWithValue("id", fixture.Binding);
+                        Assert.Equal(1, await disable.ExecuteNonQueryAsync());
+                    }
+                    await transaction.CommitAsync();
+                }
+                using var denied = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
+                Assert.Equal(HttpStatusCode.Conflict, denied.StatusCode);
+                Assert.False((await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default)).CanCollect);
+
+                await fixture.InstallAsync([]);
+                Assert.Null(fixture.Read());
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+                await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")], overflowed: true);
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+            });
+        }
+
+        [PostgreSqlFact]
+        public async Task VoiceMetadataCatalogRetainsKnownNativeDenialsAndRejectsStaleRuntimeOwners()
+        {
+            await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
+            {
+                await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
+                // Permission loss can precede native process registration/readiness.
+                await fixture.PermissionAsync(viewText: false, listen: true);
+                fixture.RegisterRuntime();
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+                await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+
+                await fixture.PermissionAsync(viewText: true, listen: true);
+                await fixture.SnapshotAsync();
+                var current = Assert.IsType<ChannelVoiceContextSnapshot>(fixture.Read());
+                await fixture.SnapshotAsync(revision: 0, sessionId: Guid.NewGuid());
+                Assert.Equal(current.SessionId, fixture.Read()!.SessionId);
+                await fixture.SnapshotAsync(account: fixture.Account with { }, sessionId: Guid.NewGuid());
+                Assert.Equal(current.SessionId, fixture.Read()!.SessionId);
+
+                await fixture.PermissionAsync(viewText: true, listen: false);
+                Assert.Null(fixture.Read());
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+                await fixture.PermissionAsync(viewText: true, listen: true);
+                await fixture.SnapshotAsync();
+                Assert.NotNull(fixture.Read());
+
+                // The next control refresh can lag a rebind. API/STT authority still
+                // reads the current binding instead of exposing cached metadata.
+                await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await connection.OpenAsync();
+                await using (var rebind = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET native_conversation_id='rebound-room' WHERE id=@id", connection))
+                {
+                    rebind.Parameters.AddWithValue("id", fixture.Binding);
+                    Assert.Equal(1, await rebind.ExecuteNonQueryAsync());
+                }
+                using var uncertified = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
+                Assert.Equal(HttpStatusCode.Conflict, uncertified.StatusCode);
+                var old = await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default);
+                Assert.False(old.CanCollect);
+                Assert.False(old.CanTrigger);
+
+                await ObserveContextBindingAvailabilityAsync(connection, fixture.Account, "rebound-room", true);
+                using var response = await fixture.Client.GetAsync($"/api/channel-bindings/{fixture.Binding}/voice/context");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal(JsonValueKind.Null, (await Json(response)).GetProperty("context").ValueKind);
+                old = await fixture.Authority.ReadAsync(fixture.Account, fixture.Target, "allowed-speaker", default);
+                Assert.False(old.CanCollect);
+                Assert.False(old.CanTrigger);
+                await fixture.InstallAsync([new("voice-name-scope", "rebound-room")]);
+                Assert.Null(fixture.Read());
+                await fixture.SnapshotAsync();
+                Assert.Null(fixture.Read());
+            });
+        }
+
+        [PostgreSqlFact]
+        public async Task TimestampedNativeVoiceDenialRequiresAStrictlyNewerGrantBeforeRosterRevival()
+        {
+            await WithVoiceMetadataCatalogFixtureAsync(async fixture =>
+            {
+                await fixture.InstallAsync([new("voice-name-scope", "voice-metadata")]);
+                fixture.RegisterRuntime();
+                var deniedAt = DateTime.UtcNow;
+                foreach (var denyListening in new[] { true, false })
+                {
+                    await fixture.PermissionAsync(viewText: denyListening, listen: !denyListening, observedAt: deniedAt);
+                    await fixture.SnapshotAsync();
+                    Assert.Null(fixture.Read());
+                    foreach (var grantAt in new DateTime?[] { deniedAt.AddSeconds(-1), deniedAt, null })
+                    {
+                        await fixture.PermissionAsync(viewText: true, listen: true, observedAt: grantAt);
+                        await fixture.SnapshotAsync();
+                        Assert.Null(fixture.Read());
+                    }
+                    await fixture.PermissionAsync(viewText: true, listen: true, observedAt: deniedAt.AddSeconds(1));
+                    await fixture.SnapshotAsync();
+                    Assert.NotNull(fixture.Read());
+                    deniedAt = deniedAt.AddSeconds(2);
+                }
+            });
         }
     }
 }

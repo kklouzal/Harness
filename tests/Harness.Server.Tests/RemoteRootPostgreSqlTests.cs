@@ -125,6 +125,7 @@ public sealed class RemoteRootPostgreSqlTests
                 await using var waiting = new NpgsqlCommand("""
                     SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
                       AND classid = (@key >> 32)::oid AND objid = (@key & 4294967295)::oid AND objsubid = 1
+                      AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
                     """, holder, transaction);
                 waiting.Parameters.AddWithValue("key", RemoteRoots.AssignmentLockKey);
                 for (var attempt = 0; Convert.ToInt64(await waiting.ExecuteScalarAsync(Token)) < 2; attempt++)

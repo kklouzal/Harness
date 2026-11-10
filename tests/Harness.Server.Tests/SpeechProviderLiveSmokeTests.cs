@@ -10,7 +10,6 @@ namespace Harness.Server.Tests;
 
 // Explicit operator opt-in: real speech HTTP, with a unique owner/defaults in
 // harness_test. This is not production HTTP ingress or a Cloak playback test.
-[Collection(InstanceScope.Name)]
 public sealed class SpeechProviderLiveSmokeTests(ITestOutputHelper output)
 {
     private const string Sentence = "The speech integration check is ready.";

@@ -13,7 +13,6 @@ namespace Harness.Server.Tests;
 // servers (docs/mcp.md#prompts, #resources): listing and collisions, availability by conversation
 // selection, registry precedence, expansion and its media, resource tools, the picker listing, attach
 // staging and completion, each response checked against the web's wire contract (McpWireContract).
-[Collection(InstanceScope.Name)]
 public sealed class McpPromptResourcePostgreSqlTests
 {
     private static async Task<(CurrentUser Owner, string ConnectionString, string Root)> OwnerAsync(string name)

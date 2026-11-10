@@ -102,235 +102,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         return [.. rows];
     }
 
-    [PostgreSqlFact]
-    public async Task ProviderDownAfterQuickRetriesPausesTheRunAndItResumesWithTheIdenticalRequest()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            var bodies = new List<string>();
-            var down = true;
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                bodies.Add(await request.Content!.ReadAsStringAsync());
-                return down ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-                    : Sse(HttpStatusCode.OK, TextStream("Recovered.", promptTokens: 4, completionTokens: 2));
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
-
-            // Today's quick retries come first; only then does the run pause, as running, failing nothing.
-            Assert.Equal(1 + ProviderTransientRetry.MaxRetries, bodies.Count);
-            Assert.Equal("HTTP 503", paused.Outage.Failure);
-            var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
-            Assert.Equal(("running", true, false, (string?)null), (row.Status, row.Paused, row.Resumable, row.Error));
-            Assert.Null(row.State!.Partial);
-            Assert.Equal(1L, await ScalarAsync<long>(fixture.ConnectionString,
-                "SELECT count(*) FROM provider_outages WHERE provider_id=@id AND failure='HTTP 503'", stored.ProviderId));
-            Assert.True(harness.Tracker.IsDown(stored.ProviderId));
-            Assert.Equal(1, (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).AssistantCount);
-            // No worker holds it, so it is not claimable until its provider answers, and a restart leaves it waiting.
-            Assert.Null(await RunWorker.ClaimAsync(fixture.ConnectionString));
-            await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
-            Assert.Equal(("running", true), ((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Status,
-                (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused));
-
-            down = false;
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses);
-
-            Assert.Equal(2 + ProviderTransientRetry.MaxRetries, bodies.Count);
-            Assert.Single(bodies.Distinct());
-            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
-            Assert.Equal(("succeeded", 2), (state.Status, state.AssistantCount));
-            Assert.Equal((4L, 2L), (state.PromptTokens!.Value, state.CompletionTokens!.Value));
-            Assert.False((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task AMidStreamDisconnectPausesWithThePartialAndARegeneratedTurnReplacesIt()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            var bodies = new List<string>();
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                bodies.Add(await request.Content!.ReadAsStringAsync());
-                return bodies.Count == 1
-                    ? Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "Partial answer" })))
-                    : Sse(HttpStatusCode.OK, TextStream("Partial answer, completed.", promptTokens: 9, completionTokens: 5));
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            var time = new RetryDelayTimeProvider();
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, timeProvider: time, pauses: harness.Pauses));
-
-            // No quick retry after output; nothing of the interrupted turn is saved, it is kept for the resumed call.
-            Assert.Single(bodies);
-            Assert.Empty(time.Delays);
-            Assert.Empty(await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
-            var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
-            Assert.Equal(new RunResumePartial { Content = "Partial answer" }, row.State!.Partial);
-
-            // llama.cpp cannot continue it safely: the identical request regenerates the turn, which replaces the partial.
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
-            Assert.Equal("Partial answer", resumed.Resume!.Partial!.Content);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
-            Assert.Equal(2, bodies.Count);
-            Assert.Equal(bodies[0], bodies[1]);
-            Assert.Equal(["Partial answer, completed."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
-            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
-            Assert.Equal(("succeeded", 9L, 5L), (state.Status, state.PromptTokens!.Value, state.CompletionTokens!.Value));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task VllmContinuesTheInterruptedReplySoTheMessageIsThePartialPlusTheContinuation()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            await SetProviderTypeAsync(fixture, ProviderTypes.Vllm);
-            var requests = new List<JsonElement>();
-            var refuseContinuation = false;
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
-                requests.Add(body.RootElement.Clone());
-                if (requests.Count == 1)
-                    return Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "The answer is" })));
-                if (body.RootElement.TryGetProperty("continue_final_message", out _) && refuseContinuation)
-                    return new HttpResponseMessage(HttpStatusCode.BadRequest);
-                return Sse(HttpStatusCode.OK, TextStream(
-                    body.RootElement.TryGetProperty("continue_final_message", out _) ? " forty-two." : "The answer is forty-two!",
-                    promptTokens: 12, completionTokens: 3));
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.Vllm, client);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
-            using var subscription = harness.Broadcaster.Subscribe(fixture.UserId, fixture.ConversationId)!;
-            Assert.True(harness.Broadcaster.Start(fixture.UserId, fixture.ConversationId, fixture.RunId));
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
-                deltaBroadcaster: harness.Broadcaster, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses);
-
-            // The continuation: the same messages, then the partial as the open assistant turn, continued by vLLM.
-            var original = RequestMessages(requests[0]);
-            var continuation = RequestMessages(requests[1]);
-            Assert.True(requests[1].GetProperty("continue_final_message").GetBoolean());
-            Assert.False(requests[1].GetProperty("add_generation_prompt").GetBoolean());
-            Assert.False(requests[0].TryGetProperty("continue_final_message", out _));
-            Assert.Equal(original.Select(message => message.GetRawText()), continuation[..^1].Select(message => message.GetRawText()));
-            Assert.Equal(("assistant", "The answer is"),
-                (continuation[^1].GetProperty("role").GetString(), continuation[^1].GetProperty("content").GetString()));
-            // One message: the partial plus the continuation, never the partial twice.
-            Assert.Equal(["The answer is forty-two."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
-            var shown = new List<string>();
-            while (subscription.Reader.TryRead(out var delta))
-                if (delta is { Text: { } text, Reasoning: false }) shown.Add(text);
-            Assert.Equal("The answer is forty-two.", string.Concat(shown));
-            Assert.Equal((12L, 3L), ((await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).PromptTokens!.Value,
-                (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).CompletionTokens!.Value));
-
-            // A vLLM that refuses the continuation (HTTP 400) gets the identical original request instead.
-            var queued = await QueueToolReplayContinuationAsync(fixture);
-            await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET provider_type='vllm' WHERE id=@id", queued);
-            (requests, refuseContinuation) = ([], true);
-            var (secondStored, second) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
-            Assert.Equal(queued, second.Id);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, second, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-            var resumedAgain = await ResumeAsync(fixture with { RunId = queued }, harness, secondStored, ProviderTypes.Vllm);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumedAgain,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
-            Assert.Equal(3, requests.Count);
-            Assert.True(requests[1].TryGetProperty("continue_final_message", out _));
-            Assert.Equal(requests[0].GetRawText(), requests[2].GetRawText());
-            Assert.Equal(["The answer is forty-two!"], await RunAssistantMessagesAsync(fixture.ConnectionString, queued));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task InterruptedReasoningOrAHalfReceivedToolCallIsRegeneratedAndTheToolRunsOnce()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            await SetProviderTypeAsync(fixture, ProviderTypes.Vllm);
-            var bodies = new List<string>();
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                bodies.Add(await request.Content!.ReadAsStringAsync());
-                return bodies.Count switch
-                {
-                    // Reasoning only, then the provider goes away: vLLM can continue a reply, not a reasoning block.
-                    1 => Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { reasoning_content = "Let me think" }))),
-                    // The regenerated turn starts a tool call, and the provider goes away again mid-call.
-                    2 => Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new
-                    {
-                        reasoning_content = "Let me think",
-                        tool_calls = new[] { new { index = 0, id = "call-1", type = "function", function = new { name = ExecTool.Name, arguments = "{\"comm" } } }
-                    }))),
-                    3 => Sse(HttpStatusCode.OK, ToolStream("call-1", ExecTool.Name, "{\"command\":\"printf once\"}", reasoningContent: "Let me think")),
-                    _ => Sse(HttpStatusCode.OK, TextStream("Done."))
-                };
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.Vllm, client);
-            var workspace = Workspace(fixture);
-            var runtime = new RecordingExecRuntime(workspace);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
-                claim, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                execRuntime: runtime, pauses: harness.Pauses));
-            Assert.Equal(new RunResumePartial { Reasoning = "Let me think" },
-                (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!.Partial);
-
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
-                resumed, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                execRuntime: runtime, pauses: harness.Pauses));
-            // Regenerated, not continued: the identical request. The half-received call never ran and nothing was saved.
-            Assert.Equal(bodies[0], bodies[1]);
-            Assert.DoesNotContain("continue_final_message", bodies[1], StringComparison.Ordinal);
-            Assert.Equal(0, runtime.CallCount);
-            Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
-            Assert.True((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!.Partial!.ToolCallStarted);
-
-            var again = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, again,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                execRuntime: runtime, pauses: harness.Pauses);
-            Assert.Equal(bodies[0], bodies[2]);
-            Assert.Equal(DoesNotContainContinuation(bodies[3]), bodies[3]);
-            Assert.Equal(1, runtime.CallCount);
-            Assert.Equal("succeeded", Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Status);
-            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
     private static string DoesNotContainContinuation(string body)
     {
         Assert.DoesNotContain("continue_final_message", body, StringComparison.Ordinal);
@@ -355,253 +126,6 @@ public sealed partial class RunWorkerPostgreSqlTests
             inner.ExecuteTurnAsync(provider, request, cancellationToken);
     }
 
-    [PostgreSqlFact]
-    public async Task APreTurnProviderCallThatFindsTheProviderDownPausesBeforeAnythingIsSent()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            var requests = 0;
-            using var client = new HttpClient(new StubHandler(_ =>
-            {
-                requests++;
-                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("After the outage.")));
-            }));
-            var (inner, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var executor = new UnreachableMetadataExecutor(inner);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-            Assert.Equal("connection failure", paused.Outage.Failure);
-            Assert.Equal(0, requests);
-            var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
-            Assert.Equal((1, 0), (row.State!.RunSequence, row.State.ProviderSteps));
-
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
-            Assert.Equal(1, requests);
-            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task APausedRunKeepsItsCompletedToolGroupsCountersAndUsageAcrossARestart()
-    {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
-        var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            var bodies = new List<string>();
-            var down = false;
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                bodies.Add(await request.Content!.ReadAsStringAsync());
-                if (bodies.Count == 1)
-                    return Sse(HttpStatusCode.OK, ToolStream("call-a", ExecTool.Name, "{\"command\":\"printf a\"}", promptTokens: 10, completionTokens: 4));
-                if (down) return new HttpResponseMessage(HttpStatusCode.BadGateway);
-                return Sse(HttpStatusCode.OK, TextStream("All done.", promptTokens: 20, completionTokens: 3));
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var workspace = Workspace(fixture);
-            var runtime = new RecordingExecRuntime(workspace);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            down = true;
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
-                claim, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                execRuntime: runtime, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
-            Assert.Equal(1, runtime.CallCount);
-            var paused = (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!;
-            Assert.Equal((1, 1), (paused.ToolSequence, paused.ProviderSteps));
-            Assert.Equal((10L, 4L), (paused.Usage.Prompt, paused.Usage.Completion));
-
-            // The server restarts: startup recovery leaves the paused run alone, and the new process restores its outage
-            // with the recorded schedule and keeps waiting.
-            await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
-            Assert.Equal("running", (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Status);
-            var recordedOutage = harness.Tracker.Get(stored.ProviderId)!;
-            await harness.DisposeAsync();
-            harness = new PauseHarness(fixture.ConnectionString);
-            await harness.Pauses.RecoverAsync(TestContext.Current.CancellationToken);
-            Assert.Equal(1, harness.Pauses.PausedCount);
-            var restored = harness.Tracker.Get(stored.ProviderId)!;
-            Assert.Equal((recordedOutage.FailedAttempts, recordedOutage.Failure), (restored.FailedAttempts, restored.Failure));
-            Assert.Equal(recordedOutage.NextAttemptAt, restored.NextAttemptAt, TimeSpan.FromMilliseconds(1));
-            Assert.Null(await RunWorker.ClaimAsync(fixture.ConnectionString));
-
-            down = false;
-            var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, resumed,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                execRuntime: runtime, pauses: harness.Pauses);
-            // The tool ran once; the resumed request is the one that failed; usage adds the final call only once.
-            Assert.Equal(1, runtime.CallCount);
-            Assert.Equal(bodies[1], bodies[^1]);
-            Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
-            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
-            Assert.Equal(("succeeded", 30L, 7L), (state.Status, state.PromptTokens!.Value, state.CompletionTokens!.Value));
-            Assert.Equal(["All done."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
-        }
-        finally
-        {
-            await harness.DisposeAsync();
-            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task CancellingAPausedRunEndsItWithoutAWorkerAndAProviderThatGoesAwayFailsItCleanly()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
-                Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "Half a reply" }))))));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var settled = new List<Guid>();
-            harness.Pauses.DetachedSettlement = (run, _) => { settled.Add(run.Id); return Task.CompletedTask; };
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-
-            // Cancel (the shared transition every Stop, cancel and voice stop word uses): the pause ends with the run.
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
-                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, fixture.UserId,
-                    fixture.RunId, TestContext.Current.CancellationToken));
-                await transaction.CommitAsync(TestContext.Current.CancellationToken);
-            }
-            harness.Cancellations.Cancel(fixture.RunId);
-            await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
-            var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
-            Assert.Equal(("cancelled", false, (RunResumeState?)null), (row.Status, row.Paused, row.State));
-            Assert.Equal([fixture.RunId], settled);
-            Assert.Equal(0, harness.Pauses.PausedCount);
-
-            // Authority can end without leaving 'running' (a scheduled run's cancellation, an ended subagent parent, a
-            // disabled account): reconcile makes such a paused run claimable so its worker ends it as usual.
-            var lost = await QueueToolReplayContinuationAsync(fixture);
-            var (_, lostClaim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            Assert.Equal(lost, lostClaim.Id);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, lostClaim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-            await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='disabled' WHERE id=@id", fixture.UserId);
-            await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
-            Assert.True((await ReadPauseAsync(fixture.ConnectionString, lost)).Resumable);
-            await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='active' WHERE id=@id", fixture.UserId);
-            await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", lost);
-
-            // A provider disabled while a run waits for it: the run ends with a clear failure and its partial output saved.
-            var queued = await QueueToolReplayContinuationAsync(fixture);
-            var (secondStored, second) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, second, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-            await harness.Pauses.ProviderGoneAsync(secondStored.ProviderId,
-                "The provider was disabled or removed while this run waited for it.", TestContext.Current.CancellationToken);
-            var (_, ending) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            Assert.Equal(queued, ending.Id);
-            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, ending, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, pauses: harness.Pauses));
-            Assert.Equal("The provider was disabled or removed while this run waited for it.", failure.Message);
-            Assert.Equal(["Half a reply"], await RunAssistantMessagesAsync(fixture.ConnectionString, queued));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task AnEditedProviderResumesItsPausedRunsOnTheNewAddressAndAnotherModelEndsThem()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-            await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
-                providerDisplayName: label, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
-
-            var moved = Live(stored) with { BaseUrl = new Uri("http://moved.invalid/prefix/"), RequestTimeout = TimeSpan.FromSeconds(77) };
-            await harness.Pauses.ProviderRecoveredAsync(stored.ProviderId, moved, TestContext.Current.CancellationToken);
-            var resumed = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            Assert.Equal((new Uri("http://moved.invalid/prefix/"), TimeSpan.FromSeconds(77), stored.ProviderModel),
-                (resumed.ProviderBaseUrl, resumed.ProviderRequestTimeout, resumed.ProviderModel));
-            Assert.Null(resumed.Resume!.Failure);
-            await ExecuteAsync(fixture.ConnectionString,
-                "UPDATE runs SET provider_wait_since=clock_timestamp(), provider_wait_state='{\"v\":1}'::jsonb WHERE id=@id", fixture.RunId);
-            await harness.Pauses.ProviderRecoveredAsync(stored.ProviderId, Live(stored) with { Model = "another-model" },
-                TestContext.Current.CancellationToken);
-            var ended = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            Assert.Equal(stored.ProviderModel, ended.ProviderModel);
-            Assert.Contains("now serves another model", ended.Resume!.Failure, StringComparison.Ordinal);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task ManyRunsPausedOnOneProviderShareItsOutageAndResumeSpreadOldestFirst()
-    {
-        await using var schema = new PrivatePostgresSchema();
-        await schema.InitializeAsync();
-        var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
-            {
-                Headers = { RetryAfter = new(TimeSpan.FromSeconds(120)) }
-            })));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var runs = new List<Guid>();
-            RunWorker.RunClaim? stored = null;
-            for (var index = 0; index < 3; index++)
-            {
-                if (index > 0) await CreateFixtureConversationRunAsync(fixture);
-                var (claimStored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-                stored ??= claimStored;
-                runs.Add(claim.Id);
-                var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                    Workspace(fixture with { ConversationId = claim.ConversationId, RunId = claim.Id }), client, claim,
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                    timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
-                // A Retry-After beyond the quick-retry cap ends quick retries at once; the outage honours it.
-                Assert.Equal("HTTP 429", paused.Outage.Failure);
-            }
-            Assert.Single(harness.Tracker.Current());
-            Assert.Equal(3, harness.Pauses.PausedCount);
-
-            await harness.Pauses.ProviderRecoveredAsync(stored!.ProviderId, Live(stored), TestContext.Current.CancellationToken);
-            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
-            await connection.OpenAsync(TestContext.Current.CancellationToken);
-            await using var command = new NpgsqlCommand(
-                "SELECT id, provider_wait_resume_at FROM runs WHERE id = ANY(@ids) ORDER BY provider_wait_resume_at", connection);
-            command.Parameters.AddWithValue("ids", runs.ToArray());
-            var resumeAt = new List<(Guid, DateTime)>();
-            await using (var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken))
-                while (await reader.ReadAsync(TestContext.Current.CancellationToken)) resumeAt.Add((reader.GetGuid(0), reader.GetDateTime(1)));
-            Assert.Equal(runs, resumeAt.Select(item => item.Item1));
-            Assert.True(resumeAt[1].Item2 - resumeAt[0].Item2 >= TimeSpan.FromMilliseconds(240));
-            Assert.True(resumeAt[2].Item2 - resumeAt[1].Item2 >= TimeSpan.FromMilliseconds(240));
-            await Task.Delay(ProviderOutageSchedule.ResumeStep * 3, TestContext.Current.CancellationToken);
-            foreach (var expected in runs)
-                Assert.Equal(expected, (await RunWorker.ClaimAsync(fixture.ConnectionString))!.Id);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
     // Another conversation of the fixture's agent with one queued run.
     private static async Task CreateFixtureConversationRunAsync(Fixture fixture)
     {
@@ -619,57 +143,6 @@ public sealed partial class RunWorkerPostgreSqlTests
         command.Parameters.AddWithValue("owner", fixture.UserId);
         command.Parameters.AddWithValue("agent", fixture.AgentId);
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
-    }
-
-    [PostgreSqlFact]
-    public async Task FailuresThatAreNotOutagesStillFailWithPausingAvailable()
-    {
-        var fixture = await CreateFixture();
-        await using var harness = new PauseHarness(fixture.ConnectionString);
-        try
-        {
-            var response = (Func<HttpResponseMessage>)(() => new HttpResponseMessage(HttpStatusCode.BadRequest));
-            var requests = 0;
-            using var client = new HttpClient(new CancellableStubHandler(async (_, token) =>
-            {
-                requests++;
-                var made = response();
-                if (made.StatusCode == HttpStatusCode.RequestTimeout) await Task.Delay(Timeout.InfiniteTimeSpan, token);
-                return made;
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var cases = new (Func<HttpResponseMessage> Response, Type Expected)[]
-            {
-                (() => new HttpResponseMessage(HttpStatusCode.BadRequest), typeof(ProviderHttpStatusException)),
-                (() => new HttpResponseMessage(HttpStatusCode.Unauthorized), typeof(ProviderHttpStatusException)),
-                (() => new HttpResponseMessage(HttpStatusCode.NotFound), typeof(ProviderHttpStatusException)),
-                // The provider's own stream error event, after output.
-                (() => Sse(HttpStatusCode.OK, BrokenAfter(new { content = "Partial" }) + "data: {\"error\":{\"message\":\"model crashed\"}}\n\ndata: [DONE]\n\n"),
-                    typeof(OpenAiChatStreamParser.ProviderStreamErrorException)),
-                // A stream that stalls after output: a timeout is not an outage.
-                (() => Sse(HttpStatusCode.OK, new StallingStream(BrokenAfter(new { content = "Stalled" }))),
-                    typeof(OpenAiChatStreamParser.ProviderStreamCanceledException)),
-            };
-            var first = true;
-            foreach (var (made, expected) in cases)
-            {
-                var runId = first ? fixture.RunId : await QueueToolReplayContinuationAsync(fixture);
-                first = false;
-                (response, requests) = (made, 0);
-                var (_, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
-                Assert.Equal(runId, claim.Id);
-                var failure = await Assert.ThrowsAnyAsync<Exception>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
-                    Workspace(fixture), client, claim with { ProviderRequestTimeout = TimeSpan.FromMilliseconds(500) },
-                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                    timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
-                Assert.IsType(expected, failure);
-                Assert.Equal(1, requests);
-                Assert.False((await ReadPauseAsync(fixture.ConnectionString, runId)).Paused);
-                await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='failed', completed_at=clock_timestamp() WHERE id=@id", runId);
-            }
-            Assert.Empty(harness.Tracker.Current());
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
 
     // Sends its prefix, then never another byte until cancelled.
@@ -695,5 +168,536 @@ public sealed partial class RunWorkerPostgreSqlTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerProviderOutageCases
+    {
+        [PostgreSqlFact]
+        public async Task ProviderDownAfterQuickRetriesPausesTheRunAndItResumesWithTheIdenticalRequest()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var bodies = new List<string>();
+                var down = true;
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    return down ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+                        : Sse(HttpStatusCode.OK, TextStream("Recovered.", promptTokens: 4, completionTokens: 2));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+
+                // Today's quick retries come first; only then does the run pause, as running, failing nothing.
+                Assert.Equal(1 + ProviderTransientRetry.MaxRetries, bodies.Count);
+                Assert.Equal("HTTP 503", paused.Outage.Failure);
+                var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(("running", true, false, (string?)null), (row.Status, row.Paused, row.Resumable, row.Error));
+                Assert.Null(row.State!.Partial);
+                Assert.Equal(1L, await ScalarAsync<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM provider_outages WHERE provider_id=@id AND failure='HTTP 503'", stored.ProviderId));
+                Assert.True(harness.Tracker.IsDown(stored.ProviderId));
+                Assert.Equal(1, (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).AssistantCount);
+                // No worker holds it, so it is not claimable until its provider answers, and a restart leaves it waiting.
+                Assert.Null(await RunWorker.ClaimAsync(fixture.ConnectionString));
+                await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
+                Assert.Equal(("running", true), ((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Status,
+                    (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused));
+
+                down = false;
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses);
+
+                Assert.Equal(2 + ProviderTransientRetry.MaxRetries, bodies.Count);
+                Assert.Single(bodies.Distinct());
+                var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+                Assert.Equal(("succeeded", 2), (state.Status, state.AssistantCount));
+                Assert.Equal((4L, 2L), (state.PromptTokens!.Value, state.CompletionTokens!.Value));
+                Assert.False((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Paused);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task AMidStreamDisconnectPausesWithThePartialAndARegeneratedTurnReplacesIt()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var bodies = new List<string>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    return bodies.Count == 1
+                        ? Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "Partial answer" })))
+                        : Sse(HttpStatusCode.OK, TextStream("Partial answer, completed.", promptTokens: 9, completionTokens: 5));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                var time = new RetryDelayTimeProvider();
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, timeProvider: time, pauses: harness.Pauses));
+
+                // No quick retry after output; nothing of the interrupted turn is saved, it is kept for the resumed call.
+                Assert.Single(bodies);
+                Assert.Empty(time.Delays);
+                Assert.Empty(await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
+                var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(new RunResumePartial { Content = "Partial answer" }, row.State!.Partial);
+
+                // llama.cpp cannot continue it safely: the identical request regenerates the turn, which replaces the partial.
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
+                Assert.Equal("Partial answer", resumed.Resume!.Partial!.Content);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
+                Assert.Equal(2, bodies.Count);
+                Assert.Equal(bodies[0], bodies[1]);
+                Assert.Equal(["Partial answer, completed."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
+                var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+                Assert.Equal(("succeeded", 9L, 5L), (state.Status, state.PromptTokens!.Value, state.CompletionTokens!.Value));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task VllmContinuesTheInterruptedReplySoTheMessageIsThePartialPlusTheContinuation()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                await SetProviderTypeAsync(fixture, ProviderTypes.Vllm);
+                var requests = new List<JsonElement>();
+                var refuseContinuation = false;
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    if (requests.Count == 1)
+                        return Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "The answer is" })));
+                    if (body.RootElement.TryGetProperty("continue_final_message", out _) && refuseContinuation)
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                    return Sse(HttpStatusCode.OK, TextStream(
+                        body.RootElement.TryGetProperty("continue_final_message", out _) ? " forty-two." : "The answer is forty-two!",
+                        promptTokens: 12, completionTokens: 3));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.Vllm, client);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
+                using var subscription = harness.Broadcaster.Subscribe(fixture.UserId, fixture.ConversationId)!;
+                Assert.True(harness.Broadcaster.Start(fixture.UserId, fixture.ConversationId, fixture.RunId));
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
+                    deltaBroadcaster: harness.Broadcaster, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses);
+
+                // The continuation: the same messages, then the partial as the open assistant turn, continued by vLLM.
+                var original = RequestMessages(requests[0]);
+                var continuation = RequestMessages(requests[1]);
+                Assert.True(requests[1].GetProperty("continue_final_message").GetBoolean());
+                Assert.False(requests[1].GetProperty("add_generation_prompt").GetBoolean());
+                Assert.False(requests[0].TryGetProperty("continue_final_message", out _));
+                Assert.Equal(original.Select(message => message.GetRawText()), continuation[..^1].Select(message => message.GetRawText()));
+                Assert.Equal(("assistant", "The answer is"),
+                    (continuation[^1].GetProperty("role").GetString(), continuation[^1].GetProperty("content").GetString()));
+                // One message: the partial plus the continuation, never the partial twice.
+                Assert.Equal(["The answer is forty-two."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
+                var shown = new List<string>();
+                while (subscription.Reader.TryRead(out var delta))
+                    if (delta is { Text: { } text, Reasoning: false }) shown.Add(text);
+                Assert.Equal("The answer is forty-two.", string.Concat(shown));
+                Assert.Equal((12L, 3L), ((await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).PromptTokens!.Value,
+                    (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).CompletionTokens!.Value));
+
+                // A vLLM that refuses the continuation (HTTP 400) gets the identical original request instead.
+                var queued = await QueueToolReplayContinuationAsync(fixture);
+                await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET provider_type='vllm' WHERE id=@id", queued);
+                (requests, refuseContinuation) = ([], true);
+                var (secondStored, second) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
+                Assert.Equal(queued, second.Id);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, second, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+                var resumedAgain = await ResumeAsync(fixture with { RunId = queued }, harness, secondStored, ProviderTypes.Vllm);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumedAgain,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
+                Assert.Equal(3, requests.Count);
+                Assert.True(requests[1].TryGetProperty("continue_final_message", out _));
+                Assert.Equal(requests[0].GetRawText(), requests[2].GetRawText());
+                Assert.Equal(["The answer is forty-two!"], await RunAssistantMessagesAsync(fixture.ConnectionString, queued));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task InterruptedReasoningOrAHalfReceivedToolCallIsRegeneratedAndTheToolRunsOnce()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                await SetProviderTypeAsync(fixture, ProviderTypes.Vllm);
+                var bodies = new List<string>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    return bodies.Count switch
+                    {
+                        // Reasoning only, then the provider goes away: vLLM can continue a reply, not a reasoning block.
+                        1 => Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { reasoning_content = "Let me think" }))),
+                        // The regenerated turn starts a tool call, and the provider goes away again mid-call.
+                        2 => Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new
+                        {
+                            reasoning_content = "Let me think",
+                            tool_calls = new[] { new { index = 0, id = "call-1", type = "function", function = new { name = ExecTool.Name, arguments = "{\"comm" } } }
+                        }))),
+                        3 => Sse(HttpStatusCode.OK, ToolStream("call-1", ExecTool.Name, "{\"command\":\"printf once\"}", reasoningContent: "Let me think")),
+                        _ => Sse(HttpStatusCode.OK, TextStream("Done."))
+                    };
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.Vllm, client);
+                var workspace = Workspace(fixture);
+                var runtime = new RecordingExecRuntime(workspace);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.Vllm);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                    claim, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, pauses: harness.Pauses));
+                Assert.Equal(new RunResumePartial { Reasoning = "Let me think" },
+                    (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!.Partial);
+
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                    resumed, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, pauses: harness.Pauses));
+                // Regenerated, not continued: the identical request. The half-received call never ran and nothing was saved.
+                Assert.Equal(bodies[0], bodies[1]);
+                Assert.DoesNotContain("continue_final_message", bodies[1], StringComparison.Ordinal);
+                Assert.Equal(0, runtime.CallCount);
+                Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+                Assert.True((await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!.Partial!.ToolCallStarted);
+
+                var again = await ResumeAsync(fixture, harness, stored, ProviderTypes.Vllm);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, again,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, pauses: harness.Pauses);
+                Assert.Equal(bodies[0], bodies[2]);
+                Assert.Equal(DoesNotContainContinuation(bodies[3]), bodies[3]);
+                Assert.Equal(1, runtime.CallCount);
+                Assert.Equal("succeeded", Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId)).Status);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task APreTurnProviderCallThatFindsTheProviderDownPausesBeforeAnythingIsSent()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var requests = 0;
+                using var client = new HttpClient(new StubHandler(_ =>
+                {
+                    requests++;
+                    return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("After the outage.")));
+                }));
+                var (inner, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var executor = new UnreachableMetadataExecutor(inner);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+                Assert.Equal("connection failure", paused.Outage.Failure);
+                Assert.Equal(0, requests);
+                var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal((1, 0), (row.State!.RunSequence, row.State.ProviderSteps));
+
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, resumed,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label, pauses: harness.Pauses);
+                Assert.Equal(1, requests);
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task APausedRunKeepsItsCompletedToolGroupsCountersAndUsageAcrossARestart()
+        {
+            await using var schema = new PrivatePostgresSchema();
+            await schema.InitializeAsync();
+            var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
+            var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var bodies = new List<string>();
+                var down = false;
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    bodies.Add(await request.Content!.ReadAsStringAsync());
+                    if (bodies.Count == 1)
+                        return Sse(HttpStatusCode.OK, ToolStream("call-a", ExecTool.Name, "{\"command\":\"printf a\"}", promptTokens: 10, completionTokens: 4));
+                    if (down) return new HttpResponseMessage(HttpStatusCode.BadGateway);
+                    return Sse(HttpStatusCode.OK, TextStream("All done.", promptTokens: 20, completionTokens: 3));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var workspace = Workspace(fixture);
+                var runtime = new RecordingExecRuntime(workspace);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                down = true;
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client,
+                    claim, providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+                Assert.Equal(1, runtime.CallCount);
+                var paused = (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).State!;
+                Assert.Equal((1, 1), (paused.ToolSequence, paused.ProviderSteps));
+                Assert.Equal((10L, 4L), (paused.Usage.Prompt, paused.Usage.Completion));
+
+                // The server restarts: startup recovery leaves the paused run alone, and the new process restores its outage
+                // with the recorded schedule and keeps waiting.
+                await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString);
+                Assert.Equal("running", (await ReadPauseAsync(fixture.ConnectionString, fixture.RunId)).Status);
+                var recordedOutage = harness.Tracker.Get(stored.ProviderId)!;
+                await harness.DisposeAsync();
+                harness = new PauseHarness(fixture.ConnectionString);
+                await harness.Pauses.RecoverAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(1, harness.Pauses.PausedCount);
+                var restored = harness.Tracker.Get(stored.ProviderId)!;
+                Assert.Equal((recordedOutage.FailedAttempts, recordedOutage.Failure), (restored.FailedAttempts, restored.Failure));
+                Assert.Equal(recordedOutage.NextAttemptAt, restored.NextAttemptAt, TimeSpan.FromMilliseconds(1));
+                Assert.Null(await RunWorker.ClaimAsync(fixture.ConnectionString));
+
+                down = false;
+                var resumed = await ResumeAsync(fixture, harness, stored, ProviderTypes.LlamaCpp);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, resumed,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                    execRuntime: runtime, pauses: harness.Pauses);
+                // The tool ran once; the resumed request is the one that failed; usage adds the final call only once.
+                Assert.Equal(1, runtime.CallCount);
+                Assert.Equal(bodies[1], bodies[^1]);
+                Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+                var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+                Assert.Equal(("succeeded", 30L, 7L), (state.Status, state.PromptTokens!.Value, state.CompletionTokens!.Value));
+                Assert.Equal(["All done."], await RunAssistantMessagesAsync(fixture.ConnectionString, fixture.RunId));
+            }
+            finally
+            {
+                await harness.DisposeAsync();
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task CancellingAPausedRunEndsItWithoutAWorkerAndAProviderThatGoesAwayFailsItCleanly()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                    Sse(HttpStatusCode.OK, new BreakingStream(BrokenAfter(new { content = "Half a reply" }))))));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var settled = new List<Guid>();
+                harness.Pauses.DetachedSettlement = (run, _) => { settled.Add(run.Id); return Task.CompletedTask; };
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+
+                // Cancel (the shared transition every Stop, cancel and voice stop word uses): the pause ends with the run.
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(TestContext.Current.CancellationToken);
+                    await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
+                    Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, fixture.UserId,
+                        fixture.RunId, TestContext.Current.CancellationToken));
+                    await transaction.CommitAsync(TestContext.Current.CancellationToken);
+                }
+                harness.Cancellations.Cancel(fixture.RunId);
+                await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                var row = await ReadPauseAsync(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(("cancelled", false, (RunResumeState?)null), (row.Status, row.Paused, row.State));
+                Assert.Equal([fixture.RunId], settled);
+                Assert.Equal(0, harness.Pauses.PausedCount);
+
+                // Authority can end without leaving 'running' (a scheduled run's cancellation, an ended subagent parent, a
+                // disabled account): reconcile makes such a paused run claimable so its worker ends it as usual.
+                var lost = await QueueToolReplayContinuationAsync(fixture);
+                var (_, lostClaim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                Assert.Equal(lost, lostClaim.Id);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, lostClaim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+                await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='disabled' WHERE id=@id", fixture.UserId);
+                await harness.Pauses.ReconcileAsync(TestContext.Current.CancellationToken);
+                Assert.True((await ReadPauseAsync(fixture.ConnectionString, lost)).Resumable);
+                await ExecuteAsync(fixture.ConnectionString, "UPDATE users SET state='active' WHERE id=@id", fixture.UserId);
+                await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='cancelled', completed_at=clock_timestamp() WHERE id=@id", lost);
+
+                // A provider disabled while a run waits for it: the run ends with a clear failure and its partial output saved.
+                var queued = await QueueToolReplayContinuationAsync(fixture);
+                var (secondStored, second) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, second, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+                await harness.Pauses.ProviderGoneAsync(secondStored.ProviderId,
+                    "The provider was disabled or removed while this run waited for it.", TestContext.Current.CancellationToken);
+                var (_, ending) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                Assert.Equal(queued, ending.Id);
+                var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, ending, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, pauses: harness.Pauses));
+                Assert.Equal("The provider was disabled or removed while this run waited for it.", failure.Message);
+                Assert.Equal(["Half a reply"], await RunAssistantMessagesAsync(fixture.ConnectionString, queued));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task AnEditedProviderResumesItsPausedRunsOnTheNewAddressAndAnotherModelEndsThem()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var (stored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                    Workspace(fixture), client, claim, providerTurnExecutor: executor, providerPromptMetrics: metrics,
+                    providerDisplayName: label, timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+
+                var moved = Live(stored) with { BaseUrl = new Uri("http://moved.invalid/prefix/"), RequestTimeout = TimeSpan.FromSeconds(77) };
+                await harness.Pauses.ProviderRecoveredAsync(stored.ProviderId, moved, TestContext.Current.CancellationToken);
+                var resumed = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                Assert.Equal((new Uri("http://moved.invalid/prefix/"), TimeSpan.FromSeconds(77), stored.ProviderModel),
+                    (resumed.ProviderBaseUrl, resumed.ProviderRequestTimeout, resumed.ProviderModel));
+                Assert.Null(resumed.Resume!.Failure);
+                await ExecuteAsync(fixture.ConnectionString,
+                    "UPDATE runs SET provider_wait_since=clock_timestamp(), provider_wait_state='{\"v\":1}'::jsonb WHERE id=@id", fixture.RunId);
+                await harness.Pauses.ProviderRecoveredAsync(stored.ProviderId, Live(stored) with { Model = "another-model" },
+                    TestContext.Current.CancellationToken);
+                var ended = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                Assert.Equal(stored.ProviderModel, ended.ProviderModel);
+                Assert.Contains("now serves another model", ended.Resume!.Failure, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task ManyRunsPausedOnOneProviderShareItsOutageAndResumeSpreadOldestFirst()
+        {
+            await using var schema = new PrivatePostgresSchema();
+            await schema.InitializeAsync();
+            var fixture = await CreateFixture(schemaConnectionString: schema.ConnectionString);
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+                {
+                    Headers = { RetryAfter = new(TimeSpan.FromSeconds(120)) }
+                })));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var runs = new List<Guid>();
+                RunWorker.RunClaim? stored = null;
+                for (var index = 0; index < 3; index++)
+                {
+                    if (index > 0) await CreateFixtureConversationRunAsync(fixture);
+                    var (claimStored, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                    stored ??= claimStored;
+                    runs.Add(claim.Id);
+                    var paused = await Assert.ThrowsAsync<RunPausedException>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                        Workspace(fixture with { ConversationId = claim.ConversationId, RunId = claim.Id }), client, claim,
+                        providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                        timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+                    // A Retry-After beyond the quick-retry cap ends quick retries at once; the outage honours it.
+                    Assert.Equal("HTTP 429", paused.Outage.Failure);
+                }
+                Assert.Single(harness.Tracker.Current());
+                Assert.Equal(3, harness.Pauses.PausedCount);
+
+                await harness.Pauses.ProviderRecoveredAsync(stored!.ProviderId, Live(stored), TestContext.Current.CancellationToken);
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var command = new NpgsqlCommand(
+                    "SELECT id, provider_wait_resume_at FROM runs WHERE id = ANY(@ids) ORDER BY provider_wait_resume_at", connection);
+                command.Parameters.AddWithValue("ids", runs.ToArray());
+                var resumeAt = new List<(Guid, DateTime)>();
+                await using (var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken))
+                    while (await reader.ReadAsync(TestContext.Current.CancellationToken)) resumeAt.Add((reader.GetGuid(0), reader.GetDateTime(1)));
+                Assert.Equal(runs, resumeAt.Select(item => item.Item1));
+                Assert.True(resumeAt[1].Item2 - resumeAt[0].Item2 >= TimeSpan.FromMilliseconds(240));
+                Assert.True(resumeAt[2].Item2 - resumeAt[1].Item2 >= TimeSpan.FromMilliseconds(240));
+                await Task.Delay(ProviderOutageSchedule.ResumeStep * 3, TestContext.Current.CancellationToken);
+                foreach (var expected in runs)
+                    Assert.Equal(expected, (await RunWorker.ClaimAsync(fixture.ConnectionString))!.Id);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task FailuresThatAreNotOutagesStillFailWithPausingAvailable()
+        {
+            var fixture = await CreateFixture();
+            await using var harness = new PauseHarness(fixture.ConnectionString);
+            try
+            {
+                var response = (Func<HttpResponseMessage>)(() => new HttpResponseMessage(HttpStatusCode.BadRequest));
+                var requests = 0;
+                using var client = new HttpClient(new CancellableStubHandler(async (_, token) =>
+                {
+                    requests++;
+                    var made = response();
+                    if (made.StatusCode == HttpStatusCode.RequestTimeout) await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    return made;
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var cases = new (Func<HttpResponseMessage> Response, Type Expected)[]
+                {
+                    (() => new HttpResponseMessage(HttpStatusCode.BadRequest), typeof(ProviderHttpStatusException)),
+                    (() => new HttpResponseMessage(HttpStatusCode.Unauthorized), typeof(ProviderHttpStatusException)),
+                    (() => new HttpResponseMessage(HttpStatusCode.NotFound), typeof(ProviderHttpStatusException)),
+                    // The provider's own stream error event, after output.
+                    (() => Sse(HttpStatusCode.OK, BrokenAfter(new { content = "Partial" }) + "data: {\"error\":{\"message\":\"model crashed\"}}\n\ndata: [DONE]\n\n"),
+                        typeof(OpenAiChatStreamParser.ProviderStreamErrorException)),
+                    // A stream that stalls after output: a timeout is not an outage.
+                    (() => Sse(HttpStatusCode.OK, new StallingStream(BrokenAfter(new { content = "Stalled" }))),
+                        typeof(OpenAiChatStreamParser.ProviderStreamCanceledException)),
+                };
+                var first = true;
+                foreach (var (made, expected) in cases)
+                {
+                    var runId = first ? fixture.RunId : await QueueToolReplayContinuationAsync(fixture);
+                    first = false;
+                    (response, requests) = (made, 0);
+                    var (_, claim) = await ClaimStoredAsync(fixture.ConnectionString, ProviderTypes.LlamaCpp);
+                    Assert.Equal(runId, claim.Id);
+                    var failure = await Assert.ThrowsAnyAsync<Exception>(() => ExecuteClaimedRunAsync(fixture.ConnectionString, null,
+                        Workspace(fixture), client, claim with { ProviderRequestTimeout = TimeSpan.FromMilliseconds(500) },
+                        providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
+                        timeProvider: new RetryDelayTimeProvider(), pauses: harness.Pauses));
+                    Assert.IsType(expected, failure);
+                    Assert.Equal(1, requests);
+                    Assert.False((await ReadPauseAsync(fixture.ConnectionString, runId)).Paused);
+                    await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='failed', completed_at=clock_timestamp() WHERE id=@id", runId);
+                }
+                Assert.Empty(harness.Tracker.Current());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
     }
 }

@@ -3,7 +3,6 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[Collection(InstanceScope.Name)]
 public sealed class RunCancellationAdmissionPostgreSqlTests
 {
     [PostgreSqlFact]

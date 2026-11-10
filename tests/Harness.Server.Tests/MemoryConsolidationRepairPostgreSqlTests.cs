@@ -6,68 +6,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 {
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ClaimedCorruptionQuantumRebuildsOnlyTheMalformedPageSetBeforeAnyReview(bool targetCorrupted)
-    {
-        await using var f = await VectorRepairFixture.Create();
-        var corruptId = targetCorrupted ? f.Target.Id : f.Candidate.Id;
-        await f.Corrupt(corruptId, child: !targetCorrupted);
-        var failure = await Assert.ThrowsAsync<WikiEmbeddingCorruptionException>(() => f.Store.LoadConsolidationNeighborhoodAsync(f.Run, f.Token));
-        Assert.Contains(failure.Proofs, proof => proof.PageId == corruptId);
-        Assert.True(await f.Store.ReleaseAsync(f.Run, f.Token));
-        var adapter = new RepairEmbeddingPlugin(f.Provider.Type);
-        var coordinator = new MemoryMaintenanceCoordinator(f.Store, f.Registry, new([adapter]),
-            NullLogger<MemoryMaintenanceCoordinator>.Instance);
-        var failedQuantum = await coordinator.ProcessOneAsync(f.Token);
-        Assert.True(failedQuantum.Claimed); Assert.False(failedQuantum.GeneratedCandidates);
-        Assert.Equal(0, adapter.Calls); // Failed comparison never becomes a successful review.
-        await f.AssertCache(corruptId, present: false);
-        await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
-        Assert.Equal(f.Target, await f.Wiki.GetByIdAsync(f.Owner.Id, f.Agent, f.Target.Id, f.Token));
-        Assert.Equal(f.Candidate, await f.Wiki.GetByIdAsync(f.Owner.Id, f.Agent, f.Candidate.Id, f.Token));
-        var rebuiltQuantum = await coordinator.ProcessOneAsync(f.Token);
-        Assert.True(rebuiltQuantum.Claimed); Assert.False(rebuiltQuantum.GeneratedCandidates);
-        Assert.Equal(1, adapter.Calls); Assert.Single(adapter.Inputs);
-        await f.AssertCache(corruptId, present: true);
-        await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
-    }
-
-    [PostgreSqlTheory]
-    [InlineData("source")]
-    [InlineData("provider")]
-    [InlineData("lease")]
-    [InlineData("healthy_now")]
-    [InlineData("budget")]
-    public async Task CorruptVectorRepairRollsBackOnChangedAuthorityOrUnprovedCurrentCorruption(string change)
-    {
-        await using var f = await VectorRepairFixture.Create();
-        await f.Corrupt(f.Candidate.Id, child: true);
-        var failure = await Assert.ThrowsAsync<WikiEmbeddingCorruptionException>(() => f.Store.LoadConsolidationNeighborhoodAsync(f.Run, f.Token));
-        if (change == "source")
-            await f.Wiki.UpsertAsync(f.Owner.Id, f.Agent, f.Candidate.Path, f.Candidate.Title,
-                f.Candidate.Markdown + " Corrected authoritative fact.", f.Token);
-        else if (change == "provider")
-            await f.Sql("UPDATE providers SET model=model||'-changed' WHERE id=@provider");
-        else if (change == "lease")
-            Assert.True(await f.Store.ReleaseAsync(f.Run, f.Token));
-        else if (change == "healthy_now")
-            await f.Sql("UPDATE memory_consolidation_embedding_chunks SET embedding='[0,1,0]'::public.vector WHERE page_id=@candidate");
-        else
-            await f.Sql("UPDATE memory_maintenance_runs SET database_pages=2048 WHERE id=@run");
-        if (change == "lease")
-            Assert.False(await f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
-        else if (change is "source" or "provider")
-            await Assert.ThrowsAsync<ConsolidationProjectionChangedException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
-        else if (change == "healthy_now")
-            await Assert.ThrowsAsync<ProviderProtocolException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
-        else
-            await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
-        await f.AssertCache(f.Target.Id, present: true);
-        await f.AssertCache(f.Candidate.Id, present: true);
-    }
-
     private sealed class RepairEmbeddingPlugin(string type) : IProviderPlugin, IProviderEmbeddingCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Isolated repair embedding", ProviderCapabilities.Embeddings, []);
@@ -182,5 +120,71 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(present, await command.ExecuteScalarAsync(Token));
         }
         public ValueTask DisposeAsync() => new(PostgresTestSupport.DeleteUsers(ConnectionString, Owner.Id));
+    }
+
+    /// <summary>One of MemoryMaintenanceStorePostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class MemoryConsolidationRepairPostgreSqlCases
+    {
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ClaimedCorruptionQuantumRebuildsOnlyTheMalformedPageSetBeforeAnyReview(bool targetCorrupted)
+        {
+            await using var f = await VectorRepairFixture.Create();
+            var corruptId = targetCorrupted ? f.Target.Id : f.Candidate.Id;
+            await f.Corrupt(corruptId, child: !targetCorrupted);
+            var failure = await Assert.ThrowsAsync<WikiEmbeddingCorruptionException>(() => f.Store.LoadConsolidationNeighborhoodAsync(f.Run, f.Token));
+            Assert.Contains(failure.Proofs, proof => proof.PageId == corruptId);
+            Assert.True(await f.Store.ReleaseAsync(f.Run, f.Token));
+            var adapter = new RepairEmbeddingPlugin(f.Provider.Type);
+            var coordinator = new MemoryMaintenanceCoordinator(f.Store, f.Registry, new([adapter]),
+                NullLogger<MemoryMaintenanceCoordinator>.Instance);
+            var failedQuantum = await coordinator.ProcessOneAsync(f.Token);
+            Assert.True(failedQuantum.Claimed); Assert.False(failedQuantum.GeneratedCandidates);
+            Assert.Equal(0, adapter.Calls); // Failed comparison never becomes a successful review.
+            await f.AssertCache(corruptId, present: false);
+            await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
+            Assert.Equal(f.Target, await f.Wiki.GetByIdAsync(f.Owner.Id, f.Agent, f.Target.Id, f.Token));
+            Assert.Equal(f.Candidate, await f.Wiki.GetByIdAsync(f.Owner.Id, f.Agent, f.Candidate.Id, f.Token));
+            var rebuiltQuantum = await coordinator.ProcessOneAsync(f.Token);
+            Assert.True(rebuiltQuantum.Claimed); Assert.False(rebuiltQuantum.GeneratedCandidates);
+            Assert.Equal(1, adapter.Calls); Assert.Single(adapter.Inputs);
+            await f.AssertCache(corruptId, present: true);
+            await f.AssertCache(targetCorrupted ? f.Candidate.Id : f.Target.Id, present: true);
+        }
+
+        [PostgreSqlTheory]
+        [InlineData("source")]
+        [InlineData("provider")]
+        [InlineData("lease")]
+        [InlineData("healthy_now")]
+        [InlineData("budget")]
+        public async Task CorruptVectorRepairRollsBackOnChangedAuthorityOrUnprovedCurrentCorruption(string change)
+        {
+            await using var f = await VectorRepairFixture.Create();
+            await f.Corrupt(f.Candidate.Id, child: true);
+            var failure = await Assert.ThrowsAsync<WikiEmbeddingCorruptionException>(() => f.Store.LoadConsolidationNeighborhoodAsync(f.Run, f.Token));
+            if (change == "source")
+                await f.Wiki.UpsertAsync(f.Owner.Id, f.Agent, f.Candidate.Path, f.Candidate.Title,
+                    f.Candidate.Markdown + " Corrected authoritative fact.", f.Token);
+            else if (change == "provider")
+                await f.Sql("UPDATE providers SET model=model||'-changed' WHERE id=@provider");
+            else if (change == "lease")
+                Assert.True(await f.Store.ReleaseAsync(f.Run, f.Token));
+            else if (change == "healthy_now")
+                await f.Sql("UPDATE memory_consolidation_embedding_chunks SET embedding='[0,1,0]'::public.vector WHERE page_id=@candidate");
+            else
+                await f.Sql("UPDATE memory_maintenance_runs SET database_pages=2048 WHERE id=@run");
+            if (change == "lease")
+                Assert.False(await f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
+            else if (change is "source" or "provider")
+                await Assert.ThrowsAsync<ConsolidationProjectionChangedException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
+            else if (change == "healthy_now")
+                await Assert.ThrowsAsync<ProviderProtocolException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
+            else
+                await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => f.Store.RepairMalformedConsolidationCacheAsync(f.Run, failure.Proofs, f.Token));
+            await f.AssertCache(f.Target.Id, present: true);
+            await f.AssertCache(f.Candidate.Id, present: true);
+        }
     }
 }

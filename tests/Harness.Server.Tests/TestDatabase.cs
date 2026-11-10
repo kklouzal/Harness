@@ -14,6 +14,12 @@ using System.Text.Encodings.Web;
 
 namespace Harness.Server.Tests;
 
+/// <summary>Drops the run's per-class schemas when the assembly finishes.</summary>
+public sealed class TestSchemaCleanup : IAsyncDisposable
+{
+    public async ValueTask DisposeAsync() => await TestDatabase.DropClassSchemasAsync();
+}
+
 /// <summary>
 /// Applies the one schema path and provisions the test's account. A test names its owner with
 /// <c>TestDatabase:IdentityKey</c>; the key maps to a stable username, so a repeat call finds the same row.
@@ -22,9 +28,11 @@ internal static class TestDatabase
 {
     internal const string RuntimeRole = "harness_test_runtime";
     private const string RawSetting = "HARNESS_TEST_POSTGRES";
-    private static readonly Lazy<string?> Shared = new(ResolveConnectionString);
+    private static readonly Lazy<string?> Base = new(ResolveBaseConnectionString);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<string>> ClassSchemas = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> SuiteSearchPaths = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim MigrationGate = new(1, 1);
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> SharedAccounts = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string SearchPath, string IdentityKey), byte> SharedAccounts = new();
     private static readonly HashSet<string> Migrated = new(StringComparer.Ordinal);
 
     // Fixtures log in as the schema owner, which row-level security does not bind, while all application
@@ -33,14 +41,35 @@ internal static class TestDatabase
     [System.Runtime.CompilerServices.ModuleInitializer]
     internal static void AssumeRuntimeRole() => OwnerDb.TestAssumedRole = RuntimeRole;
 
-    /// <summary>The run's own schema: concurrent runs and old leftovers in `public` cannot affect it.</summary>
-    internal static string? ConnectionString => Shared.Value;
+    /// <summary>
+    /// The current test class's own schema, created empty the first time the class asks and migrated once on first
+    /// initialization. Test classes run in parallel, and many of them test work selection across every owner
+    /// (queues, workers, retention sweeps), so each class gets the instance to itself the way the serial suite gave it
+    /// the whole schema; tests inside one class still run one at a time. Outside a test class (discovery) it is the
+    /// run's base schema. Concurrent runs and old leftovers cannot affect either: wrappers give each run its own base.
+    /// </summary>
+    internal static string? ConnectionString
+    {
+        get
+        {
+            if (Base.Value is not { } baseConnection) return null;
+            var testClass = TestContext.Current.TestClass?.TestClassName;
+            return testClass is null ? baseConnection : ClassSchemas.GetOrAdd(testClass,
+                name => new Lazy<string>(() => CreateClassSchema(baseConnection, name))).Value;
+        }
+    }
 
-    private static string? ResolveConnectionString()
+    /// <summary>The run's base schema: <c>HARNESS_TEST_SCHEMA</c>, or <c>harness_suite</c>.</summary>
+    internal static string? BaseConnectionString => Base.Value;
+
+    private static string? ResolveBaseConnectionString()
     {
         var raw = Environment.GetEnvironmentVariable(RawSetting);
         if (string.IsNullOrEmpty(raw)) return null;
         var schema = Environment.GetEnvironmentVariable("HARNESS_TEST_SCHEMA") ?? "harness_suite";
+        // Room for the per-class suffix within PostgreSQL's 63-byte identifiers.
+        if (schema.Length > 40 || !System.Text.RegularExpressions.Regex.IsMatch(schema, "^[a-z_][a-z0-9_]*$"))
+            throw new InvalidOperationException("HARNESS_TEST_SCHEMA must be a lowercase identifier of at most 40 characters.");
         using (var connection = new NpgsqlConnection(raw))
         {
             connection.Open();
@@ -56,7 +85,58 @@ internal static class TestDatabase
                 """, connection);
             create.ExecuteNonQuery();
         }
-        return new NpgsqlConnectionStringBuilder(raw) { SearchPath = $"{schema},public" }.ConnectionString;
+        // Classes run in parallel, each with its own pool, so idle connections are closed soon rather than held
+        // for Npgsql's default five minutes by every class that has finished.
+        var builder = new NpgsqlConnectionStringBuilder(raw)
+        {
+            SearchPath = $"{schema},public",
+            ConnectionIdleLifetime = 10,
+            ConnectionPruningInterval = 5
+        };
+        SuiteSearchPaths.TryAdd(builder.SearchPath, 0);
+        return builder.ConnectionString;
+    }
+
+    /// <summary>The run's per-class schema names: the base, an underscore, and a digest of the class name.</summary>
+    internal static string ClassSchemaName(string baseSchema, string testClass) =>
+        baseSchema + "_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(testClass)))[..12];
+
+    private static string CreateClassSchema(string baseConnection, string testClass)
+    {
+        var builder = new NpgsqlConnectionStringBuilder(baseConnection);
+        var name = ClassSchemaName(builder.SearchPath!.Split(',')[0], testClass);
+        using (var connection = new NpgsqlConnection(baseConnection))
+        {
+            connection.Open();
+            // A leftover of an interrupted run with the same base starts over, so no class sees another run's rows.
+            using var create = new NpgsqlCommand($"""DROP SCHEMA IF EXISTS "{name}" CASCADE; CREATE SCHEMA "{name}";""", connection);
+            create.ExecuteNonQuery();
+        }
+        builder.SearchPath = $"{name},public";
+        // The class's sessions carry its schema name, so a test that waits for "some session blocked on X" can tell
+        // its own sessions from other classes' running at the same time: application_name = current_setting('application_name').
+        builder.ApplicationName = name;
+        SuiteSearchPaths.TryAdd(builder.SearchPath, 0);
+        return builder.ConnectionString;
+    }
+
+    /// <summary>Drops the per-class schemas this process created; the base schema belongs to the wrapper that named it.</summary>
+    internal static async Task DropClassSchemasAsync()
+    {
+        if (Base.IsValueCreated is false || Base.Value is not { } baseConnection) return;
+        // Instance schemas first: theirs are named after the class schemas.
+        var names = InstanceScope.CreatedSchemas.Concat(ClassSchemas.Values.Where(schema => schema.IsValueCreated)
+            .Select(schema => new NpgsqlConnectionStringBuilder(schema.Value).SearchPath!.Split(',')[0])).ToArray();
+        if (names.Length == 0) return;
+        NpgsqlConnection.ClearAllPools();
+        // Each drop removes a whole migrated schema; a few at once keep the end of the run short.
+        await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (name, token) =>
+        {
+            await using var connection = new NpgsqlConnection(baseConnection);
+            await connection.OpenAsync(token);
+            await using var drop = new NpgsqlCommand($"""DROP SCHEMA IF EXISTS "{name}" CASCADE""", connection);
+            await drop.ExecuteNonQueryAsync(token);
+        });
     }
 
     /// <summary>
@@ -76,16 +156,19 @@ internal static class TestDatabase
         await grant.ExecuteNonQueryAsync();
     }
 
+    private static string? SearchPath(string? connectionString) => new NpgsqlConnectionStringBuilder(connectionString).SearchPath;
+
+    /// <summary>A suite schema (the base or a class's), as opposed to one a test made for itself.</summary>
     private static bool IsShared(string? connectionString) =>
-        new NpgsqlConnectionStringBuilder(connectionString).SearchPath == new NpgsqlConnectionStringBuilder(ConnectionString).SearchPath;
+        SearchPath(connectionString) is { } searchPath && SuiteSearchPaths.ContainsKey(searchPath);
 
     internal static async Task<CurrentUser> InitializeAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
         var identityKey = configuration["TestDatabase:IdentityKey"] ?? "test-user";
         var displayName = configuration["TestDatabase:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        var instanceScoped = connectionString == InstanceScope.ConnectionString;
-        if (IsShared(connectionString) && !SharedAccounts.TryAdd(identityKey, 0))
+        var instanceScoped = InstanceScope.Is(connectionString);
+        if (IsShared(connectionString) && !SharedAccounts.TryAdd((SearchPath(connectionString)!, identityKey), 0))
             throw new InvalidOperationException(
                 $"'{identityKey}' already initialized on the shared schema, which migrates once. Use a PrivatePostgresSchema to run the schema path again.");
         await EnsureMigratedAsync(configuration, cancellationToken);
@@ -111,7 +194,7 @@ internal static class TestDatabase
     internal static async Task EnsureMigratedAsync(IConfiguration configuration, CancellationToken cancellationToken = default)
     {
         var connectionString = configuration.GetConnectionString("Postgres")!;
-        var once = IsShared(connectionString) || connectionString == InstanceScope.ConnectionString;
+        var once = IsShared(connectionString) || InstanceScope.Is(connectionString);
         await MigrationGate.WaitAsync(cancellationToken);
         try
         {
@@ -198,38 +281,50 @@ internal static class TestDatabase
 
 /// <summary>
 /// Tests of what exists once per instance: the defaults row, the shared catalog as a whole, global rules and templates.
-/// They need a schema nothing else writes to, and one test at a time in it, so they join this collection and use
-/// <see cref="ConnectionString"/>. Each test starts from an empty instance and its own configuration lands through the
-/// real import, the way a deployment's does. Tests elsewhere still reach a shared provider through a private preference.
+/// They need a schema nothing else writes to, so each such test class gets one of its own beside its class schema
+/// (<see cref="ConnectionString"/>), and its tests run one at a time in it as every class's do. Each test starts from an
+/// empty instance and its own configuration lands through the real import, the way a deployment's does. Tests
+/// elsewhere still reach a shared provider through a private preference.
 /// </summary>
-[Xunit.CollectionDefinition(Name, DisableParallelization = true)]
 public sealed class InstanceScope
 {
-    internal const string Name = "Instance-scoped configuration";
-    private static readonly Lazy<string?> Schema = new(() =>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<string>> Schemas = new(StringComparer.Ordinal);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> ResetFor = new(StringComparer.Ordinal);
+
+    /// <summary>The current test class's instance schema: its class schema's name with <c>_i</c>, created empty on first use.</summary>
+    internal static string? ConnectionString
     {
-        if (TestDatabase.ConnectionString is not { } shared) return null;
-        var builder = new NpgsqlConnectionStringBuilder(shared);
-        var name = builder.SearchPath!.Split(',')[0].Trim('"') + "_instance";
-        using (var connection = new NpgsqlConnection(shared))
+        get
         {
-            connection.Open();
-            using var create = new NpgsqlCommand($"CREATE SCHEMA IF NOT EXISTS \"{name}\"", connection);
-            create.ExecuteNonQuery();
+            if (TestDatabase.ConnectionString is not { } classConnection) return null;
+            return Schemas.GetOrAdd(classConnection, shared => new Lazy<string>(() =>
+            {
+                var builder = new NpgsqlConnectionStringBuilder(shared);
+                var name = builder.SearchPath!.Split(',')[0].Trim('"') + "_i";
+                using (var connection = new NpgsqlConnection(shared))
+                {
+                    connection.Open();
+                    using var create = new NpgsqlCommand($"""DROP SCHEMA IF EXISTS "{name}" CASCADE; CREATE SCHEMA "{name}";""", connection);
+                    create.ExecuteNonQuery();
+                }
+                builder.SearchPath = $"{name},public";
+                return builder.ConnectionString;
+            })).Value;
         }
-        builder.SearchPath = $"{name},public";
-        return builder.ConnectionString;
-    });
+    }
 
-    private static string? _resetFor;
+    /// <summary>Whether this is a class's instance schema, without creating one for the asking class.</summary>
+    internal static bool Is(string? connectionString) =>
+        connectionString is not null && Schemas.Values.Any(schema => schema.IsValueCreated && schema.Value == connectionString);
 
-    internal static string? ConnectionString => Schema.Value;
+    internal static IEnumerable<string> CreatedSchemas => Schemas.Values.Where(schema => schema.IsValueCreated)
+        .Select(schema => new NpgsqlConnectionStringBuilder(schema.Value).SearchPath!.Split(',')[0]);
 
     internal static async Task ResetForCurrentTestAsync(string connectionString, CancellationToken cancellationToken)
     {
         var test = TestContext.Current.Test?.UniqueID;
-        if (test is null || test == _resetFor) return;
-        _resetFor = test;
+        if (test is null || ResetFor.TryGetValue(connectionString, out var last) && last == test) return;
+        ResetFor[connectionString] = test;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);

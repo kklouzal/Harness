@@ -11,7 +11,6 @@ namespace Harness.Server.Tests;
 // These exercise the real observation/store boundary and require the existing
 // isolated PostgreSQL test target. The provider is deterministic test transport,
 // not a claim about the quality of a particular deployed language model.
-[Collection(InstanceScope.Name)]
 public sealed class GoalSummaryObservationTests
 {
     [PostgreSqlFact]

@@ -6,162 +6,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelTransportPostgreSqlTests
 {
-    // The outbox lock order (review/whole-audit-20261106/last.md): the claim's expiry and route settlement each lock every
-    // outbox row they change in id order before changing any, so neither can hold a row while waiting for one the other
-    // holds. Three rows a < b < c are written in the order c, b, a, oldest first, as a scan would meet them. With b held
-    // elsewhere, each statement waits on b holding a only: c, after b in id order, is still free.
-    [PostgreSqlFact]
-    public async Task OutboxExpiryAndRouteSettlementLockTheirRowsInIdOrder()
-    {
-        var token = TestContext.Current.CancellationToken;
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"channel-lock-order-{Guid.NewGuid():N}", "Lock order"))).Id;
-        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
-        try
-        {
-            await InsertLockOrderRouteAsync(cs, owner, account, binding);
-
-            // Replies queued over an hour ago: the claim's expiry fails them.
-            await AssertLockedInIdOrderAsync(ChannelOutboxStore.ExpireSql, connectionGeneration: 0, age: TimeSpan.FromHours(2),
-                [("maximum_age", ChannelOutboxStore.MaximumReplyAge), ("stale_error", ChannelOutboxStore.StaleReplyError)]);
-            // Recent replies of a fenced connection generation: route settlement fails them.
-            await AssertLockedInIdOrderAsync(ChannelRouteLifecycle.SettleDeliverySql, connectionGeneration: 999, age: TimeSpan.FromMinutes(5),
-                [("batch", 200)]);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(cs, owner);
-        }
-
-        async Task AssertLockedInIdOrderAsync(string sql, long connectionGeneration, TimeSpan age, (string Name, object Value)[] parameters)
-        {
-            var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
-            for (var index = ids.Length - 1; index >= 0; index--)
-                await LockOrderExecuteAsync(cs, $"""
-                    {LockOrderEventSql}
-                    INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, conversation_kind, native_scope_id,
-                            native_conversation_id, content, presentation_pending, status, created_at, available_at)
-                        VALUES (@id, @owner, @account, @event, 'group', 'server', 'lock-order', 'Reply', FALSE, 'queued',
-                            clock_timestamp() - @age + make_interval(secs => @order), clock_timestamp() - @age + make_interval(secs => @order));
-                    """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
-                    ("generation", connectionGeneration), ("id", ids[index]), ("age", age), ("order", (double)(ids.Length - index)));
-            await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, "failed", async () =>
-            {
-                await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
-                await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
-                command.Parameters.AddWithValue("owner", owner);
-                foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
-                await command.ExecuteNonQueryAsync(token);
-                await ownerDb.CommitAsync(token);
-            });
-        }
-    }
-
-    // Deleting a conversation, or an agent with its conversations, deletes its runs' outbox rows by cascade. The deletion
-    // locks them in id order first (ChannelOutboxStore.LockConversationDeliveryAsync, review/whole-audit-20261106/residual.md,
-    // CH-27). Before, the cascade deleted them run by run: with c's run written first, it held c while waiting on b.
-    [PostgreSqlFact]
-    public async Task ConversationAndAgentDeletionLockTheirOutboxRowsInIdOrder()
-    {
-        var token = TestContext.Current.CancellationToken;
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"channel-deletion-lock-order-{Guid.NewGuid():N}", "Deletion lock order"));
-        var owner = user.Id;
-        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
-        try
-        {
-            await InsertLockOrderRouteAsync(cs, owner, account, binding);
-            await using var factory = new DatabaseApplicationFactory(cs, user);
-            using var client = factory.CreateClient();
-
-            var (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
-            await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/conversations/{conversation}");
-            (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
-            await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/agents/{agent}");
-
-            async Task AssertDeletionLockedInIdOrderAsync(Guid conversation, string path)
-            {
-                var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
-                for (var index = ids.Length - 1; index >= 0; index--)
-                    await LockOrderExecuteAsync(cs, $"""
-                        {LockOrderEventSql}
-                        INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
-                            VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp());
-                        INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, source_run_id, conversation_kind,
-                                native_scope_id, native_conversation_id, content, presentation_pending, status, last_error)
-                            VALUES (@id, @owner, @account, @event, @run, 'group', 'server', 'lock-order', 'Reply', FALSE,
-                                'failed', 'Not sent.');
-                        """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
-                        ("generation", 0L), ("run", Guid.NewGuid()), ("conversation", conversation), ("id", ids[index]));
-                await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, settled: null, async () =>
-                {
-                    using var response = await client.DeleteAsync(path, token);
-                    Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
-                });
-            }
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(cs, owner);
-        }
-    }
-
-    // The same order in the voice outbox: the voice claim's recovery of playbacks whose lease ran out, and route
-    // settlement's voice updates, lock the rows they change in id order (review/whole-audit-20261106/D13-last.md). Before,
-    // the claim's recovery and settlement each changed the owner's expired playbacks in their own scan order.
-    [PostgreSqlFact]
-    public async Task VoiceOutboxRecoveryAndRouteSettlementLockTheirRowsInIdOrder()
-    {
-        var token = TestContext.Current.CancellationToken;
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(cs, $"voice-lock-order-{Guid.NewGuid():N}", "Voice lock order");
-        var owner = (await TestDatabase.InitializeAsync(configuration)).Id;
-        Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
-        try
-        {
-            await InsertLockOrderRouteAsync(cs, owner, account, binding);
-            var store = new ChannelVoiceOutboxStore(configuration);
-
-            // Playbacks whose lease ran out: the voice claim recovers them, and finds nothing to claim.
-            await AssertLockedInIdOrderAsync("playing", connectionGeneration: 0, async () =>
-                Assert.Null(await store.ClaimAsync(token, [owner])));
-            // Playbacks whose lease ran out, then queued replies of a fenced connection generation: route settlement.
-            foreach (var status in new[] { "playing", "queued" })
-                await AssertLockedInIdOrderAsync(status, connectionGeneration: 999, async () =>
-                {
-                    await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
-                    await using var command = new NpgsqlCommand(ChannelRouteLifecycle.SettleDeliverySql, ownerDb.Connection, ownerDb.Transaction);
-                    command.Parameters.AddWithValue("owner", owner);
-                    command.Parameters.AddWithValue("batch", 200);
-                    await command.ExecuteNonQueryAsync(token);
-                    await ownerDb.CommitAsync(token);
-                });
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(cs, owner);
-        }
-
-        async Task AssertLockedInIdOrderAsync(string status, long connectionGeneration, Func<Task> statement)
-        {
-            var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
-            for (var index = ids.Length - 1; index >= 0; index--)
-                await LockOrderExecuteAsync(cs, $"""
-                    {LockOrderEventSql}
-                    INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, native_scope_id,
-                            native_conversation_id, content, status, attempt_count, lease_until, created_at)
-                        VALUES (@id, @owner, @account, @binding, @event, 'server', 'lock-order', 'Reply', @status,
-                            CASE WHEN @status = 'playing' THEN 1 ELSE 0 END,
-                            CASE WHEN @status = 'playing' THEN clock_timestamp() - interval '1 hour' + make_interval(secs => @order) END,
-                            clock_timestamp() - interval '2 hours' + make_interval(secs => @order));
-                    """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
-                    ("generation", connectionGeneration), ("id", ids[index]), ("status", status), ("order", (double)(ids.Length - index)));
-            await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_voice_outbox", ids, "skipped", statement);
-        }
-    }
-
     // An inbound event of the binding's route at connection generation @generation: one outbox row's source (@event).
     private const string LockOrderEventSql = """
         INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
@@ -203,5 +47,165 @@ public sealed partial class ChannelTransportPostgreSqlTests
         await using var command = new NpgsqlCommand(sql, connection);
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+    }
+
+    /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelOutboxLockOrderPostgreSqlCases
+    {
+        // The outbox lock order (review/whole-audit-20261106/last.md): the claim's expiry and route settlement each lock every
+        // outbox row they change in id order before changing any, so neither can hold a row while waiting for one the other
+        // holds. Three rows a < b < c are written in the order c, b, a, oldest first, as a scan would meet them. With b held
+        // elsewhere, each statement waits on b holding a only: c, after b in id order, is still free.
+        [PostgreSqlFact]
+        public async Task OutboxExpiryAndRouteSettlementLockTheirRowsInIdOrder()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = (await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-lock-order-{Guid.NewGuid():N}", "Lock order"))).Id;
+            Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
+            try
+            {
+                await InsertLockOrderRouteAsync(cs, owner, account, binding);
+
+                // Replies queued over an hour ago: the claim's expiry fails them.
+                await AssertLockedInIdOrderAsync(ChannelOutboxStore.ExpireSql, connectionGeneration: 0, age: TimeSpan.FromHours(2),
+                    [("maximum_age", ChannelOutboxStore.MaximumReplyAge), ("stale_error", ChannelOutboxStore.StaleReplyError)]);
+                // Recent replies of a fenced connection generation: route settlement fails them.
+                await AssertLockedInIdOrderAsync(ChannelRouteLifecycle.SettleDeliverySql, connectionGeneration: 999, age: TimeSpan.FromMinutes(5),
+                    [("batch", 200)]);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner);
+            }
+
+            async Task AssertLockedInIdOrderAsync(string sql, long connectionGeneration, TimeSpan age, (string Name, object Value)[] parameters)
+            {
+                var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+                for (var index = ids.Length - 1; index >= 0; index--)
+                    await LockOrderExecuteAsync(cs, $"""
+                        {LockOrderEventSql}
+                        INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, conversation_kind, native_scope_id,
+                                native_conversation_id, content, presentation_pending, status, created_at, available_at)
+                            VALUES (@id, @owner, @account, @event, 'group', 'server', 'lock-order', 'Reply', FALSE, 'queued',
+                                clock_timestamp() - @age + make_interval(secs => @order), clock_timestamp() - @age + make_interval(secs => @order));
+                        """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
+                        ("generation", connectionGeneration), ("id", ids[index]), ("age", age), ("order", (double)(ids.Length - index)));
+                await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, "failed", async () =>
+                {
+                    await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
+                    await using var command = new NpgsqlCommand(sql, ownerDb.Connection, ownerDb.Transaction);
+                    command.Parameters.AddWithValue("owner", owner);
+                    foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+                    await command.ExecuteNonQueryAsync(token);
+                    await ownerDb.CommitAsync(token);
+                });
+            }
+        }
+
+        // Deleting a conversation, or an agent with its conversations, deletes its runs' outbox rows by cascade. The deletion
+        // locks them in id order first (ChannelOutboxStore.LockConversationDeliveryAsync, review/whole-audit-20261106/residual.md,
+        // CH-27). Before, the cascade deleted them run by run: with c's run written first, it held c while waiting on b.
+        [PostgreSqlFact]
+        public async Task ConversationAndAgentDeletionLockTheirOutboxRowsInIdOrder()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-deletion-lock-order-{Guid.NewGuid():N}", "Deletion lock order"));
+            var owner = user.Id;
+            Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
+            try
+            {
+                await InsertLockOrderRouteAsync(cs, owner, account, binding);
+                await using var factory = new DatabaseApplicationFactory(cs, user);
+                using var client = factory.CreateClient();
+
+                var (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
+                await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/conversations/{conversation}");
+                (agent, conversation) = await InsertDeletableConversationAsync(cs, owner);
+                await AssertDeletionLockedInIdOrderAsync(conversation, $"/api/agents/{agent}");
+
+                async Task AssertDeletionLockedInIdOrderAsync(Guid conversation, string path)
+                {
+                    var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+                    for (var index = ids.Length - 1; index >= 0; index--)
+                        await LockOrderExecuteAsync(cs, $"""
+                            {LockOrderEventSql}
+                            INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
+                                VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp());
+                            INSERT INTO channel_outbox (id, owner_user_id, account_id, source_event_id, source_run_id, conversation_kind,
+                                    native_scope_id, native_conversation_id, content, presentation_pending, status, last_error)
+                                VALUES (@id, @owner, @account, @event, @run, 'group', 'server', 'lock-order', 'Reply', FALSE,
+                                    'failed', 'Not sent.');
+                            """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
+                            ("generation", 0L), ("run", Guid.NewGuid()), ("conversation", conversation), ("id", ids[index]));
+                    await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_outbox", ids, settled: null, async () =>
+                    {
+                        using var response = await client.DeleteAsync(path, token);
+                        Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+                    });
+                }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner);
+            }
+        }
+
+        // The same order in the voice outbox: the voice claim's recovery of playbacks whose lease ran out, and route
+        // settlement's voice updates, lock the rows they change in id order (review/whole-audit-20261106/D13-last.md). Before,
+        // the claim's recovery and settlement each changed the owner's expired playbacks in their own scan order.
+        [PostgreSqlFact]
+        public async Task VoiceOutboxRecoveryAndRouteSettlementLockTheirRowsInIdOrder()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var configuration = PostgresTestSupport.Configuration(cs, $"voice-lock-order-{Guid.NewGuid():N}", "Voice lock order");
+            var owner = (await TestDatabase.InitializeAsync(configuration)).Id;
+            Guid account = Guid.NewGuid(), binding = Guid.NewGuid();
+            try
+            {
+                await InsertLockOrderRouteAsync(cs, owner, account, binding);
+                var store = new ChannelVoiceOutboxStore(configuration);
+
+                // Playbacks whose lease ran out: the voice claim recovers them, and finds nothing to claim.
+                await AssertLockedInIdOrderAsync("playing", connectionGeneration: 0, async () =>
+                    Assert.Null(await store.ClaimAsync(token, [owner])));
+                // Playbacks whose lease ran out, then queued replies of a fenced connection generation: route settlement.
+                foreach (var status in new[] { "playing", "queued" })
+                    await AssertLockedInIdOrderAsync(status, connectionGeneration: 999, async () =>
+                    {
+                        await using var ownerDb = await OwnerDb.BeginAsync(cs, owner, token);
+                        await using var command = new NpgsqlCommand(ChannelRouteLifecycle.SettleDeliverySql, ownerDb.Connection, ownerDb.Transaction);
+                        command.Parameters.AddWithValue("owner", owner);
+                        command.Parameters.AddWithValue("batch", 200);
+                        await command.ExecuteNonQueryAsync(token);
+                        await ownerDb.CommitAsync(token);
+                    });
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner);
+            }
+
+            async Task AssertLockedInIdOrderAsync(string status, long connectionGeneration, Func<Task> statement)
+            {
+                var ids = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() }.Order().ToArray();
+                for (var index = ids.Length - 1; index >= 0; index--)
+                    await LockOrderExecuteAsync(cs, $"""
+                        {LockOrderEventSql}
+                        INSERT INTO channel_voice_outbox (id, owner_user_id, account_id, binding_id, source_event_id, native_scope_id,
+                                native_conversation_id, content, status, attempt_count, lease_until, created_at)
+                            VALUES (@id, @owner, @account, @binding, @event, 'server', 'lock-order', 'Reply', @status,
+                                CASE WHEN @status = 'playing' THEN 1 ELSE 0 END,
+                                CASE WHEN @status = 'playing' THEN clock_timestamp() - interval '1 hour' + make_interval(secs => @order) END,
+                                clock_timestamp() - interval '2 hours' + make_interval(secs => @order));
+                        """, ("event", Guid.NewGuid()), ("owner", owner), ("account", account), ("binding", binding),
+                        ("generation", connectionGeneration), ("id", ids[index]), ("status", status), ("order", (double)(ids.Length - index)));
+                await LockOrderAssertions.WaitsInLockOrderAsync(cs, "channel_voice_outbox", ids, "skipped", statement);
+            }
+        }
     }
 }

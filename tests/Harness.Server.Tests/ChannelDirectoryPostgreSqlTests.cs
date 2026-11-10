@@ -10,243 +10,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task DirectoryCapabilityWithoutAuthenticationWorksAfterCanonicalAccountEnable()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"directory-no-auth-{Guid.NewGuid():N}", "Directory without authentication"));
-        var plugin = new DirectoryWithoutAuthenticationPlugin();
-        Exception? primary = null;
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner,
-                configureServices: services => services.AddSingleton<IChannelPlugin>(plugin));
-            using var client = factory.CreateClient();
-            using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
-            { name = "Metadata only", type = DirectoryWithoutAuthenticationPlugin.Type, configuration = new { } });
-            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-            var account = await Json(create);
-            var id = account.GetProperty("id").GetGuid();
-            Assert.Equal("notRequired", account.GetProperty("authenticationState").GetString());
-            using var enable = await client.PutAsJsonAsync($"/api/channel-accounts/{id}", new
-            { name = "Metadata only", configuration = new { }, enabled = true, expectedRevision = account.GetProperty("revision").GetInt64() });
-            Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
-            foreach (var suffix in new[] { "?scopeId=scope-one", "/users?scopeId=scope-one&query=Ac" })
-            {
-                using var response = await client.GetAsync($"/api/channel-accounts/{id}/directory{suffix}");
-                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                Assert.True(response.Headers.CacheControl?.NoStore);
-            }
-            Assert.Equal(2, plugin.Calls);
-        }
-        catch (Exception failure) { primary = failure; throw; }
-        finally
-        {
-            try { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-            catch (Exception cleanup) when (primary is not null)
-            { throw new AggregateException("Directory no-auth capability test and cleanup failed.", primary, cleanup); }
-        }
-    }
-
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DirectoryRoutesReturnOwnedNoStoreMetadataAndPropagateNormalizedInputs(bool members)
-    {
-        await WithDirectoryEndpointFixtureAsync(async fixture =>
-        {
-            var scope = Uri.EscapeDataString(" \ufeff scope-one \ufeff ");
-            var suffix = members ? $"/users?scopeId={scope}&query=%20%EF%BB%BFAc%EF%BB%BF%20&channelId=%20room-one%20"
-                : $"?scopeId={scope}";
-            using var response = await fixture.Client.GetAsync($"/api/channel-accounts/{fixture.AccountId}/directory{suffix}");
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.True(response.Headers.CacheControl?.NoStore);
-            var json = await Json(response);
-            Assert.Equal("scope-one", json.GetProperty("scopeId").GetString());
-            Assert.Equal(ControlledDirectoryPlugin.ObservedAt, json.GetProperty("observedAt").GetDateTime());
-            var call = Assert.Single(fixture.Plugin.Calls);
-            Assert.Equal(fixture.AccountId, call.Account.Id);
-            Assert.NotEqual(fixture.OwnerId, call.Account.StateNamespace); // A connection's state names no owner.
-            Assert.Equal("scope-one", call.ScopeId);
-            Assert.Equal(members, call.Members);
-            if (members)
-            {
-                Assert.Equal("Ac", call.Query);
-                Assert.Equal("room-one", call.ChannelId);
-                var user = Assert.Single(json.GetProperty("users").EnumerateArray());
-                Assert.Equal("actual-user", user.GetProperty("nativeUserId").GetString());
-                Assert.Equal("Actual fixture user", user.GetProperty("displayName").GetString());
-                Assert.Equal(JsonValueKind.Null, user.GetProperty("nickname").ValueKind);
-                Assert.False(user.GetProperty("isBot").GetBoolean());
-                Assert.Equal("fixture-prefix", json.GetProperty("matchPolicy").GetString());
-                using var noChannel = await fixture.Client.GetAsync(fixture.Path(true, query: "Act"));
-                Assert.Equal(HttpStatusCode.OK, noChannel.StatusCode);
-                Assert.Null(fixture.Plugin.Calls.Last().ChannelId);
-                Assert.Equal("Act", fixture.Plugin.Calls.Last().Query);
-            }
-            else
-            {
-                Assert.Null(call.Query);
-                Assert.Null(call.ChannelId);
-                var channel = Assert.Single(json.GetProperty("channels").EnumerateArray());
-                Assert.Equal("voice-room", channel.GetProperty("nativeConversationId").GetString());
-                Assert.Equal("Known fixture channel", channel.GetProperty("name").GetString());
-                Assert.Equal("voice", channel.GetProperty("kind").GetString());
-                Assert.True(channel.GetProperty("canBind").GetBoolean());
-            }
-            using var preserved = await fixture.Client.GetAsync(fixture.Path(members, scope: "\u0085scope-one"));
-            Assert.Equal(HttpStatusCode.OK, preserved.StatusCode);
-            Assert.Equal("\u0085scope-one", fixture.Plugin.Calls.Last().ScopeId);
-        });
-    }
-
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DirectoryRoutesRequireOwnedReadyAccountAndOptionalCapabilityBeforeDiscovery(bool members)
-    {
-        await WithDirectoryEndpointFixtureAsync(async fixture =>
-        {
-            using var missing = await fixture.Client.GetAsync(fixture.Path(members, account: Guid.NewGuid()));
-            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-            await fixture.UpdateAccountAsync("enabled=FALSE");
-            using var disabled = await fixture.Client.GetAsync(fixture.Path(members));
-            Assert.Equal(HttpStatusCode.Conflict, disabled.StatusCode);
-            await fixture.UpdateAccountAsync("enabled=FALSE,authentication_state='unconfigured'");
-            using var unready = await fixture.Client.GetAsync(fixture.Path(members));
-            Assert.Equal(HttpStatusCode.Conflict, unready.StatusCode);
-            await fixture.UpdateAccountAsync("enabled=TRUE,authentication_state='authenticated',type='test-managed-channel'");
-            using var unsupported = await fixture.Client.GetAsync(fixture.Path(members));
-            Assert.Equal(HttpStatusCode.Conflict, unsupported.StatusCode);
-            Assert.Empty(fixture.Plugin.Calls);
-            await fixture.UpdateAccountAsync("type='test-directory-channel'");
-
-            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-                connectionString, $"directory-other-{Guid.NewGuid():N}", "Other directory owner"));
-            Exception? primary = null;
-            try
-            {
-                await using var factory = DirectoryEndpointFixture.Factory(connectionString, other, fixture.Plugin);
-                using var client = factory.CreateClient();
-                // Directory discovery is connection management, for any Administrator (spec 10.1).
-                using var shared = await client.GetAsync(fixture.Path(members));
-                Assert.Equal(HttpStatusCode.OK, shared.StatusCode);
-                Assert.True(shared.Headers.CacheControl?.NoStore);
-                Assert.Single(fixture.Plugin.Calls);
-                fixture.Plugin.Calls.Clear();
-            }
-            catch (Exception failure) { primary = failure; throw; }
-            finally
-            {
-                try { await PostgresTestSupport.DeleteUsers(connectionString, other.Id); }
-                catch (Exception cleanup) when (primary is not null)
-                { throw new AggregateException("Directory owner isolation test and cleanup failed.", primary, cleanup); }
-            }
-        });
-    }
-
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task DirectoryRoutesRejectMalformedInputBeforeInvokingDiscovery(bool members)
-    {
-        await WithDirectoryEndpointFixtureAsync(async fixture =>
-        {
-            var invalid = new List<string>
-            {
-                fixture.Path(members, scope: ""), fixture.Path(members, scope: " \ufeff "),
-                fixture.Path(members, scope: new string('s', 501)), fixture.Path(members, scope: "bad\0scope")
-            };
-            if (members)
-            {
-                invalid.Add(fixture.Path(true, query: ""));
-                invalid.Add(fixture.Path(true, query: new string('q', 257)));
-                invalid.Add(fixture.Path(true) + "&channelId=" + Uri.EscapeDataString(" \ufeff "));
-                invalid.Add(fixture.Path(true) + "&channelId=" + new string('c', 501));
-            }
-            foreach (var path in invalid)
-            {
-                using var response = await fixture.Client.GetAsync(path);
-                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
-            }
-            Assert.Empty(fixture.Plugin.Calls);
-        });
-    }
-
-    [PostgreSqlTheory]
-    [InlineData(false, "validation")]
-    [InlineData(true, "validation")]
-    [InlineData(false, "authentication")]
-    [InlineData(true, "authentication")]
-    [InlineData(false, "protocol")]
-    [InlineData(true, "protocol")]
-    [InlineData(false, "deadline")]
-    [InlineData(true, "deadline")]
-    public async Task DirectoryRoutesMapControlledDiscoveryFailuresWithoutMetadata(bool members, string kind)
-    {
-        await WithDirectoryEndpointFixtureAsync(async fixture =>
-        {
-            fixture.Plugin.Failure = kind switch
-            {
-                "validation" => new ChannelManagementValidationException("fixture validation rejection"),
-                "authentication" => new ChannelAuthenticationUnavailableException("hidden native transport marker"),
-                "protocol" => new ChannelProtocolException("hidden native transport marker"),
-                _ => new OperationCanceledException("hidden native transport marker")
-            };
-            using var response = await fixture.Client.GetAsync(fixture.Path(members));
-            Assert.Equal(kind == "validation" ? HttpStatusCode.BadRequest : HttpStatusCode.ServiceUnavailable, response.StatusCode);
-            Assert.True(response.Headers.CacheControl?.NoStore);
-            var json = await Json(response);
-            Assert.False(json.TryGetProperty("channels", out _));
-            Assert.False(json.TryGetProperty("users", out _));
-            Assert.DoesNotContain("hidden native transport marker", json.GetRawText(), StringComparison.Ordinal);
-            Assert.Single(fixture.Plugin.Calls);
-        });
-    }
-
-    [PostgreSqlTheory]
-    [InlineData(false, "revision")]
-    [InlineData(true, "revision")]
-    [InlineData(false, "disable")]
-    [InlineData(true, "disable")]
-    [InlineData(false, "delete")]
-    [InlineData(true, "delete")]
-    public async Task HeldDirectoryResultIsDiscardedAfterAccountChanges(bool members, string mutation)
-    {
-        await WithDirectoryEndpointFixtureAsync(async fixture =>
-        {
-            fixture.Plugin.Held = true;
-            var pending = fixture.Client.GetAsync(fixture.Path(members));
-            Exception? primary = null;
-            try
-            {
-                await fixture.Plugin.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                if (mutation == "delete") await fixture.DeleteAccountAsync();
-                else await fixture.UpdateAccountAsync(mutation == "disable" ? "enabled=FALSE" : "revision=revision+1");
-                fixture.Plugin.Release.TrySetResult();
-                using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5));
-                Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
-                Assert.True(response.Headers.CacheControl?.NoStore);
-                var json = await Json(response);
-                Assert.False(json.TryGetProperty("channels", out _));
-                Assert.False(json.TryGetProperty("users", out _));
-                Assert.DoesNotContain("fixture channel", json.GetRawText(), StringComparison.Ordinal);
-                Assert.DoesNotContain("fixture user", json.GetRawText(), StringComparison.Ordinal);
-                Assert.Single(fixture.Plugin.Calls);
-            }
-            catch (Exception failure) { primary = failure; throw; }
-            finally
-            {
-                fixture.Plugin.Release.TrySetResult();
-                try { using var joined = await pending.WaitAsync(TimeSpan.FromSeconds(10)); }
-                catch (Exception cleanup) when (primary is not null)
-                { throw new AggregateException("Held directory request and physical request join failed.", primary, cleanup); }
-            }
-        });
-    }
-
     private static async Task WithDirectoryEndpointFixtureAsync(Func<DirectoryEndpointFixture, Task> body)
     {
         var fixture = await DirectoryEndpointFixture.CreateAsync();
@@ -419,5 +182,246 @@ public sealed partial class ChannelManagementPostgreSqlTests
         public Task<ChannelVoiceSession> ReadVoiceSessionAsync(ChannelAccountContext account, CancellationToken token) => Inner.ReadVoiceSessionAsync(account, token);
         public Task<ChannelVoiceSession> JoinVoiceAsync(ChannelAccountContext account, ChannelVoiceTarget target, CancellationToken token) => Inner.JoinVoiceAsync(account, target, token);
         public Task<ChannelVoiceLeave> LeaveVoiceAsync(ChannelAccountContext account, ChannelVoiceTarget room, CancellationToken token) => Inner.LeaveVoiceAsync(account, room, token);
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelDirectoryPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task DirectoryCapabilityWithoutAuthenticationWorksAfterCanonicalAccountEnable()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"directory-no-auth-{Guid.NewGuid():N}", "Directory without authentication"));
+            var plugin = new DirectoryWithoutAuthenticationPlugin();
+            Exception? primary = null;
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner,
+                    configureServices: services => services.AddSingleton<IChannelPlugin>(plugin));
+                using var client = factory.CreateClient();
+                using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
+                { name = "Metadata only", type = DirectoryWithoutAuthenticationPlugin.Type, configuration = new { } });
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var account = await Json(create);
+                var id = account.GetProperty("id").GetGuid();
+                Assert.Equal("notRequired", account.GetProperty("authenticationState").GetString());
+                using var enable = await client.PutAsJsonAsync($"/api/channel-accounts/{id}", new
+                { name = "Metadata only", configuration = new { }, enabled = true, expectedRevision = account.GetProperty("revision").GetInt64() });
+                Assert.Equal(HttpStatusCode.OK, enable.StatusCode);
+                foreach (var suffix in new[] { "?scopeId=scope-one", "/users?scopeId=scope-one&query=Ac" })
+                {
+                    using var response = await client.GetAsync($"/api/channel-accounts/{id}/directory{suffix}");
+                    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                    Assert.True(response.Headers.CacheControl?.NoStore);
+                }
+                Assert.Equal(2, plugin.Calls);
+            }
+            catch (Exception failure) { primary = failure; throw; }
+            finally
+            {
+                try { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Directory no-auth capability test and cleanup failed.", primary, cleanup); }
+            }
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DirectoryRoutesReturnOwnedNoStoreMetadataAndPropagateNormalizedInputs(bool members)
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                var scope = Uri.EscapeDataString(" \ufeff scope-one \ufeff ");
+                var suffix = members ? $"/users?scopeId={scope}&query=%20%EF%BB%BFAc%EF%BB%BF%20&channelId=%20room-one%20"
+                    : $"?scopeId={scope}";
+                using var response = await fixture.Client.GetAsync($"/api/channel-accounts/{fixture.AccountId}/directory{suffix}");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                var json = await Json(response);
+                Assert.Equal("scope-one", json.GetProperty("scopeId").GetString());
+                Assert.Equal(ControlledDirectoryPlugin.ObservedAt, json.GetProperty("observedAt").GetDateTime());
+                var call = Assert.Single(fixture.Plugin.Calls);
+                Assert.Equal(fixture.AccountId, call.Account.Id);
+                Assert.NotEqual(fixture.OwnerId, call.Account.StateNamespace); // A connection's state names no owner.
+                Assert.Equal("scope-one", call.ScopeId);
+                Assert.Equal(members, call.Members);
+                if (members)
+                {
+                    Assert.Equal("Ac", call.Query);
+                    Assert.Equal("room-one", call.ChannelId);
+                    var user = Assert.Single(json.GetProperty("users").EnumerateArray());
+                    Assert.Equal("actual-user", user.GetProperty("nativeUserId").GetString());
+                    Assert.Equal("Actual fixture user", user.GetProperty("displayName").GetString());
+                    Assert.Equal(JsonValueKind.Null, user.GetProperty("nickname").ValueKind);
+                    Assert.False(user.GetProperty("isBot").GetBoolean());
+                    Assert.Equal("fixture-prefix", json.GetProperty("matchPolicy").GetString());
+                    using var noChannel = await fixture.Client.GetAsync(fixture.Path(true, query: "Act"));
+                    Assert.Equal(HttpStatusCode.OK, noChannel.StatusCode);
+                    Assert.Null(fixture.Plugin.Calls.Last().ChannelId);
+                    Assert.Equal("Act", fixture.Plugin.Calls.Last().Query);
+                }
+                else
+                {
+                    Assert.Null(call.Query);
+                    Assert.Null(call.ChannelId);
+                    var channel = Assert.Single(json.GetProperty("channels").EnumerateArray());
+                    Assert.Equal("voice-room", channel.GetProperty("nativeConversationId").GetString());
+                    Assert.Equal("Known fixture channel", channel.GetProperty("name").GetString());
+                    Assert.Equal("voice", channel.GetProperty("kind").GetString());
+                    Assert.True(channel.GetProperty("canBind").GetBoolean());
+                }
+                using var preserved = await fixture.Client.GetAsync(fixture.Path(members, scope: "\u0085scope-one"));
+                Assert.Equal(HttpStatusCode.OK, preserved.StatusCode);
+                Assert.Equal("\u0085scope-one", fixture.Plugin.Calls.Last().ScopeId);
+            });
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DirectoryRoutesRequireOwnedReadyAccountAndOptionalCapabilityBeforeDiscovery(bool members)
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                using var missing = await fixture.Client.GetAsync(fixture.Path(members, account: Guid.NewGuid()));
+                Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                await fixture.UpdateAccountAsync("enabled=FALSE");
+                using var disabled = await fixture.Client.GetAsync(fixture.Path(members));
+                Assert.Equal(HttpStatusCode.Conflict, disabled.StatusCode);
+                await fixture.UpdateAccountAsync("enabled=FALSE,authentication_state='unconfigured'");
+                using var unready = await fixture.Client.GetAsync(fixture.Path(members));
+                Assert.Equal(HttpStatusCode.Conflict, unready.StatusCode);
+                await fixture.UpdateAccountAsync("enabled=TRUE,authentication_state='authenticated',type='test-managed-channel'");
+                using var unsupported = await fixture.Client.GetAsync(fixture.Path(members));
+                Assert.Equal(HttpStatusCode.Conflict, unsupported.StatusCode);
+                Assert.Empty(fixture.Plugin.Calls);
+                await fixture.UpdateAccountAsync("type='test-directory-channel'");
+
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                    connectionString, $"directory-other-{Guid.NewGuid():N}", "Other directory owner"));
+                Exception? primary = null;
+                try
+                {
+                    await using var factory = DirectoryEndpointFixture.Factory(connectionString, other, fixture.Plugin);
+                    using var client = factory.CreateClient();
+                    // Directory discovery is connection management, for any Administrator (spec 10.1).
+                    using var shared = await client.GetAsync(fixture.Path(members));
+                    Assert.Equal(HttpStatusCode.OK, shared.StatusCode);
+                    Assert.True(shared.Headers.CacheControl?.NoStore);
+                    Assert.Single(fixture.Plugin.Calls);
+                    fixture.Plugin.Calls.Clear();
+                }
+                catch (Exception failure) { primary = failure; throw; }
+                finally
+                {
+                    try { await PostgresTestSupport.DeleteUsers(connectionString, other.Id); }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Directory owner isolation test and cleanup failed.", primary, cleanup); }
+                }
+            });
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task DirectoryRoutesRejectMalformedInputBeforeInvokingDiscovery(bool members)
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                var invalid = new List<string>
+                {
+                    fixture.Path(members, scope: ""), fixture.Path(members, scope: " \ufeff "),
+                    fixture.Path(members, scope: new string('s', 501)), fixture.Path(members, scope: "bad\0scope")
+                };
+                if (members)
+                {
+                    invalid.Add(fixture.Path(true, query: ""));
+                    invalid.Add(fixture.Path(true, query: new string('q', 257)));
+                    invalid.Add(fixture.Path(true) + "&channelId=" + Uri.EscapeDataString(" \ufeff "));
+                    invalid.Add(fixture.Path(true) + "&channelId=" + new string('c', 501));
+                }
+                foreach (var path in invalid)
+                {
+                    using var response = await fixture.Client.GetAsync(path);
+                    Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+                }
+                Assert.Empty(fixture.Plugin.Calls);
+            });
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false, "validation")]
+        [InlineData(true, "validation")]
+        [InlineData(false, "authentication")]
+        [InlineData(true, "authentication")]
+        [InlineData(false, "protocol")]
+        [InlineData(true, "protocol")]
+        [InlineData(false, "deadline")]
+        [InlineData(true, "deadline")]
+        public async Task DirectoryRoutesMapControlledDiscoveryFailuresWithoutMetadata(bool members, string kind)
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                fixture.Plugin.Failure = kind switch
+                {
+                    "validation" => new ChannelManagementValidationException("fixture validation rejection"),
+                    "authentication" => new ChannelAuthenticationUnavailableException("hidden native transport marker"),
+                    "protocol" => new ChannelProtocolException("hidden native transport marker"),
+                    _ => new OperationCanceledException("hidden native transport marker")
+                };
+                using var response = await fixture.Client.GetAsync(fixture.Path(members));
+                Assert.Equal(kind == "validation" ? HttpStatusCode.BadRequest : HttpStatusCode.ServiceUnavailable, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                var json = await Json(response);
+                Assert.False(json.TryGetProperty("channels", out _));
+                Assert.False(json.TryGetProperty("users", out _));
+                Assert.DoesNotContain("hidden native transport marker", json.GetRawText(), StringComparison.Ordinal);
+                Assert.Single(fixture.Plugin.Calls);
+            });
+        }
+
+        [PostgreSqlTheory]
+        [InlineData(false, "revision")]
+        [InlineData(true, "revision")]
+        [InlineData(false, "disable")]
+        [InlineData(true, "disable")]
+        [InlineData(false, "delete")]
+        [InlineData(true, "delete")]
+        public async Task HeldDirectoryResultIsDiscardedAfterAccountChanges(bool members, string mutation)
+        {
+            await WithDirectoryEndpointFixtureAsync(async fixture =>
+            {
+                fixture.Plugin.Held = true;
+                var pending = fixture.Client.GetAsync(fixture.Path(members));
+                Exception? primary = null;
+                try
+                {
+                    await fixture.Plugin.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    if (mutation == "delete") await fixture.DeleteAccountAsync();
+                    else await fixture.UpdateAccountAsync(mutation == "disable" ? "enabled=FALSE" : "revision=revision+1");
+                    fixture.Plugin.Release.TrySetResult();
+                    using var response = await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+                    Assert.True(response.Headers.CacheControl?.NoStore);
+                    var json = await Json(response);
+                    Assert.False(json.TryGetProperty("channels", out _));
+                    Assert.False(json.TryGetProperty("users", out _));
+                    Assert.DoesNotContain("fixture channel", json.GetRawText(), StringComparison.Ordinal);
+                    Assert.DoesNotContain("fixture user", json.GetRawText(), StringComparison.Ordinal);
+                    Assert.Single(fixture.Plugin.Calls);
+                }
+                catch (Exception failure) { primary = failure; throw; }
+                finally
+                {
+                    fixture.Plugin.Release.TrySetResult();
+                    try { using var joined = await pending.WaitAsync(TimeSpan.FromSeconds(10)); }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Held directory request and physical request join failed.", primary, cleanup); }
+                }
+            });
+        }
     }
 }

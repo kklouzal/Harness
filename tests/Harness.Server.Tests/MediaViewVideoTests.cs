@@ -3,6 +3,8 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
+// Several tests put a fake ffprobe first on PATH, which a media read running meanwhile in another class would run too.
+[Collection("Process environment tests")]
 public sealed class MediaViewVideoTests
 {
     internal static byte[] ClipBytes(string extension) =>

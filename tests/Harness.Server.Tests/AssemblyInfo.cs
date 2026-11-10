@@ -1,4 +1,3 @@
-using Xunit.Sdk;
-using Xunit.v3;
+using Xunit;
 
-[assembly: Parallelization(Mode = ParallelMode.None)]
+[assembly: AssemblyFixture(typeof(Harness.Server.Tests.TestSchemaCleanup))]

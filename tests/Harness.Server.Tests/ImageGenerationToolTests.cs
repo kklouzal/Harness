@@ -190,18 +190,6 @@ public sealed class ImageGenerationToolTests
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public Task ImageGenerationUsesOwnerDefaultAndAttachesImageOnce() => VerifyImageGenerationAsync(true);
-
-    [PostgreSqlFact]
-    public Task ImageGenerationWithoutOwnerDefaultDoesNotGenerateOrAttach() => VerifyImageGenerationAsync(false);
-
-    [PostgreSqlFact]
-    public Task ImageGenerationWithInvalidImageDoesNotPersistOrAttach() => VerifyImageGenerationAsync(true, invalidImage: true);
-
-    [PostgreSqlFact]
-    public Task ImageGenerationResolvesWorkspaceSourceWithoutEchoingItsBytes() => VerifyImageGenerationAsync(true, sourceImage: true);
-
     private static async Task VerifyImageGenerationAsync(bool configured, bool invalidImage = false, bool sourceImage = false)
     {
         var fixture = await CreateFixture();
@@ -362,5 +350,21 @@ public sealed partial class RunWorkerPostgreSqlTests
             Requests.Add((provider, request));
             return Task.FromResult(new ProviderGeneratedImage(bytes, "image/png", 1024, 1024, 42));
         }
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ImageGenerationToolCases
+    {
+        [PostgreSqlFact]
+        public Task ImageGenerationUsesOwnerDefaultAndAttachesImageOnce() => VerifyImageGenerationAsync(true);
+
+        [PostgreSqlFact]
+        public Task ImageGenerationWithoutOwnerDefaultDoesNotGenerateOrAttach() => VerifyImageGenerationAsync(false);
+
+        [PostgreSqlFact]
+        public Task ImageGenerationWithInvalidImageDoesNotPersistOrAttach() => VerifyImageGenerationAsync(true, invalidImage: true);
+
+        [PostgreSqlFact]
+        public Task ImageGenerationResolvesWorkspaceSourceWithoutEchoingItsBytes() => VerifyImageGenerationAsync(true, sourceImage: true);
     }
 }

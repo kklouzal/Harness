@@ -15,7 +15,6 @@ namespace Harness.Server.Tests;
 // The MCP API through the real application against in-process MCP servers: registry, write-only
 // credentials, pinning and review, selection materialization and locking, /mcp, and every response
 // checked against the web's wire contract (McpWireContract).
-[Collection(InstanceScope.Name)]
 public sealed class McpApiPostgreSqlTests
 {
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)

@@ -4,7 +4,6 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // The reconciliation sweep covers every owner and the shared embedding default, so the test has the instance to itself.
-[Collection(InstanceScope.Name)]
 public sealed class MemoryIndexBackfillPostgreSqlTests
 {
     // An idle server no longer rescans every message every pass: a sweep visits each message once in

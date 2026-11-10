@@ -10,72 +10,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task AcceptedVoiceInputKeepsItsOriginalRouteWhileInsertWaitsAcrossRoomRetirement()
-    {
-        await WithSessionAcceptanceFixtureAsync(async fixture =>
-        {
-            await using var blocker = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
-            await blocker.OpenAsync();
-            await using var transaction = await blocker.BeginTransactionAsync();
-            await using (var command = new NpgsqlCommand(
-                "LOCK channel_inbound_events IN ACCESS EXCLUSIVE MODE", blocker, transaction))
-                await command.ExecuteNonQueryAsync();
-
-            await fixture.ProcessAsync(held: false);
-            await fixture.Provider.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await fixture.WaitForBlockedInsertAsync(blocker.ProcessID);
-            Assert.Single(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
-            fixture.MoveToReplacementRoom();
-            Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
-            Assert.False(fixture.Processing!.IsCompleted);
-            Assert.True(File.Exists(fixture.AudioPath));
-            Assert.Equal(1, fixture.Spools.OwnerCount);
-
-            await transaction.CommitAsync();
-            await fixture.Processing.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
-            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
-            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
-            var published = Assert.Single(await fixture.ReadPublishedAsync());
-            Assert.Equal(fixture.OriginalTarget.ScopeId, published.ScopeId);
-            Assert.Equal(fixture.OriginalTarget.ConversationId, published.ConversationId);
-            Assert.Equal("allowed-speaker", published.NativeUserId);
-            Assert.Equal(fixture.Provider.Text, published.Content);
-            Assert.Equal("voice", published.ChannelMode);
-            Assert.False(File.Exists(fixture.AudioPath));
-            Assert.Equal(0, fixture.Spools.OwnerCount);
-        });
-    }
-
-    [PostgreSqlFact]
-    public async Task UnacceptedVoiceRequestObservesRetirementButKeepsItsSpoolUntilProviderSettlement()
-    {
-        await WithSessionAcceptanceFixtureAsync(async fixture =>
-        {
-            await fixture.ProcessAsync(held: true);
-            await fixture.Provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            fixture.MoveToReplacementRoom();
-            await fixture.Provider.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.True(fixture.Provider.RequestToken.IsCancellationRequested);
-            Assert.False(fixture.Provider.Finished.Task.IsCompleted);
-            Assert.False(fixture.Processing!.IsCompleted);
-            Assert.True(fixture.Provider.Input!.CanRead);
-            Assert.True(File.Exists(fixture.AudioPath));
-            Assert.Equal(1, fixture.Spools.OwnerCount);
-
-            fixture.Provider.Settle.TrySetResult();
-            await fixture.Processing.WaitAsync(TimeSpan.FromSeconds(5));
-            Assert.True(fixture.Provider.Finished.Task.IsCompletedSuccessfully);
-            Assert.False(fixture.Provider.Input.CanRead);
-            Assert.False(File.Exists(fixture.AudioPath));
-            Assert.Equal(0, fixture.Spools.OwnerCount);
-            Assert.Empty(await fixture.ReadPublishedAsync());
-            Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
-            Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
-        });
-    }
-
     private static Task WithSessionAcceptanceFixtureAsync(Func<SessionAcceptanceFixture, Task> body) =>
         WithVoiceNameFixtureAsync(async routing =>
         {
@@ -264,6 +198,76 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 return new(Text);
             }
             finally { Finished.TrySetResult(); }
+        }
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelVoiceSessionAcceptancePostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task AcceptedVoiceInputKeepsItsOriginalRouteWhileInsertWaitsAcrossRoomRetirement()
+        {
+            await WithSessionAcceptanceFixtureAsync(async fixture =>
+            {
+                await using var blocker = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                await blocker.OpenAsync();
+                await using var transaction = await blocker.BeginTransactionAsync();
+                await using (var command = new NpgsqlCommand(
+                    "LOCK channel_inbound_events IN ACCESS EXCLUSIVE MODE", blocker, transaction))
+                    await command.ExecuteNonQueryAsync();
+
+                await fixture.ProcessAsync(held: false);
+                await fixture.Provider.Finished.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                await fixture.WaitForBlockedInsertAsync(blocker.ProcessID);
+                Assert.Single(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
+                fixture.MoveToReplacementRoom();
+                Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
+                Assert.False(fixture.Processing!.IsCompleted);
+                Assert.True(File.Exists(fixture.AudioPath));
+                Assert.Equal(1, fixture.Spools.OwnerCount);
+
+                await transaction.CommitAsync();
+                await fixture.Processing.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.False(fixture.Provider.RequestToken.IsCancellationRequested);
+                Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
+                Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
+                var published = Assert.Single(await fixture.ReadPublishedAsync());
+                Assert.Equal(fixture.OriginalTarget.ScopeId, published.ScopeId);
+                Assert.Equal(fixture.OriginalTarget.ConversationId, published.ConversationId);
+                Assert.Equal("allowed-speaker", published.NativeUserId);
+                Assert.Equal(fixture.Provider.Text, published.Content);
+                Assert.Equal("voice", published.ChannelMode);
+                Assert.False(File.Exists(fixture.AudioPath));
+                Assert.Equal(0, fixture.Spools.OwnerCount);
+            });
+        }
+
+        [PostgreSqlFact]
+        public async Task UnacceptedVoiceRequestObservesRetirementButKeepsItsSpoolUntilProviderSettlement()
+        {
+            await WithSessionAcceptanceFixtureAsync(async fixture =>
+            {
+                await fixture.ProcessAsync(held: true);
+                await fixture.Provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                fixture.MoveToReplacementRoom();
+                await fixture.Provider.CancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(fixture.Provider.RequestToken.IsCancellationRequested);
+                Assert.False(fixture.Provider.Finished.Task.IsCompleted);
+                Assert.False(fixture.Processing!.IsCompleted);
+                Assert.True(fixture.Provider.Input!.CanRead);
+                Assert.True(File.Exists(fixture.AudioPath));
+                Assert.Equal(1, fixture.Spools.OwnerCount);
+
+                fixture.Provider.Settle.TrySetResult();
+                await fixture.Processing.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.True(fixture.Provider.Finished.Task.IsCompletedSuccessfully);
+                Assert.False(fixture.Provider.Input.CanRead);
+                Assert.False(File.Exists(fixture.AudioPath));
+                Assert.Equal(0, fixture.Spools.OwnerCount);
+                Assert.Empty(await fixture.ReadPublishedAsync());
+                Assert.Null(fixture.Contexts.Read(fixture.Account, fixture.OriginalTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget)));
+                Assert.Empty(fixture.Contexts.Read(fixture.Account, fixture.ReplacementTarget, await VoiceContextRouteAsync(fixture.Account, fixture.OriginalTarget))!.Transcripts);
+            });
         }
     }
 }

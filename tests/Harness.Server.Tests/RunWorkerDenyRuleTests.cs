@@ -54,138 +54,142 @@ public sealed partial class RunWorkerPostgreSqlTests
         return requests;
     }
 
-    [PostgreSqlFact]
-    public async Task DenyRulesRefuseMatchingCallsBeforeTheyRunAndAllowTheRest()
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerDenyRuleCases
     {
-        var fixture = await CreateFixture();
-        try
+        [PostgreSqlFact]
+        public async Task DenyRulesRefuseMatchingCallsBeforeTheyRunAndAllowTheRest()
         {
-            var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
-            var secrets = await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null, fixture.AgentId,
-                new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "secrets/**", "Vault copies only."), true, null),
-                TestContext.Current.CancellationToken);
-            Assert.Equal(DenyRuleMutationStatus.Succeeded, secrets.Status);
-            var workspace = Workspace(fixture);
-            var root = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
-            Directory.CreateDirectory(Path.Combine(root, "secrets"));
-            Directory.CreateDirectory(Path.Combine(root, ".git"));
-            await File.WriteAllTextAsync(Path.Combine(root, "secrets", "key"), "s3cret\n", TestContext.Current.CancellationToken);
-            await File.WriteAllTextAsync(Path.Combine(root, "readme.md"), "hello\n", TestContext.Current.CancellationToken);
-            await File.WriteAllTextAsync(Path.Combine(root, "secrets", "AGENTS.md"), "classified guidance\n", TestContext.Current.CancellationToken);
-            var runtime = new RecordingExecRuntime(workspace);
+            var fixture = await CreateFixture();
+            try
+            {
+                var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
+                var secrets = await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null, fixture.AgentId,
+                    new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "secrets/**", "Vault copies only."), true, null),
+                    TestContext.Current.CancellationToken);
+                Assert.Equal(DenyRuleMutationStatus.Succeeded, secrets.Status);
+                var workspace = Workspace(fixture);
+                var root = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
+                Directory.CreateDirectory(Path.Combine(root, "secrets"));
+                Directory.CreateDirectory(Path.Combine(root, ".git"));
+                await File.WriteAllTextAsync(Path.Combine(root, "secrets", "key"), "s3cret\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "readme.md"), "hello\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "secrets", "AGENTS.md"), "classified guidance\n", TestContext.Current.CancellationToken);
+                var runtime = new RecordingExecRuntime(workspace);
 
-            var requests = await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture),
-                ExecCall(0, "force", "git status && git push --force origin main"),
-                ExecCall(1, "plain", "printf allowed"),
-                FunctionCall(2, "internals", FileTools.CreateName, new { path = ".git/config", content = "[core]\n" }),
-                FunctionCall(3, "secret", FileTools.ReadName, new { path = "/workspaces/" + fixture.AgentId + "/secrets/key" }),
-                FunctionCall(4, "listing", FileTools.ListName, new { path = ".", recursive = true }),
-                FunctionCall(5, "opaque", ExecInteractiveTool.Name, new { action = "start", command = "eval \"$GENERATED\"" }),
-                // A near-miss read never suggests a read-denied file, and replacing one (whose result
-                // diff would show its old content) is a read as well as a write.
-                FunctionCall(6, "near_miss", FileTools.ReadName, new { path = "secret/key" }),
-                FunctionCall(7, "replace_secret", FileTools.CreateName, new
+                var requests = await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture),
+                    ExecCall(0, "force", "git status && git push --force origin main"),
+                    ExecCall(1, "plain", "printf allowed"),
+                    FunctionCall(2, "internals", FileTools.CreateName, new { path = ".git/config", content = "[core]\n" }),
+                    FunctionCall(3, "secret", FileTools.ReadName, new { path = "/workspaces/" + fixture.AgentId + "/secrets/key" }),
+                    FunctionCall(4, "listing", FileTools.ListName, new { path = ".", recursive = true }),
+                    FunctionCall(5, "opaque", ExecInteractiveTool.Name, new { action = "start", command = "eval \"$GENERATED\"" }),
+                    // A near-miss read never suggests a read-denied file, and replacing one (whose result
+                    // diff would show its old content) is a read as well as a write.
+                    FunctionCall(6, "near_miss", FileTools.ReadName, new { path = "secret/key" }),
+                    FunctionCall(7, "replace_secret", FileTools.CreateName, new
+                    {
+                        path = "secrets/key",
+                        content = "x\n",
+                        expected_sha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("s3cret\n"u8))
+                    }),
+                    // Writing below a read-denied directory never delivers its instruction file.
+                    FunctionCall(8, "write_secret_dir", FileTools.CreateName, new { path = "secrets/new.txt", content = "x\n" }));
+
+                Assert.Equal(1, runtime.CallCount); // Only 'printf allowed' reached the runtime.
+                Assert.Empty(runtime.InteractiveCalls);
+                Assert.False(File.Exists(Path.Combine(root, ".git", "config")));
+                var receipts = await ReadReceiptsAsync(fixture);
+                Assert.Equal(new[] { "execution_failed", "succeeded", "execution_failed", "execution_failed", "succeeded", "execution_failed",
+                        "execution_failed", "execution_failed", "succeeded" },
+                    receipts.Select(receipt => receipt.Status));
+                using (var nearMiss = JsonDocument.Parse(receipts[6].Result))
                 {
-                    path = "secrets/key",
-                    content = "x\n",
-                    expected_sha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("s3cret\n"u8))
-                }),
-                // Writing below a read-denied directory never delivers its instruction file.
-                FunctionCall(8, "write_secret_dir", FileTools.CreateName, new { path = "secrets/new.txt", content = "x\n" }));
+                    Assert.Equal("not_found", nearMiss.RootElement.GetProperty("code").GetString());
+                    Assert.DoesNotContain("secrets/key", receipts[6].Result, StringComparison.Ordinal);
+                }
+                Assert.Contains("Vault copies only.", receipts[7].Result, StringComparison.Ordinal);
+                Assert.DoesNotContain("classified guidance", receipts[8].Result, StringComparison.Ordinal);
+                Assert.Equal("s3cret\n", await File.ReadAllTextAsync(Path.Combine(root, "secrets", "key"), TestContext.Current.CancellationToken));
 
-            Assert.Equal(1, runtime.CallCount); // Only 'printf allowed' reached the runtime.
-            Assert.Empty(runtime.InteractiveCalls);
-            Assert.False(File.Exists(Path.Combine(root, ".git", "config")));
-            var receipts = await ReadReceiptsAsync(fixture);
-            Assert.Equal(new[] { "execution_failed", "succeeded", "execution_failed", "execution_failed", "succeeded", "execution_failed",
-                    "execution_failed", "execution_failed", "succeeded" },
-                receipts.Select(receipt => receipt.Status));
-            using (var nearMiss = JsonDocument.Parse(receipts[6].Result))
-            {
-                Assert.Equal("not_found", nearMiss.RootElement.GetProperty("code").GetString());
-                Assert.DoesNotContain("secrets/key", receipts[6].Result, StringComparison.Ordinal);
-            }
-            Assert.Contains("Vault copies only.", receipts[7].Result, StringComparison.Ordinal);
-            Assert.DoesNotContain("classified guidance", receipts[8].Result, StringComparison.Ordinal);
-            Assert.Equal("s3cret\n", await File.ReadAllTextAsync(Path.Combine(root, "secrets", "key"), TestContext.Current.CancellationToken));
+                using (var force = JsonDocument.Parse(receipts[0].Result))
+                {
+                    Assert.Equal("refused", force.RootElement.GetProperty("status").GetString());
+                    var denial = Assert.Single(force.RootElement.GetProperty("denials").EnumerateArray());
+                    Assert.Equal("git push --force origin main", denial.GetProperty("subject").GetString());
+                    Assert.Equal("global", denial.GetProperty("rule").GetProperty("scope").GetString());
+                    Assert.Equal(DenyRuleDefaults.Global[0].Pattern, denial.GetProperty("rule").GetProperty("pattern").GetString());
+                    Assert.Contains("nothing was run", receipts[0].Error, StringComparison.Ordinal);
+                }
+                Assert.Contains("matches the global path deny rule '.git'", receipts[2].Result, StringComparison.Ordinal);
+                Assert.Contains("Vault copies only.", receipts[3].Result, StringComparison.Ordinal);
+                using (var listing = JsonDocument.Parse(receipts[4].Result))
+                {
+                    var listed = listing.RootElement.GetProperty("entries").EnumerateArray()
+                        .Select(entry => entry.GetProperty("path").GetString()).ToArray();
+                    Assert.Contains("readme.md", listed);
+                    Assert.Contains("secrets", listed);
+                    Assert.DoesNotContain("secrets/key", listed);
+                    Assert.Contains("hidden by read deny rules", listing.RootElement.GetProperty("note").GetString(), StringComparison.Ordinal);
+                }
+                using (var opaque = JsonDocument.Parse(receipts[5].Result))
+                    Assert.Equal("eval of text computed at run time",
+                        opaque.RootElement.GetProperty("denials")[0].GetProperty("construct").GetString());
 
-            using (var force = JsonDocument.Parse(receipts[0].Result))
-            {
-                Assert.Equal("refused", force.RootElement.GetProperty("status").GetString());
-                var denial = Assert.Single(force.RootElement.GetProperty("denials").EnumerateArray());
-                Assert.Equal("git push --force origin main", denial.GetProperty("subject").GetString());
-                Assert.Equal("global", denial.GetProperty("rule").GetProperty("scope").GetString());
-                Assert.Equal(DenyRuleDefaults.Global[0].Pattern, denial.GetProperty("rule").GetProperty("pattern").GetString());
-                Assert.Contains("nothing was run", receipts[0].Error, StringComparison.Ordinal);
+                // The provider receives each refusal as that call's tool result.
+                Assert.Equal(2, requests.Count);
+                Assert.Equal(receipts[0].Result, ToolMessageContent(requests[1], "force"));
+                Assert.Equal(receipts[5].Result, ToolMessageContent(requests[1], "opaque"));
             }
-            Assert.Contains("matches the global path deny rule '.git'", receipts[2].Result, StringComparison.Ordinal);
-            Assert.Contains("Vault copies only.", receipts[3].Result, StringComparison.Ordinal);
-            using (var listing = JsonDocument.Parse(receipts[4].Result))
-            {
-                var listed = listing.RootElement.GetProperty("entries").EnumerateArray()
-                    .Select(entry => entry.GetProperty("path").GetString()).ToArray();
-                Assert.Contains("readme.md", listed);
-                Assert.Contains("secrets", listed);
-                Assert.DoesNotContain("secrets/key", listed);
-                Assert.Contains("hidden by read deny rules", listing.RootElement.GetProperty("note").GetString(), StringComparison.Ordinal);
-            }
-            using (var opaque = JsonDocument.Parse(receipts[5].Result))
-                Assert.Equal("eval of text computed at run time",
-                    opaque.RootElement.GetProperty("denials")[0].GetProperty("construct").GetString());
-
-            // The provider receives each refusal as that call's tool result.
-            Assert.Equal(2, requests.Count);
-            Assert.Equal(receipts[0].Result, ToolMessageContent(requests[1], "force"));
-            Assert.Equal(receipts[5].Result, ToolMessageContent(requests[1], "opaque"));
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
 
-    [PostgreSqlFact]
-    public async Task AMissingParserRefusesShellCallsOnlyWhileShellOrPathRulesApply()
-    {
-        var fixture = await CreateFixture();
-        try
+        [PostgreSqlFact]
+        public async Task AMissingParserRefusesShellCallsOnlyWhileShellOrPathRulesApply()
         {
-            using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
-            var workspace = Workspace(fixture);
-            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "a.txt"), "a\n",
-                TestContext.Current.CancellationToken);
-            var runtime = new RecordingExecRuntime(workspace);
-            await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture, missing),
-                ExecCall(0, "ls", "ls"),
-                FunctionCall(1, "read", FileTools.ReadName, new { path = "a.txt" }));
-            Assert.Equal(0, runtime.CallCount);
-            var receipts = await ReadReceiptsAsync(fixture);
-            Assert.Equal(new[] { "execution_failed", "succeeded" }, receipts.Select(receipt => receipt.Status));
-            Assert.Contains("parser unavailable", receipts[0].Result, StringComparison.Ordinal);
-            Assert.Contains("could not be loaded", receipts[0].Result, StringComparison.Ordinal);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task WithoutShellOrPathRulesNothingIsParsed()
-    {
-        await using var schema = new PrivatePostgresSchema();
-        var fixture = await CreatePrivateInstanceFixture(schema);
-        try
-        {
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            var fixture = await CreateFixture();
+            try
             {
-                await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var clear = new NpgsqlCommand("DELETE FROM deny_rules", connection);
-                await clear.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
+                var workspace = Workspace(fixture);
+                await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId), "a.txt"), "a\n",
+                    TestContext.Current.CancellationToken);
+                var runtime = new RecordingExecRuntime(workspace);
+                await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture, missing),
+                    ExecCall(0, "ls", "ls"),
+                    FunctionCall(1, "read", FileTools.ReadName, new { path = "a.txt" }));
+                Assert.Equal(0, runtime.CallCount);
+                var receipts = await ReadReceiptsAsync(fixture);
+                Assert.Equal(new[] { "execution_failed", "succeeded" }, receipts.Select(receipt => receipt.Status));
+                Assert.Contains("parser unavailable", receipts[0].Result, StringComparison.Ordinal);
+                Assert.Contains("could not be loaded", receipts[0].Result, StringComparison.Ordinal);
             }
-            using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
-            var workspace = Workspace(fixture);
-            var runtime = new RecordingExecRuntime(workspace);
-            await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture, missing),
-                ExecCall(0, "dynamic", "cmd=printf; $cmd ok"));
-            Assert.Equal(1, runtime.CallCount);
-            // The missing parser was never needed: the dynamic command ran.
-            Assert.Equal("succeeded", Assert.Single(await ReadReceiptsAsync(fixture)).Status);
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+
+        [PostgreSqlFact]
+        public async Task WithoutShellOrPathRulesNothingIsParsed()
+        {
+            await using var schema = new PrivatePostgresSchema();
+            var fixture = await CreatePrivateInstanceFixture(schema);
+            try
+            {
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(TestContext.Current.CancellationToken);
+                    await using var clear = new NpgsqlCommand("DELETE FROM deny_rules", connection);
+                    await clear.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                }
+                using var missing = new BashParserLibrary(Path.Combine(Path.GetTempPath(), $"absent-{Guid.NewGuid():N}", BashParserLibrary.FileName));
+                var workspace = Workspace(fixture);
+                var runtime = new RecordingExecRuntime(workspace);
+                await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture, missing),
+                    ExecCall(0, "dynamic", "cmd=printf; $cmd ok"));
+                Assert.Equal(1, runtime.CallCount);
+                // The missing parser was never needed: the dynamic command ran.
+                Assert.Equal("succeeded", Assert.Single(await ReadReceiptsAsync(fixture)).Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
     }
 }

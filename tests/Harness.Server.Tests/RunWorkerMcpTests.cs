@@ -58,163 +58,167 @@ public sealed partial class RunWorkerPostgreSqlTests
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
     }
 
-    [PostgreSqlFact]
-    public async Task McpToolsRunFromTheClaimSnapshotWithAdmissionPoliciesAndReceipts()
-    {
-        var fixture = await CreateFixture();
-        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, instructions: "Prefer echo.");
-        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("slow"), McpReferenceServer.Tool("unselected")];
-        reference.Call = async (request, _, token) =>
-        {
-            if (request.Name == "slow") await Task.Delay(TimeSpan.FromSeconds(30), token);
-            return new CallToolResult { Content = [new TextContentBlock { Text = "echo:" + request.Arguments!["text"].GetString() }] };
-        };
-        try
-        {
-            var (store, connections, server) = await McpServerAsync(fixture, reference, callTimeoutSeconds: 1);
-            var selections = new McpSelectionStore(store);
-            // Queued work locks the selection, like model selection.
-            Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(fixture.UserId,
-                fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], _ => (McpStatus.Unknown, null),
-                TestContext.Current.CancellationToken))).Code);
-            await EnableAsync(fixture, server.Id, "echo", "slow");
-
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            Assert.Equal(fixture.RunId, claim.Id);
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var snapshot = new NpgsqlCommand("SELECT mcp_tools::text, mcp_instructions::text FROM runs WHERE id=@run", connection);
-                snapshot.Parameters.AddWithValue("run", claim.Id);
-                await using var reader = await snapshot.ExecuteReaderAsync(TestContext.Current.CancellationToken);
-                Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-                var tools = JsonDocument.Parse(reader.GetString(0)).RootElement;
-                Assert.Equal(["ref__echo", "ref__slow"], tools.EnumerateArray().Select(tool => tool.GetProperty("harness_name").GetString()));
-                Assert.Contains("Prefer echo.", reader.GetString(1), StringComparison.Ordinal);
-            }
-
-            var requests = new List<JsonElement>();
-            using var client = new HttpClient(new StubHandler(async request =>
-            {
-                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
-                requests.Add(body.RootElement.Clone());
-                return requests.Count == 1
-                    ? Sse(HttpStatusCode.OK, ToolCallsStream([
-                        FunctionCall(0, "ok", "ref__echo", new { text = "hi" }),
-                        FunctionCall(1, "invalid", "ref__echo", new { text = 5 }),
-                        FunctionCall(2, "timeout", "ref__slow", new { text = "wait" }),
-                        FunctionCall(3, "absent", "ref__unselected", new { text = "x" })]))
-                    : Sse(HttpStatusCode.OK, TextStream("Done."));
-            }));
-            var recording = new RecordingPolicy();
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
-                providerContextService: CreateProviderContextService(), toolPolicy: new([recording]),
-                mcpTools: McpTestServices.Executor(store, connections));
-
-            var advertised = requests[0].GetProperty("tools").EnumerateArray()
-                .Select(tool => tool.GetProperty("function")).Where(function => function.GetProperty("name").GetString()!.StartsWith("ref__"))
-                .ToArray();
-            Assert.Equal(["ref__echo", "ref__slow"], advertised.Select(function => function.GetProperty("name").GetString()));
-            Assert.StartsWith("[MCP server 'ref'; third-party description]", advertised[0].GetProperty("description").GetString());
-            Assert.Contains(MessagesText(requests[0]), text => text.Contains("[MCP server instructions", StringComparison.Ordinal)
-                && text.Contains("<mcp_server name=\"ref\">\nPrefer echo.", StringComparison.Ordinal));
-            // Both requests carry the identical catalogue: the snapshot is fixed for the run.
-            Assert.Equal(requests[0].GetProperty("tools").GetRawText(), requests[1].GetProperty("tools").GetRawText());
-
-            var receipts = await ReadReceiptsAsync(fixture);
-            Assert.Equal(4, receipts.Length);
-            Assert.Equal("succeeded", receipts[0].Status);
-            Assert.Contains("echo:hi", receipts[0].Result, StringComparison.Ordinal);
-            Assert.Equal("malformed_arguments", receipts[1].Status); // Refused at admission.
-            Assert.Contains("Nothing was sent", receipts[1].Result, StringComparison.Ordinal);
-            Assert.Equal("execution_failed", receipts[2].Status);
-            Assert.Contains("a remote request may have occurred", receipts[2].Result, StringComparison.Ordinal);
-            Assert.Contains("\"status\":\"uncertain\"", receipts[2].Result, StringComparison.Ordinal);
-            Assert.Equal("malformed_arguments", receipts[3].Status);
-            Assert.Contains("unknown tool", receipts[3].Result, StringComparison.Ordinal);
-            Assert.Equal(["echo", "slow"], reference.CalledTools);
-            // Policies see the MCP identity and the live read-only flag.
-            Assert.All(recording.Operations, operation => Assert.Equal(("ref", false), (operation.Mcp!.ServerName, operation.Mcp.ReadOnly)));
-            Assert.Equal(2, recording.Operations.Count);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task CountingMaintenanceAndFingerprintsReadTheRunSnapshotNotTheLiveSelection()
-    {
-        var fixture = await CreateFixture();
-        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026, instructions: "Server notes.");
-        reference.Tools = [McpReferenceServer.Tool("echo")];
-        try
-        {
-            var token = TestContext.Current.CancellationToken;
-            var before = await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString, fixture.UserId,
-                fixture.ConversationId, Guid.Empty, token);
-            var (store, connections, server) = await McpServerAsync(fixture, reference);
-            await EnableAsync(fixture, server.Id, "echo");
-            // Without a claimed snapshot the selection has no effect on counting or fingerprints.
-            Assert.Equal(before.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
-                fixture.UserId, fixture.ConversationId, Guid.Empty, token)).Fingerprint);
-            Assert.Same(HarnessToolCatalog.All, await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString,
-                fixture.UserId, fixture.ConversationId, token));
-
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            McpRunCatalog runCatalog;
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync(token);
-                runCatalog = await McpRunCatalog.LoadAsync(connection, null, fixture.UserId, fixture.ConversationId, claim.Id, token);
-                Assert.Contains("Server notes.", await McpRunCatalog.LoadInstructionsAsync(connection, null, fixture.UserId,
-                    fixture.ConversationId, null, token), StringComparison.Ordinal);
-            }
-            var runTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(false, false), runCatalog);
-            Assert.Equal("ref__echo", runTools[^1].Name);
-            var counted = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
-                fixture.ConversationId, token, claim.Id);
-            var latest = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
-                fixture.ConversationId, token);
-            Assert.True(HarnessToolCatalog.StructurallyEqual(runTools, counted));
-            Assert.True(HarnessToolCatalog.StructurallyEqual(runTools, latest));
-            var withMcp = await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString, fixture.UserId,
-                fixture.ConversationId, Guid.Empty, token, runId: claim.Id);
-            Assert.NotEqual(before.Fingerprint, withMcp.Fingerprint);
-            Assert.Equal(withMcp.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
-                fixture.UserId, fixture.ConversationId, Guid.Empty, token, runId: claim.Id)).Fingerprint);
-            var provider = new ProviderConfig(claim.ProviderId, claim.OwnerUserId, claim.ProviderName, claim.ProviderType,
-                claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout, true, 0);
-            var fingerprint = HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", runTools);
-
-            // A definition change approved mid-run, and a selection change: the run keeps its catalogue.
-            reference.Tools = [McpReferenceServer.Tool("echo", description: "Changed description.")];
-            var refreshed = await connections.RefreshAsync(server, token);
-            Assert.Equal(1, refreshed.Changed);
-            var pendingSha = (await store.ListToolsAsync(server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
-            await store.ApproveToolAsync(server.Id, "echo", pendingSha, token);
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
-                await connection.OpenAsync(token);
-                await using (var off = new NpgsqlCommand("UPDATE mcp_conversation_servers SET enabled=FALSE WHERE conversation_id=@c", connection))
-                {
-                    off.Parameters.AddWithValue("c", fixture.ConversationId);
-                    await off.ExecuteNonQueryAsync(token);
-                }
-                var again = await McpRunCatalog.LoadAsync(connection, null, fixture.UserId, fixture.ConversationId, claim.Id, token);
-                Assert.Equal(fingerprint, HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt",
-                    ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(false, false), again)));
-                // The next run's snapshot follows the live selection.
-                await using var next = new NpgsqlCommand("SELECT jsonb_array_length(harness_mcp_run_tools(@o, @c))", connection);
-                next.Parameters.AddWithValue("o", fixture.UserId);
-                next.Parameters.AddWithValue("c", fixture.ConversationId);
-                Assert.Equal(0, (int)(await next.ExecuteScalarAsync(token))!);
-            }
-            Assert.Equal(withMcp.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
-                fixture.UserId, fixture.ConversationId, Guid.Empty, token, runId: claim.Id)).Fingerprint);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
     private static IEnumerable<string> MessagesText(JsonElement request) =>
         request.GetProperty("messages").EnumerateArray().Select(message => message.TryGetProperty("content", out var content)
             ? content.ValueKind == JsonValueKind.String ? content.GetString()! : content.GetRawText() : "");
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerMcpCases
+    {
+        [PostgreSqlFact]
+        public async Task McpToolsRunFromTheClaimSnapshotWithAdmissionPoliciesAndReceipts()
+        {
+            var fixture = await CreateFixture();
+            await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, instructions: "Prefer echo.");
+            reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("slow"), McpReferenceServer.Tool("unselected")];
+            reference.Call = async (request, _, token) =>
+            {
+                if (request.Name == "slow") await Task.Delay(TimeSpan.FromSeconds(30), token);
+                return new CallToolResult { Content = [new TextContentBlock { Text = "echo:" + request.Arguments!["text"].GetString() }] };
+            };
+            try
+            {
+                var (store, connections, server) = await McpServerAsync(fixture, reference, callTimeoutSeconds: 1);
+                var selections = new McpSelectionStore(store);
+                // Queued work locks the selection, like model selection.
+                Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(fixture.UserId,
+                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], _ => (McpStatus.Unknown, null),
+                    TestContext.Current.CancellationToken))).Code);
+                await EnableAsync(fixture, server.Id, "echo", "slow");
+
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                Assert.Equal(fixture.RunId, claim.Id);
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(TestContext.Current.CancellationToken);
+                    await using var snapshot = new NpgsqlCommand("SELECT mcp_tools::text, mcp_instructions::text FROM runs WHERE id=@run", connection);
+                    snapshot.Parameters.AddWithValue("run", claim.Id);
+                    await using var reader = await snapshot.ExecuteReaderAsync(TestContext.Current.CancellationToken);
+                    Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+                    var tools = JsonDocument.Parse(reader.GetString(0)).RootElement;
+                    Assert.Equal(["ref__echo", "ref__slow"], tools.EnumerateArray().Select(tool => tool.GetProperty("harness_name").GetString()));
+                    Assert.Contains("Prefer echo.", reader.GetString(1), StringComparison.Ordinal);
+                }
+
+                var requests = new List<JsonElement>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    return requests.Count == 1
+                        ? Sse(HttpStatusCode.OK, ToolCallsStream([
+                            FunctionCall(0, "ok", "ref__echo", new { text = "hi" }),
+                            FunctionCall(1, "invalid", "ref__echo", new { text = 5 }),
+                            FunctionCall(2, "timeout", "ref__slow", new { text = "wait" }),
+                            FunctionCall(3, "absent", "ref__unselected", new { text = "x" })]))
+                        : Sse(HttpStatusCode.OK, TextStream("Done."));
+                }));
+                var recording = new RecordingPolicy();
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                    providerContextService: CreateProviderContextService(), toolPolicy: new([recording]),
+                    mcpTools: McpTestServices.Executor(store, connections));
+
+                var advertised = requests[0].GetProperty("tools").EnumerateArray()
+                    .Select(tool => tool.GetProperty("function")).Where(function => function.GetProperty("name").GetString()!.StartsWith("ref__"))
+                    .ToArray();
+                Assert.Equal(["ref__echo", "ref__slow"], advertised.Select(function => function.GetProperty("name").GetString()));
+                Assert.StartsWith("[MCP server 'ref'; third-party description]", advertised[0].GetProperty("description").GetString());
+                Assert.Contains(MessagesText(requests[0]), text => text.Contains("[MCP server instructions", StringComparison.Ordinal)
+                    && text.Contains("<mcp_server name=\"ref\">\nPrefer echo.", StringComparison.Ordinal));
+                // Both requests carry the identical catalogue: the snapshot is fixed for the run.
+                Assert.Equal(requests[0].GetProperty("tools").GetRawText(), requests[1].GetProperty("tools").GetRawText());
+
+                var receipts = await ReadReceiptsAsync(fixture);
+                Assert.Equal(4, receipts.Length);
+                Assert.Equal("succeeded", receipts[0].Status);
+                Assert.Contains("echo:hi", receipts[0].Result, StringComparison.Ordinal);
+                Assert.Equal("malformed_arguments", receipts[1].Status); // Refused at admission.
+                Assert.Contains("Nothing was sent", receipts[1].Result, StringComparison.Ordinal);
+                Assert.Equal("execution_failed", receipts[2].Status);
+                Assert.Contains("a remote request may have occurred", receipts[2].Result, StringComparison.Ordinal);
+                Assert.Contains("\"status\":\"uncertain\"", receipts[2].Result, StringComparison.Ordinal);
+                Assert.Equal("malformed_arguments", receipts[3].Status);
+                Assert.Contains("unknown tool", receipts[3].Result, StringComparison.Ordinal);
+                Assert.Equal(["echo", "slow"], reference.CalledTools);
+                // Policies see the MCP identity and the live read-only flag.
+                Assert.All(recording.Operations, operation => Assert.Equal(("ref", false), (operation.Mcp!.ServerName, operation.Mcp.ReadOnly)));
+                Assert.Equal(2, recording.Operations.Count);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
+        public async Task CountingMaintenanceAndFingerprintsReadTheRunSnapshotNotTheLiveSelection()
+        {
+            var fixture = await CreateFixture();
+            await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026, instructions: "Server notes.");
+            reference.Tools = [McpReferenceServer.Tool("echo")];
+            try
+            {
+                var token = TestContext.Current.CancellationToken;
+                var before = await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString, fixture.UserId,
+                    fixture.ConversationId, Guid.Empty, token);
+                var (store, connections, server) = await McpServerAsync(fixture, reference);
+                await EnableAsync(fixture, server.Id, "echo");
+                // Without a claimed snapshot the selection has no effect on counting or fingerprints.
+                Assert.Equal(before.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
+                    fixture.UserId, fixture.ConversationId, Guid.Empty, token)).Fingerprint);
+                Assert.Same(HarnessToolCatalog.All, await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString,
+                    fixture.UserId, fixture.ConversationId, token));
+
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                McpRunCatalog runCatalog;
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(token);
+                    runCatalog = await McpRunCatalog.LoadAsync(connection, null, fixture.UserId, fixture.ConversationId, claim.Id, token);
+                    Assert.Contains("Server notes.", await McpRunCatalog.LoadInstructionsAsync(connection, null, fixture.UserId,
+                        fixture.ConversationId, null, token), StringComparison.Ordinal);
+                }
+                var runTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(false, false), runCatalog);
+                Assert.Equal("ref__echo", runTools[^1].Name);
+                var counted = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
+                    fixture.ConversationId, token, claim.Id);
+                var latest = await ConversationToolCatalog.ResolveAsync(false, fixture.ConnectionString, fixture.UserId,
+                    fixture.ConversationId, token);
+                Assert.True(HarnessToolCatalog.StructurallyEqual(runTools, counted));
+                Assert.True(HarnessToolCatalog.StructurallyEqual(runTools, latest));
+                var withMcp = await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString, fixture.UserId,
+                    fixture.ConversationId, Guid.Empty, token, runId: claim.Id);
+                Assert.NotEqual(before.Fingerprint, withMcp.Fingerprint);
+                Assert.Equal(withMcp.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
+                    fixture.UserId, fixture.ConversationId, Guid.Empty, token, runId: claim.Id)).Fingerprint);
+                var provider = new ProviderConfig(claim.ProviderId, claim.OwnerUserId, claim.ProviderName, claim.ProviderType,
+                    claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout, true, 0);
+                var fingerprint = HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt", runTools);
+
+                // A definition change approved mid-run, and a selection change: the run keeps its catalogue.
+                reference.Tools = [McpReferenceServer.Tool("echo", description: "Changed description.")];
+                var refreshed = await connections.RefreshAsync(server, token);
+                Assert.Equal(1, refreshed.Changed);
+                var pendingSha = (await store.ListToolsAsync(server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
+                await store.ApproveToolAsync(server.Id, "echo", pendingSha, token);
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(token);
+                    await using (var off = new NpgsqlCommand("UPDATE mcp_conversation_servers SET enabled=FALSE WHERE conversation_id=@c", connection))
+                    {
+                        off.Parameters.AddWithValue("c", fixture.ConversationId);
+                        await off.ExecuteNonQueryAsync(token);
+                    }
+                    var again = await McpRunCatalog.LoadAsync(connection, null, fixture.UserId, fixture.ConversationId, claim.Id, token);
+                    Assert.Equal(fingerprint, HarnessToolCatalog.ContinuationFingerprint(provider, "scope", "prompt",
+                        ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(false, false), again)));
+                    // The next run's snapshot follows the live selection.
+                    await using var next = new NpgsqlCommand("SELECT jsonb_array_length(harness_mcp_run_tools(@o, @c))", connection);
+                    next.Parameters.AddWithValue("o", fixture.UserId);
+                    next.Parameters.AddWithValue("c", fixture.ConversationId);
+                    Assert.Equal(0, (int)(await next.ExecuteScalarAsync(token))!);
+                }
+                Assert.Equal(withMcp.Fingerprint, (await CompactionPublicationGuard.ConfigurationAsync(fixture.ConnectionString,
+                    fixture.UserId, fixture.ConversationId, Guid.Empty, token, runId: claim.Id)).Fingerprint);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+    }
 }

@@ -6,106 +6,14 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[Collection(InstanceScope.Name)]
 public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 {
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task OversizedSingleMessageIsFullyCoveredAndCancellationStopsChunkExecution(bool cancel)
-    {
-        var owner = new CurrentUser(Guid.NewGuid(), "Chunk owner");
-        var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Compactor", ProviderTypes.Vllm,
-            new Uri("https://unused.invalid"), "model", TimeSpan.FromSeconds(10), true, 0);
-        var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4995);
-        var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
-            new ChunkRegistry(provider), new ProviderAdapterCatalog([plugin]));
-        var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
-        var source = new RecentConversationSummarySource([HarnessMessage.User(evidence)]);
-        var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
-        var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 4096,
-            CancellationToken.None, "Preserve identifiers");
-        Assert.NotNull(prepared);
-        Assert.NotNull(prepared.Chunks);
-        Assert.InRange(prepared.Chunks.Count, 2, 64);
-        var reconstructed = new StringBuilder();
-        foreach (var chunk in prepared.Chunks)
-        {
-            Assert.True(chunk.PromptTokens + chunk.RequestedCompletionTokens <= admission.ContextMaximum);
-            var text = chunk.Messages.Last().Content!;
-            Assert.DoesNotContain("reference identity", text, StringComparison.Ordinal);
-            Assert.Contains("Preserve identifiers", text);
-            var start = text.IndexOf("FRAGMENT OFFSET", StringComparison.Ordinal);
-            start = text.IndexOf('\n', start) + 1;
-            reconstructed.Append(text[start..text.LastIndexOf(ProviderCompactionService.ConversationSourceCloseDelimiter, StringComparison.Ordinal)]);
-        }
-        Assert.Equal("NEW VERBATIM CONTEXT TO SUMMARIZE:\nUSER:\n" + evidence + "\n", reconstructed.ToString());
-        using var cancellation = new CancellationTokenSource();
-        if (cancel)
-        {
-            plugin.BeforeCompletion = () => { cancellation.Cancel(); return Task.CompletedTask; };
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token));
-            Assert.Single(plugin.CompletionSources);
-        }
-        else
-        {
-            var result = await service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token);
-            Assert.Equal(string.Join("\n\n", Enumerable.Repeat(
-                ExactCompactionPlugin.Summary, prepared.Chunks.Count)), result.Content);
-            Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
-            Assert.Equal(prepared.Chunks.Count, plugin.CompletionSources.Count);
-
-            // Oversized output cannot silently discard a material fragment tail,
-            // nor can a partial chunk result be returned as a complete summary.
-            plugin.SummaryContent = new string('x', 2_000);
-            var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
-                4096, CancellationToken.None);
-            Assert.NotNull(expanding);
-            Assert.NotNull(expanding.Chunks);
-            var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-                service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
-            Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
-        }
-        var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
-            new ConversationSummaryAdmission(20), 512, CancellationToken.None);
-        Assert.Null(impossible);
-    }
-
     private sealed class ChunkRegistry(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-
-    [PostgreSqlFact]
-    public Task ManualCompactionBypassesThresholdAndPassesHintToAdmittedSummary()
-        => VerifyManualCompactionAsync(changeSource: false);
-
-    [PostgreSqlFact]
-    public Task StrictUserTemplateCompactsWithValidMeasurementsAndExactFinalAdmission()
-        => VerifyManualCompactionAsync(changeSource: false, requireUser: true);
-
-    [PostgreSqlTheory]
-    [InlineData("system")]
-    [InlineData("steering")]
-    [InlineData("provider")]
-    [InlineData("settings")]
-    public Task CountedContextChangesDuringSummaryPreventPublication(string mutation)
-        => VerifyManualCompactionAsync(changeSource: true, mutation: mutation);
-
-    [PostgreSqlFact]
-    public Task ManualCompactionRetainsProjectionWhenSourceChangesDuringSummary()
-        => VerifyManualCompactionAsync(changeSource: true);
-
-    [PostgreSqlFact]
-    public Task ManualCompactionRunsWithoutAnActiveTurnInTheOrdinaryScope()
-        => VerifyManualCompactionAsync(changeSource: false, ordinaryScope: true);
-
-    [PostgreSqlFact]
-    public Task ManualCompactionCancellationFailsPendingAttemptAndRetainsProjection()
-        => VerifyManualCompactionAsync(changeSource: false, cancelDuringSummary: true);
 
     private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false,
         bool ordinaryScope = false, bool requireUser = false, string? mutation = null)
@@ -226,190 +134,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
         }
     }
-
-    [PostgreSqlFact]
-    public async Task StartupRecoveryFailsPendingCompactionAndRetainsVerbatimContext()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"compaction-recovery-{Guid.NewGuid():N}", "Recovery owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id);
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var insert = new NpgsqlCommand("""
-                    INSERT INTO conversation_compactions (
-                        id, owner_user_id, conversation_id, trigger_run_id, status,
-                        cutoff_kind, cutoff_source_id, cutoff_created_at,
-                        source_unit_count, source_rendered_tokens, source_digest, model,
-                        context_tokens_before, context_maximum_tokens, context_usage_unit)
-                    VALUES (
-                        @id, @owner, @conversation, @run, 'pending',
-                        'run', @run, clock_timestamp(), 1, 100,
-                        repeat('b', 64), 'summary-model', 150, 200, 'tokens');
-                    """, connection);
-                insert.Parameters.AddWithValue("id", Guid.NewGuid());
-                insert.Parameters.AddWithValue("owner", owner.Id);
-                insert.Parameters.AddWithValue("conversation", conversationId);
-                insert.Parameters.AddWithValue("run", runId);
-                await insert.ExecuteNonQueryAsync();
-            }
-
-            await RunWorker.FailInterruptedRunsAsync(connectionString);
-
-            await using var verifyConnection = new NpgsqlConnection(connectionString);
-            await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT cc.status, cc.content, cc.error, cc.completed_at IS NOT NULL,
-                       c.active_compaction_id
-                FROM conversation_compactions cc
-                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
-                WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation;
-                """, verifyConnection);
-            verify.Parameters.AddWithValue("owner", owner.Id);
-            verify.Parameters.AddWithValue("conversation", conversationId);
-            await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal("failed", reader.GetString(0));
-            Assert.True(reader.IsDBNull(1));
-            Assert.Contains("verbatim context was retained", reader.GetString(2),
-                StringComparison.Ordinal);
-            Assert.True(reader.GetBoolean(3));
-            Assert.True(reader.IsDBNull(4));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task MaintenancePublishesAnInspectableCompactionAndInvalidatesContinuationAtomically()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"conversation-maintenance-{Guid.NewGuid():N}", "Compaction owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(
-                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            // This tests publication and receipt savings, not a summary-provider
-            // capacity failure. Size summary admission from its actual contract
-            // and fixture source while retaining the 200-token foreground model.
-            const int historyRepetitions = 4;
-            var summaryInput = ProviderCompactionService.BuildRecentConversationMessages(
-                FixtureSummarySource(historyRepetitions),
-                RuntimeSettingsDefaults.DefaultRecentSummaryTargetCharacters);
-            var plugin = new ExactCompactionPlugin(provider.Type,
-                summaryContextMaximum: ExactCompactionPlugin.Count(summaryInput) + 16);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var compactionService = new ProviderCompactionService(
-                new CompactionPolicySettings(30, 10, 16),
-                registry,
-                adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(
-                configuration,
-                new CompactionPolicySettings(30, 10, 16),
-                new StaticRuntimeSettingsAccessor(16),
-                adapters,
-                compactionService,
-                broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-
-            var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id, historyRepetitions: historyRepetitions);
-
-            await maintenance.TryMaintainConversationAsync(
-                owner.Id, conversationId, runId, provider, CancellationToken.None);
-
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("""
-                SELECT cc.status, cc.content, cc.recent_content, cc.context_tokens_before,
-                       cc.context_tokens_after, cc.context_maximum_tokens,
-                       cc.context_usage_unit, cc.source_unit_count,
-                       cc.completed_at IS NOT NULL,
-                       c.active_compaction_id = cc.id,
-                       c.provider_continuation_id, c.provider_continuation_fingerprint,
-                       cc.protected_suffix_rendered_tokens, cc.error
-                FROM conversation_compactions cc
-                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
-                WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
-                """, connection);
-            command.Parameters.AddWithValue("owner", owner.Id);
-            command.Parameters.AddWithValue("conversation", conversationId);
-            await using var reader = await command.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.True(reader.GetString(0) == "succeeded",
-                reader.IsDBNull(13) ? "Maintenance did not publish a successful candidate." : reader.GetString(13));
-            Assert.Equal("", reader.GetString(1));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
-            Assert.True(reader.GetInt64(3) > 0);
-            Assert.InRange(reader.GetInt64(4), 0, reader.GetInt64(3) - 1);
-            Assert.Equal(ExactCompactionPlugin.ContextMaximum, reader.GetInt64(5));
-            Assert.Equal("tokens", reader.GetString(6));
-            Assert.True(reader.GetInt64(7) >= 1);
-            Assert.True(reader.GetBoolean(8));
-            Assert.True(reader.GetBoolean(9));
-            Assert.True(reader.IsDBNull(10));
-            Assert.True(reader.IsDBNull(11));
-            Assert.True(reader.GetInt64(12) > 0);
-            await reader.DisposeAsync();
-
-            var contextService = new ConversationContextService(
-                configuration, adapters, new ProviderPluginDescriptorCatalog(adapters));
-            Assert.NotNull(await contextService.EstimateAsync(
-                conversationId, owner.Id, null, CancellationToken.None));
-            Assert.Single(plugin.LastCountedMessages!, message =>
-                message.Content?.Contains(
-                    HarnessTranscript.CompactionBoundaryPrefix,
-                    StringComparison.Ordinal) == true);
-
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
-            using var client = factory.CreateClient();
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversationId}/compactions");
-            response.EnsureSuccessStatusCode();
-            using var document = JsonDocument.Parse(
-                await response.Content.ReadAsStringAsync());
-            var item = Assert.Single(document.RootElement.EnumerateArray());
-            Assert.Equal("succeeded", item.GetProperty("status").GetString());
-            Assert.Equal("tokens", item.GetProperty("contextUsageUnit").GetString());
-            Assert.Equal(JsonValueKind.Number, item.GetProperty("contextUsageAfter").ValueKind);
-            Assert.Equal("", item.GetProperty("archiveContent").GetString());
-            Assert.Equal(ExactCompactionPlugin.Summary,
-                item.GetProperty("recentContent").GetString());
-            Assert.True(item.GetProperty("active").GetBoolean());
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public Task MaintenanceChunksTheWholeEligiblePrefixWhenItExceedsProviderCapacity()
-        => VerifyAdmissiblePrefixAsync(insufficientSavings: false);
-
-    [PostgreSqlFact]
-    public Task MeasurementOverflowUsesBoundedFragmentsWithoutLeavingHistoryBehind()
-        => VerifyAdmissiblePrefixAsync(insufficientSavings: false, measurementOverflow: true);
-
-    [PostgreSqlFact]
-    public Task MaintenanceRetainsProjectionWhenReceiptOverheadEliminatesSavings()
-        => VerifyAdmissiblePrefixAsync(insufficientSavings: true);
-
-    [PostgreSqlFact]
-    public Task TinyFirstGroupCannotBlockAnOversizedCompletedRun()
-        => VerifyAdmissiblePrefixAsync(insufficientSavings: false, oversizedRun: true);
 
     private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings, bool measurementOverflow = false, bool oversizedRun = false)
     {
@@ -568,436 +292,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
-    [PostgreSqlFact]
-    public async Task NextMaintenanceRollsPriorSlotsIntoArchiveAndSummarizesOnlyFreshSuffix()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"dual-slot-maintenance-{Guid.NewGuid():N}", "Dual slot owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(
-                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            // This verifies slot routing, not summarizer chunking. Keep foreground
-            // pressure at 200 while allowing the full summarizer contract and source.
-            var plugin = new ExactCompactionPlugin(provider.Type, summaryContextMaximum: 1_000);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(30, 10, 16);
-            var compactionService = new ProviderCompactionService(
-                policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(
-                configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
-                compactionService, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var (conversationId, firstRunId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id);
-
-            await maintenance.TryMaintainConversationAsync(
-                owner.Id, conversationId, firstRunId, provider, CancellationToken.None);
-
-            var secondRunId = Guid.NewGuid();
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var append = new NpgsqlCommand("""
-                    UPDATE runs
-                    SET status = 'succeeded', completed_at = clock_timestamp()
-                    WHERE id = @first_run AND owner_user_id = @owner;
-                    INSERT INTO messages (
-                        id, owner_user_id, conversation_id, run_id, run_sequence,
-                        role, content, created_at)
-                    VALUES (gen_random_uuid(), @owner, @conversation, @first_run, 1,
-                            'assistant', 'Completed the formerly protected request.',
-                            clock_timestamp());
-                    INSERT INTO messages (
-                        id, owner_user_id, conversation_id, role, content, created_at)
-                    VALUES
-                        (gen_random_uuid(), @owner, @conversation, 'user',
-                         repeat('fresh requirement ', 12), clock_timestamp() + interval '1 second'),
-                        (gen_random_uuid(), @owner, @conversation, 'assistant',
-                         repeat('fresh answer ', 12), clock_timestamp() + interval '2 seconds');
-                    INSERT INTO runs (
-                        id, owner_user_id, conversation_id, status, created_at, started_at)
-                    VALUES (@second_run, @owner, @conversation, 'running',
-                            clock_timestamp() + interval '3 seconds',
-                            clock_timestamp() + interval '3 seconds');
-                    INSERT INTO messages (
-                        id, owner_user_id, conversation_id, run_id, run_sequence,
-                        role, content, created_at)
-                    VALUES (gen_random_uuid(), @owner, @conversation, @second_run, 0,
-                            'user', 'Newest protected request.',
-                            clock_timestamp() + interval '3 seconds');
-                    """, connection);
-                append.Parameters.AddWithValue("first_run", firstRunId);
-                append.Parameters.AddWithValue("second_run", secondRunId);
-                append.Parameters.AddWithValue("owner", owner.Id);
-                append.Parameters.AddWithValue("conversation", conversationId);
-                await append.ExecuteNonQueryAsync();
-            }
-
-            await maintenance.TryMaintainConversationAsync(
-                owner.Id, conversationId, secondRunId, provider, CancellationToken.None);
-
-            await using var verifyConnection = new NpgsqlConnection(connectionString);
-            await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT cc.parent_compaction_id, cc.content, cc.recent_content,
-                       cc.id = c.active_compaction_id
-                FROM conversation_compactions cc
-                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
-                WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
-                ORDER BY cc.created_at, cc.id;
-                """, verifyConnection);
-            verify.Parameters.AddWithValue("owner", owner.Id);
-            verify.Parameters.AddWithValue("conversation", conversationId);
-            await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.True(reader.IsDBNull(0));
-            Assert.Equal("", reader.GetString(1));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
-            Assert.False(reader.GetBoolean(3));
-            Assert.True(await reader.ReadAsync());
-            Assert.False(reader.IsDBNull(0));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
-            Assert.True(reader.GetBoolean(3));
-            Assert.False(await reader.ReadAsync());
-
-            Assert.Equal(3, plugin.CompletionSources.Count);
-            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[1],
-                StringComparison.Ordinal);
-            Assert.Contains("NEWER COMPACTED SUMMARY", plugin.CompletionSources[2],
-                StringComparison.Ordinal);
-            Assert.DoesNotContain("REFERENCE ONLY", plugin.CompletionSources[1], StringComparison.Ordinal);
-            Assert.All(plugin.CompletionSources, source => Assert.DoesNotContain(
-                HarnessTranscript.CompactionBoundaryPrefix, source, StringComparison.Ordinal));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task NextMaintenanceBoundsAnUpgradedArchiveOnlySummary()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"legacy-slot-maintenance-{Guid.NewGuid():N}", "Legacy slot owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(
-                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_000);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(1, 10, 16);
-            var compactionService = new ProviderCompactionService(
-                policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(
-                configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
-                compactionService, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id);
-            var legacyCompactionId = Guid.NewGuid();
-
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var seed = new NpgsqlCommand("""
-                    WITH cutoff AS (
-                        SELECT id, created_at
-                        FROM messages
-                        WHERE owner_user_id = @owner AND conversation_id = @conversation
-                          AND run_id IS NULL AND role = 'assistant'
-                        ORDER BY created_at, id
-                        LIMIT 1
-                    )
-                    INSERT INTO conversation_compactions (
-                        id, owner_user_id, conversation_id, status,
-                        cutoff_kind, cutoff_source_id, cutoff_created_at,
-                        source_unit_count, source_rendered_tokens, source_digest,
-                        output_rendered_tokens, model, content, recent_content, completed_at)
-                    SELECT @compaction, @owner, @conversation, 'succeeded',
-                           'ordinary_turn', cutoff.id, cutoff.created_at,
-                           1, 20, repeat('b', 64), 10, 'legacy-summary-model',
-                           repeat('Legacy single-slot summary.', 20), '', clock_timestamp()
-                    FROM cutoff;
-                    UPDATE execution_scopes
-                    SET active_compaction_id = @compaction
-                    WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
-                    """, connection);
-                seed.Parameters.AddWithValue("owner", owner.Id);
-                seed.Parameters.AddWithValue("conversation", conversationId);
-                seed.Parameters.AddWithValue("compaction", legacyCompactionId);
-                Assert.Equal(2, await seed.ExecuteNonQueryAsync());
-            }
-
-            await maintenance.TryMaintainConversationAsync(
-                owner.Id, conversationId, runId, provider, CancellationToken.None);
-
-            Assert.Equal(2, plugin.CompletionSources.Count);
-            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[0],
-                StringComparison.Ordinal);
-            Assert.Contains("OLDER ARCHIVE SUMMARY:\nLegacy single-slot summary.",
-                plugin.CompletionSources[1], StringComparison.Ordinal);
-            Assert.Contains("within 4096 characters", plugin.CompletionSources[1],
-                StringComparison.Ordinal);
-
-            await using var verifyConnection = new NpgsqlConnection(connectionString);
-            await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT cc.parent_compaction_id, cc.content, cc.recent_content
-                FROM execution_scopes c
-                INNER JOIN conversation_compactions cc ON cc.id = c.active_compaction_id
-                WHERE c.conversation_id = @conversation AND c.kind='ordinary' AND c.owner_user_id = @owner;
-                """, verifyConnection);
-            verify.Parameters.AddWithValue("conversation", conversationId);
-            verify.Parameters.AddWithValue("owner", owner.Id);
-            await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal(legacyCompactionId, reader.GetGuid(0));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task ToolPairMaintenanceCountsTheActiveConversationSummary()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"tool-pair-after-conversation-{Guid.NewGuid():N}",
-            "Tool-pair owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(
-                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(70, 10, 16);
-            var compactionService = new ProviderCompactionService(
-                policy, registry, adapters);
-            var maintenance = new ToolPairCompactionMaintenance(
-                configuration, policy, adapters, compactionService,
-                NullLogger<ToolPairCompactionMaintenance>.Instance);
-            var (conversationId, toolId) = await InsertCompactedToolHistoryAsync(
-                connectionString, owner.Id);
-
-            await maintenance.MaintainConversationAsync(
-                owner.Id, conversationId, provider, DateTime.UtcNow,
-                CancellationToken.None);
-
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("""
-                SELECT te.provider_pair_summary,
-                       te.provider_pair_compacted_at IS NOT NULL,
-                       c.provider_continuation_id,
-                       c.provider_continuation_fingerprint
-                FROM tool_executions te
-                INNER JOIN execution_scopes c ON c.conversation_id = te.conversation_id AND c.kind='ordinary'
-                WHERE te.id = @tool AND te.owner_user_id = @owner;
-                """, connection);
-            command.Parameters.AddWithValue("tool", toolId);
-            command.Parameters.AddWithValue("owner", owner.Id);
-            await using var reader = await command.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(0));
-            Assert.True(reader.GetBoolean(1));
-            Assert.True(reader.IsDBNull(2));
-            Assert.True(reader.IsDBNull(3));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task ActiveRunCompactionMeasuresWholeSuffixesWithLogarithmicProviderCalls()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"active-suffix-{Guid.NewGuid():N}", "Suffix owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(70, 1000, 16);
-            var service = new ProviderCompactionService(policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
-                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var insert = new NpgsqlCommand("""
-                    INSERT INTO tool_executions (
-                        id, owner_user_id, agent_id, conversation_id, run_id,
-                        sequence, run_sequence, provider_call_id, provider_turn_id,
-                        provider_tool_name, provider_arguments_json, provider_result_content,
-                        command, status, stdout, stderr, exit_code,
-                        requested_at, started_at, completed_at)
-                    SELECT gen_random_uuid(), @owner, c.agent_id, c.id, @run,
-                           n, n, 'iteration-' || n, gen_random_uuid(),
-                           'exec', '{}', repeat('iteration evidence ', 10),
-                           'inspect', 'succeeded', '', '', 0,
-                           clock_timestamp(), clock_timestamp(), clock_timestamp()
-                    FROM conversations c CROSS JOIN generate_series(1, 256) n
-                    WHERE c.id=@conversation;
-                    """, connection);
-                insert.Parameters.AddWithValue("owner", owner.Id);
-                insert.Parameters.AddWithValue("conversation", conversationId);
-                insert.Parameters.AddWithValue("run", runId);
-                Assert.Equal(256, await insert.ExecuteNonQueryAsync());
-            }
-            var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(256, DateTimeOffset.UtcNow, 19_000, 20_000, "tokens", 1000, true),
-                CancellationToken.None);
-            Assert.Equal("compacted", result.Status);
-            Assert.Equal(ConversationCompactionProjection.ProviderTurnKind, result.CutoffKind);
-            Assert.True(result.ProtectedSuffixUsage >= 1000);
-            // Includes canonical before, baseline, source, and both after checks.
-            // The old one-call-per-group implementation exceeds 256 calls here.
-            Assert.InRange(plugin.PromptCounts.Count, 5, 24);
-            var retainedCalls = plugin.LastCountedMessages!.SelectMany(message => message.ToolCalls).ToArray();
-            Assert.InRange(retainedCalls.Length, 2, 255);
-            Assert.Equal("iteration-256", retainedCalls[^1].CallId);
-            Assert.Single(plugin.LastCountedMessages!, message =>
-                message.Kind == HarnessMessageKind.User && message.Content == "Continue with the newest verbatim request.");
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-    }
-
-    // Run-less ordinary turns precede the large run when ordinaryHistory is set; later
-    // short runs follow it, the last one still running (the trigger) when activeRun is set.
-    [PostgreSqlTheory]
-    [InlineData(true, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    [InlineData(false, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    [InlineData(true, 3, false, 64, ConversationCompactionProjection.OrdinaryTurnKind)]
-    [InlineData(true, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    [InlineData(false, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    [InlineData(true, 3, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    [InlineData(false, 1, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
-    public async Task CompactionSplitsACompletedRunThatWouldOverrunTheProtectedSuffix(
-        bool ordinaryHistory, int laterRuns, bool activeRun, int iterations, string expectedCutoffKind)
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"completed-split-{Guid.NewGuid():N}", "Completed split owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            // Protected target 1,000 tokens; its cap is 25% of the 20,000-token window.
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(70, 1000, 16);
-            var service = new ProviderCompactionService(policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
-                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var (conversationId, largeRunId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
-            var activeRunId = Guid.NewGuid();
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                // One completed run of many provider turns, then the short later runs.
-                // Without ordinary history, whole groups leave no prefix before the large run.
-                await using var history = new NpgsqlCommand("""
-                    DELETE FROM messages WHERE conversation_id=@conversation AND run_id IS NULL AND NOT @ordinary;
-                    UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
-                    INSERT INTO tool_executions (
-                        id, owner_user_id, agent_id, conversation_id, run_id,
-                        sequence, run_sequence, provider_call_id, provider_turn_id,
-                        provider_tool_name, provider_arguments_json, provider_result_content,
-                        command, status, stdout, stderr, exit_code,
-                        requested_at, started_at, completed_at)
-                    SELECT gen_random_uuid(), @owner, c.agent_id, c.id, @run,
-                           n, n, 'iteration-' || n, gen_random_uuid(),
-                           'exec', '{}', repeat('iteration evidence ', 20),
-                           'inspect', 'succeeded', '', '', 0,
-                           clock_timestamp(), clock_timestamp(), clock_timestamp()
-                    FROM conversations c CROSS JOIN generate_series(1, @iterations) n
-                    WHERE c.id=@conversation;
-                    WITH later AS (
-                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
-                        SELECT CASE WHEN @active AND n = @later_runs THEN @active_run ELSE gen_random_uuid() END,
-                               @owner, @conversation,
-                               CASE WHEN @active AND n = @later_runs THEN 'running' ELSE 'succeeded' END,
-                               clock_timestamp() + n * interval '1 second',
-                               CASE WHEN @active AND n = @later_runs THEN NULL
-                                    ELSE clock_timestamp() + n * interval '1 second' END
-                        FROM generate_series(1, @later_runs) n
-                        RETURNING id, started_at)
-                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
-                    SELECT gen_random_uuid(), @owner, @conversation, id, 0, 'user', 'Short follow-up.', started_at
-                    FROM later;
-                    """, connection);
-                history.Parameters.AddWithValue("owner", owner.Id);
-                history.Parameters.AddWithValue("conversation", conversationId);
-                history.Parameters.AddWithValue("run", largeRunId);
-                history.Parameters.AddWithValue("ordinary", ordinaryHistory);
-                history.Parameters.AddWithValue("iterations", iterations);
-                history.Parameters.AddWithValue("later_runs", laterRuns);
-                history.Parameters.AddWithValue("active", activeRun);
-                history.Parameters.AddWithValue("active_run", activeRunId);
-                await history.ExecuteNonQueryAsync();
-            }
-            Task<ConversationCompactionOutcome> CompactOnceAsync() => activeRun
-                ? maintenance.CompactAsync(owner.Id, conversationId, activeRunId, provider, null, CancellationToken.None)
-                : maintenance.CompactOrdinaryAsync(owner.Id, conversationId, provider, CancellationToken.None);
-
-            var result = await CompactOnceAsync();
-
-            Assert.Equal("compacted", result.Status);
-            Assert.Equal(expectedCutoffKind, result.CutoffKind);
-            if (expectedCutoffKind == ConversationCompactionProjection.ProviderTurnKind)
-            {
-                Assert.InRange(result.ProtectedSuffixUsage!.Value, 1000, 20_000 / 4);
-                await using var connection = new NpgsqlConnection(connectionString);
-                await connection.OpenAsync();
-                await using var cutoffRun = new NpgsqlCommand(
-                    "SELECT DISTINCT run_id FROM tool_executions WHERE provider_turn_id=@turn", connection);
-                cutoffRun.Parameters.AddWithValue("turn", result.CutoffSourceId!.Value);
-                Assert.Equal(largeRunId, await cutoffRun.ExecuteScalarAsync());
-            }
-            // The published cutoff projects cleanly for the next maintenance pass.
-            var next = await CompactOnceAsync();
-            Assert.NotEqual("failed", next.Status);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-    }
-
-    [PostgreSqlFact]
-    public Task BytePressureAcceptsRetainedArgumentsOutsideTheContentBudget()
-        => VerifyBytePressureBatchAsync(oversizedContent: false);
-
-    [PostgreSqlFact]
-    public Task BytePressureRejectsAnIndivisibleOversizedContentBatchWithoutSummarizing()
-        => VerifyBytePressureBatchAsync(oversizedContent: true);
-
     // Sized against the 8 MiB conversation text bound: the protected batch's tool
     // arguments alone exceed it, while its content does so only when oversized.
     private const int BytePressureCalls = 160;
@@ -1120,166 +414,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
-    // A 1,048,576-token window at a realistic 4 bytes per token: about 3 MiB of
-    // history crosses the 70% token trigger. Maintenance must measure it in
-    // tokens, summarize the eligible prefix in admissible fragments, keep the
-    // protected suffix, and leave usage well below the trigger without rework.
-    [PostgreSqlFact]
-    public async Task LargeTranscriptTokenCompactionChunksAdmissibleSummariesAndConverges()
-    {
-        const int window = 1_048_576;
-        const int exchanges = 64;
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"large-token-{Guid.NewGuid():N}", "Large token owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: window, bytesPerToken: 4);
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings();
-            var service = new ProviderCompactionService(policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
-                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var conversationId = Guid.NewGuid();
-            var runId = Guid.NewGuid();
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var command = new NpgsqlCommand("""
-                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
-                    VALUES (@agent, @owner, 'Large history agent', 'Follow the durable requirements.');
-                    INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model)
-                    VALUES (@conversation, @owner, @agent, 'Large history', @provider, @model);
-                    INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
-                    SELECT gen_random_uuid(), @owner, @conversation, role,
-                           CASE WHEN role = 'user'
-                               THEN 'REQUEST_' || lpad(n::text, 3, '0') || ' ' || repeat('Update the parser and keep the tests passing. ', 20)
-                               ELSE 'EXCHANGE_' || lpad(n::text, 3, '0') || ' ' || repeat('The build output and edited file contents follow for review. ', 790)
-                           END,
-                           clock_timestamp() - make_interval(secs => (@exchanges - n) * 2 + CASE WHEN role = 'user' THEN 2 ELSE 1 END)
-                    FROM generate_series(1, @exchanges) n CROSS JOIN (VALUES ('user'), ('assistant')) AS roles(role);
-                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
-                    VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
-                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user',
-                            'Continue with the newest verbatim request.');
-                    """, connection);
-                command.Parameters.AddWithValue("agent", Guid.NewGuid());
-                command.Parameters.AddWithValue("owner", owner.Id);
-                command.Parameters.AddWithValue("conversation", conversationId);
-                command.Parameters.AddWithValue("provider", provider.Id);
-                command.Parameters.AddWithValue("model", provider.Model);
-                command.Parameters.AddWithValue("run", runId);
-                command.Parameters.AddWithValue("exchanges", exchanges);
-                await command.ExecuteNonQueryAsync();
-            }
-            var trigger = ConversationCompactionPlanner.TriggerTokens(window, policy.TriggerPercentage);
-
-            var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 800_000, window, "tokens", 16, true),
-                CancellationToken.None);
-
-            Assert.Equal("compacted", result.Status);
-            Assert.Equal("tokens", result.UsageUnit);
-            Assert.True(result.UsageBefore >= trigger, $"Compaction began at {result.UsageBefore} tokens.");
-            Assert.True(result.UsageAfter < trigger / 4, $"Compaction left {result.UsageAfter} tokens.");
-            Assert.True(result.ProtectedSuffixUsage >= policy.ProtectedSuffixTokens);
-            // The multi-MiB prefix exceeds the summarizer's 1 MiB source bound, so
-            // it is summarized in independently admitted chronological fragments.
-            Assert.True(plugin.CompletionSources.Count > 1);
-            Assert.All(plugin.CompletionSources, source => Assert.True(
-                Encoding.UTF8.GetByteCount(source) <= ProviderCompactionService.MaxSourceTranscriptBytes + 4096));
-            Assert.Contains(plugin.CompletionSources, source => source.Contains("EXCHANGE_001 ", StringComparison.Ordinal));
-            var projected = plugin.LastCountedMessages!;
-            Assert.DoesNotContain(projected, message => message.Content?.Contains("EXCHANGE_001 ", StringComparison.Ordinal) == true);
-            Assert.Contains(projected, message => message.Content?.StartsWith($"EXCHANGE_{exchanges:D3} ", StringComparison.Ordinal) == true);
-            Assert.Contains(projected, message => message.Content == "Continue with the newest verbatim request.");
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var record = new NpgsqlCommand("""
-                    SELECT context_usage_unit, context_maximum_tokens FROM conversation_compactions
-                    WHERE conversation_id=@conversation AND status='succeeded'
-                    """, connection);
-                record.Parameters.AddWithValue("conversation", conversationId);
-                await using var reader = await record.ExecuteReaderAsync();
-                Assert.True(await reader.ReadAsync());
-                Assert.Equal("tokens", reader.GetString(0));
-                Assert.Equal(window, Convert.ToInt64(reader.GetValue(1)));
-                Assert.False(await reader.ReadAsync());
-            }
-
-            // The next boundary measures the compacted request below the trigger and
-            // does not plan or summarize again.
-            var completions = plugin.CompletionSources.Count;
-            var again = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(2, DateTimeOffset.UtcNow, result.UsageAfter!.Value, window, "tokens", 16, true),
-                CancellationToken.None);
-            Assert.Equal("not_needed", again.Status);
-            Assert.Equal(completions, plugin.CompletionSources.Count);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-    }
-
-    // Native continuation has no tokenizer: its maintenance keeps the labeled UTF-8
-    // storage-pressure maximum of 1 MiB, unaffected by the deferred text bound.
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NativeStoragePressureKeepsItsOneMebibyteByteMaximum(bool aboveTrigger)
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"native-pressure-{Guid.NewGuid():N}", "Native pressure owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_048_576, summaryContextMaximum: 1_048_576);
-            var native = provider with { Type = NativePressurePlugin.Type };
-            var adapters = new ProviderAdapterCatalog([plugin, new NativePressurePlugin()]);
-            var policy = new CompactionPolicySettings();
-            var service = new ProviderCompactionService(policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
-                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            // 70% of 1 MiB is 734,004 bytes.
-            var historyBytes = aboveTrigger ? 800_000 : 600_000;
-            var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id,
-                historyRepetitions: historyBytes / (6 * OlderRequirement.Length));
-
-            await maintenance.TryMaintainConversationAsync(owner.Id, conversationId, runId, native, CancellationToken.None);
-
-            Assert.Empty(plugin.PromptCounts);
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var record = new NpgsqlCommand("""
-                SELECT context_usage_unit, context_tokens_before, context_maximum_tokens FROM conversation_compactions
-                WHERE conversation_id=@conversation AND status='succeeded'
-                """, connection);
-            record.Parameters.AddWithValue("conversation", conversationId);
-            await using var reader = await record.ExecuteReaderAsync();
-            Assert.Equal(aboveTrigger, await reader.ReadAsync());
-            if (!aboveTrigger)
-            {
-                Assert.Empty(plugin.CompletionSources);
-                return;
-            }
-            Assert.Equal("utf8_bytes", reader.GetString(0));
-            Assert.True(Convert.ToInt64(reader.GetValue(1)) >= 734_004);
-            Assert.Equal(HarnessProviderLimits.MaxNativeContextContentBytes, Convert.ToInt64(reader.GetValue(2)));
-            Assert.Equal(1_048_576, HarnessProviderLimits.MaxNativeContextContentBytes);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-    }
-
     private sealed class NativePressurePlugin : IProviderPlugin, IProviderNativeContinuationCapability,
         IProviderInlineToolExecutionCapability, IProviderChatCapability, IProviderTurnExecutor
     {
@@ -1292,71 +426,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken) => throw new InvalidOperationException("Maintenance must not execute chat turns.");
         public Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             Task.FromResult("scope");
-    }
-
-    [PostgreSqlFact]
-    public async Task BoundaryTransientPressureCannotMasqueradeAsDurableCompactionSavings()
-    {
-        var connectionString = InstanceScope.ConnectionString!;
-        var configuration = CompactionConfiguration(
-            connectionString, $"boundary-savings-{Guid.NewGuid():N}", "Savings owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            var registry = new ProviderRegistryStore(configuration);
-            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000)
-            {
-                SummaryContent = new string('s', 2_000)
-            };
-            var adapters = new ProviderAdapterCatalog([plugin]);
-            var policy = new CompactionPolicySettings(70, 10, 16);
-            var service = new ProviderCompactionService(policy, registry, adapters);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
-                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
-                NullLogger<ConversationCompactionMaintenance>.Instance);
-            var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
-            var quiet = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 100, 10_000, "tokens", 1000, true),
-                CancellationToken.None);
-            Assert.Equal("not_needed", quiet.Status);
-            Assert.Empty(plugin.PromptCounts);
-            Assert.Empty(plugin.CompletionSources);
-
-            // Model input pressure may include live pixels and transient metadata
-            // that are absent from both durable before/after projections.
-            var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(2, DateTimeOffset.UtcNow, 9000, 10_000, "tokens", 1000, true),
-                CancellationToken.None);
-            Assert.Equal("not_needed", result.Status);
-            Assert.True(result.UsageAfter >= result.UsageBefore);
-            Assert.Single(plugin.CompletionSources);
-            Assert.True(plugin.PromptCounts[0] < 9000);
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            await using var verify = new NpgsqlCommand("""
-                SELECT c.active_compaction_id, cc.context_tokens_before, cc.error,
-                       cc.status, c.provider_continuation_id,
-                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id),
-                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id
-                        AND m.run_id IS NULL AND m.content LIKE 'Preserve this older requirement%')
-                FROM execution_scopes c JOIN conversation_compactions cc ON cc.conversation_id=c.conversation_id
-                WHERE c.conversation_id=@conversation AND c.kind='ordinary';
-                """, connection);
-            verify.Parameters.AddWithValue("conversation", conversationId);
-            await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
-            Assert.True(reader.IsDBNull(0));
-            Assert.Equal(plugin.PromptCounts[0], reader.GetInt64(1));
-            Assert.Contains("did not reduce projected context usage", reader.GetString(2));
-            Assert.Equal("failed", reader.GetString(3));
-            Assert.Equal("old-thread", reader.GetString(4));
-            Assert.Equal(7, reader.GetInt64(5));
-            Assert.Equal(6, reader.GetInt64(6));
-            Assert.False(await reader.ReadAsync());
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     private static async Task<(Guid ConversationId, Guid RunId)> InsertConversationHistoryAsync(
@@ -1679,6 +748,944 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 + message.ToolCalls.Sum(call => Encoding.UTF8.GetByteCount(
                     call.CallId + call.Name + call.ArgumentsJson)));
             return 1 + (bytes + bytesPerToken - 1) / bytesPerToken;
+        }
+    }
+
+    /// <summary>One of ConversationCompactionMaintenancePostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ConversationCompactionMaintenancePostgreSqlCases1
+    {
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task OversizedSingleMessageIsFullyCoveredAndCancellationStopsChunkExecution(bool cancel)
+        {
+            var owner = new CurrentUser(Guid.NewGuid(), "Chunk owner");
+            var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Compactor", ProviderTypes.Vllm,
+                new Uri("https://unused.invalid"), "model", TimeSpan.FromSeconds(10), true, 0);
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4995);
+            var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
+                new ChunkRegistry(provider), new ProviderAdapterCatalog([plugin]));
+            var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
+            var source = new RecentConversationSummarySource([HarnessMessage.User(evidence)]);
+            var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
+            var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 4096,
+                CancellationToken.None, "Preserve identifiers");
+            Assert.NotNull(prepared);
+            Assert.NotNull(prepared.Chunks);
+            Assert.InRange(prepared.Chunks.Count, 2, 64);
+            var reconstructed = new StringBuilder();
+            foreach (var chunk in prepared.Chunks)
+            {
+                Assert.True(chunk.PromptTokens + chunk.RequestedCompletionTokens <= admission.ContextMaximum);
+                var text = chunk.Messages.Last().Content!;
+                Assert.DoesNotContain("reference identity", text, StringComparison.Ordinal);
+                Assert.Contains("Preserve identifiers", text);
+                var start = text.IndexOf("FRAGMENT OFFSET", StringComparison.Ordinal);
+                start = text.IndexOf('\n', start) + 1;
+                reconstructed.Append(text[start..text.LastIndexOf(ProviderCompactionService.ConversationSourceCloseDelimiter, StringComparison.Ordinal)]);
+            }
+            Assert.Equal("NEW VERBATIM CONTEXT TO SUMMARIZE:\nUSER:\n" + evidence + "\n", reconstructed.ToString());
+            using var cancellation = new CancellationTokenSource();
+            if (cancel)
+            {
+                plugin.BeforeCompletion = () => { cancellation.Cancel(); return Task.CompletedTask; };
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token));
+                Assert.Single(plugin.CompletionSources);
+            }
+            else
+            {
+                var result = await service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token);
+                Assert.Equal(string.Join("\n\n", Enumerable.Repeat(
+                    ExactCompactionPlugin.Summary, prepared.Chunks.Count)), result.Content);
+                Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
+                Assert.Equal(prepared.Chunks.Count, plugin.CompletionSources.Count);
+
+                // Oversized output cannot silently discard a material fragment tail,
+                // nor can a partial chunk result be returned as a complete summary.
+                plugin.SummaryContent = new string('x', 2_000);
+                var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
+                    4096, CancellationToken.None);
+                Assert.NotNull(expanding);
+                Assert.NotNull(expanding.Chunks);
+                var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                    service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
+                Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
+            }
+            var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
+                new ConversationSummaryAdmission(20), 512, CancellationToken.None);
+            Assert.Null(impossible);
+        }
+
+        [PostgreSqlFact]
+        public Task ManualCompactionBypassesThresholdAndPassesHintToAdmittedSummary()
+            => VerifyManualCompactionAsync(changeSource: false);
+
+        [PostgreSqlFact]
+        public Task StrictUserTemplateCompactsWithValidMeasurementsAndExactFinalAdmission()
+            => VerifyManualCompactionAsync(changeSource: false, requireUser: true);
+
+        [PostgreSqlTheory]
+        [InlineData("system")]
+        [InlineData("steering")]
+        [InlineData("provider")]
+        [InlineData("settings")]
+        public Task CountedContextChangesDuringSummaryPreventPublication(string mutation)
+            => VerifyManualCompactionAsync(changeSource: true, mutation: mutation);
+
+        [PostgreSqlFact]
+        public Task ManualCompactionRetainsProjectionWhenSourceChangesDuringSummary()
+            => VerifyManualCompactionAsync(changeSource: true);
+
+        [PostgreSqlFact]
+        public Task ManualCompactionRunsWithoutAnActiveTurnInTheOrdinaryScope()
+            => VerifyManualCompactionAsync(changeSource: false, ordinaryScope: true);
+
+        [PostgreSqlFact]
+        public Task ManualCompactionCancellationFailsPendingAttemptAndRetainsProjection()
+            => VerifyManualCompactionAsync(changeSource: false, cancelDuringSummary: true);
+
+        [PostgreSqlFact]
+        public async Task StartupRecoveryFailsPendingCompactionAndRetainsVerbatimContext()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"compaction-recovery-{Guid.NewGuid():N}", "Recovery owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var (conversationId, runId) = await InsertConversationHistoryAsync(
+                    connectionString, owner.Id);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO conversation_compactions (
+                            id, owner_user_id, conversation_id, trigger_run_id, status,
+                            cutoff_kind, cutoff_source_id, cutoff_created_at,
+                            source_unit_count, source_rendered_tokens, source_digest, model,
+                            context_tokens_before, context_maximum_tokens, context_usage_unit)
+                        VALUES (
+                            @id, @owner, @conversation, @run, 'pending',
+                            'run', @run, clock_timestamp(), 1, 100,
+                            repeat('b', 64), 'summary-model', 150, 200, 'tokens');
+                        """, connection);
+                    insert.Parameters.AddWithValue("id", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("conversation", conversationId);
+                    insert.Parameters.AddWithValue("run", runId);
+                    await insert.ExecuteNonQueryAsync();
+                }
+
+                await RunWorker.FailInterruptedRunsAsync(connectionString);
+
+                await using var verifyConnection = new NpgsqlConnection(connectionString);
+                await verifyConnection.OpenAsync();
+                await using var verify = new NpgsqlCommand("""
+                    SELECT cc.status, cc.content, cc.error, cc.completed_at IS NOT NULL,
+                           c.active_compaction_id
+                    FROM conversation_compactions cc
+                    INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
+                    WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation;
+                    """, verifyConnection);
+                verify.Parameters.AddWithValue("owner", owner.Id);
+                verify.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await verify.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("failed", reader.GetString(0));
+                Assert.True(reader.IsDBNull(1));
+                Assert.Contains("verbatim context was retained", reader.GetString(2),
+                    StringComparison.Ordinal);
+                Assert.True(reader.GetBoolean(3));
+                Assert.True(reader.IsDBNull(4));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task MaintenancePublishesAnInspectableCompactionAndInvalidatesContinuationAtomically()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"conversation-maintenance-{Guid.NewGuid():N}", "Compaction owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(
+                    await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                // This tests publication and receipt savings, not a summary-provider
+                // capacity failure. Size summary admission from its actual contract
+                // and fixture source while retaining the 200-token foreground model.
+                const int historyRepetitions = 4;
+                var summaryInput = ProviderCompactionService.BuildRecentConversationMessages(
+                    FixtureSummarySource(historyRepetitions),
+                    RuntimeSettingsDefaults.DefaultRecentSummaryTargetCharacters);
+                var plugin = new ExactCompactionPlugin(provider.Type,
+                    summaryContextMaximum: ExactCompactionPlugin.Count(summaryInput) + 16);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var compactionService = new ProviderCompactionService(
+                    new CompactionPolicySettings(30, 10, 16),
+                    registry,
+                    adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(
+                    configuration,
+                    new CompactionPolicySettings(30, 10, 16),
+                    new StaticRuntimeSettingsAccessor(16),
+                    adapters,
+                    compactionService,
+                    broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+
+                var (conversationId, runId) = await InsertConversationHistoryAsync(
+                    connectionString, owner.Id, historyRepetitions: historyRepetitions);
+
+                await maintenance.TryMaintainConversationAsync(
+                    owner.Id, conversationId, runId, provider, CancellationToken.None);
+
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT cc.status, cc.content, cc.recent_content, cc.context_tokens_before,
+                           cc.context_tokens_after, cc.context_maximum_tokens,
+                           cc.context_usage_unit, cc.source_unit_count,
+                           cc.completed_at IS NOT NULL,
+                           c.active_compaction_id = cc.id,
+                           c.provider_continuation_id, c.provider_continuation_fingerprint,
+                           cc.protected_suffix_rendered_tokens, cc.error
+                    FROM conversation_compactions cc
+                    INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
+                    WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.GetString(0) == "succeeded",
+                    reader.IsDBNull(13) ? "Maintenance did not publish a successful candidate." : reader.GetString(13));
+                Assert.Equal("", reader.GetString(1));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+                Assert.True(reader.GetInt64(3) > 0);
+                Assert.InRange(reader.GetInt64(4), 0, reader.GetInt64(3) - 1);
+                Assert.Equal(ExactCompactionPlugin.ContextMaximum, reader.GetInt64(5));
+                Assert.Equal("tokens", reader.GetString(6));
+                Assert.True(reader.GetInt64(7) >= 1);
+                Assert.True(reader.GetBoolean(8));
+                Assert.True(reader.GetBoolean(9));
+                Assert.True(reader.IsDBNull(10));
+                Assert.True(reader.IsDBNull(11));
+                Assert.True(reader.GetInt64(12) > 0);
+                await reader.DisposeAsync();
+
+                var contextService = new ConversationContextService(
+                    configuration, adapters, new ProviderPluginDescriptorCatalog(adapters));
+                Assert.NotNull(await contextService.EstimateAsync(
+                    conversationId, owner.Id, null, CancellationToken.None));
+                Assert.Single(plugin.LastCountedMessages!, message =>
+                    message.Content?.Contains(
+                        HarnessTranscript.CompactionBoundaryPrefix,
+                        StringComparison.Ordinal) == true);
+
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversationId}/compactions");
+                response.EnsureSuccessStatusCode();
+                using var document = JsonDocument.Parse(
+                    await response.Content.ReadAsStringAsync());
+                var item = Assert.Single(document.RootElement.EnumerateArray());
+                Assert.Equal("succeeded", item.GetProperty("status").GetString());
+                Assert.Equal("tokens", item.GetProperty("contextUsageUnit").GetString());
+                Assert.Equal(JsonValueKind.Number, item.GetProperty("contextUsageAfter").ValueKind);
+                Assert.Equal("", item.GetProperty("archiveContent").GetString());
+                Assert.Equal(ExactCompactionPlugin.Summary,
+                    item.GetProperty("recentContent").GetString());
+                Assert.True(item.GetProperty("active").GetBoolean());
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public Task MaintenanceChunksTheWholeEligiblePrefixWhenItExceedsProviderCapacity()
+            => VerifyAdmissiblePrefixAsync(insufficientSavings: false);
+
+        [PostgreSqlFact]
+        public Task MeasurementOverflowUsesBoundedFragmentsWithoutLeavingHistoryBehind()
+            => VerifyAdmissiblePrefixAsync(insufficientSavings: false, measurementOverflow: true);
+
+        [PostgreSqlFact]
+        public Task MaintenanceRetainsProjectionWhenReceiptOverheadEliminatesSavings()
+            => VerifyAdmissiblePrefixAsync(insufficientSavings: true);
+    }
+
+    /// <summary>One of ConversationCompactionMaintenancePostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ConversationCompactionMaintenancePostgreSqlCases2
+    {
+        [PostgreSqlFact]
+        public Task TinyFirstGroupCannotBlockAnOversizedCompletedRun()
+            => VerifyAdmissiblePrefixAsync(insufficientSavings: false, oversizedRun: true);
+
+        [PostgreSqlFact]
+        public async Task NextMaintenanceRollsPriorSlotsIntoArchiveAndSummarizesOnlyFreshSuffix()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"dual-slot-maintenance-{Guid.NewGuid():N}", "Dual slot owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(
+                    await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                // This verifies slot routing, not summarizer chunking. Keep foreground
+                // pressure at 200 while allowing the full summarizer contract and source.
+                var plugin = new ExactCompactionPlugin(provider.Type, summaryContextMaximum: 1_000);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(30, 10, 16);
+                var compactionService = new ProviderCompactionService(
+                    policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(
+                    configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
+                    compactionService, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var (conversationId, firstRunId) = await InsertConversationHistoryAsync(
+                    connectionString, owner.Id);
+
+                await maintenance.TryMaintainConversationAsync(
+                    owner.Id, conversationId, firstRunId, provider, CancellationToken.None);
+
+                var secondRunId = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var append = new NpgsqlCommand("""
+                        UPDATE runs
+                        SET status = 'succeeded', completed_at = clock_timestamp()
+                        WHERE id = @first_run AND owner_user_id = @owner;
+                        INSERT INTO messages (
+                            id, owner_user_id, conversation_id, run_id, run_sequence,
+                            role, content, created_at)
+                        VALUES (gen_random_uuid(), @owner, @conversation, @first_run, 1,
+                                'assistant', 'Completed the formerly protected request.',
+                                clock_timestamp());
+                        INSERT INTO messages (
+                            id, owner_user_id, conversation_id, role, content, created_at)
+                        VALUES
+                            (gen_random_uuid(), @owner, @conversation, 'user',
+                             repeat('fresh requirement ', 12), clock_timestamp() + interval '1 second'),
+                            (gen_random_uuid(), @owner, @conversation, 'assistant',
+                             repeat('fresh answer ', 12), clock_timestamp() + interval '2 seconds');
+                        INSERT INTO runs (
+                            id, owner_user_id, conversation_id, status, created_at, started_at)
+                        VALUES (@second_run, @owner, @conversation, 'running',
+                                clock_timestamp() + interval '3 seconds',
+                                clock_timestamp() + interval '3 seconds');
+                        INSERT INTO messages (
+                            id, owner_user_id, conversation_id, run_id, run_sequence,
+                            role, content, created_at)
+                        VALUES (gen_random_uuid(), @owner, @conversation, @second_run, 0,
+                                'user', 'Newest protected request.',
+                                clock_timestamp() + interval '3 seconds');
+                        """, connection);
+                    append.Parameters.AddWithValue("first_run", firstRunId);
+                    append.Parameters.AddWithValue("second_run", secondRunId);
+                    append.Parameters.AddWithValue("owner", owner.Id);
+                    append.Parameters.AddWithValue("conversation", conversationId);
+                    await append.ExecuteNonQueryAsync();
+                }
+
+                await maintenance.TryMaintainConversationAsync(
+                    owner.Id, conversationId, secondRunId, provider, CancellationToken.None);
+
+                await using var verifyConnection = new NpgsqlConnection(connectionString);
+                await verifyConnection.OpenAsync();
+                await using var verify = new NpgsqlCommand("""
+                    SELECT cc.parent_compaction_id, cc.content, cc.recent_content,
+                           cc.id = c.active_compaction_id
+                    FROM conversation_compactions cc
+                    INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
+                    WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
+                    ORDER BY cc.created_at, cc.id;
+                    """, verifyConnection);
+                verify.Parameters.AddWithValue("owner", owner.Id);
+                verify.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await verify.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.IsDBNull(0));
+                Assert.Equal("", reader.GetString(1));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+                Assert.False(reader.GetBoolean(3));
+                Assert.True(await reader.ReadAsync());
+                Assert.False(reader.IsDBNull(0));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+                Assert.True(reader.GetBoolean(3));
+                Assert.False(await reader.ReadAsync());
+
+                Assert.Equal(3, plugin.CompletionSources.Count);
+                Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[1],
+                    StringComparison.Ordinal);
+                Assert.Contains("NEWER COMPACTED SUMMARY", plugin.CompletionSources[2],
+                    StringComparison.Ordinal);
+                Assert.DoesNotContain("REFERENCE ONLY", plugin.CompletionSources[1], StringComparison.Ordinal);
+                Assert.All(plugin.CompletionSources, source => Assert.DoesNotContain(
+                    HarnessTranscript.CompactionBoundaryPrefix, source, StringComparison.Ordinal));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task NextMaintenanceBoundsAnUpgradedArchiveOnlySummary()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"legacy-slot-maintenance-{Guid.NewGuid():N}", "Legacy slot owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(
+                    await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_000);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(1, 10, 16);
+                var compactionService = new ProviderCompactionService(
+                    policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(
+                    configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters,
+                    compactionService, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var (conversationId, runId) = await InsertConversationHistoryAsync(
+                    connectionString, owner.Id);
+                var legacyCompactionId = Guid.NewGuid();
+
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("""
+                        WITH cutoff AS (
+                            SELECT id, created_at
+                            FROM messages
+                            WHERE owner_user_id = @owner AND conversation_id = @conversation
+                              AND run_id IS NULL AND role = 'assistant'
+                            ORDER BY created_at, id
+                            LIMIT 1
+                        )
+                        INSERT INTO conversation_compactions (
+                            id, owner_user_id, conversation_id, status,
+                            cutoff_kind, cutoff_source_id, cutoff_created_at,
+                            source_unit_count, source_rendered_tokens, source_digest,
+                            output_rendered_tokens, model, content, recent_content, completed_at)
+                        SELECT @compaction, @owner, @conversation, 'succeeded',
+                               'ordinary_turn', cutoff.id, cutoff.created_at,
+                               1, 20, repeat('b', 64), 10, 'legacy-summary-model',
+                               repeat('Legacy single-slot summary.', 20), '', clock_timestamp()
+                        FROM cutoff;
+                        UPDATE execution_scopes
+                        SET active_compaction_id = @compaction
+                        WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
+                        """, connection);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("conversation", conversationId);
+                    seed.Parameters.AddWithValue("compaction", legacyCompactionId);
+                    Assert.Equal(2, await seed.ExecuteNonQueryAsync());
+                }
+
+                await maintenance.TryMaintainConversationAsync(
+                    owner.Id, conversationId, runId, provider, CancellationToken.None);
+
+                Assert.Equal(2, plugin.CompletionSources.Count);
+                Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[0],
+                    StringComparison.Ordinal);
+                Assert.Contains("OLDER ARCHIVE SUMMARY:\nLegacy single-slot summary.",
+                    plugin.CompletionSources[1], StringComparison.Ordinal);
+                Assert.Contains("within 4096 characters", plugin.CompletionSources[1],
+                    StringComparison.Ordinal);
+
+                await using var verifyConnection = new NpgsqlConnection(connectionString);
+                await verifyConnection.OpenAsync();
+                await using var verify = new NpgsqlCommand("""
+                    SELECT cc.parent_compaction_id, cc.content, cc.recent_content
+                    FROM execution_scopes c
+                    INNER JOIN conversation_compactions cc ON cc.id = c.active_compaction_id
+                    WHERE c.conversation_id = @conversation AND c.kind='ordinary' AND c.owner_user_id = @owner;
+                    """, verifyConnection);
+                verify.Parameters.AddWithValue("conversation", conversationId);
+                verify.Parameters.AddWithValue("owner", owner.Id);
+                await using var reader = await verify.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(legacyCompactionId, reader.GetGuid(0));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(1));
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ToolPairMaintenanceCountsTheActiveConversationSummary()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"tool-pair-after-conversation-{Guid.NewGuid():N}",
+                "Tool-pair owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(
+                    await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(70, 10, 16);
+                var compactionService = new ProviderCompactionService(
+                    policy, registry, adapters);
+                var maintenance = new ToolPairCompactionMaintenance(
+                    configuration, policy, adapters, compactionService,
+                    NullLogger<ToolPairCompactionMaintenance>.Instance);
+                var (conversationId, toolId) = await InsertCompactedToolHistoryAsync(
+                    connectionString, owner.Id);
+
+                await maintenance.MaintainConversationAsync(
+                    owner.Id, conversationId, provider, DateTime.UtcNow,
+                    CancellationToken.None);
+
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT te.provider_pair_summary,
+                           te.provider_pair_compacted_at IS NOT NULL,
+                           c.provider_continuation_id,
+                           c.provider_continuation_fingerprint
+                    FROM tool_executions te
+                    INNER JOIN execution_scopes c ON c.conversation_id = te.conversation_id AND c.kind='ordinary'
+                    WHERE te.id = @tool AND te.owner_user_id = @owner;
+                    """, connection);
+                command.Parameters.AddWithValue("tool", toolId);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(0));
+                Assert.True(reader.GetBoolean(1));
+                Assert.True(reader.IsDBNull(2));
+                Assert.True(reader.IsDBNull(3));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ActiveRunCompactionMeasuresWholeSuffixesWithLogarithmicProviderCalls()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"active-suffix-{Guid.NewGuid():N}", "Suffix owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(70, 1000, 16);
+                var service = new ProviderCompactionService(policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                    new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO tool_executions (
+                            id, owner_user_id, agent_id, conversation_id, run_id,
+                            sequence, run_sequence, provider_call_id, provider_turn_id,
+                            provider_tool_name, provider_arguments_json, provider_result_content,
+                            command, status, stdout, stderr, exit_code,
+                            requested_at, started_at, completed_at)
+                        SELECT gen_random_uuid(), @owner, c.agent_id, c.id, @run,
+                               n, n, 'iteration-' || n, gen_random_uuid(),
+                               'exec', '{}', repeat('iteration evidence ', 10),
+                               'inspect', 'succeeded', '', '', 0,
+                               clock_timestamp(), clock_timestamp(), clock_timestamp()
+                        FROM conversations c CROSS JOIN generate_series(1, 256) n
+                        WHERE c.id=@conversation;
+                        """, connection);
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("conversation", conversationId);
+                    insert.Parameters.AddWithValue("run", runId);
+                    Assert.Equal(256, await insert.ExecuteNonQueryAsync());
+                }
+                var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                    new ContextRequestMeasurement(256, DateTimeOffset.UtcNow, 19_000, 20_000, "tokens", 1000, true),
+                    CancellationToken.None);
+                Assert.Equal("compacted", result.Status);
+                Assert.Equal(ConversationCompactionProjection.ProviderTurnKind, result.CutoffKind);
+                Assert.True(result.ProtectedSuffixUsage >= 1000);
+                // Includes canonical before, baseline, source, and both after checks.
+                // The old one-call-per-group implementation exceeds 256 calls here.
+                Assert.InRange(plugin.PromptCounts.Count, 5, 24);
+                var retainedCalls = plugin.LastCountedMessages!.SelectMany(message => message.ToolCalls).ToArray();
+                Assert.InRange(retainedCalls.Length, 2, 255);
+                Assert.Equal("iteration-256", retainedCalls[^1].CallId);
+                Assert.Single(plugin.LastCountedMessages!, message =>
+                    message.Kind == HarnessMessageKind.User && message.Content == "Continue with the newest verbatim request.");
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        // Run-less ordinary turns precede the large run when ordinaryHistory is set; later
+        // short runs follow it, the last one still running (the trigger) when activeRun is set.
+        [PostgreSqlTheory]
+        [InlineData(true, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        [InlineData(false, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        [InlineData(true, 3, false, 64, ConversationCompactionProjection.OrdinaryTurnKind)]
+        [InlineData(true, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        [InlineData(false, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        [InlineData(true, 3, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        [InlineData(false, 1, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
+        public async Task CompactionSplitsACompletedRunThatWouldOverrunTheProtectedSuffix(
+            bool ordinaryHistory, int laterRuns, bool activeRun, int iterations, string expectedCutoffKind)
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"completed-split-{Guid.NewGuid():N}", "Completed split owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                // Protected target 1,000 tokens; its cap is 25% of the 20,000-token window.
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(70, 1000, 16);
+                var service = new ProviderCompactionService(policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                    new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var (conversationId, largeRunId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+                var activeRunId = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    // One completed run of many provider turns, then the short later runs.
+                    // Without ordinary history, whole groups leave no prefix before the large run.
+                    await using var history = new NpgsqlCommand("""
+                        DELETE FROM messages WHERE conversation_id=@conversation AND run_id IS NULL AND NOT @ordinary;
+                        UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+                        INSERT INTO tool_executions (
+                            id, owner_user_id, agent_id, conversation_id, run_id,
+                            sequence, run_sequence, provider_call_id, provider_turn_id,
+                            provider_tool_name, provider_arguments_json, provider_result_content,
+                            command, status, stdout, stderr, exit_code,
+                            requested_at, started_at, completed_at)
+                        SELECT gen_random_uuid(), @owner, c.agent_id, c.id, @run,
+                               n, n, 'iteration-' || n, gen_random_uuid(),
+                               'exec', '{}', repeat('iteration evidence ', 20),
+                               'inspect', 'succeeded', '', '', 0,
+                               clock_timestamp(), clock_timestamp(), clock_timestamp()
+                        FROM conversations c CROSS JOIN generate_series(1, @iterations) n
+                        WHERE c.id=@conversation;
+                        WITH later AS (
+                            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                            SELECT CASE WHEN @active AND n = @later_runs THEN @active_run ELSE gen_random_uuid() END,
+                                   @owner, @conversation,
+                                   CASE WHEN @active AND n = @later_runs THEN 'running' ELSE 'succeeded' END,
+                                   clock_timestamp() + n * interval '1 second',
+                                   CASE WHEN @active AND n = @later_runs THEN NULL
+                                        ELSE clock_timestamp() + n * interval '1 second' END
+                            FROM generate_series(1, @later_runs) n
+                            RETURNING id, started_at)
+                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
+                        SELECT gen_random_uuid(), @owner, @conversation, id, 0, 'user', 'Short follow-up.', started_at
+                        FROM later;
+                        """, connection);
+                    history.Parameters.AddWithValue("owner", owner.Id);
+                    history.Parameters.AddWithValue("conversation", conversationId);
+                    history.Parameters.AddWithValue("run", largeRunId);
+                    history.Parameters.AddWithValue("ordinary", ordinaryHistory);
+                    history.Parameters.AddWithValue("iterations", iterations);
+                    history.Parameters.AddWithValue("later_runs", laterRuns);
+                    history.Parameters.AddWithValue("active", activeRun);
+                    history.Parameters.AddWithValue("active_run", activeRunId);
+                    await history.ExecuteNonQueryAsync();
+                }
+                Task<ConversationCompactionOutcome> CompactOnceAsync() => activeRun
+                    ? maintenance.CompactAsync(owner.Id, conversationId, activeRunId, provider, null, CancellationToken.None)
+                    : maintenance.CompactOrdinaryAsync(owner.Id, conversationId, provider, CancellationToken.None);
+
+                var result = await CompactOnceAsync();
+
+                Assert.Equal("compacted", result.Status);
+                Assert.Equal(expectedCutoffKind, result.CutoffKind);
+                if (expectedCutoffKind == ConversationCompactionProjection.ProviderTurnKind)
+                {
+                    Assert.InRange(result.ProtectedSuffixUsage!.Value, 1000, 20_000 / 4);
+                    await using var connection = new NpgsqlConnection(connectionString);
+                    await connection.OpenAsync();
+                    await using var cutoffRun = new NpgsqlCommand(
+                        "SELECT DISTINCT run_id FROM tool_executions WHERE provider_turn_id=@turn", connection);
+                    cutoffRun.Parameters.AddWithValue("turn", result.CutoffSourceId!.Value);
+                    Assert.Equal(largeRunId, await cutoffRun.ExecuteScalarAsync());
+                }
+                // The published cutoff projects cleanly for the next maintenance pass.
+                var next = await CompactOnceAsync();
+                Assert.NotEqual("failed", next.Status);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public Task BytePressureAcceptsRetainedArgumentsOutsideTheContentBudget()
+            => VerifyBytePressureBatchAsync(oversizedContent: false);
+
+        [PostgreSqlFact]
+        public Task BytePressureRejectsAnIndivisibleOversizedContentBatchWithoutSummarizing()
+            => VerifyBytePressureBatchAsync(oversizedContent: true);
+
+        // A 1,048,576-token window at a realistic 4 bytes per token: about 3 MiB of
+        // history crosses the 70% token trigger. Maintenance must measure it in
+        // tokens, summarize the eligible prefix in admissible fragments, keep the
+        // protected suffix, and leave usage well below the trigger without rework.
+        [PostgreSqlFact]
+        public async Task LargeTranscriptTokenCompactionChunksAdmissibleSummariesAndConverges()
+        {
+            const int window = 1_048_576;
+            const int exchanges = 64;
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"large-token-{Guid.NewGuid():N}", "Large token owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: window, bytesPerToken: 4);
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings();
+                var service = new ProviderCompactionService(policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                    new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var conversationId = Guid.NewGuid();
+                var runId = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand("""
+                        INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                        VALUES (@agent, @owner, 'Large history agent', 'Follow the durable requirements.');
+                        INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model)
+                        VALUES (@conversation, @owner, @agent, 'Large history', @provider, @model);
+                        INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                        SELECT gen_random_uuid(), @owner, @conversation, role,
+                               CASE WHEN role = 'user'
+                                   THEN 'REQUEST_' || lpad(n::text, 3, '0') || ' ' || repeat('Update the parser and keep the tests passing. ', 20)
+                                   ELSE 'EXCHANGE_' || lpad(n::text, 3, '0') || ' ' || repeat('The build output and edited file contents follow for review. ', 790)
+                               END,
+                               clock_timestamp() - make_interval(secs => (@exchanges - n) * 2 + CASE WHEN role = 'user' THEN 2 ELSE 1 END)
+                        FROM generate_series(1, @exchanges) n CROSS JOIN (VALUES ('user'), ('assistant')) AS roles(role);
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                        VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user',
+                                'Continue with the newest verbatim request.');
+                        """, connection);
+                    command.Parameters.AddWithValue("agent", Guid.NewGuid());
+                    command.Parameters.AddWithValue("owner", owner.Id);
+                    command.Parameters.AddWithValue("conversation", conversationId);
+                    command.Parameters.AddWithValue("provider", provider.Id);
+                    command.Parameters.AddWithValue("model", provider.Model);
+                    command.Parameters.AddWithValue("run", runId);
+                    command.Parameters.AddWithValue("exchanges", exchanges);
+                    await command.ExecuteNonQueryAsync();
+                }
+                var trigger = ConversationCompactionPlanner.TriggerTokens(window, policy.TriggerPercentage);
+
+                var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                    new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 800_000, window, "tokens", 16, true),
+                    CancellationToken.None);
+
+                Assert.Equal("compacted", result.Status);
+                Assert.Equal("tokens", result.UsageUnit);
+                Assert.True(result.UsageBefore >= trigger, $"Compaction began at {result.UsageBefore} tokens.");
+                Assert.True(result.UsageAfter < trigger / 4, $"Compaction left {result.UsageAfter} tokens.");
+                Assert.True(result.ProtectedSuffixUsage >= policy.ProtectedSuffixTokens);
+                // The multi-MiB prefix exceeds the summarizer's 1 MiB source bound, so
+                // it is summarized in independently admitted chronological fragments.
+                Assert.True(plugin.CompletionSources.Count > 1);
+                Assert.All(plugin.CompletionSources, source => Assert.True(
+                    Encoding.UTF8.GetByteCount(source) <= ProviderCompactionService.MaxSourceTranscriptBytes + 4096));
+                Assert.Contains(plugin.CompletionSources, source => source.Contains("EXCHANGE_001 ", StringComparison.Ordinal));
+                var projected = plugin.LastCountedMessages!;
+                Assert.DoesNotContain(projected, message => message.Content?.Contains("EXCHANGE_001 ", StringComparison.Ordinal) == true);
+                Assert.Contains(projected, message => message.Content?.StartsWith($"EXCHANGE_{exchanges:D3} ", StringComparison.Ordinal) == true);
+                Assert.Contains(projected, message => message.Content == "Continue with the newest verbatim request.");
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var record = new NpgsqlCommand("""
+                        SELECT context_usage_unit, context_maximum_tokens FROM conversation_compactions
+                        WHERE conversation_id=@conversation AND status='succeeded'
+                        """, connection);
+                    record.Parameters.AddWithValue("conversation", conversationId);
+                    await using var reader = await record.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    Assert.Equal("tokens", reader.GetString(0));
+                    Assert.Equal(window, Convert.ToInt64(reader.GetValue(1)));
+                    Assert.False(await reader.ReadAsync());
+                }
+
+                // The next boundary measures the compacted request below the trigger and
+                // does not plan or summarize again.
+                var completions = plugin.CompletionSources.Count;
+                var again = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                    new ContextRequestMeasurement(2, DateTimeOffset.UtcNow, result.UsageAfter!.Value, window, "tokens", 16, true),
+                    CancellationToken.None);
+                Assert.Equal("not_needed", again.Status);
+                Assert.Equal(completions, plugin.CompletionSources.Count);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        // Native continuation has no tokenizer: its maintenance keeps the labeled UTF-8
+        // storage-pressure maximum of 1 MiB, unaffected by the deferred text bound.
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task NativeStoragePressureKeepsItsOneMebibyteByteMaximum(bool aboveTrigger)
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"native-pressure-{Guid.NewGuid():N}", "Native pressure owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_048_576, summaryContextMaximum: 1_048_576);
+                var native = provider with { Type = NativePressurePlugin.Type };
+                var adapters = new ProviderAdapterCatalog([plugin, new NativePressurePlugin()]);
+                var policy = new CompactionPolicySettings();
+                var service = new ProviderCompactionService(policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                    new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                // 70% of 1 MiB is 734,004 bytes.
+                var historyBytes = aboveTrigger ? 800_000 : 600_000;
+                var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id,
+                    historyRepetitions: historyBytes / (6 * OlderRequirement.Length));
+
+                await maintenance.TryMaintainConversationAsync(owner.Id, conversationId, runId, native, CancellationToken.None);
+
+                Assert.Empty(plugin.PromptCounts);
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var record = new NpgsqlCommand("""
+                    SELECT context_usage_unit, context_tokens_before, context_maximum_tokens FROM conversation_compactions
+                    WHERE conversation_id=@conversation AND status='succeeded'
+                    """, connection);
+                record.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await record.ExecuteReaderAsync();
+                Assert.Equal(aboveTrigger, await reader.ReadAsync());
+                if (!aboveTrigger)
+                {
+                    Assert.Empty(plugin.CompletionSources);
+                    return;
+                }
+                Assert.Equal("utf8_bytes", reader.GetString(0));
+                Assert.True(Convert.ToInt64(reader.GetValue(1)) >= 734_004);
+                Assert.Equal(HarnessProviderLimits.MaxNativeContextContentBytes, Convert.ToInt64(reader.GetValue(2)));
+                Assert.Equal(1_048_576, HarnessProviderLimits.MaxNativeContextContentBytes);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task BoundaryTransientPressureCannotMasqueradeAsDurableCompactionSavings()
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var configuration = CompactionConfiguration(
+                connectionString, $"boundary-savings-{Guid.NewGuid():N}", "Savings owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                var registry = new ProviderRegistryStore(configuration);
+                var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+                var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000)
+                {
+                    SummaryContent = new string('s', 2_000)
+                };
+                var adapters = new ProviderAdapterCatalog([plugin]);
+                var policy = new CompactionPolicySettings(70, 10, 16);
+                var service = new ProviderCompactionService(policy, registry, adapters);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                    new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                    NullLogger<ConversationCompactionMaintenance>.Instance);
+                var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+                var quiet = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                    new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 100, 10_000, "tokens", 1000, true),
+                    CancellationToken.None);
+                Assert.Equal("not_needed", quiet.Status);
+                Assert.Empty(plugin.PromptCounts);
+                Assert.Empty(plugin.CompletionSources);
+
+                // Model input pressure may include live pixels and transient metadata
+                // that are absent from both durable before/after projections.
+                var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                    new ContextRequestMeasurement(2, DateTimeOffset.UtcNow, 9000, 10_000, "tokens", 1000, true),
+                    CancellationToken.None);
+                Assert.Equal("not_needed", result.Status);
+                Assert.True(result.UsageAfter >= result.UsageBefore);
+                Assert.Single(plugin.CompletionSources);
+                Assert.True(plugin.PromptCounts[0] < 9000);
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var verify = new NpgsqlCommand("""
+                    SELECT c.active_compaction_id, cc.context_tokens_before, cc.error,
+                           cc.status, c.provider_continuation_id,
+                           (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id),
+                           (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id
+                            AND m.run_id IS NULL AND m.content LIKE 'Preserve this older requirement%')
+                    FROM execution_scopes c JOIN conversation_compactions cc ON cc.conversation_id=c.conversation_id
+                    WHERE c.conversation_id=@conversation AND c.kind='ordinary';
+                    """, connection);
+                verify.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await verify.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.IsDBNull(0));
+                Assert.Equal(plugin.PromptCounts[0], reader.GetInt64(1));
+                Assert.Contains("did not reduce projected context usage", reader.GetString(2));
+                Assert.Equal("failed", reader.GetString(3));
+                Assert.Equal("old-thread", reader.GetString(4));
+                Assert.Equal(7, reader.GetInt64(5));
+                Assert.Equal(6, reader.GetInt64(6));
+                Assert.False(await reader.ReadAsync());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
     }
 }

@@ -45,71 +45,75 @@ public sealed partial class RunWorkerPostgreSqlTests
         return (string)(await command.ExecuteScalarAsync(TestContext.Current.CancellationToken))!;
     }
 
-    [PostgreSqlFact]
-    public async Task LeakedChannelMarkupIsStoredStreamedAndReplayedAsReasoningAndReply()
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerReasoningMarkupCases
     {
-        var fixture = await CreateFixture();
-        try
+        [PostgreSqlFact]
+        public async Task LeakedChannelMarkupIsStoredStreamedAndReplayedAsReasoningAndReply()
         {
-            await SetEarlierAssistantAsync(fixture, LegacyLeak);
-            var requests = new List<JsonElement>();
-            using var client = new HttpClient(new StubHandler(async request =>
+            var fixture = await CreateFixture();
+            try
             {
-                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
-                requests.Add(body.RootElement.Clone());
-                return Sse(HttpStatusCode.OK, MarkupStream("<|chan", "nel>s\nthou", "ght\nREASON", "ING<chan", "nel|>REP", "LY"));
-            }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
-            using var broadcaster = new AssistantDeltaBroadcaster();
-            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
-            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+                await SetEarlierAssistantAsync(fixture, LegacyLeak);
+                var requests = new List<JsonElement>();
+                using var client = new HttpClient(new StubHandler(async request =>
+                {
+                    using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                    requests.Add(body.RootElement.Clone());
+                    return Sse(HttpStatusCode.OK, MarkupStream("<|chan", "nel>s\nthou", "ght\nREASON", "ING<chan", "nel|>REP", "LY"));
+                }));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+                using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
 
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim, broadcaster,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label);
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim, broadcaster,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label);
 
-            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
-            Assert.Equal(
-                [
-                    new TextualTurnRow("user", 0, "Second user"),
-                    new TextualTurnRow("reasoning", 1, "thought\nREASONING"),
-                    new TextualTurnRow("assistant", 2, "REPLY")
-                ],
-                await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
+                Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+                Assert.Equal(
+                    [
+                        new TextualTurnRow("user", 0, "Second user"),
+                        new TextualTurnRow("reasoning", 1, "thought\nREASONING"),
+                        new TextualTurnRow("assistant", 2, "REPLY")
+                    ],
+                    await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
 
-            var live = new List<AssistantDeltaBroadcaster.DeltaEvent>();
-            while (subscription.Reader.TryRead(out var item)) live.Add(item);
-            Assert.Equal("REPLY", string.Concat(live.Where(item => !item.Reasoning && item.Text is not null).Select(item => item.Text)));
-            Assert.Equal("thought\nREASONING", string.Concat(live.Where(item => item.Reasoning && item.Text is not null).Select(item => item.Text)));
+                var live = new List<AssistantDeltaBroadcaster.DeltaEvent>();
+                while (subscription.Reader.TryRead(out var item)) live.Add(item);
+                Assert.Equal("REPLY", string.Concat(live.Where(item => !item.Reasoning && item.Text is not null).Select(item => item.Text)));
+                Assert.Equal("thought\nREASONING", string.Concat(live.Where(item => item.Reasoning && item.Text is not null).Select(item => item.Text)));
 
-            // The earlier leak replays as its visible reply only; its stored row is unchanged.
-            var request = Assert.Single(requests);
-            var earlier = RequestMessages(request).Single(message => message.GetProperty("role").GetString() == "assistant");
-            Assert.Equal("EARLIER REPLY", earlier.GetProperty("content").GetString());
-            Assert.Equal(LegacyLeak, await ReadEarlierAssistantAsync(fixture));
+                // The earlier leak replays as its visible reply only; its stored row is unchanged.
+                var request = Assert.Single(requests);
+                var earlier = RequestMessages(request).Single(message => message.GetProperty("role").GetString() == "assistant");
+                Assert.Equal("EARLIER REPLY", earlier.GetProperty("content").GetString());
+                Assert.Equal(LegacyLeak, await ReadEarlierAssistantAsync(fixture));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
 
-    [PostgreSqlFact]
-    public async Task AnEmptyChannelReplyFailsLikeAnyEmptyReplyAndStoresNoMarkup()
-    {
-        var fixture = await CreateFixture();
-        try
+        [PostgreSqlFact]
+        public async Task AnEmptyChannelReplyFailsLikeAnyEmptyReplyAndStoresNoMarkup()
         {
-            using var client = new HttpClient(new StubHandler(_ =>
-                Task.FromResult(Sse(HttpStatusCode.OK, MarkupStream("<|channel>:\n", "<channel|>")))));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
-            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
+            var fixture = await CreateFixture();
+            try
+            {
+                using var client = new HttpClient(new StubHandler(_ =>
+                    Task.FromResult(Sse(HttpStatusCode.OK, MarkupStream("<|channel>:\n", "<channel|>")))));
+                var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+                var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
 
-            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(
-                fixture.ConnectionString, null, Workspace(fixture), client, claim,
-                providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label));
+                var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(
+                    fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                    providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label));
 
-            Assert.Equal(RunWorker.EmptyTerminalResponseMessage(label, reasoningSaved: false), failure.Message);
-            Assert.Equal([new TextualTurnRow("user", 0, "Second user")],
-                await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
+                Assert.Equal(RunWorker.EmptyTerminalResponseMessage(label, reasoningSaved: false), failure.Message);
+                Assert.Equal([new TextualTurnRow("user", 0, "Second user")],
+                    await ReadRunOutputRowsAsync(fixture.ConnectionString, fixture.RunId));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
 }
