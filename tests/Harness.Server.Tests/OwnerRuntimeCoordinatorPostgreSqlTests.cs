@@ -24,6 +24,8 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         internal bool AllRunningOnCreate = true;
         internal bool ExitOneComponentOnCreate;
         internal TaskCompletionSource? CreateGate;
+        /// <summary>Set once a generation Pod has been created.</summary>
+        internal TaskCompletionSource Created { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly List<Guid> PoliciesDeleted = [];
         internal bool FailPolicy;
         // The API is down for this Pod, or its delete fails, or the delete is accepted and the Pod takes its time.
@@ -47,6 +49,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
             var name = OwnerRuntimeSettings.PodName(owner, generation);
             var uid = Guid.NewGuid().ToString();
             lock (Pods) Pods[name] = new(name, uid, owner, generation, "Running", false, AllRunningOnCreate, null, AnyTerminated: ExitOneComponentOnCreate);
+            Created.TrySetResult();
             return uid;
         }
         public Task<string> CreateSignInPodAsync(Guid owner, Guid signIn, CancellationToken cancellationToken)
@@ -193,7 +196,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         internal async Task StartAsync()
         {
             await Coordinator.StartAsync(CancellationToken.None);
-            await Task.Delay(50);
+            await Coordinator.StartupReconciled.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
         /// <summary>One idle review, past the idle timeout.</summary>
@@ -240,6 +243,10 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
 
         public async ValueTask DisposeAsync()
         {
+            // Its reconciliation loop must not outlive the test: with its own clock (often advanced) it would review the
+            // next test's rows in this schema, and settle a start that test is watching as abandoned.
+            await Coordinator.StopAsync(CancellationToken.None);
+            Coordinator.Dispose();
             await using var connection = new NpgsqlConnection(ConnectionString);
             await connection.OpenAsync();
             await using var clean = new NpgsqlCommand("DELETE FROM user_execution_runtimes WHERE owner_user_id=ANY(@ids)", connection);
@@ -300,7 +307,7 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var coordinator = new OwnerRuntimeCoordinator(settings, store, new OwnerRuntimeFiles(settings), pods, connector, recovery is null ? [] : [recovery], configuration, time,
             NullLogger<OwnerRuntimeCoordinator>.Instance);
         await coordinator.StartAsync(CancellationToken.None);
-        await Task.Delay(50);
+        await coordinator.StartupReconciled.WaitAsync(TimeSpan.FromSeconds(30));
         return new Fixture { Root = root, Coordinator = coordinator, Store = store, Pods = pods, Connector = connector, Time = time, Settings = settings, ConnectionString = cs };
     }
 
@@ -1014,8 +1021,14 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
         var owner = await fixture.OwnerAsync();
         var other = await fixture.OwnerAsync();
         fixture.Pods.AllRunningOnCreate = false;
-        using (var waiter = new CancellationTokenSource(TimeSpan.FromMilliseconds(300)))
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, waiter.Token));
+        // The last waiter gives up once its Pod exists and the start is waiting for it to run.
+        using (var waiter = new CancellationTokenSource())
+        {
+            var acquiring = fixture.Coordinator.AcquireAsync(owner, OwnerRuntimePurpose.Run, waiter.Token);
+            await fixture.Pods.Created.Task.WaitAsync(TimeSpan.FromSeconds(30));
+            await waiter.CancelAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => acquiring);
+        }
         var row = (await fixture.Store.GetAsync(owner, CancellationToken.None))!;
         Assert.Equal(OwnerRuntimeStates.Unavailable, row.State);
         Assert.Equal("start_cancelled", row.ReasonCode);
