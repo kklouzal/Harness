@@ -189,7 +189,10 @@ internal sealed class SubagentStore(
         WHERE m.conversation_id=@conversation_id AND m.owner_user_id=@owner_user_id AND m.retired_at IS NULL;
         """;
 
-    // The team lock: limits, handles and activation admission of one team are decided one at a time. Taken last.
+    // The team lock: limits, handles, messages, cancellation, retirement and activation admission of one team are decided
+    // one at a time. Taken first, before any row of the team: a run, a member or a conversation (the scheduler takes it
+    // before the member's conversation row, AdmitActivationAsync). Holders insert rows that key-share the team's runs,
+    // members and conversations, so a holder waiting for a row lock that another waiter for this lock held would deadlock.
     internal static async Task LockTeamAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid team,
         CancellationToken token)
     {
@@ -210,20 +213,15 @@ internal sealed class SubagentStore(
     {
         Guid team;
         await using (var member = new NpgsqlCommand(
-            "SELECT team_conversation_id FROM team_members WHERE conversation_id=@conversation AND owner_user_id=@owner AND retired_at IS NULL",
+            "SELECT team_conversation_id,retired_at IS NOT NULL FROM team_members WHERE conversation_id=@conversation AND owner_user_id=@owner",
             connection, transaction))
         {
             member.Parameters.AddWithValue("conversation", conversation);
             member.Parameters.AddWithValue("owner", owner);
-            var found = await member.ExecuteScalarAsync(token);
-            if (found is not Guid value)
-            {
-                await using var retired = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation)",
-                    connection, transaction);
-                retired.Parameters.AddWithValue("conversation", conversation);
-                return await retired.ExecuteScalarAsync(token) is not true; // A retired member never runs again.
-            }
-            team = value;
+            await using var reader = await member.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return true;
+            if (reader.GetBoolean(1)) return false; // A retired member never runs again.
+            team = reader.GetGuid(0);
         }
         await LockTeamAsync(connection, transaction, team, token);
         await using var slots = new NpgsqlCommand($"""
@@ -233,7 +231,8 @@ internal sealed class SubagentStore(
                 AND (SELECT count(*) FROM team_members mate
                     WHERE mate.team_conversation_id=self.team_conversation_id AND mate.owner_user_id=@owner
                       AND {OccupiesSlotSql("mate")}) < {SubagentSettings.TeamActiveSql}
-            FROM team_members self WHERE self.conversation_id=@conversation AND self.owner_user_id=@owner;
+            -- Rechecked under the lock: a retirement decides under it too.
+            FROM team_members self WHERE self.conversation_id=@conversation AND self.owner_user_id=@owner AND self.retired_at IS NULL;
             """, connection, transaction);
         slots.Parameters.AddWithValue("conversation", conversation);
         slots.Parameters.AddWithValue("owner", owner);
@@ -256,10 +255,8 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, parent, token, delegating: true);
-        var self = await ReadSelfAsync(connection, transaction, parent, token);
+        var self = await LockSelfAsync(connection, transaction, parent, token, delegating: true);
         var team = self.Team;
-        await LockTeamAsync(connection, transaction, team, token);
         var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
         // The limit as it is now (an administrator may have lowered it since this member was created).
         var depth = self.Depth + 1;
@@ -364,6 +361,17 @@ internal sealed class SubagentStore(
         return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetInt16(2), reader.GetString(3), reader.GetGuid(4),
             reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetGuid(6),
             reader.IsDBNull(7) ? null : reader.GetGuid(7));
+    }
+
+    // A team control's locks, in the team lock order: the caller's team (read unlocked: it never changes), then the caller's
+    // run (LockParentAsync).
+    private static async Task<TeamSelf> LockSelfAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        RunWorker.RunClaim caller, CancellationToken token, bool delegating = false)
+    {
+        var self = await ReadSelfAsync(connection, transaction, caller, token);
+        await LockTeamAsync(connection, transaction, self.Team, token);
+        await LockParentAsync(connection, transaction, caller, token, delegating);
+        return self;
     }
 
     internal static string BudgetExhausted(long used, long budget) =>
@@ -494,7 +502,7 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, parent, token);
+        await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
         var cancelledRuns = new List<Guid>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
@@ -531,7 +539,7 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, parent, token);
+        await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
         var subtrees = await LockSubtreesAsync(connection, transaction, parent.OwnerUserId,
@@ -567,7 +575,8 @@ internal sealed class SubagentStore(
 
     private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
 
-    // The parent's own members named by handle, locked in id order (member rows are only ever locked after the parent run).
+    // The parent's own members named by handle, locked in id order (member rows are only ever locked after the team lock and
+    // the parent run; NO KEY UPDATE: an activation's insert key-shares its member row).
     private static async Task<List<(string Handle, LockedMember? Member)>> LockMembersAsync(NpgsqlConnection connection,
         NpgsqlTransaction transaction, RunWorker.RunClaim parent, IReadOnlyList<string> handles, CancellationToken token)
     {
@@ -578,7 +587,7 @@ internal sealed class SubagentStore(
                 (SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id=m.id AND r.status IN ('queued','running')
                     ORDER BY t.created_at DESC LIMIT 1)
             FROM team_members m WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation AND m.handle=ANY(@handles)
-            ORDER BY m.id FOR UPDATE OF m;
+            ORDER BY m.id FOR NO KEY UPDATE OF m;
             """, connection, transaction))
         {
             AddParent(command, parent);
@@ -609,7 +618,7 @@ internal sealed class SubagentStore(
                     (SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id=m.id AND r.status IN ('queued','running')
                         ORDER BY t.created_at DESC LIMIT 1) AS active_run
                 FROM team_members m WHERE m.id IN (SELECT id FROM subtree) AND m.retired_at IS NULL
-                ORDER BY m.id FOR UPDATE OF m)
+                ORDER BY m.id FOR NO KEY UPDATE OF m)
             SELECT subtree.root,locked.id,locked.conversation_id,locked.retired,locked.running,locked.active_run
             FROM locked JOIN subtree ON subtree.id=locked.id ORDER BY subtree.root,subtree.level,locked.id;
             """, connection, transaction);
@@ -702,11 +711,9 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, sender.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, sender, token);
-        var self = await ReadSelfAsync(connection, transaction, sender, token);
-        if (self.Member is not null && self.AuthorityRun is null) throw new InvalidOperationException("This run is not a team activation.");
         // Budgets and board numbers are decided one at a time per team.
-        await LockTeamAsync(connection, transaction, self.Team, token);
+        var self = await LockSelfAsync(connection, transaction, sender, token);
+        if (self.Member is not null && self.AuthorityRun is null) throw new InvalidOperationException("This run is not a team activation.");
         await CheckMessageBudgetAsync(connection, transaction, sender, self, token);
         var to = arguments.Handles!;
         var recipients = new List<Recipient>();
@@ -906,8 +913,7 @@ internal sealed class SubagentStore(
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, caller.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, caller, token);
-        var self = await ReadSelfAsync(connection, transaction, caller, token);
+        var self = await LockSelfAsync(connection, transaction, caller, token);
         if (self.Member is null)
         {
             await using var team = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM team_members WHERE team_conversation_id=@conversation)",
@@ -916,7 +922,6 @@ internal sealed class SubagentStore(
             if (await team.ExecuteScalarAsync(token) is not true)
                 throw new InvalidOperationException("You have no team yet: the board is shared with the subagents you create.");
         }
-        await LockTeamAsync(connection, transaction, self.Team, token);
         string content;
         if (arguments.Message is { } body)
         {
@@ -1716,48 +1721,66 @@ internal sealed class SubagentStore(
     // turn) and returns the time until the next one is due (null: none).
     private async Task<TimeSpan?> RetireDueAsync(Guid ownerUserId, CancellationToken token)
     {
-        var changedParents = new HashSet<Guid>();
+        var due = new List<(Guid Id, Guid Team)>();
         TimeSpan? next = null;
-        await using (var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token))
+        await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
-            var due = new List<(Guid Id, Guid Conversation, Guid Parent)>();
             await using (var command = new NpgsqlCommand($"""
-                SELECT m.id,m.conversation_id,m.parent_conversation_id FROM team_members m
-                WHERE m.owner_user_id=@owner AND {RetirableSql("m")}
-                  AND (m.retire_requested_at IS NOT NULL OR NOT {VisibleSql("m")}
-                       OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql})
-                ORDER BY m.id LIMIT 32 FOR UPDATE OF m SKIP LOCKED;
-                """, ownerDb.Connection, ownerDb.Transaction))
+                SELECT m.id,m.team_conversation_id FROM team_members m WHERE m.owner_user_id=@owner AND {RetirementDueSql("m")}
+                ORDER BY m.id LIMIT 32;
+                """, read.Connection, read.Transaction))
             {
                 command.Parameters.AddWithValue("owner", ownerUserId);
                 await using var reader = await command.ExecuteReaderAsync(token);
-                while (await reader.ReadAsync(token)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+                while (await reader.ReadAsync(token)) due.Add((reader.GetGuid(0), reader.GetGuid(1)));
             }
-            foreach (var member in due)
-            {
-                await DeleteLiveWakesAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, member.Conversation, token);
-                if (await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, member.Id, requested: false, token))
-                    changedParents.Add(member.Parent);
-            }
-            // The next retirement due; one that only waits for its background jobs is looked at again after a while (a job's
-            // end does not signal this worker), not on every pass.
+            // The next retirement due; one that only waits for its background jobs (or is due now and retires below) is
+            // looked at again after a while (a job's end does not signal this worker), not on every pass.
             await using (var soonest = new NpgsqlCommand($"""
                 SELECT min(CASE WHEN m.retire_requested_at IS NOT NULL OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql}
                         THEN @deferred
                         ELSE {LastActivitySql("m")}+{SubagentSettings.RetirementIntervalSql}-clock_timestamp() END)
                 FROM team_members m WHERE m.owner_user_id=@owner AND {RetirableSql("m")};
-                """, ownerDb.Connection, ownerDb.Transaction))
+                """, read.Connection, read.Transaction))
             {
                 soonest.Parameters.AddWithValue("owner", ownerUserId);
                 soonest.Parameters.AddWithValue("deferred", DeferredRetirementInterval);
                 if (await soonest.ExecuteScalarAsync(token) is TimeSpan remaining)
                     next = remaining < ActiveInterval ? ActiveInterval : remaining;
             }
+        }
+        var changedParents = new HashSet<Guid>();
+        foreach (var (member, team) in due)
+        {
+            // Under its team lock, rechecked: a message, an activation or a wait that arrived since keeps the member (the
+            // team's controls and the scheduler decide under the same lock).
+            await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
+            await LockTeamAsync(ownerDb.Connection, ownerDb.Transaction, team, token);
+            Guid conversation, parent;
+            await using (var command = new NpgsqlCommand($"""
+                SELECT m.conversation_id,m.parent_conversation_id FROM team_members m
+                WHERE m.id=@member AND m.owner_user_id=@owner AND {RetirementDueSql("m")} FOR NO KEY UPDATE OF m;
+                """, ownerDb.Connection, ownerDb.Transaction))
+            {
+                command.Parameters.AddWithValue("member", member);
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                if (!await reader.ReadAsync(token)) continue;
+                (conversation, parent) = (reader.GetGuid(0), reader.GetGuid(1));
+            }
+            await DeleteLiveWakesAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversation, token);
+            if (await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, member, requested: false, token))
+                changedParents.Add(parent);
             await ownerDb.CommitAsync(token);
         }
         foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
         return next;
     }
+
+    private static string RetirementDueSql(string member) => $"""
+        {RetirableSql(member)} AND ({member}.retire_requested_at IS NOT NULL OR NOT {VisibleSql(member)}
+            OR {LastActivitySql(member)} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql})
+        """;
 
     internal static string ReportSummary(string? value)
     {
@@ -1770,7 +1793,8 @@ internal sealed class SubagentStore(
                 + "\n[Report truncated; full output remains in the child conversation.]";
     }
 
-    // The calling run, running under a current execution scope. delegating: it must also be allowed to create members: a
+    // The calling run, running under a current execution scope; NO KEY UPDATE, as a run claim: an activation (or a message)
+    // authorized by this run key-shares it while its inserter may hold the team lock. delegating: it must also be allowed to create members: a
     // team's root, or a member created below the nesting limit (team_members.delegates; CreateAsync rechecks the limit).
     private static async Task LockParentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         RunWorker.RunClaim parent, CancellationToken token, bool delegating = false)
@@ -1778,7 +1802,7 @@ internal sealed class SubagentStore(
         await using var command = new NpgsqlCommand($"""
             SELECT id FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation AND status='running'
                 AND autonomous_epoch=(SELECT autonomous_epoch FROM execution_scopes WHERE id=runs.execution_scope_id)
-                {(delegating ? "AND NOT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation AND NOT delegates)" : "")} FOR UPDATE;
+                {(delegating ? "AND NOT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation AND NOT delegates)" : "")} FOR NO KEY UPDATE;
             """, connection, transaction);
         AddParent(command, parent);
         if (await command.ExecuteScalarAsync(token) is not Guid)

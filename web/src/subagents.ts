@@ -58,7 +58,7 @@ const isId = (value: unknown): value is string => typeof value === 'string' && v
 /** The server's handle shape (SubagentTools.IsHandle): a lowercase slug ending in the team's number. */
 const HANDLE = /^[a-z][a-z0-9-]{0,22}[0-9]$/
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-// The title column bounds Unicode characters (code points, as subagent_create validates them), not UTF-16 units.
+// The title column bounds Unicode characters (code points, as subagent create validates them), not UTF-16 units.
 const codePoints = (value: string): number => [...value].length
 
 function isSubagent(value: unknown, parentConversationId: string): value is Subagent {

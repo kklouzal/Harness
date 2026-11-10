@@ -761,6 +761,10 @@ internal sealed class ConversationWakeStore(
             await using var reader = await cronOwnership.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) { }
         }
+        // A subagent member starts only within its parent's active-children limit and its team's active-members limit,
+        // decided under the team lock, which comes before the member's conversation row (SubagentStore.LockTeamAsync).
+        if (!await SubagentStore.AdmitActivationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken))
+            return null;
         await using (var conversation = new NpgsqlCommand("""
             SELECT provider.type, provider.configuration->>'useFor'
             FROM conversations conversation
@@ -799,10 +803,6 @@ internal sealed class ConversationWakeStore(
         // would continue a timeline whose files were restored. The next user turn
         // applies the rewind and revokes them; a redo releases them.
         if (await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
-            return null;
-
-        // A subagent member starts only within its parent's active-children limit (under the team lock).
-        if (!await SubagentStore.AdmitActivationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken))
             return null;
 
         if (executionScopeId is null)

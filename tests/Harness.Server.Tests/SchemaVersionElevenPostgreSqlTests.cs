@@ -62,6 +62,9 @@ public sealed class SchemaVersionElevenPostgreSqlTests
         CREATE TRIGGER subagent_tasks_delete_conversation AFTER DELETE ON subagent_tasks
             FOR EACH ROW EXECUTE FUNCTION harness_delete_subagent_conversation();
         DROP TABLE team_waits, team_message_deliveries, team_messages, team_members, subagent_settings;
+        -- Kept by schema 13's step for a stop at schema 12; nothing of schema 10 calls it (the migration job rewrites the
+        -- functions that embedded it).
+        DROP FUNCTION IF EXISTS harness_activation_live(uuid);
         UPDATE channel_bindings SET disabled_tools = ARRAY(
             SELECT name FROM unnest(disabled_tools) name WHERE name NOT IN ('subagent', 'team')
             UNION SELECT unnest(ARRAY['subagent_create','subagent_status','subagent_cancel','subagent_wait']) WHERE 'subagent' = ANY(disabled_tools))
@@ -117,6 +120,7 @@ public sealed class SchemaVersionElevenPostgreSqlTests
 
         await ExecuteAsync(cs, RestoreSchemaTenSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname IN ('team_members','team_messages','team_message_deliveries','team_waits','subagent_settings')"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace AND proname = 'harness_activation_live'"));
         Assert.Equal("Started", await ScalarAsync<string>(cs, "SELECT title FROM subagent_tasks WHERE id=@r", ("r", firstRun)));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM subagent_tasks"));
         Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@c", ("c", started))); // Transcript kept.
