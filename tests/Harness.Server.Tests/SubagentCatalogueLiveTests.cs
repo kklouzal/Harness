@@ -13,6 +13,9 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
 {
+    // gemma4-26b-a4b on TensorFold (review/subagents/plan-audit-fixes.md).
+    private const int CodingRootRecordedDelta = 16;
+
     [Fact]
     public async Task TeamToolsAddNoPromptTokensForAnAgentThatNeverDelegates()
     {
@@ -35,10 +38,8 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
             return body.RootElement.GetProperty("count").GetInt32();
         }
         var withoutDelegation = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name)).ToArray();
-        var before = withoutDelegation.Concat(SubagentToolsTests.ScheduleTenDelegationTools).ToArray();
+        var (before, childBefore, _, _) = SubagentToolsTests.ScheduleTenCatalogues();
         var after = HarnessToolCatalog.All;
-        var childBefore = HarnessToolCatalog.ChildTools.Where(tool => tool.Name != SubagentTools.TeamName)
-            .Append(AskUserTool.ToolDefinition with { Description = SubagentToolsTests.ScheduleTenChildAskUserDescription }).ToArray();
         var none = await Count([]);
         var (rootBefore, rootAfter) = (await Count(before), await Count(after));
         var (childOld, childNew) = (await Count(childBefore), await Count(HarnessToolCatalog.ChildTools));
@@ -89,5 +90,53 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
             $"{codingBefore} -> {codingAfter} ({codingAfter - codingBefore:+#;-#;0}); coding shared member {sharedChild}; isolated member " +
             $"{isolatedChild} ({isolatedChild - sharedChild:+#;-#;0} for git_checkpoint and git_sync)");
         Assert.Equal(await Count(HarnessToolCatalog.All), chat);
+    }
+
+    // The plan-conformance audit (review/subagents/plan-audit-fixes.md): every catalogue variant against its schema-10
+    // counterpart (the four subagent_* tools, the schema-10 child ask_user text, the plain git tools). Plan section 4: an
+    // agent that never delegates pays no more per call than at schema 10, coding roots included.
+    [Fact]
+    public async Task EveryCatalogueAgainstSchemaTen()
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
+        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
+            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
+        using var client = new HttpClient { BaseAddress = new Uri(baseUrl!.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
+        var token = TestContext.Current.CancellationToken;
+        async Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools)
+        {
+            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(model!, [HarnessMessage.User("Hello.")], stream: false,
+                maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
+            using var response = await client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
+            {
+                Headers = { ContentType = new("application/json") }
+            }, token);
+            response.EnsureSuccessStatusCode();
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+            return body.RootElement.GetProperty("count").GetInt32();
+        }
+        var (chatTen, chatLeafTen, codingTen, codingLeafTen) = SubagentToolsTests.ScheduleTenCatalogues();
+        var counts = new (string Name, int Count, int? Ten)[]
+        {
+            ("chat root", await Count(HarnessToolCatalog.ForConversation(false, false)), await Count(chatTen)),
+            ("chat leaf member", await Count(HarnessToolCatalog.ForConversation(true, false)), await Count(chatLeafTen)),
+            ("chat delegating member", await Count(HarnessToolCatalog.ForConversation(true, false, delegates: true)), null),
+            ("coding root", await Count(HarnessToolCatalog.ForConversation(false, false, coding: true)), await Count(codingTen)),
+            ("coding shared member", await Count(HarnessToolCatalog.ForConversation(true, false, coding: true)), await Count(codingLeafTen)),
+            ("coding shared delegating member", await Count(HarnessToolCatalog.ForConversation(true, false, coding: true, delegates: true)), null),
+            ("coding isolated member", await Count(HarnessToolCatalog.ForConversation(true, false, coding: true, ownWorktree: true)), null),
+            ("coding delegating isolated member",
+                await Count(HarnessToolCatalog.ForConversation(true, false, coding: true, delegates: true, ownWorktree: true)), null),
+        };
+        SubagentLiveScenarioTests.Record(output, $"model {model}: " + string.Join("; ", counts.Select(item => item.Ten is { } ten
+            ? $"{item.Name} {ten} -> {item.Count} ({item.Count - ten:+#;-#;0})" : $"{item.Name} {item.Count}")));
+        var chat = counts.Single(item => item.Name == "chat root");
+        Assert.True(chat.Count <= chat.Ten, $"The chat root catalogue costs {chat.Count} tokens per call; schema 10's cost {chat.Ten}.");
+        // A coding root pays for the four isolated-worktree properties (subagent isolation and discard_unmerged, git_inspect
+        // ref, git_sync source) and one sentence: the recorded remaining delta (plan-audit-fixes.md), which must not grow.
+        var coding = counts.Single(item => item.Name == "coding root");
+        Assert.True(coding.Count - coding.Ten <= CodingRootRecordedDelta,
+            $"The coding root catalogue costs {coding.Count} tokens per call, {coding.Count - coding.Ten} more than schema 10's {coding.Ten}.");
     }
 }

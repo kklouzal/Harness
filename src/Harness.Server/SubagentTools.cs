@@ -80,35 +80,20 @@ internal static partial class SubagentTools
         additionalProperties = false
     });
 
-    // Coding conversations (fixed per conversation): create takes isolation and retire takes discard_unmerged
-    // (docs/design/subagents.md#isolated-worktree-members). Chat agents keep the schema above, token for token.
-    private static readonly JsonElement CodingSubagentInput = JsonSerializer.SerializeToElement(new
-    {
-        type = "object",
-        properties = new
-        {
-            action = new { type = "string", @enum = new[] { Create, Status, Cancel, Retire } },
-            title = new { type = "string", maxLength = MaxTitleCharacters },
-            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result; grants no new authority." },
-            handles = new { type = "string", description = "Comma-separated." },
-            reasoning_effort = new { type = "string" },
-            isolation = new { type = "string", @enum = new[] { SubagentWorktrees.Shared, SubagentWorktrees.Worktree } },
-            discard_unmerged = new { type = "boolean" }
-        },
-        required = new[] { "action" },
-        additionalProperties = false
-    });
-
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
         "Delegate scoped work to helpers that share your workspace and tools, not your history. create returns a handle " +
         "(queued past the active limit). Reports arrive by themselves; verify them. Resume a finished helper with team send " +
         "instead of a new one.",
         SubagentInput, RequiresStrictArguments: false);
 
-    internal static readonly HarnessToolDefinition CodingSubagentDefinition = new(SubagentName,
-        SubagentDefinition.Description + " isolation worktree (parallel edits) gives it its own branch: review it with " +
-        "git_inspect diff ref=<handle>, merge it with git_sync start source=<handle>.",
-        CodingSubagentInput, RequiresStrictArguments: false);
+    // Coding conversations that own a worktree (fixed per conversation): create also takes isolation and retire
+    // discard_unmerged (docs/design/subagents.md#isolated-worktree-members); chat agents keep the schema above, token for
+    // token. The sentence names the one value that matters (shared is the default). How to review and merge an isolated
+    // member's branch is in its report, its reminders and the retire refusal, so it is not repeated on every call
+    // (review/subagents/plan-audit-fixes.md, catalogue measurement).
+    internal static readonly HarnessToolDefinition CodingSubagentDefinition = SubagentDefinition
+        .WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" }))
+        with { Description = SubagentDefinition.Description + " isolation worktree: its own branch, for parallel edits." };
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
         "send: to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
