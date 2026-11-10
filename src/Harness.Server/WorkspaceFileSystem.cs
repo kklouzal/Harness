@@ -329,6 +329,17 @@ internal static class WorkspaceFileSystem
         return OpenRetirementDirectory(workspace, attachmentId, fileName, privateMode: true);
     }
 
+    /// <summary>
+    /// Mode 0700 for a private service directory. S_ISGID is the one other bit allowed: a directory inherits it from a
+    /// setgid parent (shared NFS/SMB storage, setgid temporary roots), and it only decides the group new entries get,
+    /// never who can open the directory. Harness sets 0700 exactly on directories it creates, but accepts the bit on
+    /// existing ones instead of clearing it: storage that forces it would make a repair fail on every use, and the
+    /// permission bits and owner, which keep the directory private, are checked exactly. Setuid and sticky still fail.
+    /// </summary>
+    internal static bool IsOwnerOnlyDirectoryMode(uint mode) => (mode & 0x0fff & ~SetGroupIdBit) == 0x1c0;
+
+    private const uint SetGroupIdBit = 0x400;
+
     private static DirectoryHandle OpenRetirementDirectory(SafeFileHandle root, Guid attachmentId, string fileName,
         bool privateMode)
     {
@@ -338,7 +349,8 @@ internal static class WorkspaceFileSystem
             foreach (var component in new[] { RetirementDirectoryName, attachmentId.ToString("D") })
             {
                 var parent = current ?? root;
-                if (MkdirAt(parent, component, 0x1c0) != 0)
+                var created = MkdirAt(parent, component, 0x1c0) == 0;
+                if (!created)
                 {
                     var error = Marshal.GetLastPInvokeError();
                     if (error != ErrorAlreadyExists)
@@ -347,13 +359,16 @@ internal static class WorkspaceFileSystem
                 var next = OpenAt2Handle(parent, component, OPath | ODirectory | OCloexec, 0);
                 try
                 {
+                    // A setgid parent (common on shared storage) makes mkdirat's 0700 a 02700: set exactly 0700.
+                    if (created && Chmod(DescriptorPath(next), 0x1c0) != 0)
+                        throw NativeIOException("Could not set the private attachment retirement directory's mode");
                     const uint requested = StatxType | StatxMode | StatxUid;
                     if (Statx(next, "", AtEmptyPath, requested, out var metadata) != 0)
                         throw NativeIOException("Could not inspect private attachment retirement directory");
                     if ((metadata.Mask & StatxType) == 0 || (metadata.Mode & FileTypeMask) != 0x4000)
                         throw new IOException("Attachment retirement directory must be a directory.");
                     if (privateMode && ((metadata.Mask & requested) != requested
-                        || (metadata.Mode & 0x0fff) != 0x1c0 || metadata.Uid != GetEffectiveUserId()))
+                        || !IsOwnerOnlyDirectoryMode(metadata.Mode) || metadata.Uid != GetEffectiveUserId()))
                         throw new IOException("Attachment retirement directory must be service-owned mode 0700.");
                 }
                 catch { next.Dispose(); throw; }

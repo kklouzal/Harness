@@ -56,7 +56,12 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
     {
         if (!OperatingSystem.IsLinux())
             throw new ProviderUnavailableException("The configured Claude native host requires Linux ownership validation.");
-        Directory.CreateDirectory(path, PrivateMode);
+        if (!Directory.Exists(path))
+        {
+            Directory.CreateDirectory(path, PrivateMode);
+            // A setgid parent makes the new directory 02700; a directory Harness creates is exactly 0700.
+            File.SetUnixFileMode(path, PrivateMode);
+        }
         // statx is Linux's fixed 256-byte UAPI, independent of libc stat layout.
         // AT_SYMLINK_NOFOLLOW prevents accepting a substituted credential dir.
         if (Statx(-100, path, 0x100, 0x1 | 0x2 | 0x8, out var metadata) != 0

@@ -24,6 +24,46 @@ public sealed class ManagedAttachmentRetirementDirectoryTests
         finally { workspace.Delete(recursive: true); }
     }
 
+    // Under a setgid root (shared NFS/SMB storage, a setgid TMPDIR) mkdirat's 0700 becomes 02700. Retirement used to refuse
+    // its own new directory, so retirements never settled. New directories are now exactly 0700, an existing 02700 one is
+    // accepted unchanged, and any other extra bit is still refused.
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public void RetirementDirectoriesUnderASetgidRootAreCreatedPrivateAndOnlyTheSetgidBitIsTolerated()
+    {
+        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var root = Directory.CreateTempSubdirectory("harness-retirement-setgid-");
+        try
+        {
+            File.SetUnixFileMode(root.FullName, owner | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                | UnixFileMode.OtherRead | UnixFileMode.OtherExecute | UnixFileMode.SetGroup);
+            var retirements = Path.Combine(root.FullName, WorkspaceFileSystem.RetirementDirectoryName);
+            var id = Guid.NewGuid();
+            using (WorkspaceFileSystem.OpenRetirementDestination(root.FullName, id, "fixture.txt")) { }
+            Assert.Equal(owner, File.GetUnixFileMode(retirements));
+            Assert.Equal(owner, File.GetUnixFileMode(Path.Combine(retirements, id.ToString("D"))));
+
+            // Left as 02700 by earlier code on such storage: accepted as it is.
+            var inherited = Guid.NewGuid();
+            var inheritedPath = Path.Combine(retirements, inherited.ToString("D"));
+            Directory.CreateDirectory(inheritedPath);
+            File.SetUnixFileMode(inheritedPath, owner | UnixFileMode.SetGroup);
+            using (WorkspaceFileSystem.OpenRetirementDestination(root.FullName, inherited, "fixture.txt")) { }
+            Assert.Equal(owner | UnixFileMode.SetGroup, File.GetUnixFileMode(inheritedPath));
+
+            foreach (var refused in new[] { owner | UnixFileMode.GroupRead | UnixFileMode.GroupExecute, owner | UnixFileMode.StickyBit })
+            {
+                var other = Guid.NewGuid();
+                var otherPath = Path.Combine(retirements, other.ToString("D"));
+                Directory.CreateDirectory(otherPath);
+                File.SetUnixFileMode(otherPath, refused);
+                var failure = Assert.Throws<IOException>(() => WorkspaceFileSystem.OpenRetirementDestination(root.FullName, other, "fixture.txt"));
+                Assert.Contains("mode 0700", failure.Message, StringComparison.Ordinal);
+            }
+        }
+        finally { root.Delete(recursive: true); }
+    }
+
     // Capture on a filesystem that refuses rename flags (a remote project's share on NFS answers RENAME_NOREPLACE with
     // EINVAL): the original, file or directory, still moves into its quarantine, an entry already there is never
     // replaced, and an absent original is reported as absent.
