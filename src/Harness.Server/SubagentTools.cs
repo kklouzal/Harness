@@ -91,8 +91,8 @@ internal static partial class SubagentTools
         SubagentInput, RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition CodingSubagentDefinition = new(SubagentName,
-        SubagentDefinition.Description + " isolation worktree (for parallel edits) gives it its own branch; review with " +
-        "git_inspect ref, merge with git_sync source.",
+        SubagentDefinition.Description + " isolation worktree (parallel edits) gives it its own branch: review it with " +
+        "git_inspect diff ref=<handle>, merge it with git_sync start source=<handle>.",
         CodingSubagentInput, RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,

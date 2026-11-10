@@ -115,7 +115,9 @@ internal static class GitTools
                 stat_only = new { type = "boolean", description = "diff/show: only the stat summary, no patch." },
                 limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "history only: newest checkpoints to list; default 20." },
                 max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." },
-                @ref = new { type = "string", description = "diff only: an isolated subagent's handle; its unmerged work." }
+                // Named by the subagent tool's description (an isolated subagent's handle): no property description, every
+                // token here is paid on every call of every coding agent that can delegate (implementation-r4.md).
+                @ref = new { type = "string" }
             },
             required = new[] { "action" },
             additionalProperties = false
@@ -173,7 +175,7 @@ internal static class GitTools
             {
                 action = new { type = "string", @enum = new[] { "start", "continue", "abort" }, description = "Drive the sync." },
                 strategy = new { type = "string", @enum = new[] { "rebase", "merge" }, description = "start only: rebase (default) or merge." },
-                source = new { type = "string", description = "start only: an isolated subagent's handle; squash-merges its new work here." }
+                source = new { type = "string" }
             },
             required = new[] { "action" },
             additionalProperties = false
