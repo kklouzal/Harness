@@ -249,7 +249,7 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 #### Subagent list
 
 The `conversation-state` snapshot of a conversation that has a team adds
-`subagents: { items: [{ id, conversationId, handle, title, status, createdAt, startedAt, completedAt, retiresAt, promptTokens, completionTokens, outputTokensPerSecond, error, parentHandle, depth, waitingFor, branch, branchStatus, unmerged }], truncated }`;
+`subagents: { items: [{ id, conversationId, handle, title, status, createdAt, startedAt, completedAt, retiresAt, promptTokens, completionTokens, outputTokensPerSecond, error, parentHandle, depth, waitingFor, branch, branchStatus, unmerged }], truncated, teamMessagesVersion }`;
 it is absent when no member is listed (for a member's conversation, its own members). For the team's main conversation
 the list holds the whole team; `parentHandle` names the member that created an item (null when the listed conversation
 did), `depth` is 1 for those and counts down the tree, and `waitingFor` is `reply` or `children` while `status` is
@@ -265,7 +265,11 @@ failure, at most 500 characters. `branch`, `branchStatus` (`active`, `parked`, `
 isolated (worktree) member's branch; all three are null for a member that shares its parent's workspace. Which members are listed (every member not retired, never one whose creation a rewind
 hid), the order (newest first) and the bound (32, active members kept, `truncated` when more exist) are defined in
 [Subagents](execution.md#subagents). Each change of a member's state, start, completion or latest provider call notifies
-the parent's stream, so the list updates without polling. A member conversation's own routes (`messages`, `runs`,
+the parent's stream, so the list updates without polling. `teamMessagesVersion` (32 lowercase hex characters, opaque)
+changes exactly when the [team messages](#team-messages) newest page could read differently: a new message, a removed
+delivery or reply target, or a sender's retirement among the newest 101 messages of the team. Sending a message notifies
+the team's main conversation, so the web's Team messages view rereads that page when the version changes, not on
+every snapshot. A member conversation's own routes (`messages`, `runs`,
 `tool-executions`, `reasoning-messages`, `events`) are owner-scoped like any conversation's and read its transcript, also
 after retirement; new turns are refused (`409 subagent_read_only`).
 

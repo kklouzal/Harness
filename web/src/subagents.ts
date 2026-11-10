@@ -53,7 +53,9 @@ export const branchStatuses = ['active', 'parked', 'abandoned', 'merged'] as con
 export type BranchStatus = typeof branchStatuses[number]
 export type UnmergedWork = { commits: number; files: number; insertions: number; deletions: number }
 
-export type SubagentList = { items: Subagent[]; truncated: boolean }
+/** `teamMessagesVersion` changes exactly when the Team messages view's newest page would read differently
+ * (SubagentStore.ReadListAsync): the view rereads on its change, not on every snapshot. */
+export type SubagentList = { items: Subagent[]; truncated: boolean; teamMessagesVersion: string }
 
 /** The server's bounds (SubagentStore.MaximumListed, MaximumListedErrorCharacters, the title column). */
 export const MAX_LISTED_SUBAGENTS = 32
@@ -113,9 +115,13 @@ function isSubagentItems(items: unknown, parentConversationId: string): items is
     && items.every(item => item.parentHandle === null || !depths.has(item.parentHandle) || depths.get(item.parentHandle) === item.depth - 1)
 }
 
+/** The server's digest (PostgreSQL md5). */
+const TEAM_MESSAGES_VERSION = /^[0-9a-f]{32}$/
+
 /** The snapshot's `subagents` section: bounded, newest first, each member once, none retired. */
 export function isSubagentList(value: unknown, parentConversationId: string): value is SubagentList {
   if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
+    || typeof value.teamMessagesVersion !== 'string' || !TEAM_MESSAGES_VERSION.test(value.teamMessagesVersion)
     || value.items.length === 0 || value.items.some(item => item.status === 'retired')) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))

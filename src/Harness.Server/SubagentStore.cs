@@ -1380,7 +1380,10 @@ internal sealed class SubagentStore(
         DateTime CreatedAt, DateTime? StartedAt, DateTime? CompletedAt, DateTime? RetiresAt, long PromptTokens,
         long CompletionTokens, double? OutputTokensPerSecond, string? Error, string? ParentHandle, int Depth, string? WaitingFor,
         string? Branch = null, string? BranchStatus = null, SubagentWorktrees.Unmerged? Unmerged = null);
-    internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated);
+    // TeamMessagesVersion: an opaque digest of what the Team tab's newest page (ReadTeamMessagesAsync without a cursor) shows
+    // that can change (which messages, their recipients and reply, whether each sender retired). The web client rereads the
+    // page only when it changes, not on every snapshot.
+    internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated, string TeamMessagesVersion);
 
     private static string ItemColumnsSql(string member) => $"""
         {member}.id,{member}.conversation_id,{member}.handle,{member}.title,{StateSql(member)},{member}.created_at,
@@ -1441,7 +1444,24 @@ internal sealed class SubagentStore(
             while (await reader.ReadAsync(token))
                 if (reader.GetInt64(19) > MaximumListed) truncated = true;
                 else items.Add(ReadItem(reader));
-        return items.Count == 0 ? null : new(items, truncated);
+        if (items.Count == 0) return null;
+        // The rows of the newest page and the one after it (hasMore), in page order. A message is written once: only its
+        // deliveries (removed with their authority run), its reply (set null with the replied post) and its sender's
+        // retirement can change after that.
+        await using var version = new NpgsqlCommand($"""
+            WITH team AS (SELECT COALESCE((SELECT team_conversation_id FROM team_members WHERE conversation_id=@conversation), @conversation) AS id),
+            newest AS (
+                SELECT post.created_at,post.id,post.reply_to,sender.retired_at IS NOT NULL AS retired,
+                    (SELECT count(*) FROM team_message_deliveries d WHERE d.message_id=post.id) AS recipients
+                FROM team_messages post JOIN team ON post.team_conversation_id=team.id
+                LEFT JOIN team_members sender ON sender.conversation_id=post.sender_conversation_id
+                WHERE post.owner_user_id=@owner
+                ORDER BY post.created_at DESC,post.id DESC LIMIT {MaximumTeamMessagesPage + 1})
+            SELECT md5(COALESCE(string_agg(concat_ws(':',id,reply_to,retired,recipients),',' ORDER BY created_at,id),'')) FROM newest;
+            """, connection, transaction);
+        version.Parameters.AddWithValue("owner", ownerUserId);
+        version.Parameters.AddWithValue("conversation", conversationId);
+        return new(items, truncated, (string)(await version.ExecuteScalarAsync(token))!);
     }
 
     /// <summary>

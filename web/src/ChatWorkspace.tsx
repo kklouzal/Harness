@@ -587,6 +587,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
   const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
   const currentSubagentSnapshot = subagentSnapshot !== null && subagentSnapshot.conversationId === selectedConversationId ? subagentSnapshot : null
+  // The Team messages view rereads its newest page when the team's messages changed. A snapshot without a listed team
+  // (every member retired) carries no version, so each such snapshot rereads, as the view cannot tell what changed.
+  const teamMessagesRefreshKey = currentSubagentSnapshot?.value?.teamMessagesVersion ?? currentSubagentSnapshot
   const listedSubagents = currentSubagentSnapshot?.value ?? null
   const teamViewOpen = teamViewConversationId !== null && teamViewConversationId === selectedConversationId
   // A shown child keeps its last listed state after the list drops it (the parent's next turn started); one opened
@@ -3545,7 +3548,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         />}
         {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
           select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
-          setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={currentSubagentSnapshot} truncated={listedSubagents?.truncated ?? false} />}
+          setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={teamMessagesRefreshKey} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

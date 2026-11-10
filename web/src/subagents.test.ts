@@ -18,47 +18,53 @@ const subagent = (overrides: Partial<Subagent> = {}): Subagent => ({
   promptTokens: 12_000, completionTokens: 900, outputTokensPerSecond: 42.25, error: null, parentHandle: null, depth: 1, waitingFor: null,
   ...overrides,
 })
+/** The server's digest of the Team tab's newest page (PostgreSQL md5). */
+const teamMessagesVersion = 'd41d8cd98f00b204e9800998ecf8427e'
+
 /** A member numbered n, created n minutes after 09:00 (a later one is newer). */
 const member = (n: number, overrides: Partial<Subagent> = {}): Subagent => subagent({ id: `task-${n}`, conversationId: `child-${n}`,
   handle: `member-${n}`, createdAt: `2026-10-26T09:${String(n).padStart(2, '0')}:00Z`, ...overrides })
 
 test('the snapshot subagent list decodes its bounded, newest-first contract', () => {
   const list = { items: [subagent({ id: 'task-2', conversationId: 'child-2', handle: 'tests-2', createdAt: '2026-10-26T09:01:00Z',
-    status: 'queued', startedAt: null, outputTokensPerSecond: null }), subagent()], truncated: false }
+    status: 'queued', startedAt: null, outputTokensPerSecond: null }), subagent()], truncated: false, teamMessagesVersion }
   assert.equal(isSubagentList(list, parent), true)
   for (const status of ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled'] as const)
-    assert.equal(isSubagentList({ items: [subagent({ status, waitingFor: status === 'waiting' ? 'reply' : null })], truncated: true }, parent), true, status)
+    assert.equal(isSubagentList({ items: [subagent({ status, waitingFor: status === 'waiting' ? 'reply' : null })], truncated: true, teamMessagesVersion }, parent), true, status)
 
   const rejects = (value: unknown, reason: string) => assert.equal(isSubagentList(value, parent), false, reason)
-  rejects({ items: [], truncated: false }, 'an empty list is omitted, not sent')
+  rejects({ items: [], truncated: false, teamMessagesVersion }, 'an empty list is omitted, not sent')
   rejects({ items: [subagent()] }, 'truncated is required')
+  rejects({ items: [subagent()], truncated: false }, 'the team messages version is required')
+  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: 'D41D8CD98F00B204E9800998ECF8427E' }, 'not the server digest form')
+  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: teamMessagesVersion.slice(1) }, 'a short version')
   rejects({ items: Array.from({ length: MAX_LISTED_SUBAGENTS + 1 }, (_, index) =>
-    subagent({ id: `task-${index}`, conversationId: `child-${index}`, handle: `part-${index}` })), truncated: true }, 'more than the server bound')
-  rejects({ items: [subagent(), subagent({ conversationId: 'child-2', handle: 'tests-2' })], truncated: false }, 'duplicate member')
-  rejects({ items: [subagent(), subagent({ id: 'task-2', handle: 'tests-2' })], truncated: false }, 'duplicate child conversation')
-  rejects({ items: [subagent(), subagent({ id: 'task-2', conversationId: 'child-2' })], truncated: false }, 'duplicate handle')
-  rejects({ items: [subagent({ handle: 'Parser audit' })], truncated: false }, 'not a handle')
-  rejects({ items: [subagent({ status: 'retired' })], truncated: false }, 'retired members leave the list')
-  rejects({ items: [subagent({ promptTokens: -1 })], truncated: false }, 'negative tokens')
-  rejects({ items: [subagent({ retiresAt: 'soon' })], truncated: false }, 'invalid retirement time')
-  rejects({ items: [subagent({ conversationId: parent })], truncated: false }, 'a child is never its own parent')
+    subagent({ id: `task-${index}`, conversationId: `child-${index}`, handle: `part-${index}` })), truncated: true, teamMessagesVersion }, 'more than the server bound')
+  rejects({ items: [subagent(), subagent({ conversationId: 'child-2', handle: 'tests-2' })], truncated: false, teamMessagesVersion }, 'duplicate member')
+  rejects({ items: [subagent(), subagent({ id: 'task-2', handle: 'tests-2' })], truncated: false, teamMessagesVersion }, 'duplicate child conversation')
+  rejects({ items: [subagent(), subagent({ id: 'task-2', conversationId: 'child-2' })], truncated: false, teamMessagesVersion }, 'duplicate handle')
+  rejects({ items: [subagent({ handle: 'Parser audit' })], truncated: false, teamMessagesVersion }, 'not a handle')
+  rejects({ items: [subagent({ status: 'retired' })], truncated: false, teamMessagesVersion }, 'retired members leave the list')
+  rejects({ items: [subagent({ promptTokens: -1 })], truncated: false, teamMessagesVersion }, 'negative tokens')
+  rejects({ items: [subagent({ retiresAt: 'soon' })], truncated: false, teamMessagesVersion }, 'invalid retirement time')
+  rejects({ items: [subagent({ conversationId: parent })], truncated: false, teamMessagesVersion }, 'a child is never its own parent')
   rejects({ items: [subagent({ createdAt: '2026-10-26T08:00:00Z' }), subagent({ id: 'task-2', conversationId: 'child-2', handle: 'tests-2' })],
-    truncated: false }, 'oldest first')
-  rejects({ items: [subagent({ status: 'blocked' as Subagent['status'] })], truncated: false }, 'unknown status')
-  rejects({ items: [subagent({ title: '' })], truncated: false }, 'empty title')
-  rejects({ items: [subagent({ title: 'x'.repeat(101) })], truncated: false }, 'title above its column bound')
+    truncated: false, teamMessagesVersion }, 'oldest first')
+  rejects({ items: [subagent({ status: 'blocked' as Subagent['status'] })], truncated: false, teamMessagesVersion }, 'unknown status')
+  rejects({ items: [subagent({ title: '' })], truncated: false, teamMessagesVersion }, 'empty title')
+  rejects({ items: [subagent({ title: 'x'.repeat(101) })], truncated: false, teamMessagesVersion }, 'title above its column bound')
   // The bound is in Unicode characters: 100 astral characters are 200 UTF-16 units and still valid.
-  assert.equal(isSubagentList({ items: [subagent({ title: '\u{1F50E}'.repeat(100) })], truncated: false }, parent), true)
-  rejects({ items: [subagent({ title: '\u{1F50E}'.repeat(101) })], truncated: false }, 'astral title above its column bound')
-  rejects({ items: [subagent({ outputTokensPerSecond: -1 })], truncated: false }, 'negative rate')
-  rejects({ items: [subagent({ outputTokensPerSecond: Number.NaN })], truncated: false }, 'non-finite rate')
-  rejects({ items: [subagent({ error: 'e'.repeat(501) })], truncated: false }, 'error above its bound')
-  rejects({ items: [subagent({ startedAt: 'later' })], truncated: false }, 'invalid timestamp')
+  assert.equal(isSubagentList({ items: [subagent({ title: '\u{1F50E}'.repeat(100) })], truncated: false, teamMessagesVersion }, parent), true)
+  rejects({ items: [subagent({ title: '\u{1F50E}'.repeat(101) })], truncated: false, teamMessagesVersion }, 'astral title above its column bound')
+  rejects({ items: [subagent({ outputTokensPerSecond: -1 })], truncated: false, teamMessagesVersion }, 'negative rate')
+  rejects({ items: [subagent({ outputTokensPerSecond: Number.NaN })], truncated: false, teamMessagesVersion }, 'non-finite rate')
+  rejects({ items: [subagent({ error: 'e'.repeat(501) })], truncated: false, teamMessagesVersion }, 'error above its bound')
+  rejects({ items: [subagent({ startedAt: 'later' })], truncated: false, teamMessagesVersion }, 'invalid timestamp')
 })
 
 test('team members carry their parent, depth and what a waiting one waits for', () => {
-  const accepts = (items: Subagent[], reason: string) => assert.equal(isSubagentList({ items, truncated: false }, parent), true, reason)
-  const rejects = (items: unknown[], reason: string) => assert.equal(isSubagentList({ items, truncated: false }, parent), false, reason)
+  const accepts = (items: Subagent[], reason: string) => assert.equal(isSubagentList({ items, truncated: false, teamMessagesVersion }, parent), true, reason)
+  const rejects = (items: unknown[], reason: string) => assert.equal(isSubagentList({ items, truncated: false, teamMessagesVersion }, parent), false, reason)
   accepts([member(3, { parentHandle: 'member-2', depth: 3 }), member(2, { parentHandle: 'member-1', depth: 2 }), member(1)], 'a chain to depth 3')
   accepts([member(4, { parentHandle: 'member-3', depth: 4 })], 'an orphan whose parent is not listed, at the deepest level')
   accepts([member(1, { status: 'waiting', waitingFor: 'reply' })], 'waiting for a reply')
@@ -87,7 +93,7 @@ test('the team tree lists each member under its parent, newest first at each lev
   // Newest first, as the server lists them: 7 (under 2), 6 (orphan of retired member-5), 4 (under 3), 3 (under 1), 2, 1.
   const items = [member(7, { parentHandle: 'member-2', depth: 2 }), member(6, { parentHandle: 'member-5', depth: 3 }),
     member(4, { parentHandle: 'member-3', depth: 3 }), member(3, { parentHandle: 'member-1', depth: 2 }), member(2), member(1)]
-  assert.equal(isSubagentList({ items, truncated: true }, parent), true)
+  assert.equal(isSubagentList({ items, truncated: true, teamMessagesVersion }, parent), true)
   assert.deepEqual(subagentTree(items).map(entry => [entry.subagent.handle, entry.level, entry.orphanOf]), [
     ['member-6', 1, 'member-5'], ['member-2', 1, null], ['member-7', 2, null], ['member-1', 1, null], ['member-3', 2, null],
     ['member-4', 3, null]])
@@ -169,11 +175,11 @@ test('the held team messages keep loaded older pages while the newest page overl
 test('an isolated member carries its branch and unmerged work; the list labels its merge state', () => {
   const work = { commits: 2, files: 3, insertions: 40, deletions: 5 }
   const branch = 'harness/sub/add-tests-0000/parser-audit-1'
-  assert.equal(isSubagentList({ items: [subagent({ branch, branchStatus: 'active', unmerged: work })], truncated: false }, parent), true)
-  assert.equal(isSubagentList({ items: [subagent({ branch: null, branchStatus: null, unmerged: null })], truncated: false }, parent), true)
+  assert.equal(isSubagentList({ items: [subagent({ branch, branchStatus: 'active', unmerged: work })], truncated: false, teamMessagesVersion }, parent), true)
+  assert.equal(isSubagentList({ items: [subagent({ branch: null, branchStatus: null, unmerged: null })], truncated: false, teamMessagesVersion }, parent), true)
   for (const [change, reason] of [[{ branch: 'harness/add-tests' }, 'not a member branch'], [{ branchStatus: 'gone' }, 'unknown branch state'],
     [{ unmerged: { commits: 1, files: -1, insertions: 0, deletions: 0 } }, 'negative count']] as const)
-    assert.equal(isSubagentList({ items: [subagent({ branch, ...change } as Partial<Subagent>)], truncated: false }, parent), false, reason)
+    assert.equal(isSubagentList({ items: [subagent({ branch, ...change } as Partial<Subagent>)], truncated: false, teamMessagesVersion }, parent), false, reason)
   assert.equal(subagentBranchLabel(subagent()), null)
   assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'active', unmerged: work })), '3 files unmerged')
   assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'active', unmerged: { ...work, files: 1 } })), '1 file unmerged')
@@ -185,8 +191,8 @@ test('conversation snapshots accept an optional valid subagents section only', (
   const state = { conversationId: parent, agentId: 'agent-a', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
     execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null }
   assert.equal(isConversationState(state, parent), true)
-  assert.equal(isConversationState({ ...state, subagents: { items: [subagent()], truncated: false } }, parent), true)
-  assert.equal(isConversationState({ ...state, subagents: { items: [subagent({ conversationId: parent })], truncated: false } }, parent), false)
+  assert.equal(isConversationState({ ...state, subagents: { items: [subagent()], truncated: false, teamMessagesVersion } }, parent), true)
+  assert.equal(isConversationState({ ...state, subagents: { items: [subagent({ conversationId: parent })], truncated: false, teamMessagesVersion } }, parent), false)
   assert.equal(isConversationState({ ...state, subagents: null }, parent), false)
 })
 
