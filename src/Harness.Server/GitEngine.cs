@@ -504,14 +504,23 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     /// could not (packed-refs is read-only under a worktree root's sandbox). Left there, rebase --continue on a resolution that
     /// leaves the commit empty failed for good ("could not remove CHERRY_PICK_HEAD": it deletes it before moving on). Git keeps
     /// no state in it during a rebase (it deletes it at every stop), so the server removes the per-worktree file itself:
-    /// unlinkat on the worktree's git directory, opened without following links (its parent is not agent-writable; the
-    /// entry itself may be anything, and unlinking removes only the entry). The caller holds the worktree's git lane.
+    /// unlinkat on the worktree's git directory, reached from the owner's root through the same no-follow chain the sandbox
+    /// opens (ExecSandboxRoots: projects/&lt;project&gt;/repo.git/worktrees/&lt;conversation&gt;), so the unlink is confined by itself;
+    /// the entry may be anything, and unlinking removes only the entry. The caller holds the worktree's git lane.
     /// </summary>
-    private static void RemoveCherryPickHead(string serverAdministration)
+    private static void RemoveCherryPickHead(ExecRootDescriptor root, string serverAdministration)
     {
         if (!SyncInProgress(serverAdministration, merge: false)) return;
-        using var administration = WorkspaceFileSystem.OpenExistingDirectoryChain(Path.GetDirectoryName(serverAdministration)!,
-            [Path.GetFileName(serverAdministration)]);
+        if (root.ProjectId is not { } project || root.ConversationId is not { } conversation)
+            throw new InvalidOperationException("A rebase's CHERRY_PICK_HEAD is removed only in a coding worktree.");
+        string[] segments = [.. ExecutionRootLayout.ProjectSegments(project), ExecutionRootLayout.RepositoryDirectory,
+            ExecutionRootLayout.WorktreesDirectory, conversation.ToString("D")];
+        // The owner's root, as the caller's path names it; the path must be exactly that layout beneath it.
+        var ownerRoot = serverAdministration;
+        for (var i = 0; i < segments.Length; i++) ownerRoot = Path.GetDirectoryName(ownerRoot)!;
+        if (Path.Combine([ownerRoot, .. segments]) != serverAdministration)
+            throw new InvalidOperationException("The worktree's git directory is not where the execution root layout puts it.");
+        using var administration = WorkspaceFileSystem.OpenExistingDirectoryChain(ownerRoot, segments);
         administration.TryDeleteFile("CHERRY_PICK_HEAD");
     }
 
@@ -539,7 +548,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             return await SyncOutcomeAsync(root, serverAdministration, merge,
                 await RunAsync(root, ["commit", "--no-edit", "--quiet"], identity, token: token, timeout: MaintenanceTimeout), token);
         // A rebase stopped before Harness removed CHERRY_PICK_HEAD at the stop (SyncOutcomeAsync) loses it now.
-        RemoveCherryPickHead(serverAdministration);
+        RemoveCherryPickHead(root, serverAdministration);
         // A resolution that leaves the stopped commit empty (its changes are already in the base branch): rebase --continue
         // drops that commit, which the outcome says.
         var empty = await LeavesCommitEmptyAsync(root, token);
@@ -632,7 +641,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         if (!SyncInProgress(serverAdministration, merge)) return;
-        if (!merge) RemoveCherryPickHead(serverAdministration);
+        if (!merge) RemoveCherryPickHead(root, serverAdministration);
         await RequireAsync(root, merge ? ["merge", "--abort"] : ["rebase", "--abort"], token: token, timeout: MaintenanceTimeout);
     }
 
@@ -648,7 +657,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             if (result.Status == "succeeded") return new("completed", [], null);
             throw Failure(merge ? "merge" : "rebase", result);
         }
-        if (!merge) RemoveCherryPickHead(serverAdministration);
+        if (!merge) RemoveCherryPickHead(root, serverAdministration);
         var conflicts = await ConflictedPathsAsync(root, token);
         return new("conflicts", conflicts, conflicts.Count == 0
             ? TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(result.Stderr).Trim(), 500)
