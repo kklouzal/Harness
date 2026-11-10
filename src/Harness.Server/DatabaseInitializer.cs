@@ -834,37 +834,6 @@ internal sealed class DatabaseInitializer(
             WHERE quarantined_at IS NULL;
         CREATE INDEX IF NOT EXISTS memory_index_jobs_owner_idx ON memory_index_jobs (owner_user_id);
 
-        CREATE OR REPLACE FUNCTION harness_enqueue_memory_index()
-        RETURNS trigger
-        LANGUAGE plpgsql
-        AS $function$
-        BEGIN
-            IF NEW.role IN ('user', 'assistant') THEN
-                DELETE FROM memory_dream_receipts
-                WHERE source_message_id = NEW.id;
-                INSERT INTO memory_index_jobs (source_message_id, memory_id)
-                SELECT NEW.id, COALESCE(
-                    (SELECT memory_id FROM agent_memories WHERE source_message_id=NEW.id),
-                    (SELECT memory_id FROM memory_index_retirements WHERE source_message_id=NEW.id))
-                ON CONFLICT (source_message_id) DO UPDATE
-                SET available_at = clock_timestamp(),
-                    memory_id = COALESCE(memory_index_jobs.memory_id, EXCLUDED.memory_id),
-                    locked_at = NULL,
-                    lease_id = NULL,
-                    last_error = NULL,
-                    updated_at = clock_timestamp();
-                DELETE FROM memory_index_retirements
-                WHERE source_message_id = NEW.id;
-            END IF;
-            RETURN NEW;
-        END
-        $function$;
-
-        DROP TRIGGER IF EXISTS messages_enqueue_memory_index ON messages;
-        CREATE TRIGGER messages_enqueue_memory_index
-        AFTER INSERT OR UPDATE OF content, role, conversation_id, owner_user_id ON messages
-        FOR EACH ROW EXECUTE FUNCTION harness_enqueue_memory_index();
-
         CREATE OR REPLACE FUNCTION harness_validate_agent_memory()
         RETURNS trigger
         LANGUAGE plpgsql
@@ -2149,8 +2118,6 @@ internal sealed class DatabaseInitializer(
                AND NEW.owner_user_id IS NOT DISTINCT FROM OLD.owner_user_id THEN
                 RETURN NEW;
             END IF;
-            IF TG_OP='UPDATE' THEN
-            END IF;
             DELETE FROM memory_dream_pages page
             WHERE EXISTS (
                 SELECT 1 FROM memory_dream_page_messages item
@@ -2173,6 +2140,11 @@ internal sealed class DatabaseInitializer(
             RETURN NEW;
         END
         $function$;
+
+        DROP TRIGGER IF EXISTS messages_enqueue_memory_index ON messages;
+        CREATE TRIGGER messages_enqueue_memory_index
+        AFTER INSERT OR UPDATE OF content, role, conversation_id, owner_user_id ON messages
+        FOR EACH ROW EXECUTE FUNCTION harness_enqueue_memory_index();
 
         CREATE OR REPLACE FUNCTION harness_invalidate_deleted_message_dream()
         RETURNS trigger
