@@ -5,7 +5,7 @@ import { isOneOf, isRecord } from './jsonValues.ts'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 /** The server's bound on pending cards per conversation (as for MCP elicitations). */
-export const MAX_DEVICE_CONFIRMATIONS = 8
+const MAX_DEVICE_CONFIRMATIONS = 8
 // The server's bounds on one card (DeviceConfirmationFinding): its text is bounded in characters, which this
 // checks generously in UTF-16 code units.
 const MAX_FINDINGS = 8
@@ -13,13 +13,13 @@ const MAX_TARGETS = 4
 const MAX_CHOICES = 8
 const MAX_TEXT = 4_096
 
-export const deviceActionKinds = ['delete_outside_folders', 'catastrophic', 'protected_path'] as const
+const deviceActionKinds = ['delete_outside_folders', 'catastrophic', 'protected_path'] as const
 export type DeviceActionKind = (typeof deviceActionKinds)[number]
 
-export const deviceConfirmationDecisions = ['once', 'conversation', 'folder', 'decline'] as const
+const deviceConfirmationDecisions = ['once', 'conversation', 'folder', 'decline'] as const
 export type DeviceConfirmationDecision = (typeof deviceConfirmationDecisions)[number]
 
-export const deviceConfirmationStatuses = ['approved_once', 'approved_conversation', 'approved_folder', 'declined'] as const
+const deviceConfirmationStatuses = ['approved_once', 'approved_conversation', 'approved_folder', 'declined'] as const
 export type DeviceConfirmationStatus = (typeof deviceConfirmationStatuses)[number]
 
 /** One reason a device call needs the owner (the classifier's DeviceActionFinding, bounded for display). */
@@ -75,7 +75,7 @@ function readFinding(value: unknown, path: string): DeviceActionFinding {
   return { kind, reason: text(f.reason, `${path}.reason`), targets: texts(f.targets, MAX_TARGETS, `${path}.targets`), folderChoices }
 }
 
-export function readDeviceConfirmation(value: unknown, path = 'deviceConfirmation'): DeviceConfirmation {
+function readDeviceConfirmation(value: unknown, path = 'deviceConfirmation'): DeviceConfirmation {
   const c = record(value, path)
   const findings = Array.isArray(c.findings) && c.findings.length > 0 && c.findings.length <= MAX_FINDINGS
     ? c.findings.map((item, index) => readFinding(item, `${path}.findings[${index}]`)) : fail(`${path}.findings`)
@@ -178,7 +178,7 @@ export const deviceConfirmationStatusLabels: Record<DeviceConfirmationStatus, st
 
 // ---- Approved folders (Devices → device) ----
 
-export const approvedFolderOrigins = ['default', 'user', 'confirmation'] as const
+const approvedFolderOrigins = ['default', 'user', 'confirmation'] as const
 export type ApprovedFolderOrigin = (typeof approvedFolderOrigins)[number]
 export type ApprovedFolder = { path: string; createdBy: ApprovedFolderOrigin; createdAt: string }
 export type DevicePathOs = 'windows' | 'linux' | 'macos'
@@ -198,7 +198,7 @@ export type DeviceApprovedFolders = {
 }
 
 /** The server's bound on characters per folder path (DeviceApprovedFolders.MaxPathLength). */
-export const MAX_FOLDER_PATH = 1_024
+const MAX_FOLDER_PATH = 1_024
 
 export const approvedFoldersPath = (deviceId: string): string => `/api/devices/${encodeURIComponent(deviceId)}/approved-folders`
 

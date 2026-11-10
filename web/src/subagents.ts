@@ -5,15 +5,15 @@
 import { isRecord, isOneOf } from './jsonValues.ts'
 import type { Run } from './appTypes.ts'
 
-export const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled', 'retired'] as const
+const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled', 'retired'] as const
 export type SubagentStatus = typeof subagentStatuses[number]
 /** Main's status adds idle (no run yet); its waiting means no parent run is active while a child still works. */
 export type MainStatus = SubagentStatus | 'idle'
 /** What a waiting member waits for: a message answering its question, or its own subagents' reports. */
-export const waitingReasons = ['reply', 'children'] as const
+const waitingReasons = ['reply', 'children'] as const
 export type WaitingFor = typeof waitingReasons[number]
 /** The deepest nesting the server allows (SubagentSettings maxDepth's maximum): 1 means created by Main. */
-export const MAX_SUBAGENT_DEPTH = 4
+const MAX_SUBAGENT_DEPTH = 4
 
 export type Subagent = {
   /** The member's ID. */

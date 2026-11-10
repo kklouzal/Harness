@@ -3,7 +3,7 @@ import { isRecord } from './jsonValues.ts'
 /** Server bound for one by-ID content read (FeatureEndpoints.MaxContentReadIds). */
 export const MAX_CONTENT_READ_IDS = 32
 /** Reads in flight at once: leaves browser connections for the live stream and other reads. */
-export const CONTENT_READ_CONCURRENCY = 2
+const CONTENT_READ_CONCURRENCY = 2
 
 export type ContentState<T> =
   | { status: 'loading' }

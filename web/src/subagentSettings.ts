@@ -19,7 +19,7 @@ export type SubagentSettings = {
 export type SubagentLimit = Exclude<keyof SubagentSettings, 'revision'>
 
 /** The team token budget's lowest limited value: below it only 0 (unlimited) is valid. */
-export const TEAM_TOKEN_BUDGET_MINIMUM = 50_000
+const TEAM_TOKEN_BUDGET_MINIMUM = 50_000
 
 /**
  * Each limit's label, unit, help and the server's range (SubagentSettings.Ranges): minimum to maximum, and also 0 where

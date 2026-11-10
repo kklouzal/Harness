@@ -24,7 +24,7 @@ import { pollWhileVisible } from './visiblePolling.ts'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
-export const SETTLING_POLL_MS = 5_000
+const SETTLING_POLL_MS = 5_000
 const stateLabels: Record<ManagedAccount['state'], string> = { pending: 'Invited', active: 'Active', disabled: 'Disabled', deleting: 'Deleting' }
 const stateTones: Record<ManagedAccount['state'], string> = { pending: 'checking', active: 'reachable', disabled: 'unavailable', deleting: 'unavailable' }
 
@@ -77,7 +77,7 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
 
 /** Whether an entry still owes work: a deletion whose files are being removed, or a disablement or deletion not yet
  * settled (`settled` and `completed` are the settlement's final phases, AccountSchema.cs). */
-export const accountSettling = (account: AccountListEntry) => 'removed' in account
+const accountSettling = (account: AccountListEntry) => 'removed' in account
   || (account.settlement !== null && account.settlement.phase !== 'settled' && account.settlement.phase !== 'completed')
 
 function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & { username: string }; close: () => void }) {

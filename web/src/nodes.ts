@@ -34,7 +34,7 @@ const invalid = (what: string): never => { throw new Error(`${what} is invalid.`
 const nullableDate = (value: unknown): boolean =>
   value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
 
-export function decodeNodeSummary(value: unknown): NodeSummary {
+function decodeNodeSummary(value: unknown): NodeSummary {
   if (!isRecord(value)
       || !(value.id === null || typeof value.id === 'string' && UUID.test(value.id))
       || value.kind !== 'harness' && value.kind !== 'device'
@@ -89,7 +89,7 @@ export function decodeNodeAssignment(item: Record<string, unknown>): NodeAssignm
 export const nodeFieldValue = (nodeId: string | null): string => nodeId ?? ''
 export const nodeIdFromField = (value: string): string | null => value || null
 
-export function nodeStateLabel(node: NodeSummary): string | null {
+function nodeStateLabel(node: NodeSummary): string | null {
   if (node.kind === 'harness') return null
   if (node.removed) return 'removed'
   if (!node.online) return 'offline'

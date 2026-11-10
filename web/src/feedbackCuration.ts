@@ -53,7 +53,7 @@ export function decodeAnalysis(value: unknown): CuratorAnalysis {
   }
 }
 
-export const MESSAGE_KINDS = ['triage', 'administrator', 'curator', 'ready', 'declined', 'reopened'] as const
+const MESSAGE_KINDS = ['triage', 'administrator', 'curator', 'ready', 'declined', 'reopened'] as const
 export type ReviewMessageKind = typeof MESSAGE_KINDS[number]
 export type ReviewMessage = Readonly<{
   id: string
@@ -154,7 +154,7 @@ export type FeedbackTopic = Readonly<{
 
 const optionalStamp = (value: unknown): value is string | null => value === null || isStamp(value)
 
-export function decodeTopicContent(value: unknown): TopicContent {
+function decodeTopicContent(value: unknown): TopicContent {
   if (!isRecord(value) || !text(value.title) || !text(value.description) || !text(value.category) || !text(value.severity) || !text(value.impact)
     || !text(value.size)) return invalid('topic')
   return {
@@ -167,7 +167,7 @@ export function decodeTopicContent(value: unknown): TopicContent {
   }
 }
 
-export function decodeTopic(value: unknown): FeedbackTopic {
+function decodeTopic(value: unknown): FeedbackTopic {
   if (!isRecord(value) || !isId(value.id) || !topicStatusValues.includes(value.status as TopicStatus) || !isCount(value.version) || !isCount(value.revision)
     || !isCount(value.priority) || !isCount(value.reports) || !optionalStamp(value.firstReport) || !optionalStamp(value.lastReport)
     || typeof value.stale !== 'boolean' || !isStamp(value.createdAt) || !isStamp(value.updatedAt) || !Array.isArray(value.members)) return invalid('topic')

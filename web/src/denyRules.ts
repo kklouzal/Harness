@@ -34,9 +34,9 @@ const scopes: readonly RuleScope[] = ['global', 'project', 'agent']
 const kinds: readonly RuleKind[] = ['tool', 'shell', 'path', 'network']
 const effects: readonly RuleEffect[] = ['deny', 'allow', 'ask']
 const accesses: readonly RulePathAccess[] = ['read', 'write', 'read_write']
-export const MAX_PATTERN_LENGTH = 1000
-export const MAX_NOTE_LENGTH = 2000
-export const MAX_POSITION = 1_000_000
+const MAX_PATTERN_LENGTH = 1000
+const MAX_NOTE_LENGTH = 2000
+const MAX_POSITION = 1_000_000
 
 const optionalId = (value: unknown) => value === null || typeof value === 'string' && uuid.test(value)
 const optionalText = (value: unknown, maximum: number) => value === null || typeof value === 'string' && value.length <= maximum

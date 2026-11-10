@@ -12,7 +12,7 @@ const categoryValues: readonly FeedbackCategory[] = FEEDBACK_CATEGORIES.map((cat
 export const feedbackCategoryLabel = (value: FeedbackCategory): string => FEEDBACK_CATEGORIES.find((category) => category.value === value)!.label
 
 /** What a submitter sees (FeedbackContract.SubmitterStatuses): Received, then Under review, then Planned, Done or Declined. */
-export const FEEDBACK_STATUSES = [
+const FEEDBACK_STATUSES = [
   { value: 'received', label: 'Received' },
   { value: 'under_review', label: 'Under review' },
   { value: 'planned', label: 'Planned' },
@@ -52,9 +52,9 @@ export const MAX_DECLINE_REASON = 2_000
 export const MAX_FEEDBACK_BODY = 20_000
 export const MAX_ADMIN_NOTE = 4_000
 export const MAX_SCREENSHOT_BYTES = 1_048_576
-export const MAX_SCREENSHOT_TOTAL_BYTES = 16_777_216
+const MAX_SCREENSHOT_TOTAL_BYTES = 16_777_216
 export const MAX_SCREENSHOTS = MAX_SCREENSHOT_TOTAL_BYTES / MAX_SCREENSHOT_BYTES
-export const MAX_SCREENSHOT_SIDE = 16_384
+const MAX_SCREENSHOT_SIDE = 16_384
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10]
 /** The bytes a candidate's header check reads: the signature, IHDR's length and type, width and height. */
 export const PNG_HEADER_BYTES = 24
@@ -109,7 +109,7 @@ export function pngHeaderProblem(name: string, size: number, header: Uint8Array)
   return null
 }
 
-export const pngDimensions = (header: Uint8Array): { width: number, height: number } => {
+const pngDimensions = (header: Uint8Array): { width: number, height: number } => {
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
   return { width: view.getUint32(16), height: view.getUint32(20) }
 }
@@ -266,7 +266,7 @@ function decodeCurationBrief(value: unknown): FeedbackCurationBrief | null {
   return { verdict: value.verdict, summary: value.summary, jobKind: value.jobKind, jobState: value.jobState }
 }
 
-export function decodeFeedbackSummary(value: unknown): FeedbackSummary {
+function decodeFeedbackSummary(value: unknown): FeedbackSummary {
   if (!isRecord(value) || !isId(value.id) || !isOneOf(categoryValues, value.category) || typeof value.excerpt !== 'string'
     || !isOneOf(statusValues, value.status) || !isCount(value.screenshotCount) || !isStamp(value.createdAt) || !isStamp(value.updatedAt)
     || !(value.reviewState === null || value.reviewState === undefined || isOneOf(reviewStateValues, value.reviewState))
