@@ -66,7 +66,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   /** The shown child's conversation, or null when Main is shown. */
   selectedConversationId: string | null
   select: (subagent: Subagent | null) => void
-  /** The team's root conversation, whether its messages are shown, and what rereads them (each parent snapshot). */
+  /** The team's root conversation, whether its messages are shown, and what rereads them (the snapshot's teamMessagesVersion). */
   teamConversationId: string
   teamOpen: boolean
   teamRefreshKey: unknown

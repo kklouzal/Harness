@@ -1,5 +1,5 @@
 import type { MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
-import { hasServerText, isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
 
 export type WikiDirectoryPage = { pages: MemoryWikiPageSummary[]; hasMore: boolean; nextCursor: string | null }
 export type WikiLinks = {
@@ -9,7 +9,6 @@ export type WikiLinks = {
   lint: Array<{ code: string; path: string; message: string; error: boolean }>
   updatedAt: string
 }
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 export function wikiPath(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 500 &&
     /^[a-z0-9][a-z0-9._/-]*$/.test(value) && !value.endsWith('/') &&
@@ -32,7 +31,7 @@ export function decodeWikiDirectory(value: unknown, after: string | null = null)
     throw new Error('Wiki directory pagination did not advance; refresh the page.')
   const ids = new Set<string>(); let previous = ''
   for (const page of value.pages as unknown[]) {
-    if (!isRecord(page) || typeof page.id !== 'string' || !uuid.test(page.id) || ids.has(page.id.toLowerCase()) ||
+    if (!isRecord(page) || !isUuid(page.id) || ids.has(page.id.toLowerCase()) ||
       !wikiPath(page.path) || page.path <= previous || typeof page.title !== 'string' || !hasServerText(page.title) ||
       typeof page.updatedAt !== 'string' || !Number.isFinite(Date.parse(page.updatedAt)) ||
       typeof page.createdAt !== 'string' || !Number.isFinite(Date.parse(page.createdAt)))
@@ -49,7 +48,7 @@ export function decodeWikiLinks(value: unknown): WikiLinks {
     throw new Error('Invalid Wiki inspection response.')
   const ids = new Set<string>()
   for (const item of value.backlinks) {
-    if (!isRecord(item) || typeof item.id !== 'string' || !uuid.test(item.id) || ids.has(item.id.toLowerCase()) ||
+    if (!isRecord(item) || !isUuid(item.id) || ids.has(item.id.toLowerCase()) ||
       !wikiPath(item.path) || typeof item.title !== 'string' || !hasServerText(item.title)) throw new Error('Invalid Wiki backlink.')
     ids.add(item.id.toLowerCase())
   }
@@ -78,7 +77,7 @@ export function wikiTopics(pages: readonly MemoryWikiPageSummary[]): WikiTopic {
  * GET page); the response must be the page that was asked for. */
 export function decodeWikiPage(value: unknown, selection: string): MemoryWikiPage {
   const path = wikiLinkPath(selection)
-  if (!isRecord(value) || typeof value.id !== 'string' || !uuid.test(value.id) || !wikiPath(value.path) ||
+  if (!isRecord(value) || !isUuid(value.id) || !wikiPath(value.path) ||
     (path === null ? value.id.toLowerCase() !== selection.toLowerCase() : value.path !== path) ||
     typeof value.title !== 'string' || !hasServerText(value.title) || typeof value.markdown !== 'string' ||
     typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt)) ||

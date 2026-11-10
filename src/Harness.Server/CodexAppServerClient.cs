@@ -190,6 +190,11 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     }
 
 
+    private bool CredentialExitVerified
+    {
+        get { lock (_stateLock) return _credentialExitVerified; }
+    }
+
     internal bool HasUnsettledProcessOwnership
     {
         get
@@ -653,6 +658,10 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 {
                     while (await _process.StandardOutput.ReadAsync(discard, _lifetimeToken) != 0) { }
                 }
+                // A protected writer's lifetime is cancelled only after graceful retirement verified its exit
+                // (RetireCredentialWriterCoreAsync), so the pipe can no longer strand it: an unread tail is not a
+                // shutdown failure.
+                catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested && CredentialExitVerified) { }
                 catch (Exception drainFailure) when (drainFailure is IOException or ObjectDisposedException or OperationCanceledException)
                 { RecordShutdownFailure(drainFailure); }
             }

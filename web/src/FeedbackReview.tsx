@@ -30,7 +30,7 @@ const JOB_LABELS: Readonly<Record<string, string>> = {
 }
 
 /** The curator's structured analysis: verdict, research and citations. */
-export function AnalysisView({ analysis, onOpen }: { analysis: CuratorAnalysis; onOpen?: (feedbackId: string) => void }) {
+function AnalysisView({ analysis, onOpen }: { analysis: CuratorAnalysis; onOpen?: (feedbackId: string) => void }) {
   return <div className="feedback-analysis">
     <p className="feedback-analysis-facts">
       <span className={`status-chip feedback-verdict-${analysis.verdict}`}>{VERDICT_LABELS[analysis.verdict] ?? analysis.verdict}</span>

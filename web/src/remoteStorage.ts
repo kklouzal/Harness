@@ -11,11 +11,11 @@ export type StorageChoice = 'local' | RemoteStorageKind
 
 /** RemoteStorageValidation bounds. */
 export const MAX_STORAGE_PATH_LENGTH = 1024
-export const MAX_STORAGE_COMPONENT_LENGTH = 255
+const MAX_STORAGE_COMPONENT_LENGTH = 255
 export const MAX_SHARE_LENGTH = 80
 export const MAX_SERVER_LENGTH = 253
-export const MAX_SMB_USERNAME_LENGTH = 256
-export const MAX_SMB_PASSWORD_LENGTH = 512
+const MAX_SMB_USERNAME_LENGTH = 256
+const MAX_SMB_PASSWORD_LENGTH = 512
 export const MAX_STORAGE_OPTIONS = 16
 export const MAX_STORAGE_OPTION_LENGTH = 64
 /** The fixed workspace identity (server, execution container and agent commands all run as 1654). */

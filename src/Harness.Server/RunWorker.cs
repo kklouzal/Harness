@@ -4767,10 +4767,23 @@ internal sealed class RunWorker(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
             return true;
         }
-        catch
+        catch (Exception exception)
         {
             // Owner cancellation may already have made the run/tool terminal. Preserve the
             // original cancellation; startup/run recovery remains the fallback for a live row.
+            // The discarded failure is kept for diagnosis, never in place of the cancellation.
+            try
+            {
+                if (context.Logger is { } logger && logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug(exception,
+                        "Cancelled tool {ToolExecutionId} of run {RunId}: its cancellation receipt was not recorded",
+                        executionId, context.Claim.Id);
+            }
+            catch (Exception loggingFailure) when (loggingFailure is not OutOfMemoryException)
+            {
+                // A failing log sink must not replace the owned cancellation either, so this
+                // diagnostic is best effort by contract (as the caller's media warning is).
+            }
             return false;
         }
     }
@@ -5956,7 +5969,7 @@ internal sealed class RunWorker(
                 && frame.AnchorMessageId == context.StatusAnchor)) return context;
         var delivered = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions);
         var next = ProjectInstructions.NextRootFrame(delivered?.SourceSha256,
-            await ProjectInstructions.ReadAsync(workspace, ".", cancellationToken));
+            await ProjectInstructions.ReadAsync(workspace, ".", cancellationToken, claim.IsSubagent));
         if (next is null) return context;
         if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
                 && message.SourceMessageId == context.StatusAnchor))

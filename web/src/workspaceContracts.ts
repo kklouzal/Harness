@@ -1,5 +1,5 @@
 import type { Agent, Conversation, ExecutionScopes } from './appTypes.ts'
-import { hasServerText, isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
 import { isAgentStepLimit } from './agentView.ts'
 
 // Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse). Identifiers are server GUIDs; like the other
@@ -59,13 +59,12 @@ export function decodeConversations(value: unknown, agentId: string): Conversati
  * this endpoint's bound and identities; never infer an ordinary-context default
  * from a malformed or missing response. */
 export function decodeExecutionScopes(value: unknown, conversationId: string): ExecutionScopes {
-  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
   if (!isRecord(value) || typeof value.selectionRequired !== 'boolean'
       || !Array.isArray(value.scopes) || value.scopes.length > 101)
     throw new Error('Conversation context choices returned invalid data.')
   const seen = new Set<string>()
   const scopes = value.scopes.map((scope): ExecutionScopes['scopes'][number] => {
-    if (!isRecord(scope) || typeof scope.resumeRunId !== 'string' || !uuid.test(scope.resumeRunId)
+    if (!isRecord(scope) || !isUuid(scope.resumeRunId)
         || typeof scope.createdAt !== 'string' || scope.createdAt.length > 33 || !Number.isFinite(Date.parse(scope.createdAt))
         || !(scope.kind === 'ordinary' || scope.kind === 'isolated')
         || seen.has(scope.resumeRunId.toLowerCase()))

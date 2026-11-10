@@ -163,6 +163,7 @@ internal sealed class CodexAppServerRuntime(
     {
         const int maxModels = 1_000;
         const int maxPages = 32;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         try
@@ -228,7 +229,25 @@ internal sealed class CodexAppServerRuntime(
         {
             throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
         }
+        // Each request's timeout starts after the discovery deadline, so it cannot expire first; but a starved thread
+        // pool can run its timer callback before the deadline's. Once the discovery budget has elapsed, the
+        // discovery deadline is what expired, whichever callback ran first.
+        catch (TimeoutException exception) when (
+            !cancellationToken.IsCancellationRequested
+            && DiscoveryBudgetElapsed(System.Diagnostics.Stopwatch.GetElapsedTime(started), timeout))
+        {
+            throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
+        }
     }
+
+    // Timers count whole ticks of a coarse clock (Environment.TickCount64: 1 ms on Linux, about 15.6 ms on Windows),
+    // not Stopwatch, so a request timer can fire up to one tick before the Stopwatch shows the same span: most
+    // likely for the first request, which starts microseconds after the discovery's start. A request timeout within
+    // one tick of the discovery budget therefore ends that budget too.
+    internal static readonly TimeSpan DiscoveryTimerTolerance = TimeSpan.FromMilliseconds(16);
+
+    internal static bool DiscoveryBudgetElapsed(TimeSpan elapsed, TimeSpan budget) =>
+        elapsed >= budget - DiscoveryTimerTolerance;
 
     private static bool ValidDefaultMetadataText(string? text, int maximum) =>
         !string.IsNullOrWhiteSpace(text) && text.Length <= maximum

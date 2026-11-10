@@ -6,10 +6,10 @@ import { api, failureText } from './appApi.ts'
 import { CountBadge, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { FeedbackDetailBody } from './FeedbackContent.tsx'
 import {
-  decodeFeedbackDetail, decodeFeedbackPage, FEEDBACK_CATEGORIES, feedbackCategoryLabel, feedbackPaths, feedbackStatusLabel,
-  REVIEW_STATES, type FeedbackCategory, type FeedbackDetail, type FeedbackStatus, type FeedbackSummary, type ReviewState,
+  decodeFeedbackAdminSummary, decodeFeedbackDetail, decodeFeedbackPage, FEEDBACK_CATEGORIES, feedbackCategoryLabel, feedbackPaths, feedbackStatusLabel,
+  REVIEW_STATES, type FeedbackAdminSummary, type FeedbackCategory, type FeedbackDetail, type FeedbackStatus, type FeedbackSummary, type ReviewState,
 } from './feedback.ts'
-import { decodeFeedbackAdminSummary, VERDICT_LABELS, type FeedbackAdminSummary } from './feedbackCuration.ts'
+import { VERDICT_LABELS } from './feedbackCuration.ts'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { FeedbackOverview } from './FeedbackOverview.tsx'
 import { FeedbackReviewPanel } from './FeedbackReview.tsx'

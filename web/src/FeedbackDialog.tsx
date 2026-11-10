@@ -5,12 +5,11 @@ import { createContext, useCallback, useContext, useEffect, useId, useMemo, useR
 import { ApiError, api, createRequestId, failureText } from './appApi.ts'
 import { ConfirmButton, Dialog } from './AppPrimitives.tsx'
 import {
-  admitScreenshots, decodeFeedbackDetail, emptyFeedbackDraft, FEEDBACK_CATEGORIES, FEEDBACK_COUNT_POLL_MS,
+  admitScreenshots, decodeFeedbackAdminSummary, decodeFeedbackDetail, emptyFeedbackDraft, FEEDBACK_CATEGORIES, FEEDBACK_COUNT_POLL_MS,
   feedbackBytes, feedbackContext, feedbackDraftHasContent, feedbackForm, feedbackPaths, formatMegabytes, MAX_FEEDBACK_BODY, MAX_SCREENSHOTS,
   PNG_HEADER_BYTES, validateFeedbackDraft, type FeedbackContext, type FeedbackDraft, type FeedbackFieldErrors, type FeedbackScreenshot,
   type FeedbackScreenshotSource, type ScreenshotCandidate,
 } from './feedback.ts'
-import { decodeFeedbackAdminSummary } from './feedbackCuration.ts'
 import { Icon } from './icons.tsx'
 import { pollWhileVisible } from './visiblePolling.ts'
 

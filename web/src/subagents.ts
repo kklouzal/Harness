@@ -5,15 +5,15 @@
 import { isRecord, isOneOf } from './jsonValues.ts'
 import type { Run } from './appTypes.ts'
 
-export const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled', 'retired'] as const
+const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled', 'retired'] as const
 export type SubagentStatus = typeof subagentStatuses[number]
 /** Main's status adds idle (no run yet); its waiting means no parent run is active while a child still works. */
 export type MainStatus = SubagentStatus | 'idle'
 /** What a waiting member waits for: a message answering its question, or its own subagents' reports. */
-export const waitingReasons = ['reply', 'children'] as const
+const waitingReasons = ['reply', 'children'] as const
 export type WaitingFor = typeof waitingReasons[number]
 /** The deepest nesting the server allows (SubagentSettings maxDepth's maximum): 1 means created by Main. */
-export const MAX_SUBAGENT_DEPTH = 4
+const MAX_SUBAGENT_DEPTH = 4
 
 export type Subagent = {
   /** The member's ID. */
@@ -53,7 +53,9 @@ export const branchStatuses = ['active', 'parked', 'abandoned', 'merged'] as con
 export type BranchStatus = typeof branchStatuses[number]
 export type UnmergedWork = { commits: number; files: number; insertions: number; deletions: number }
 
-export type SubagentList = { items: Subagent[]; truncated: boolean }
+/** `teamMessagesVersion` changes exactly when the Team messages view's newest page would read differently
+ * (SubagentStore.ReadListAsync): the view rereads on its change, not on every snapshot. */
+export type SubagentList = { items: Subagent[]; truncated: boolean; teamMessagesVersion: string }
 
 /** The server's bounds (SubagentStore.MaximumListed, MaximumListedErrorCharacters, the title column). */
 export const MAX_LISTED_SUBAGENTS = 32
@@ -113,9 +115,14 @@ function isSubagentItems(items: unknown, parentConversationId: string): items is
     && items.every(item => item.parentHandle === null || !depths.has(item.parentHandle) || depths.get(item.parentHandle) === item.depth - 1)
 }
 
+/** The server's marker: opaque, compared only for change; bounded so a snapshot cannot carry an arbitrary string. */
+const MAX_TEAM_MESSAGES_VERSION = 100
+
 /** The snapshot's `subagents` section: bounded, newest first, each member once, none retired. */
 export function isSubagentList(value: unknown, parentConversationId: string): value is SubagentList {
   if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
+    || typeof value.teamMessagesVersion !== 'string' || value.teamMessagesVersion.length === 0
+    || value.teamMessagesVersion.length > MAX_TEAM_MESSAGES_VERSION
     || value.items.length === 0 || value.items.some(item => item.status === 'retired')) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))

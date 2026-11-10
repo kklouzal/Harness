@@ -386,20 +386,23 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task DefaultDiscoveryHasOneDeadlineAcrossCatalogPages()
+    public async Task DefaultDiscoveryHasOneDeadlineAcrossCatalogPages() => await CodexAppServerClientTests.WithDoublingExecutionTimeoutAsync(
+        TimeSpan.FromSeconds(1), async timeout =>
     {
+        // The execution timeout also bounds thread/start; a loaded host repeats with twice the timeout (see
+        // IsExecutionSetupTimeout). The replies' delays scale with it.
         var factory = RuntimeFactory(async process =>
         {
             using var thread = await process.ReadClientMessageAsync();
             await ReplyAsync(process, thread, new { thread = new { id = "thread-timeout-default" }, model = "model-a", cwd = "/workspace" });
             using var policy = await process.ReadClientMessageAsync();
-            await Task.Delay(TimeSpan.FromMilliseconds(600));
+            await Task.Delay(timeout * 0.6);
             await ReplyAsync(process, policy, new { config = new { model_reasoning_effort = (string?)null } });
             using var first = await process.ReadClientMessageAsync();
             // Each response fits the one-second RPC timeout, but the pair
             // exceeds the single discovery deadline. Per-page resets would
             // incorrectly admit the following successful response and turn.
-            await Task.Delay(TimeSpan.FromMilliseconds(600));
+            await Task.Delay(timeout * 0.6);
             await ReplyAsync(process, first, new { data = new[] { DefaultModel("other") }, nextCursor = "next" });
             using var second = await process.ReadClientMessageAsync();
             Assert.Equal("next", second.RootElement.GetProperty("params").GetProperty("cursor").GetString());
@@ -414,9 +417,26 @@ public sealed partial class CodexAppServerClientTests
         }, automaticDefaults: false);
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
         var pending = runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("default", Model: "model-a"), timeout: TimeSpan.FromSeconds(1));
-        var error = await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(3)));
+            new CodexAppServerExecution("default", Model: "model-a"), timeout: timeout);
+        var error = await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(timeout + TimeSpan.FromSeconds(10)));
+        if (IsExecutionSetupTimeout(error, includeDiscovery: false)) return false;
         Assert.Contains("default reasoning discovery", error.Message, StringComparison.Ordinal);
+        return true;
+    });
+
+    // A request timeout is the discovery's when the budget has elapsed, or is within one coarse timer tick of it
+    // (a request timer may fire that early by Stopwatch); earlier, it is the request's own.
+    [Fact]
+    public void ARequestTimeoutWithinOneTimerTickOfTheDiscoveryBudgetIsTheDiscoveryTimeout()
+    {
+        var budget = TimeSpan.FromSeconds(1);
+        var tolerance = CodexAppServerRuntime.DiscoveryTimerTolerance;
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget + TimeSpan.FromMilliseconds(600), budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget, budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - TimeSpan.FromTicks(1), budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - tolerance, budget));
+        Assert.False(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - tolerance - TimeSpan.FromTicks(1), budget));
+        Assert.False(CodexAppServerRuntime.DiscoveryBudgetElapsed(TimeSpan.FromMilliseconds(400), budget));
     }
 
     [Fact]

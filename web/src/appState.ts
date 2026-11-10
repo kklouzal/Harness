@@ -1,5 +1,5 @@
 import { validGoalDelivery } from './goalGuidance.ts'
-import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
+import { hasServerText, isRecord, isServerTrimmed, isUuid } from './jsonValues.ts'
 import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
@@ -429,9 +429,7 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
   if (value.ledger === null) return true
   if (isRecord(value.ledger) && value.ledger.version === 3) {
     const ledger = value.ledger
-    const uuid = (id: unknown): id is string => typeof id === 'string' &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) &&
-      id !== '00000000-0000-0000-0000-000000000000'
+    const uuid = (id: unknown): id is string => isUuid(id) && id !== '00000000-0000-0000-0000-000000000000'
     if (!uuid(ledger.scopeId) || !isBoundedTrimmedText(ledger.focus, 1000) ||
         !(ledger.primaryGoalId == null || uuid(ledger.primaryGoalId)) ||
         !(ledger.historyAvailable === undefined || typeof ledger.historyAvailable === 'boolean') ||

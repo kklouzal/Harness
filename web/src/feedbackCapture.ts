@@ -17,7 +17,7 @@ const toPng = (canvas: HTMLCanvasElement): Promise<Blob> => new Promise((resolve
  * Encodes `canvas` as PNG, shrinking it until the PNG is at most `limit` bytes. Each step scales by the square root of
  * the size ratio (PNG size follows the pixel count), slightly further, so a few steps suffice; it gives up below 64 px.
  */
-export async function fitPng(canvas: HTMLCanvasElement, limit = MAX_SCREENSHOT_BYTES): Promise<CapturedScreenshot> {
+async function fitPng(canvas: HTMLCanvasElement, limit = MAX_SCREENSHOT_BYTES): Promise<CapturedScreenshot> {
   let current = canvas
   for (let attempt = 0; attempt < 8; attempt++) {
     const blob = await toPng(current)

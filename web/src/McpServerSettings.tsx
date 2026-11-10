@@ -198,7 +198,13 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   async function mutate<T>(key: string, action: (signal: AbortSignal) => Promise<T>, success: (value: T) => string | null,
     failed: (failure: unknown) => string | null): Promise<T | null> {
     const signal = lifetime.current?.signal
-    if (!signal || busyRef.current) return null
+    if (!signal) return null
+    // The controls are disabled while a change runs, but a second action can arrive before that renders; say why
+    // it did nothing instead of dropping it.
+    if (busyRef.current) {
+      setError('Another change to MCP servers is still in progress; try again when it finishes.')
+      return null
+    }
     busyRef.current = true
     setBusy(key); setError(null); setNotice(null)
     try {

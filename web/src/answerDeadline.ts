@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 
 // The countdown of a card that waits for the user's answer until a server-side expiry (MCP elicitations,
-// device confirmations).
+// device confirmations), and the ticking clock it and the other live timers use.
 
 /** "4 min 05 s left", "35 s left" or "Expired", from the request's server-side expiry. */
 export function remainingText(expiresAt: string, now: number): string {
@@ -13,12 +13,14 @@ export function remainingText(expiresAt: string, now: number): string {
   return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min left`
 }
 
-/** Seconds-resolution clock for the expiry countdown, ticking only while a card is shown. */
-export function useNow(): number {
+/** A seconds-resolution clock, ticking while `active` and its component is mounted. Each ticking display keeps its own,
+ * so a tick rerenders only that display (a countdown card, a turn timer, a provider wait), not the transcript. */
+export function useNow(active = true): number {
   const [now, setNow] = useState(() => Date.now())
   useEffect(() => {
+    if (!active) return
     const timer = window.setInterval(() => setNow(Date.now()), 1_000)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [active])
   return now
 }

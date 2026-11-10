@@ -1,5 +1,5 @@
 // The Chat page's Team messages view (teamMessages.ts): the team's board and its tasks and direct messages, read-only.
-// The newest page is read when the view opens and again whenever the parent conversation's snapshot changes (refreshKey),
+// The newest page is read when the view opens and again whenever the snapshot's teamMessagesVersion changes (refreshKey),
 // at most one read in flight and one more after it; older pages load on request. No polling.
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
@@ -43,7 +43,7 @@ function MessageItem({ message }: { message: TeamMessage }) {
 export function TeamMessages({ conversationId, refreshKey }: {
   /** The team's root conversation. */
   conversationId: string
-  /** Changes with each parent snapshot: the newest page is read again. */
+  /** Changes when the team's messages did (the snapshot's teamMessagesVersion): the newest page is read again. */
   refreshKey: unknown
 }) {
   const [held, setHeld] = useState<TeamMessagePage | null>(null)

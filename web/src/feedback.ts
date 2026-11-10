@@ -1,6 +1,6 @@
 // Feedback (docs/design/feedback.md): the draft, the client's copy of the server's limits (FeedbackContract.cs, which
 // decides), the diagnostic context and the API's response shapes. No DOM at import time, so node:test can load it.
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 export const FEEDBACK_CATEGORIES = [
   { value: 'bug', label: 'Bug', hint: 'Something does not work as it should.' },
@@ -12,7 +12,7 @@ const categoryValues: readonly FeedbackCategory[] = FEEDBACK_CATEGORIES.map((cat
 export const feedbackCategoryLabel = (value: FeedbackCategory): string => FEEDBACK_CATEGORIES.find((category) => category.value === value)!.label
 
 /** What a submitter sees (FeedbackContract.SubmitterStatuses): Received, then Under review, then Planned, Done or Declined. */
-export const FEEDBACK_STATUSES = [
+const FEEDBACK_STATUSES = [
   { value: 'received', label: 'Received' },
   { value: 'under_review', label: 'Under review' },
   { value: 'planned', label: 'Planned' },
@@ -52,9 +52,9 @@ export const MAX_DECLINE_REASON = 2_000
 export const MAX_FEEDBACK_BODY = 20_000
 export const MAX_ADMIN_NOTE = 4_000
 export const MAX_SCREENSHOT_BYTES = 1_048_576
-export const MAX_SCREENSHOT_TOTAL_BYTES = 16_777_216
+const MAX_SCREENSHOT_TOTAL_BYTES = 16_777_216
 export const MAX_SCREENSHOTS = MAX_SCREENSHOT_TOTAL_BYTES / MAX_SCREENSHOT_BYTES
-export const MAX_SCREENSHOT_SIDE = 16_384
+const MAX_SCREENSHOT_SIDE = 16_384
 const PNG_SIGNATURE = [137, 80, 78, 71, 13, 10, 26, 10]
 /** The bytes a candidate's header check reads: the signature, IHDR's length and type, width and height. */
 export const PNG_HEADER_BYTES = 24
@@ -109,7 +109,7 @@ export function pngHeaderProblem(name: string, size: number, header: Uint8Array)
   return null
 }
 
-export const pngDimensions = (header: Uint8Array): { width: number, height: number } => {
+const pngDimensions = (header: Uint8Array): { width: number, height: number } => {
   const view = new DataView(header.buffer, header.byteOffset, header.byteLength)
   return { width: view.getUint32(16), height: view.getUint32(20) }
 }
@@ -218,13 +218,45 @@ export type FeedbackDetail = Readonly<{
 }>
 export type FeedbackPage = Readonly<{ items: readonly FeedbackSummary[]; nextBefore: string | null }>
 
-export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-export const isId = (value: unknown): value is string => typeof value === 'string' && uuid.test(value)
+export const isId = isUuid
 export const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
 export const isStamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 export const invalid = (what: string): never => { throw new Error(`The server's ${what} could not be read.`) }
 
 const optionalText = (value: unknown): value is string | null => value === null || typeof value === 'string'
+
+export type CurationProvider = Readonly<{ id: string; name: string; model: string; leavesNetwork: boolean }>
+export type FeedbackAdminSummary = Readonly<{
+  awaitingReview: number
+  inDiscussion: number
+  ready: number
+  declined: number
+  topics: number
+  failedJobs: number
+  pendingJobs: number
+  curation: Readonly<{ configured: boolean; paused: boolean; reason: string | null; provider: CurationProvider | null }>
+}>
+
+/** An Administrator's summary (`GET /api/admin/feedback/summary`): the tab counts and whether curation can run. Here, not in
+ * feedbackCuration.ts, because the shell's awaiting-review badge reads it on every page. */
+export function decodeFeedbackAdminSummary(value: unknown): FeedbackAdminSummary {
+  if (!isRecord(value) || !isCount(value.awaitingReview) || !isCount(value.inDiscussion) || !isCount(value.ready) || !isCount(value.declined)
+    || !isCount(value.topics) || !isCount(value.failedJobs) || !isCount(value.pendingJobs) || !isRecord(value.curation))
+    return invalid('feedback summary')
+  const curation = value.curation
+  if (typeof curation.configured !== 'boolean' || typeof curation.paused !== 'boolean' || !optionalText(curation.reason)) return invalid('curation state')
+  const provider = curation.provider
+  if (!(provider === null || isRecord(provider) && isId(provider.id) && typeof provider.name === 'string' && typeof provider.model === 'string' && typeof provider.leavesNetwork === 'boolean'))
+    return invalid('curation provider')
+  return {
+    awaitingReview: value.awaitingReview, inDiscussion: value.inDiscussion, ready: value.ready, declined: value.declined, topics: value.topics,
+    failedJobs: value.failedJobs, pendingJobs: value.pendingJobs,
+    curation: {
+      configured: curation.configured, paused: curation.paused, reason: curation.reason,
+      provider: provider === null ? null : { id: provider.id as string, name: provider.name as string, model: provider.model as string, leavesNetwork: provider.leavesNetwork as boolean },
+    },
+  }
+}
 
 function decodeCurationBrief(value: unknown): FeedbackCurationBrief | null {
   if (value === null || value === undefined) return null
@@ -233,7 +265,7 @@ function decodeCurationBrief(value: unknown): FeedbackCurationBrief | null {
   return { verdict: value.verdict, summary: value.summary, jobKind: value.jobKind, jobState: value.jobState }
 }
 
-export function decodeFeedbackSummary(value: unknown): FeedbackSummary {
+function decodeFeedbackSummary(value: unknown): FeedbackSummary {
   if (!isRecord(value) || !isId(value.id) || !isOneOf(categoryValues, value.category) || typeof value.excerpt !== 'string'
     || !isOneOf(statusValues, value.status) || !isCount(value.screenshotCount) || !isStamp(value.createdAt) || !isStamp(value.updatedAt)
     || !(value.reviewState === null || value.reviewState === undefined || isOneOf(reviewStateValues, value.reviewState))

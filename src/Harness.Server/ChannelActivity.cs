@@ -32,16 +32,27 @@ internal sealed class RunActivityTracker(
         wakeSignal.Signal();
     }
 
+    // Called for every streamed delta and response read. Only progress that can change what the activity
+    // worker shows wakes it (each wake is a full reconciliation pass): a new or newly awaiting turn, the
+    // first response, or progress after a silence that may already show as a provider delay. Progress
+    // within ChannelActivityWorker.MinimumProviderDelaySeconds of the previous progress cannot end a delay,
+    // since none can have begun; the worker's own refresh still observes the silence that starts one.
     internal void ProviderProgress(Guid runId, bool responding = false)
     {
+        bool changed;
         lock (_gate)
         {
-            var entry = GetOrAdd(runId);
+            var now = timeProvider.GetTimestamp();
+            changed = !_entries.TryGetValue(runId, out var entry);
+            if (changed) _entries.Add(runId, entry = new());
+            changed |= !entry!.ProviderAwaiting || responding && !entry.Responding
+                || entry.LastProviderActivityTimestamp is not { } previous
+                || timeProvider.GetElapsedTime(previous, now).TotalSeconds >= ChannelActivityWorker.MinimumProviderDelaySeconds;
             entry.ProviderAwaiting = true;
-            entry.LastProviderActivityTimestamp = timeProvider.GetTimestamp();
+            entry.LastProviderActivityTimestamp = now;
             if (responding) entry.Responding = true;
         }
-        wakeSignal.Signal();
+        if (changed) wakeSignal.Signal();
     }
 
     internal void EndProviderTurn(Guid runId)
@@ -155,6 +166,7 @@ internal sealed class ChannelActivityWorker(
     ILogger<ChannelActivityWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(1);
+    internal const int MinimumProviderDelaySeconds = 5;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -411,7 +423,7 @@ internal sealed class ChannelActivityWorker(
     private static TimeSpan ReadProviderDelay(IConfiguration configuration)
     {
         var value = configuration["Channels:Activity:ProviderDelaySeconds"] ?? "20";
-        if (!int.TryParse(value, out var seconds) || seconds is < 5 or > 300)
+        if (!int.TryParse(value, out var seconds) || seconds is < MinimumProviderDelaySeconds or > 300)
             throw new InvalidOperationException(
                 "Configuration 'Channels:Activity:ProviderDelaySeconds' must be an integer from 5 to 300.");
         return TimeSpan.FromSeconds(seconds);

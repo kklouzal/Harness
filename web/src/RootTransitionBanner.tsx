@@ -4,8 +4,7 @@ import { useEffect, useState } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { api } from './appApi.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
-import { rootCertificatePath } from './devices.ts'
-import { transitionRootGeneration } from './httpsAutomation.ts'
+import { rootCertificatePath, transitionRootGeneration } from './httpsAutomation.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
 // A transition's phases last months. This is a notice, not a monitor; Settings has the live status.

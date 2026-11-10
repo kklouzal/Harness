@@ -235,11 +235,14 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:history` | [`test-chat-history.mjs`](../scripts/test-chat-history.mjs) | Transcript windowing, older-history loading and scroll retention |
 | `npm run test:scroll-lock` | [`test-scroll-lock.mjs`](../scripts/test-scroll-lock.mjs) | Transcript bottom lock: kept through every layout change (streaming, reasoning, tool calls, cards, images, resizes), let go only by wheel, keys, touch or scrollbar, regained at the bottom, opened at the bottom on a switch; the hook alone and the Chat-mode App (Coding mode and subagents in `test:coding`) |
 | `npm run test:live-snapshots` | [`test-live-snapshots.mjs`](../scripts/test-live-snapshots.mjs) | Conversation SSE snapshots, reconnects and history reconciliation (below) |
+| `npm run test:history-windows` | [`test-history-windows.mjs`](../scripts/test-history-windows.mjs) | History windows: the App and a standalone subagent transcript against fixtures with the server's window semantics |
 | `npm run test:editor-writes` | [`test-editor-writes.mjs`](../scripts/test-editor-writes.mjs) | Held write receipts: newer drafts survive, accepted identities and revisions, uploads |
 | `npm run test:agent-editor` | [`test-agent-editor.mjs`](../scripts/test-agent-editor.mjs) | Agents editor drafts, limits and stale receipts |
+| `npm run test:active-memory` | [`test-active-memory.mjs`](../scripts/test-active-memory.mjs) | Active memory: the agent editor's section and the binding editor's two controls |
 | `npm run test:authority` | [`test-app-authority.mjs`](../scripts/test-app-authority.mjs) | App DOM authority: provider/model selection, context estimates, steering, HTTPS and storage settings, provider Authentication (credentials), attachment staging and retirement |
 | `npm run test:coding` | [`test-coding-ui.mjs`](../scripts/test-coding-ui.mjs) | Coding mode: projects, inspector panes, terminals, rewind, pull requests, remote storage, subagents, phone layouts |
 | `npm run test:mcp` | [`test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs) | MCP servers settings and the conversation MCP panel (below) |
+| `npm run test:device-confirmations` | [`test-device-confirmations.mjs`](../scripts/test-device-confirmations.mjs) | Device protections: confirmation cards in the transcript, the attention they ask for, and Devices → Approved folders |
 | `npm run test:provider-telemetry` | [`test-provider-telemetry.mjs`](../scripts/test-provider-telemetry.mjs) | Provider call telemetry (above) |
 | `npm run test:runtime` | [`test-runtime-settings.mjs`](../scripts/test-runtime-settings.mjs) | Runtime settings form and its saved revision |
 | `npm run test:skill-settings` | [`test-skill-mode-settings.mjs`](../scripts/test-skill-mode-settings.mjs) | Skill mode control |
@@ -248,6 +251,8 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
 | `npm run test:companion` | [`web/tests/companion-ui.mjs`](../web/tests/companion-ui.mjs) | Devices page, node selection, media limits and root transition banner in a browser against an isolated fixture of the companion routes, at desktop and phone widths |
 | `npm run test:account-session` | [`web/tests/account-session-ui.mjs`](../web/tests/account-session-ui.mjs) | Login, capability links, two tabs switching accounts, a stream that missed the switch, page suspension, the User role's absent Settings and the Administrator account panel, in Chromium against a fixture API. Says nothing about the real server. |
+| `npm run test:provider-wait` | [`web/tests/provider-wait-ui.mjs`](../web/tests/provider-wait-ui.mjs) | Pause on provider outage: a paused run's status and kept partial output, the System status outage list, and resumed live deltas |
+| `npm run test:feedback` | [`test-feedback.mjs`](../scripts/test-feedback.mjs) | Feedback under the deployment's CSP: the dialog, screenshots, Account → Feedback, Settings → Feedback review, curation and topics |
 
 The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs`, `node scripts/test-web-compression.mjs` and `node scripts/test-web-proxy-key.mjs` (see Verification).
 

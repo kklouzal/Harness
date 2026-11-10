@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 import type { RuntimeSettings } from './appTypes.ts'
 
 // GET /api/client/bootstrap: the safe projection every signed-in section uses instead of administrative
@@ -33,7 +33,6 @@ export type ClientBootstrap = {
 }
 
 const invalid = 'Harness returned an invalid start-up response.'
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string'
 const nullableDate = (value: unknown): value is string | null =>
@@ -66,7 +65,7 @@ function decodeHttps(value: unknown): ClientHttps | null {
 }
 
 export function decodeClientBootstrap(value: unknown): ClientBootstrap {
-  if (!isRecord(value) || typeof value.instanceId !== 'string' || !uuid.test(value.instanceId)
+  if (!isRecord(value) || !isUuid(value.instanceId)
       || !isRecord(value.contextSettings) || !count(value.contextSettings.revision)
       || !goalLedgerModes.includes(value.contextSettings.goalLedgerMode as string)
       || !Array.isArray(value.languagePacks) || !isRecord(value.devices)

@@ -527,6 +527,7 @@ public sealed partial class CodexAppServerClientTests
     public async Task ADroppedObserverMessageForcesTheNextAuthenticatedAcquisitionToReadTheAccount(bool overflow)
     {
         var flood = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observerBlocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         FakeProcess? native = null;
         var factory = InitializedFactory(async process =>
         {
@@ -537,7 +538,11 @@ public sealed partial class CodexAppServerClientTests
                 while (true) { using var _ = await process.ReadClientMessageAsync(); }
             });
             await flood.Task;
-            for (var index = 0; index < (overflow ? 100 : 3); index++)
+            // The observer holds the first message before the rest arrive. Otherwise the slot it frees when it
+            // finally takes one can admit a later message, such as the logout, which must be dropped here.
+            await process.WriteServerMessageAsync(new { method = "progress", @params = new { index = 0 } });
+            await observerBlocked.Task;
+            for (var index = 1; index < (overflow ? 100 : 3); index++)
                 await process.WriteServerMessageAsync(new { method = "progress", @params = new { index } });
             if (overflow)
                 await process.WriteServerMessageAsync(new { method = "account/updated", @params = new { authMode = (string?)null } });
@@ -549,7 +554,11 @@ public sealed partial class CodexAppServerClientTests
         var connection = lease.Connection;
         Assert.Equal(1, native!.AccountReadCount);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        connection.NotificationReceived += _ => release.Task.GetAwaiter().GetResult();
+        connection.NotificationReceived += _ =>
+        {
+            observerBlocked.TrySetResult();
+            release.Task.GetAwaiter().GetResult();
+        };
         using (var marker = connection.CollectProtocolNotifications("marker"))
         {
             flood.SetResult();

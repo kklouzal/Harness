@@ -1,4 +1,4 @@
-import { lazy, memo, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import { lazy, memo, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
 import { shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
@@ -96,6 +96,19 @@ export const ChatComposer = memo(function ChatComposer({
   // The caret decides which MCP prompt argument the argument menu helps with.
   const [caret, setCaret] = useState(0)
   const textarea = slashMenu.inputProps.ref
+  // A chosen suggestion's caret, placed in the commit that renders its draft. A later frame would be too late: keys
+  // typed in between would land at the end and the caret then jump back before them, splitting the text.
+  // It applies only to the commit right after the choice (state updates of one event commit together), and only when
+  // that commit shows the chosen draft in the same conversation; otherwise it is dropped, never kept for a later match.
+  const pendingCaret = useRef<{ conversationId: string; draft: string; position: number } | null>(null)
+  useLayoutEffect(() => {
+    const pending = pendingCaret.current
+    if (!pending) return
+    pendingCaret.current = null
+    const element = textarea.current
+    if (element && pending.conversationId === selectedConversationId && element.value === pending.draft)
+      element.setSelectionRange(pending.position, pending.position)
+  })
   const argumentMenu = useMcpArgumentMenu({
     catalog: commandCatalog,
     conversationId: selectedConversationId,
@@ -106,9 +119,9 @@ export const ChatComposer = memo(function ChatComposer({
     complete: (draft, position) => {
       const conversationId = selectedConversationId
       if (!conversationId) return
+      pendingCaret.current = { conversationId, draft, position }
       setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
       setCaret(position)
-      window.requestAnimationFrame(() => textarea.current?.setSelectionRange(position, position))
     },
   })
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
