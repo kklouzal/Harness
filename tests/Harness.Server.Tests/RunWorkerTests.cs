@@ -2413,13 +2413,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await ConfigureCodexProvider(fixture);
                 var executor = new DelegateTurnExecutor(async (_, request, _) =>
                 {
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
-                    await request.ToolCallback!(
+                    // Cancelled once the tool has started, so what is tested is a started tool's cancellation.
+                    using var cancellation = new CancellationTokenSource();
+                    var callback = request.ToolCallback!(
                         new HarnessToolCall(
                             "native-cancelled",
                             ExecTool.Name,
                             JsonSerializer.Serialize(new { command = "sleep 30" })),
-                        timeout.Token);
+                        cancellation.Token);
+                    await TestWait.UntilAsync(async () =>
+                    {
+                        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                        await connection.OpenAsync();
+                        await using var started = new NpgsqlCommand(
+                            "SELECT EXISTS(SELECT 1 FROM tool_executions WHERE run_id=@run AND started_at IS NOT NULL)", connection);
+                        started.Parameters.AddWithValue("run", fixture.RunId);
+                        return await started.ExecuteScalarAsync() is true || callback.IsCompleted;
+                    });
+                    await cancellation.CancelAsync();
+                    await callback;
                     throw new InvalidOperationException("Cancelled callback unexpectedly returned.");
                 });
                 using var client = new HttpClient(new StubHandler(_ =>
