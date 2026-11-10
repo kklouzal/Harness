@@ -117,12 +117,14 @@ test('the real worker ends a spoken turn on a finished call', needsModels, async
     }
     const segmenter = new PcmUtteranceSegmenter({ turn: models.speaker('speaker', 16_000) })
     const finished = []
-    const pace = async data => {
+    const pace = async (data, milliseconds) => {
       for (const pcm of segmenter.push({ data, sampleRate: 16_000, channels: 1, samplesPerChannel: data.length })) finished.push(pcm)
-      await new Promise(resolve => setTimeout(resolve, 8))
+      await new Promise(resolve => setTimeout(resolve, milliseconds))
     }
-    for (let offset = 0; offset + FRAME <= speech.length; offset += FRAME) await pace(speech.slice(offset, offset + FRAME))
-    for (let elapsed = 0; elapsed < TURN_MAXIMUM_SILENCE_MS && finished.length === 0; elapsed += FRAME_MS) await pace(new Int16Array(FRAME))
+    for (let offset = 0; offset + FRAME <= speech.length; offset += FRAME) await pace(speech.slice(offset, offset + FRAME), 8)
+    // The silence arrives in real time, as from a call: the hold is counted in audio, while the model scores the pause on
+    // the wall clock, so faster-than-real-time silence would shorten the model's time to answer and test the host's speed.
+    for (let elapsed = 0; elapsed < TURN_MAXIMUM_SILENCE_MS && finished.length === 0; elapsed += FRAME_MS) await pace(new Int16Array(FRAME), FRAME_MS)
     assert.equal(finished.length, 1)
     assert.ok(finished[0].length / 2 >= speech.length * 0.95, 'the start of the speech survives the wait for Silero')
     assert.equal(segmenter.completedTurn.end, 'smart_turn')
