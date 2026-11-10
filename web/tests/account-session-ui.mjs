@@ -487,9 +487,10 @@ try {
     await prompt.getByLabel('Password').fill(accounts.alice.password)
     await prompt.getByRole('button', { name: 'Confirm', exact: true }).click()
     await prompt.waitFor({ state: 'detached' })
-    assert.equal(creations(), 3, 'Confirm runs the refused request once more, without a second click')
     const link = first.getByRole('textbox', { name: 'Activation link for carol' })
     await link.waitFor()
+    // Counted once the retried request has been answered: the prompt closes before that request reaches the fixture.
+    assert.equal(creations(), 3, 'Confirm runs the refused request once more, without a second click')
     assert.equal(await link.inputValue(), 'https://harness.example/#/activate/one-time-capability')
     assert.equal(await first.evaluate(() => JSON.stringify({ ...sessionStorage, ...localStorage }).includes('one-time-capability')), false, 'The link is not stored')
     await first.getByRole('button', { name: 'I have sent it' }).click()
