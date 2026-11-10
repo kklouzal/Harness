@@ -24,12 +24,20 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const argv = process.argv.slice(2)
+// An option's value is the next argument as given, even when it starts with "--" (--backend-args "--filter-class X").
 const option = (name, fallback) => {
   const i = argv.indexOf(name)
   if (i < 0) return fallback
+  if (i + 1 >= argv.length) throw new Error(`${name} needs a value`)
+  return argv[i + 1]
+}
+// --changed takes an optional BASE: the next argument, unless it is another option.
+const changedOption = (() => {
+  const i = argv.indexOf('--changed')
+  if (i < 0) return undefined
   const value = argv[i + 1]
   return value === undefined || value.startsWith('--') ? true : value
-}
+})()
 const db = option('--db', 'local')
 if (!['local', 'kubernetes', 'none'].includes(db)) throw new Error('--db must be local, kubernetes or none')
 const positive = (name, fallback) => {
@@ -41,9 +49,8 @@ const jobs = positive('--jobs', 2)
 const webJobs = positive('--web-jobs', 2)
 const logs = path.resolve(String(option('--logs', fs.mkdtempSync(path.join(os.tmpdir(), 'harness-gates-')))))
 fs.mkdirSync(logs, { recursive: true })
-const only = typeof option('--only') === 'string' ? new RegExp(option('--only')) : null
-const changedOption = option('--changed')
-const backendArgs = typeof option('--backend-args') === 'string' ? option('--backend-args').split(/\s+/).filter(Boolean) : []
+const only = option('--only') !== undefined ? new RegExp(option('--only')) : null
+const backendArgs = option('--backend-args', '').split(/\s+/).filter(Boolean)
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 
@@ -108,14 +115,19 @@ const run = (name, command, env = {}) => new Promise(resolve => {
   const log = fs.openSync(logFile(name), 'w')
   fs.writeSync(log, `$ ${command.join(' ')}\n`)
   const child = spawn(command[0], command.slice(1), { cwd: root, stdio: ['ignore', log, log], env: { ...process.env, ...env } })
-  child.on('error', error => { fs.writeSync(log, `${error}\n`); child.emit('close', 127) })
-  child.once('close', code => {
+  // A spawn failure is followed by Node's own 'close'; the check settles once, and its log is closed once.
+  let settled = false
+  const finish = code => {
+    if (settled) return
+    settled = true
     fs.closeSync(log)
     const result = { name, code: code ?? 1, seconds: (performance.now() - started) / 1000 }
     results.push(result)
     process.stdout.write(`${result.code === 0 ? 'ok  ' : 'FAIL'} ${name} (${result.seconds.toFixed(1)}s)\n`)
     resolve(result)
-  })
+  }
+  child.on('error', error => { if (!settled) fs.writeSync(log, `${error}\n`); finish(127) })
+  child.on('close', finish)
 })
 
 const started = performance.now()
