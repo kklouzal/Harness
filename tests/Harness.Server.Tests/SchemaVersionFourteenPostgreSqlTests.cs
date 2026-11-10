@@ -14,7 +14,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionFourteenPostgreSqlTests
 {
-    internal const string RestoreSchemaThirteenSql = """
+    // From this build's schema: schema 15's down-SQL first.
+    internal const string RestoreSchemaThirteenSql = SchemaVersionFifteenPostgreSqlTests.RestoreSchemaFourteenSql + """
         UPDATE harness_schema_version SET version = 13;
         -- Functions that embed the wake predicates get their schema-13 text back before team_notices goes (SQL-language
         -- bodies are checked when an older step re-creates them); the schema-13 migration job rewrites them anyway.
@@ -114,7 +115,6 @@ public sealed class SchemaVersionFourteenPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(14, DatabaseInitializer.SchemaVersion);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT relrowsecurity FROM pg_class WHERE oid='team_notices'::regclass"));
         Assert.Equal(await CatalogAsync(fresh.ConnectionString), await CatalogAsync(cs));

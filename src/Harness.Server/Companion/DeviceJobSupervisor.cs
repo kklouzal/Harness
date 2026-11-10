@@ -434,13 +434,12 @@ internal sealed class DeviceJobSupervisor(
         }
         // ExecJobStore.CancelAsync already enqueued the wake for a cancelled job, and the unique key keeps a repeat harmless.
         // A session ends with its run or by the model's own action: only a lost device is news (17.4).
-        var childNotice = finalStatus is not null && conversationWakeStore is not null && (!interactive || finalStatus == "interrupted")
-            && await conversationWakeStore.EnqueueExecCompletionAsync(connection, transaction, jobId, ownerId, conversationId, finalCommand, finalStatus,
+        if (finalStatus is not null && conversationWakeStore is not null && (!interactive || finalStatus == "interrupted"))
+            await conversationWakeStore.EnqueueExecCompletionAsync(connection, transaction, jobId, ownerId, conversationId, finalCommand, finalStatus,
                 completedAt, finalExit, finalError, stdoutBytes, stderrBytes, token);
         await work.CommitAsync(token);
         wakeSignal.SignalCompleted(jobId);
         conversationWakeSignal?.Signal();
-        if (childNotice) conversationWakeStore!.ChildJobNoticeCommitted();
         deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
     }
 }
