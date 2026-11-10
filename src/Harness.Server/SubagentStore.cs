@@ -326,6 +326,25 @@ internal sealed class SubagentStore(
             (created, members, occupied, teamOccupied, used) = (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2),
                 reader.GetInt64(3), reader.GetInt64(4));
         }
+        // A second member for a task one is still on (the same title and task, created by this agent, not yet reported):
+        // refused, so a model repeating a create it already made does not fork the same work again.
+        await using (var duplicate = new NpgsqlCommand($$"""
+            SELECT m.handle FROM team_members m
+            WHERE m.parent_conversation_id=@conversation AND m.owner_user_id=@owner AND m.retired_at IS NULL AND m.title=@title
+              AND EXISTS (SELECT 1 FROM team_message_deliveries task_delivery
+                  JOIN team_messages task ON task.id=task_delivery.message_id AND task.kind='task'
+                  WHERE task_delivery.recipient_conversation_id=m.conversation_id AND task.body=@prompt)
+              AND {{OutstandingSql("m")}}
+            ORDER BY m.created_at,m.id LIMIT 1;
+            """, connection, transaction))
+        {
+            AddParent(duplicate, parent);
+            duplicate.Parameters.AddWithValue("title", arguments.Title!);
+            duplicate.Parameters.AddWithValue("prompt", arguments.Prompt!);
+            if (await duplicate.ExecuteScalarAsync(token) is string existing)
+                throw new InvalidOperationException($"{existing} already has this title and task and is still on it; nothing was created. " +
+                    $"Wait for its report (team wait), or send it more with team send to {existing}.");
+        }
         if (created >= settings.CreationsPerRun)
             throw new InvalidOperationException($"Delegation limit reached: at most {settings.CreationsPerRun} subagents per parent run. " +
                 "Continue existing members with team send instead.");

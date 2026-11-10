@@ -333,6 +333,7 @@ public sealed class GitEngineTests : IDisposable
 
         await _fixture.Engine.AbortSyncAsync(build, administration, merge: false, Token);
         Assert.False(GitEngine.SyncInProgress(administration, merge: false));
+        Assert.Empty(await _fixture.Engine.CheckInvariantsAsync(build, administration, "harness/sync-1234abcd", "main", null, null, Token));
         Assert.Equal(before, await _fixture.Engine.HeadAsync(build, Token));
 
         Assert.Equal("conflicts", (await _fixture.Engine.StartSyncAsync(build, administration, "main", false, "harness/sync-1234abcd",
@@ -340,6 +341,8 @@ public sealed class GitEngineTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(worktree, "shared.txt"), "resolved\n", Token);
         var finished = await _fixture.Engine.ContinueSyncAsync(build, administration, merge: false, identity, Token);
         Assert.Equal("completed", finished.Status);
+        // The guard sees nothing in progress (CHERRY_PICK_HEAD, which the conflict wrote, outlives it under the sandbox).
+        Assert.Empty(await _fixture.Engine.CheckInvariantsAsync(build, administration, "harness/sync-1234abcd", "main", null, null, Token));
         Assert.Equal("refs/heads/harness/sync-1234abcd", await _fixture.Engine.CurrentBranchAsync(build, Token));
         Assert.True(await _fixture.Engine.IsAncestorAsync(build, mainTip, "HEAD", Token));
         Assert.Equal("resolved\n", await File.ReadAllTextAsync(Path.Combine(worktree, "shared.txt"), Token));

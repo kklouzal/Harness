@@ -222,6 +222,15 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task<string> TreeOfAsync(ExecRootDescriptor root, string commit, CancellationToken token) =>
         await TextAsync(root, ["rev-parse", "--verify", commit + "^{tree}"], token: token);
 
+    /// <summary>The best common ancestor of two commits (<c>git merge-base</c>), or null when they share none.</summary>
+    internal async Task<string?> MergeBaseAsync(ExecRootDescriptor root, string first, string second, CancellationToken token)
+    {
+        var result = await RunAsync(root, ["merge-base", first, second], token: token);
+        if (result.Status == "failed" && result.ExitCode == 1) return null;
+        Require("find the merge base", result);
+        return Encoding.UTF8.GetString(result.Stdout).Trim();
+    }
+
     internal async Task<bool> IsAncestorAsync(ExecRootDescriptor root, string ancestor, string descendant, CancellationToken token)
     {
         var result = await RunAsync(root, ["merge-base", "--is-ancestor", ancestor, descendant], token: token);
@@ -437,7 +446,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         var violations = new List<GitInvariantViolation>();
-        var markers = OperationMarkers.Where(marker => Path.Exists(Path.Combine(serverAdministration, marker))).ToArray();
+        var markers = OperationMarkers.Where(marker => Path.Exists(Path.Combine(serverAdministration, marker))
+            && !(marker == "CHERRY_PICK_HEAD" && IsRebaseLeftover(serverAdministration))).ToArray();
         if (syncOperation is null && markers.Length > 0)
             violations.Add(new("operation_in_progress",
                 $"A git operation is in progress outside git_sync ({string.Join(", ", markers)}). Finish or abort it with git (for example `git rebase --abort`), or use git_sync."));
@@ -454,6 +464,35 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
                     $"{defaultBranch} was changed from {recordedMain[..12]} to {(main is null ? "nothing (deleted)" : main[..12])}. Harness never changes {defaultBranch}; restore it with `git update-ref refs/heads/{defaultBranch} {recordedMain}`."));
         }
         return violations;
+    }
+
+    // A rebase that stops on a conflict writes CHERRY_PICK_HEAD (and REBASE_HEAD, the same commit) and deletes the former
+    // at once. Deleting a ref takes the repository's packed-refs lock, which a worktree root's sandbox keeps read-only (D2),
+    // so the deletion fails silently and CHERRY_PICK_HEAD outlives the rebase (git_sync's, or the agent's own). Once no
+    // rebase is in progress, a CHERRY_PICK_HEAD naming REBASE_HEAD's commit is that leftover, not a cherry-pick: REBASE_HEAD
+    // stays after any rebase in plain git too.
+    private static bool IsRebaseLeftover(string serverAdministration)
+    {
+        if (SyncInProgress(serverAdministration, merge: false)) return false;
+        var cherryPick = ReadPseudoref(Path.Combine(serverAdministration, "CHERRY_PICK_HEAD"));
+        return cherryPick is not null && cherryPick == ReadPseudoref(Path.Combine(serverAdministration, "REBASE_HEAD"));
+    }
+
+    // The object name a pseudoref file holds (bounded: the directory is agent-writable), or null.
+    private static string? ReadPseudoref(string path)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1, FileOptions.None);
+            var buffer = new byte[128];
+            var read = file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+            var text = Encoding.ASCII.GetString(buffer, 0, read).Trim();
+            return read < buffer.Length && text.Length is 40 or 64 && text.All(char.IsAsciiHexDigitLower) ? text : null;
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     // Sync -----------------------------------------------------------------------------------------

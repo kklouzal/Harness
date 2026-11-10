@@ -63,6 +63,33 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A create repeating one this agent already made (same title and task) while that member is still on it is refused,
+    // naming the member (release verification: gemma4 re-created a member seven times to "do it in one turn"). Another task,
+    // or the same one after the member reported, creates a new member.
+    [PostgreSqlFact]
+    public async Task ACreateRepeatingAMembersTaskWhileItIsStillOnItIsRefused()
+    {
+        await WithStore(async f =>
+        {
+            var first = await f.Create("Parser fix", "Fix the parser.");
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Create("Parser fix", "Fix the parser."));
+            Assert.Contains($"{first.Handle} already has this title and task", refused.Message, StringComparison.Ordinal);
+            Assert.Contains("nothing was created", refused.Message, StringComparison.Ordinal);
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE owner_user_id=@owner"));
+            // A queued member (its start not admitted yet) is still on it too.
+            var (_, queued) = await f.CreateQueued("Queued audit");
+            var again = await Assert.ThrowsAsync<InvalidOperationException>(() => f.CreateQueued("Queued audit"));
+            Assert.Contains(queued, again.Message, StringComparison.Ordinal);
+            var other = await f.Create("Parser fix", "Fix the lexer.");
+            Assert.NotEqual(first.Handle, other.Handle);
+            await f.Complete(first, "Fixed.");
+            await f.Store.ReconcileAsync(f.Token);
+            var after = await f.Create("Parser fix", "Fix the parser.");
+            Assert.NotEqual(first.Handle, after.Handle);
+            Assert.Equal(4L, await f.Scalar("SELECT count(*) FROM team_members WHERE owner_user_id=@owner"));
+        });
+    }
+
     [PostgreSqlFact]
     public async Task FailedToolPersistenceRollsBackCreationAndCreationsBeyondTheActiveLimitQueue()
     {
