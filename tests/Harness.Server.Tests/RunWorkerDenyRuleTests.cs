@@ -36,8 +36,13 @@ public sealed partial class RunWorkerPostgreSqlTests
         return rows.ToArray();
     }
 
+    private static Task<List<JsonElement>> RunToolGroupAsync(Fixture fixture, WorkspaceSettings workspace,
+        RecordingExecRuntime runtime, ToolCallPolicyChain policy, params object[] calls) =>
+        RunToolGroupAsync(fixture, workspace, runtime, policy, false, calls);
+
+    // member: the run is a subagent member's (its claim names a parent conversation).
     private static async Task<List<JsonElement>> RunToolGroupAsync(Fixture fixture, WorkspaceSettings workspace,
-        RecordingExecRuntime runtime, ToolCallPolicyChain policy, params object[] calls)
+        RecordingExecRuntime runtime, ToolCallPolicyChain policy, bool member, params object[] calls)
     {
         var requests = new List<JsonElement>();
         using var client = new HttpClient(new StubHandler(async request =>
@@ -49,6 +54,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 : Sse(HttpStatusCode.OK, TextStream("Done."));
         }));
         var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+        if (member) claim = claim with { ParentConversationId = Guid.NewGuid() };
         await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
             providerContextService: CreateProviderContextService(), execRuntime: runtime, toolPolicy: policy);
         return requests;
@@ -140,6 +146,69 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(2, requests.Count);
                 Assert.Equal(receipts[0].Result, ToolMessageContent(requests[1], "force"));
                 Assert.Equal(receipts[5].Result, ToolMessageContent(requests[1], "opaque"));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A member's nested SUBAGENTS.md hidden by a read deny rule is not delivered, and does not fall back to that directory's
+        // AGENTS.md (as a hidden AGENTS.md never falls back to CLAUDE.md).
+        [PostgreSqlFact]
+        public async Task AReadDeniedSubagentsMdIsNotDeliveredToAMemberAndDoesNotFallBack()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
+                Assert.Equal(DenyRuleMutationStatus.Succeeded, (await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null,
+                    fixture.AgentId, new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "docs/SUBAGENTS.md", "Not for members."),
+                    true, null), TestContext.Current.CancellationToken)).Status);
+                var workspace = Workspace(fixture);
+                var root = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
+                Directory.CreateDirectory(Path.Combine(root, "docs"));
+                await File.WriteAllTextAsync(Path.Combine(root, "docs", "SUBAGENTS.md"), "member guidance\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "docs", "AGENTS.md"), "agents guidance\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "docs", "notes.md"), "notes\n", TestContext.Current.CancellationToken);
+                await RunToolGroupAsync(fixture, workspace, new RecordingExecRuntime(workspace), DenyRulePolicy(fixture), member: true,
+                    FunctionCall(0, "read", FileTools.ReadName, new { path = "docs/notes.md" }));
+                var receipt = Assert.Single(await ReadReceiptsAsync(fixture));
+                Assert.Equal("succeeded", receipt.Status);
+                Assert.DoesNotContain("member guidance", receipt.Result, StringComparison.Ordinal);
+                Assert.DoesNotContain("agents guidance", receipt.Result, StringComparison.Ordinal);
+                Assert.DoesNotContain(ProjectInstructions.ResultProperty, receipt.Result, StringComparison.Ordinal);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A member's nested result names SUBAGENTS.md in its note only when it delivers one; otherwise the note is the root's, byte for
+        // byte (a member without SUBAGENTS.md reads exactly what its parent does).
+        [PostgreSqlFact]
+        public async Task AMembersNestedResultUsesTheRootsNoteUnlessItDeliversSubagentsMd()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var workspace = Workspace(fixture);
+                var root = workspace.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
+                Directory.CreateDirectory(Path.Combine(root, "docs"));
+                Directory.CreateDirectory(Path.Combine(root, "lib"));
+                await File.WriteAllTextAsync(Path.Combine(root, "docs", "AGENTS.md"), "docs rules\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "docs", "notes.md"), "notes\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "lib", "AGENTS.md"), "lib rules\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "lib", "SUBAGENTS.md"), "lib member rules\n", TestContext.Current.CancellationToken);
+                await File.WriteAllTextAsync(Path.Combine(root, "lib", "code.txt"), "code\n", TestContext.Current.CancellationToken);
+                await RunToolGroupAsync(fixture, workspace, new RecordingExecRuntime(workspace), new ToolCallPolicyChain([]), member: true,
+                    FunctionCall(0, "docs", FileTools.ReadName, new { path = "docs/notes.md" }),
+                    FunctionCall(1, "lib", FileTools.ReadName, new { path = "lib/code.txt" }));
+                var receipts = await ReadReceiptsAsync(fixture);
+                JsonElement Instructions(int index) =>
+                    JsonDocument.Parse(receipts[index].Result).RootElement.GetProperty(ProjectInstructions.ResultProperty).Clone();
+                var docs = Instructions(0);
+                Assert.Equal(ProjectInstructions.NestedNote, docs.GetProperty("note").GetString());
+                Assert.Equal("docs/AGENTS.md", Assert.Single(docs.GetProperty("files").EnumerateArray()).GetProperty("path").GetString());
+                var lib = Instructions(1);
+                Assert.Equal(ProjectInstructions.MemberNestedNote, lib.GetProperty("note").GetString());
+                var file = Assert.Single(lib.GetProperty("files").EnumerateArray());
+                Assert.Equal(("lib/SUBAGENTS.md", "lib member rules\n"), (file.GetProperty("path").GetString(), file.GetProperty("content").GetString()));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
