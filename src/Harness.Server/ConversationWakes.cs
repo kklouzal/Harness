@@ -113,7 +113,7 @@ internal sealed class ConversationWakeStore(
          OR (wake.kind IN ('agent_message','team_wait','subagent','team_notice','exec_job') AND EXISTS (SELECT 1 FROM team_members slot_self
             WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.owner_user_id=wake.owner_user_id
               AND slot_self.retired_at IS NULL
-              AND (wake.kind <> 'exec_job' OR slot_self.retire_requested_at IS NULL)
+              AND (wake.kind <> 'exec_job' OR (slot_self.retire_requested_at IS NULL AND slot_self.retire_deferred_at IS NULL))
               AND (SELECT count(*) FROM team_members slot_member
                   WHERE slot_member.parent_conversation_id=slot_self.parent_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
                     AND slot_member.retired_at IS NULL
@@ -893,6 +893,14 @@ internal sealed class ConversationWakeStore(
             activation.Parameters.AddWithValue("conversation_id", conversationId);
             activation.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
             if (await activation.ExecuteNonQueryAsync(cancellationToken) != 1) return null;
+            // A new activation is new activity: an inactivity retirement that was waiting for its cancelled jobs is off (the
+            // parent's own retire request, retire_requested_at, stands). Under the team lock (AdmitActivationAsync).
+            await using var resumed = new NpgsqlCommand(
+                "UPDATE team_members SET retire_deferred_at=NULL WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND retire_deferred_at IS NOT NULL",
+                connection, transaction);
+            resumed.Parameters.AddWithValue("conversation_id", conversationId);
+            resumed.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            await resumed.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
         // An outstanding activation keeps SubagentWorker on its active interval.

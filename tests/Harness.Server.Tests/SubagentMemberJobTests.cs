@@ -97,7 +97,7 @@ public sealed partial class SubagentStoreTests
             await Age(f, child, hours: 2);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("finished", await f.State(child.Handle)); // Retiring: its service job is still settling.
-            Assert.Equal(true, await f.Scalar("SELECT retire_requested_at IS NOT NULL FROM team_members WHERE conversation_id=@c",
+            Assert.Equal(true, await f.Scalar("SELECT retire_deferred_at IS NOT NULL AND retire_requested_at IS NULL FROM team_members WHERE conversation_id=@c",
                 ("c", child.Conversation)));
             Assert.Equal("cancelled,cancelled", await f.Scalar("SELECT string_agg(status,',') FROM exec_jobs WHERE id=ANY(@jobs)",
                 ("jobs", new[] { running, queued })));
@@ -132,6 +132,74 @@ public sealed partial class SubagentStoreTests
             await f.Execute("UPDATE exec_jobs SET process_settled_at=clock_timestamp() WHERE id=@job", ("job", job));
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("retired", await f.State(child.Handle));
+        });
+    }
+
+    // The sweep's mark of an inactivity retirement waiting for cancelled jobs ends when the member is resumed: its next jobs
+    // are neither cancelled for that old retirement nor kept from waking it. The parent's own retire request stands.
+    [PostgreSqlFact]
+    public async Task AResumedMemberLeavesItsInactivityRetirementButNotARetireRequest()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            var old = await InsertJobAsync(f, child, "running");
+            await f.Complete(child, "Started a build.");
+            await Age(f, child, hours: 2);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("cancelled", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", old)));
+            Assert.Equal(true, await f.Scalar("SELECT retire_deferred_at IS NOT NULL AND retire_requested_at IS NULL FROM team_members WHERE conversation_id=@c",
+                ("c", child.Conversation)));
+            await f.NextParentRun();
+            await f.Send(f.Parent, child.Handle, "Build the docs too.");
+            var resumed = Assert.IsType<Child>(await f.Activate(child.Conversation));
+            Assert.Equal(true, await f.Scalar("SELECT retire_deferred_at IS NULL FROM team_members WHERE conversation_id=@c", ("c", child.Conversation)));
+            var build = await InsertJobAsync(f, resumed, "running");
+            await f.Complete(resumed, "Started the docs build.");
+            await f.Execute("UPDATE exec_jobs SET process_settled_at=clock_timestamp() WHERE id=@job", ("job", old));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("finished", await f.State(child.Handle));
+            Assert.Equal("running", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", build)));
+            await EnqueueJobNoticeAsync(f, child, old, "cancelled", 0); // Its retirement's cancellation notice now reaches it.
+            Assert.Equal(1L, await f.Scalar($"""
+                SELECT count(*) FROM conversation_wakes wake WHERE wake.source_id=@job AND {ConversationWakeStore.AutonomousWakeSql}
+                """, ("job", old)));
+
+            // The parent's retire request survives a resumption.
+            await f.Store.RetireAsync(f.Parent, await f.Tool(f.Parent), [child.Handle], f.Token);
+            Assert.Equal("cancelled", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", build)));
+            await f.Send(f.Parent, child.Handle, "One more thing.");
+            Assert.NotNull(await f.Activate(child.Conversation));
+            Assert.Equal(true, await f.Scalar("SELECT retire_requested_at IS NOT NULL FROM team_members WHERE conversation_id=@c", ("c", child.Conversation)));
+        });
+    }
+
+    // A job that cannot be cancelled does not fail the committed retire: the call answers, and the sweep retries.
+    [PostgreSqlFact]
+    public async Task AFailedCancellationIsRetriedByTheSweepWithoutFailingTheRetire()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            var job = await InsertJobAsync(f, child, "running");
+            await f.Complete(child, "Started a build.");
+            var trigger = "refuse_" + job.ToString("N");
+            await f.Execute($"""
+                CREATE FUNCTION {trigger}() RETURNS trigger LANGUAGE plpgsql AS $body$ BEGIN RAISE EXCEPTION 'refused for the test'; END $body$;
+                CREATE TRIGGER {trigger} BEFORE UPDATE ON exec_jobs FOR EACH ROW WHEN (OLD.id='{job}') EXECUTE FUNCTION {trigger}();
+                """);
+            try
+            {
+                await f.NextParentRun();
+                Assert.Contains("retiring once its background jobs are cancelled",
+                    await f.Store.RetireAsync(f.Parent, await f.Tool(f.Parent), [child.Handle], f.Token), StringComparison.Ordinal);
+                Assert.Equal("running", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", job)));
+                await f.Store.ReconcileAsync(f.Token);
+                Assert.Equal("running", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", job)));
+            }
+            finally { await f.Execute($"DROP TRIGGER {trigger} ON exec_jobs; DROP FUNCTION {trigger}();"); }
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("cancelled", await f.Scalar("SELECT status FROM exec_jobs WHERE id=@job", ("job", job)));
         });
     }
 

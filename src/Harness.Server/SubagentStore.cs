@@ -20,7 +20,8 @@ internal sealed class SubagentStore(
     ConversationWakeSignal conversationWake,
     AssistantDeltaBroadcaster broadcaster,
     ExecJobStore execJobs,
-    SubagentWakeSignal? wake = null)
+    SubagentWakeSignal? wake = null,
+    ILogger<SubagentStore>? logger = null)
 {
     internal const int MaximumSummaryCharacters = 8_000;
     // The parent conversation's live list (ReadListAsync) and a status listing.
@@ -171,12 +172,12 @@ internal sealed class SubagentStore(
 
     // A report from one of its children, or the completion of one of its background jobs, that is to wake the member but has
     // not yet (its parent's or team's slots are taken): retiring it now would lose it. A notice a Stop revoked, an
-    // interrupted job's notice (never a wake) and the notices of the jobs its own retirement cancels (retirement requested)
-    // do not hold it; retirement deletes them.
+    // interrupted job's notice (never a wake) and the notices of the jobs its own retirement cancels (retirement requested
+    // or under way) do not hold it; retirement deletes them.
     private static string PendingNoticeSql(string member) => $"""
         EXISTS (SELECT 1 FROM conversation_wakes wake
             WHERE wake.conversation_id={member}.conversation_id AND wake.owner_user_id={member}.owner_user_id AND wake.delivered_at IS NULL
-              AND (wake.kind='subagent' OR (wake.kind='exec_job' AND {member}.retire_requested_at IS NULL
+              AND (wake.kind='subagent' OR (wake.kind='exec_job' AND {member}.retire_requested_at IS NULL AND {member}.retire_deferred_at IS NULL
                   AND NOT EXISTS (SELECT 1 FROM exec_jobs notice_job WHERE notice_job.id=wake.source_id AND notice_job.status='interrupted')))
               AND {ConversationWakeStore.UnsuppressedWakeSql})
         """;
@@ -703,10 +704,20 @@ internal sealed class SubagentStore(
 
     // A retiring member's background jobs, cancelled through the job store's own path (process signal, cancelled notice),
     // each in its own transaction after the retirement decision committed: a job is never cancelled for a retirement that
-    // rolled back. A failure here leaves the member marked; the sweep cancels what is left on its next pass.
+    // rolled back. A failure is logged and the rest go on (the committed decision's signals and notices still follow): the
+    // member stays marked and unretired, and the sweep cancels what is still queued or running on its next pass.
     private async Task CancelJobsAsync(Guid owner, IReadOnlyList<(Guid Conversation, Guid Job)> jobs, CancellationToken token)
     {
-        foreach (var (conversation, job) in jobs) await execJobs.CancelAsync(owner, conversation, job, token);
+        foreach (var (conversation, job) in jobs)
+        {
+            try { await execJobs.CancelAsync(owner, conversation, job, token); }
+            catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested)
+            {
+                if (logger?.IsEnabled(LogLevel.Error) == true)
+                    logger.LogError(failure, "Background job {JobId} of retiring subagent conversation {ConversationId} could not be cancelled; " +
+                        "the subagent sweep retries", job, conversation);
+            }
+        }
     }
 
     private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
@@ -815,51 +826,43 @@ internal sealed class SubagentStore(
     /// Retires a member (docs/execution.md#subagents): it is no longer resumable, addressable or listed; every undelivered
     /// wake of its conversation goes (messages held for it, notices from its children, its jobs' notices: nobody can act on
     /// them); its conversation stays as the parent's archived history. While one of its background jobs is unsettled it is
-    /// marked (retirement requested, so the notices of the jobs it cancels wake nobody) and retires on a later pass, once
-    /// the jobs it returns, cancelled by the caller after commit (CancelJobsAsync), have settled. The caller holds the team
-    /// lock and the member row.
+    /// marked (retire_deferred_at for the inactivity sweep, which a new activation clears; retire_requested_at for the
+    /// parent's retire, which stands), so the notices of the jobs it cancels wake nobody, and retires on a later pass, once
+    /// the jobs it returns, cancelled by the caller after commit (CancelJobsAsync), have settled. A notice about to wake it
+    /// (PendingNoticeSql) defers it without the sweep's mark, so that notice still wakes it. One statement decides, marks and deletes on one snapshot: a job completion commits
+    /// its notice with its settlement, so a completion either is seen (deferred) or committed after it (and its notice is
+    /// not deleted). The caller holds the team lock and the member row.
     /// </summary>
     private static async Task<(bool Retired, Guid[] Jobs)> RetireMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid member, Guid conversation, bool requested, CancellationToken token)
     {
-        bool retired;
-        Guid[] jobs;
-        await using (var command = new NpgsqlCommand($"""
-            WITH target AS (
-                SELECT m.id,{JobsUnsettledSql("m")} AS deferred FROM team_members m
+        await using var command = new NpgsqlCommand($"""
+            WITH target AS MATERIALIZED (
+                SELECT m.id,{JobsUnsettledSql("m")} AS jobs,{JobsUnsettledSql("m")} OR {PendingNoticeSql("m")} AS deferred FROM team_members m
                 WHERE m.id=@member AND m.owner_user_id=@owner AND m.retired_at IS NULL),
             marked AS (
                 UPDATE team_members m SET retired_at=CASE WHEN target.deferred THEN NULL ELSE clock_timestamp() END,
-                    retire_requested_at=CASE WHEN @requested OR target.deferred THEN COALESCE(m.retire_requested_at,clock_timestamp())
-                        ELSE m.retire_requested_at END
+                    retire_requested_at=CASE WHEN @requested THEN COALESCE(m.retire_requested_at,clock_timestamp()) ELSE m.retire_requested_at END,
+                    retire_deferred_at=CASE WHEN target.jobs AND NOT @requested THEN COALESCE(m.retire_deferred_at,clock_timestamp())
+                        ELSE m.retire_deferred_at END
                 FROM target WHERE m.id=target.id
-                RETURNING m.retired_at IS NOT NULL AS retired)
+                RETURNING m.retired_at IS NOT NULL AS retired),
+            locked AS MATERIALIZED (
+                SELECT wake.id FROM conversation_wakes wake
+                WHERE wake.conversation_id=@conversation AND wake.owner_user_id=@owner AND wake.delivered_at IS NULL
+                  AND EXISTS (SELECT 1 FROM target WHERE NOT target.deferred)
+                ORDER BY wake.wake_at, wake.created_at, wake.id FOR UPDATE),
+            deleted AS (DELETE FROM conversation_wakes WHERE id IN (SELECT id FROM locked))
             SELECT retired,ARRAY(SELECT job.id FROM exec_jobs job WHERE job.conversation_id=@conversation AND job.owner_user_id=@owner
                     AND job.status IN ('queued','running') AND NOT retired ORDER BY job.created_at,job.id)
             FROM marked;
-            """, connection, transaction))
-        {
-            command.Parameters.AddWithValue("member", member);
-            command.Parameters.AddWithValue("owner", owner);
-            command.Parameters.AddWithValue("conversation", conversation);
-            command.Parameters.AddWithValue("requested", requested);
-            await using var reader = await command.ExecuteReaderAsync(token);
-            if (!await reader.ReadAsync(token)) return (false, []);
-            (retired, jobs) = (reader.GetBoolean(0), reader.GetFieldValue<Guid[]>(1));
-        }
-        if (retired)
-        {
-            await using var wakes = new NpgsqlCommand("""
-                WITH locked AS MATERIALIZED (
-                    SELECT id FROM conversation_wakes WHERE conversation_id=@conversation AND owner_user_id=@owner AND delivered_at IS NULL
-                    ORDER BY wake_at, created_at, id FOR UPDATE)
-                DELETE FROM conversation_wakes WHERE id IN (SELECT id FROM locked);
-                """, connection, transaction);
-            wakes.Parameters.AddWithValue("conversation", conversation);
-            wakes.Parameters.AddWithValue("owner", owner);
-            await wakes.ExecuteNonQueryAsync(token);
-        }
-        return (retired, jobs);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("member", member);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("requested", requested);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token) ? (reader.GetBoolean(0), reader.GetFieldValue<Guid[]>(1)) : (false, []);
     }
 
     // ---- team send and team board ----
@@ -1899,7 +1902,7 @@ internal sealed class SubagentStore(
             // The next retirement due; one that only waits for its background jobs (or is due now and retires below) is
             // looked at again after a while (a job's end does not signal this worker), not on every pass.
             await using (var soonest = new NpgsqlCommand($"""
-                SELECT min(CASE WHEN m.retire_requested_at IS NOT NULL OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql}
+                SELECT min(CASE WHEN m.retire_requested_at IS NOT NULL OR m.retire_deferred_at IS NOT NULL OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql}
                         THEN @deferred
                         ELSE {LastActivitySql("m")}+{SubagentSettings.RetirementIntervalSql}-clock_timestamp() END)
                 FROM team_members m WHERE m.owner_user_id=@owner AND {RetirableSql("m")};
@@ -1948,7 +1951,7 @@ internal sealed class SubagentStore(
     }
 
     private static string RetirementDueSql(string member) => $"""
-        {RetirableSql(member)} AND ({member}.retire_requested_at IS NOT NULL OR NOT {VisibleSql(member)}
+        {RetirableSql(member)} AND ({member}.retire_requested_at IS NOT NULL OR {member}.retire_deferred_at IS NOT NULL OR NOT {VisibleSql(member)}
             OR {LastActivitySql(member)} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql})
         """;
 

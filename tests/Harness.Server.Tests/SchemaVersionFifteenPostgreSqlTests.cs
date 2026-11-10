@@ -33,7 +33,8 @@ public sealed class SchemaVersionFifteenPostgreSqlTests
                 definition := regexp_replace(definition,
                     '\s+-- A member''s job notice stands while[^\n]*\n[^\n]*\n\s*AND \(wake\.kind <> ''exec_job'' OR harness_activation_live\(wake_origin\.id\)\)\)', ')', 'g');
                 definition := replace(definition, ',''team_notice'',''exec_job'')', ',''team_notice'')');
-                definition := regexp_replace(definition, '\n\s*AND \(wake\.kind <> ''exec_job'' OR slot_self\.retire_requested_at IS NULL\)', '', 'g');
+                definition := regexp_replace(definition,
+                    '\n\s*AND \(wake\.kind <> ''exec_job'' OR \(slot_self\.retire_requested_at IS NULL AND slot_self\.retire_deferred_at IS NULL\)\)', '', 'g');
                 definition := regexp_replace(definition, '\n\s*AND slot_member\.retired_at IS NULL', '', 'g');
                 definition := replace(definition,
                     E'OR account.id IN (SELECT owner_user_id FROM team_members WHERE retired_at IS NULL)\n',
@@ -44,6 +45,9 @@ public sealed class SchemaVersionFifteenPostgreSqlTests
                 EXECUTE definition;
             END LOOP;
         END $restore_member_job_notices$;
+        -- After the functions no longer read it: an inactivity retirement waiting for its jobs is forgotten (schema 14 retires
+        -- the member at its next sweep once they have settled, from its inactivity alone).
+        ALTER TABLE team_members DROP COLUMN retire_deferred_at;
         CREATE OR REPLACE FUNCTION harness_team_turn_start(p_team uuid) RETURNS timestamptz LANGUAGE sql STABLE AS $body$
             SELECT COALESCE(max(turn.created_at), '-infinity'::timestamptz) FROM runs turn
             WHERE turn.conversation_id = p_team AND NOT EXISTS (SELECT 1 FROM conversation_wakes started
@@ -69,6 +73,10 @@ public sealed class SchemaVersionFifteenPostgreSqlTests
             "AND (prosrc LIKE '%harness_activation_live(wake_origin.id)%' OR prosrc LIKE '%slot_member.retired_at%' OR prosrc LIKE '%''team_notice'',''exec_job''%')"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT bool_and(prosrc LIKE '%COALESCE(task.parent_run_id, job.originating_run_id)%') FROM pg_proc " +
             "WHERE pronamespace = current_schema()::regnamespace AND prosrc LIKE '%slot_self%'"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_attribute WHERE attrelid='team_members'::regclass " +
+            "AND attname='retire_deferred_at' AND NOT attisdropped"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace " +
+            "AND prosrc LIKE '%retire_deferred_at%'"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT prosrc LIKE '%max(turn.created_at)%' FROM pg_proc " +
             "WHERE pronamespace = current_schema()::regnamespace AND proname = 'harness_team_turn_start'"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT prosrc LIKE '%wake.kind=''exec_job''%' AND prosecdef FROM pg_proc " +
