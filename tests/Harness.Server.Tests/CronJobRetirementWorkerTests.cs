@@ -122,9 +122,13 @@ public sealed class CronJobRetirementWorkerTests
     [PostgreSqlFact]
     public Task FailedHeadDoesNotStarveMoreThanOneBatchAndWakeOrUtcChangesCannotEraseCooldown() => WithFixtureAsync(async fixture =>
     {
-        var first = await fixture.SeedCompletedAsync(CronJobRetirementWorker.MaximumActionsPerSweep + 1);
+        // One job more than a sweep holds. Each retirement is a whole conversation deletion (about 0.1 s), so a small
+        // batch crosses the same boundary that 257 deletions of the production batch did, without outlasting the
+        // fixture deadline on a busy host.
+        const int batch = 4;
+        var first = await fixture.SeedCompletedAsync(batch + 1);
         fixture.Runtime.SetOwner(fixture.Agent, first.Conversation);
-        await fixture.StartRetirementAsync();
+        await fixture.StartRetirementAsync(batch);
         await fixture.Clock.FirstDelay.Task.WaitAsync(fixture.Deadline.Token);
 
         Assert.Equal(1L, await fixture.JobCountAsync());
@@ -491,9 +495,10 @@ public sealed class CronJobRetirementWorkerTests
             return new(created.Job!.Id, conversation, run);
         }
 
-        internal async Task StartRetirementAsync()
+        internal async Task StartRetirementAsync(int actionsPerSweep = CronJobRetirementWorker.MaximumActionsPerSweep)
         {
-            var worker = new CronJobRetirementWorker(store, CronWake, readiness, Clock, NullLogger<CronJobRetirementWorker>.Instance);
+            var worker = new CronJobRetirementWorker(store, CronWake, readiness, Clock, NullLogger<CronJobRetirementWorker>.Instance)
+            { ActionsPerSweep = actionsPerSweep };
             workers.Add(worker);
             await worker.StartAsync(CancellationToken.None);
         }

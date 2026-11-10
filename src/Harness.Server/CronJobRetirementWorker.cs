@@ -10,6 +10,9 @@ internal sealed class CronJobRetirementWorker(
     internal static readonly TimeSpan FallbackInterval = TimeSpan.FromSeconds(30);
     internal const int MaximumActionsPerSweep = 256;
 
+    /// <summary>Actions in one sweep before it yields; tests use a small batch to cross the boundary cheaply.</summary>
+    internal int ActionsPerSweep { get; init; } = MaximumActionsPerSweep;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         try
@@ -23,7 +26,7 @@ internal sealed class CronJobRetirementWorker(
             while (!stoppingToken.IsCancellationRequested)
             {
                 var exhausted = true;
-                for (var actionIndex = 0; actionIndex < MaximumActionsPerSweep; actionIndex++)
+                for (var actionIndex = 0; actionIndex < ActionsPerSweep; actionIndex++)
                 {
                     if (recoveryIndex < recoveries.Count)
                     {
