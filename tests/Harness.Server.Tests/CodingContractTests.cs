@@ -180,6 +180,41 @@ public sealed class CodingContractTests
         Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
     }
 
+    // Every variant of the coding block byte for byte: it is part of every coding agent's cached prefix and token count on every
+    // call (review/subagents/member-prompt-cost.md), so any change to it is deliberate and re-measured.
+    [Fact]
+    public void TheCodingBlockTextsArePinned()
+    {
+        const string open = "[Harness coding mode]\n";
+        const string tail = "Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n" +
+            "The Playwright tools stay rooted at the agent workspace, not this worktree.\n[/Harness coding mode]";
+        var root = new CodingOverlayContext("Parser", "harness/fix-1234abcd", "main", Conversation, Child: false);
+        const string rootHead = open + "Project: Parser. Your workspace root is this conversation's own git worktree on branch harness/fix-1234abcd, " +
+            "based on main.\nHarness records a checkpoint after each tool group that changes files and commits your work to this branch at the " +
+            "end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone or restores files; git_sync " +
+            "brings main into this branch.\nStay on this branch: do not switch branches, rewrite main, or leave a rebase or merge in progress " +
+            "outside git_sync. Changes reach main only through ";
+        Assert.Equal(rootHead + "pull requests, which this local project does not have (it has no GitHub upstream); never merge into it " +
+            "yourself.\n" + tail, CodingOverlay.Block(root));
+        Assert.Equal(rootHead + "a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it " +
+            "yourself.\n" + tail, CodingOverlay.Block(root with { HasUpstream = true }));
+        Assert.Equal(open + "Project: Parser. Your workspace root is your parent's git worktree on branch harness/fix-1234abcd, based on main.\n" +
+            "Use git_inspect to see status, diffs and history; your parent owns checkpoints and syncing.\nStay on this branch: do not switch " +
+            "branches, rewrite or merge into main, or leave a rebase or merge in progress.\n" + tail, CodingOverlay.Block(root with { Child = true }));
+        var isolated = new CodingOverlayContext("Parser", "harness/sub/fix-1234abcd/lexer-2", "harness/fix-1234abcd", Conversation, false,
+            Member: true);
+        Assert.Equal(open + "Project: Parser. Your workspace root is this conversation's own git worktree on branch " +
+            "harness/sub/fix-1234abcd/lexer-2, based on harness/fix-1234abcd.\nUnlike other subagents you do not share your parent's workspace: " +
+            "this worktree started as a snapshot of your parent's (its uncommitted files included), and your parent cannot see your changes " +
+            "until it merges this branch. Harness records a checkpoint after each tool group that changes files and commits your work to this " +
+            "branch when each activation ends. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone or restores " +
+            "files; git_sync brings harness/fix-1234abcd (your parent's current branch) into this branch, so you can resolve conflicts here " +
+            "before your parent merges.\nStay on this branch: do not switch branches, change harness/fix-1234abcd or other branches, or leave a " +
+            "rebase or merge in progress outside git_sync. Your parent reviews and merges this branch; never merge into its branch yourself. " +
+            "Say in your report what is ready to merge.\n" + tail, CodingOverlay.Block(isolated));
+        Assert.Equal(CodingOverlay.Block(isolated), CodingOverlay.Block(isolated with { HasUpstream = true }));
+    }
+
     // A subagent member has no ask_user: its Plan-mode notice and refusals send it to its parent. The root's texts are
     // pinned byte for byte (its cached context and token count stay as they were).
     [Fact]

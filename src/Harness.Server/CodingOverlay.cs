@@ -95,24 +95,25 @@ internal static class CodingOverlay
     }
 
     /// <summary>
-    /// The overlay context of a conversation: itself when it codes in a project, or the coding
-    /// parent of a subagent child. Null for ordinary conversations.
+    /// The overlay context of a conversation: itself when it codes in a project, or else the nearest
+    /// coding conversation up its subagent parent chain (the worktree owner whose worktree a shared
+    /// member works in, as <see cref="ExecutionRootResolver"/> resolves it). Null for ordinary conversations.
     /// </summary>
     internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
         CodingOverlayContext? context;
         Guid project;
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
+            WITH RECURSIVE {CodingStore.ParentChainSql("@conversation")}
             SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
                    p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL
-            FROM project_branches b
+            FROM parent_chain chain
+            JOIN project_branches b ON b.conversation_id = chain.conversation_id
             JOIN projects p ON p.id = b.project_id
             LEFT JOIN project_branches source ON source.conversation_id = b.source_conversation_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
-            WHERE b.conversation_id = @conversation
-               OR b.conversation_id = (SELECT parent_conversation_id FROM team_members WHERE conversation_id = @conversation)
-            ORDER BY (b.conversation_id = @conversation) DESC
+            ORDER BY chain.depth
             LIMIT 1;
             """, connection, transaction))
         {

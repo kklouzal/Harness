@@ -188,6 +188,38 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A shared member of a shared member (depth 2) works in the worktree owner's worktree two levels up: its execution root,
+    // its coding block and its coding catalogue all resolve up the parent chain to that owner (review/subagents/member-prompt-cost.md).
+    [PostgreSqlFact]
+    public async Task ASharedMemberOfASharedMemberCodesInTheWorktreeOwnersWorktree()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var lead = await f.Create("Lead part");
+            var leadClaim = Below(f.Parent, lead, delegates: true);
+            await f.Running(lead);
+            var started = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, leadClaim,
+                await f.Tool(leadClaim), "Leaf part", "Check one file.", f.Token);
+            var owner = await rig.Branch(f.Parent.ConversationId);
+            foreach (var member in new[] { lead.Conversation, started.ConversationId })
+            {
+                var root = await new ExecutionRootResolver(rig.Workspaces, rig.Service.Store).ResolveAsync(f.Parent.OwnerUserId, f.Parent.AgentId,
+                    member, f.Token);
+                Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
+                Assert.Equal((await rig.Worktree(f.Parent.ConversationId)).ServerPath, root.ServerPath);
+                await using var connection = new Npgsql.NpgsqlConnection(f.ConnectionString);
+                await connection.OpenAsync(f.Token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, member, f.Token);
+                Assert.NotNull(overlay);
+                Assert.True(overlay.Child);
+                Assert.False(overlay.Member);
+                Assert.Equal(owner.BranchName, overlay.Branch);
+                Assert.Equal(f.Parent.ConversationId, overlay.CodingConversationId);
+                Assert.Equal((true, false), await CodingStore.CodingCatalogAsync(f.ConnectionString, f.Parent.OwnerUserId, member, f.Token));
+            }
+        }, "max_depth=2");
+    }
+
     [PostgreSqlFact]
     public async Task ASquashMergeBringsOnlyNewChangesAndAResumedMemberContinuesInItsWorktree()
     {
