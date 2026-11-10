@@ -41,8 +41,8 @@ public sealed partial class ConversationEventsTests
                         SELECT @run,@owner,@conversation,'running',clock_timestamp(),id,name,type,base_url,model,request_timeout_seconds,'{}'::jsonb
                         FROM providers WHERE id=(SELECT provider_id FROM conversations WHERE id=@conversation);
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
-                        provider_call_id,command,provider_tool_name,status,requested_at,started_at)
-                        VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'create','subagent','subagent','running',clock_timestamp(),clock_timestamp());
+                        provider_call_id,command,status,requested_at,started_at)
+                        VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'create','subagent','running',clock_timestamp(),clock_timestamp());
                     SELECT provider_name,provider_type,provider_base_url,provider_model,provider_id FROM runs WHERE id=@run;
                     """, connection);
                 command.Parameters.AddWithValue("run", parentRun);

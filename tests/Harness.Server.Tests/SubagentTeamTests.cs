@@ -262,6 +262,8 @@ public sealed partial class SubagentStoreTests
             var again = (await f.Activate(child.Conversation))!;
             await f.Execute("UPDATE runs SET prompt_tokens=3000,completion_tokens=200,total_tokens=3200 WHERE id=@c", ("c", again.Id));
             Assert.Equal("15k in/1k out", Assert.Single((await f.Status(child.Handle)).EnumerateArray()).GetProperty("tokens").GetString());
+            using (var team = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
+                Assert.Equal("15k in/1k out", team.RootElement.GetProperty("team_tokens").GetString());
             await using var connection = await f.Open();
             await using var transaction = await connection.BeginTransactionAsync(f.Token);
             var item = Assert.Single(Assert.IsType<SubagentStore.SubagentList>(await SubagentStore.ReadListAsync(connection, transaction,
@@ -292,6 +294,7 @@ public sealed partial class SubagentStoreTests
             await f.Store.ReconcileAsync(f.Token);
             Assert.Contains("Status: failed", (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r",
                 ("r", running.Id)))!);
+            await f.NextParentRun(); // The restart failed the parent's run too; the user's next turn is a new one.
             Assert.Equal("waiting", await f.State(waiting.Handle));
             await f.Execute("UPDATE conversation_wakes SET wake_at=clock_timestamp()-interval '1 second' WHERE kind='team_wait'");
             var resumed = (await f.Activate(waiting.Conversation))!;

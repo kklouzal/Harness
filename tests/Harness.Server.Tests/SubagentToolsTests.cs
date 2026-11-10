@@ -172,6 +172,7 @@ public sealed class SubagentToolsTests
     [InlineData("{\"action\":\"wait\",\"timeout\":\"5\"}")]
     [InlineData("{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\",\"handles\":\"a-1\"}")]
     [InlineData("{\"action\":\"wait\",\"to\":\"parent\"}")]
+    [InlineData("{\"action\":\"wait\",\"to\":\"all\",\"for\":\"any\"}")]
     [InlineData("{\"action\":\"send\",\"to\":\"parent\",\"message\":\"x\",\"timeout\":5}")]
     public void TeamRejectsInvalidArguments(string json) => Reject(SubagentTools.TeamName, json);
 
@@ -192,8 +193,13 @@ public sealed class SubagentToolsTests
     [Fact]
     public void AnOffActionPropertyNamesWhatTheActionTakes()
     {
-        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"all\"}", out _, out var error));
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"parent\"}", out _, out var error));
         Assert.Equal("to does not apply to team wait, which takes for, timeout.", error);
+        // The one accepted slip: a wait written with to: any|all (seen on GB10) means for.
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"all\"}", out var all, out error), error);
+        Assert.True(all!.WaitForAll);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"any\"}", out var any, out error), error);
+        Assert.False(any!.WaitForAll);
     }
 
     [Fact]

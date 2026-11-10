@@ -16,6 +16,19 @@ public sealed class SchemaVersionElevenPostgreSqlTests
 {
     internal const string RestoreSchemaTenSql = """
         UPDATE harness_schema_version SET version = 10;
+        -- The child lookups that triggers and owner listings run get their schema-10 text back (one task row per child
+        -- conversation then), so inserts work before the schema-10 migration job rewrites every function anyway (functions
+        -- that embed the wake predicates keep reading team tables until then).
+        DO $restore_functions$ DECLARE f record; definition text; BEGIN
+            FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosrc LIKE '%team_members%' LOOP
+                definition := pg_get_functiondef(f.oid);
+                definition := replace(definition, 'FROM team_members WHERE conversation_id', 'FROM subagent_tasks WHERE child_conversation_id');
+                definition := replace(definition, 'FROM team_members task WHERE task.conversation_id', 'FROM subagent_tasks task WHERE task.child_conversation_id');
+                definition := regexp_replace(definition,
+                    '\n\s*-- Live members retire after inactivity[^\n]*\n\s*OR account.id IN \(SELECT owner_user_id FROM team_members WHERE retired_at IS NULL\)', '');
+                EXECUTE definition;
+            END LOOP;
+        END $restore_functions$;
         DELETE FROM conversation_wakes WHERE kind IN ('agent_message', 'team_wait');
         ALTER TABLE conversation_wakes DROP CONSTRAINT conversation_wakes_kind_check,
             DROP CONSTRAINT conversation_wakes_content_check;
@@ -75,9 +88,10 @@ public sealed class SchemaVersionElevenPostgreSqlTests
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@parent,@owner,@agent,'Parent'),
                 (@started,@owner,@agent,'[Subagent] Started'),(@queued,@owner,@agent,'[Subagent] Queued');
             INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@parent_run,@owner,@parent,'running',clock_timestamp());
-            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,command,status,requested_at,started_at)
-                VALUES(@tool_a,@owner,@agent,@parent,@parent_run,1,1,'a','subagent','succeeded',clock_timestamp(),clock_timestamp()),
-                      (@tool_b,@owner,@agent,@parent,@parent_run,2,2,'b','subagent','succeeded',clock_timestamp(),clock_timestamp());
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,command,status,
+                    exit_code,requested_at,started_at,completed_at)
+                VALUES(@tool_a,@owner,@agent,@parent,@parent_run,1,1,'a','subagent','succeeded',0,clock_timestamp(),clock_timestamp(),clock_timestamp()),
+                      (@tool_b,@owner,@agent,@parent,@parent_run,2,2,'b','subagent','succeeded',0,clock_timestamp(),clock_timestamp(),clock_timestamp());
             INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id)
                 VALUES(@member_a,@owner,@parent,@parent,@started,'started-1','Started',@tool_a),
                       (@member_b,@owner,@parent,@parent,@queued,'queued-2','Queued',@tool_b);

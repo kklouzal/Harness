@@ -468,7 +468,7 @@ public sealed partial class SubagentStoreTests
         {
             var next = Guid.NewGuid();
             await Execute("""
-                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run AND status='running';
                 INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,provider_id,provider_name,provider_type,
                     provider_base_url,provider_model,provider_request_timeout_seconds,provider_configuration)
                     SELECT @next,owner_user_id,conversation_id,'running',clock_timestamp(),provider_id,provider_name,provider_type,

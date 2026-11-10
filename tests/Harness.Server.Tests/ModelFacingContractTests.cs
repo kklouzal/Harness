@@ -119,11 +119,12 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
-        Assert.Equal(34, HarnessToolCatalog.All.Count);
+        Assert.Equal(32, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == GoalProgressSummary.Name || tool.Name.StartsWith("submit_", StringComparison.Ordinal));
-        Assert.Equal(HarnessToolCatalog.All.Count - SubagentTools.ToolDefinitions.Count - 1, HarnessToolCatalog.ChildTools.Count);
-        Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name == YieldUntilTool.Name);
-        Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => SubagentTools.IsKnown(tool.Name));
+        // A member loses subagent, yield_until and ask_user, and keeps team.
+        Assert.Equal(HarnessToolCatalog.All.Count - 3, HarnessToolCatalog.ChildTools.Count);
+        Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name is YieldUntilTool.Name or AskUserTool.Name or SubagentTools.SubagentName);
+        Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SubagentTools.TeamName);
         Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SkillLookupTool.Name);
         Assert.Equal(new[] { "detailRefs" }, GoalProgressSummary.Function.Parameters.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
     }

@@ -373,7 +373,20 @@ internal sealed class SubagentStore(
         }.Where(entry => entry.Value is not null).ToDictionary());
         var missing = handles?.Where(handle => items.All(item => item.Handle != handle))
             .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
-        var content = JsonSerializer.Serialize(new { members = listed.Concat(missing) });
+        // The whole team's provider tokens, retired members included (the parent's own runs are its own context).
+        string teamTokens;
+        await using (var team = new NpgsqlCommand("""
+            SELECT COALESCE(sum(r.prompt_tokens),0)::bigint,COALESCE(sum(r.completion_tokens),0)::bigint
+            FROM team_members m JOIN subagent_tasks t ON t.member_id=m.id JOIN runs r ON r.id=t.id
+            WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation;
+            """, connection, transaction))
+        {
+            AddParent(team, parent);
+            await using var reader = await team.ExecuteReaderAsync(token);
+            await reader.ReadAsync(token);
+            teamTokens = TokenPair(reader.GetInt64(0), reader.GetInt64(1));
+        }
+        var content = JsonSerializer.Serialize(new { members = listed.Concat(missing), team_tokens = teamTokens });
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         return content;

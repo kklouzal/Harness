@@ -123,11 +123,12 @@ internal static partial class SubagentTools
             var root = document.RootElement;
             var action = root.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String
                 ? actionValue.GetString() : InferredAction(name, root);
-            // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting.
+            // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting. The one
+            // exception is a wait written with to: any|all, a frequent slip (measured on GB10) whose meaning is unambiguous.
             if (action is not null && ActionProperties.TryGetValue(action, out var applicable))
                 foreach (var property in root.EnumerateObject())
                     if (property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null
-                        && !applicable.Contains(property.Name, StringComparer.Ordinal))
+                        && !applicable.Contains(property.Name, StringComparer.Ordinal) && !WaitTarget(name, action, root, property))
                     {
                         error = $"{property.Name} does not apply to {name} {action}, which takes {string.Join(", ", applicable)}.";
                         return false;
@@ -137,6 +138,10 @@ internal static partial class SubagentTools
                 : TryParseTeam(root, action, out arguments, out error);
         }
     }
+
+    private static bool WaitTarget(string name, string action, JsonElement root, JsonProperty property) => name == TeamName
+        && action == Wait && !root.TryGetProperty("for", out _) && property.Name == "to"
+        && property.Value.ValueKind == JsonValueKind.String && property.Value.GetString() is "any" or "all";
 
     // A call without an action whose other properties belong to exactly one action means that action (a model often leaves
     // it out): running it saves the retry, a full provider call. Anything else still needs the action.
@@ -196,8 +201,9 @@ internal static partial class SubagentTools
                 arguments = new(Send, Handles: to, Message: message, Wake: wake);
                 return true;
             case Wait:
-                var all = false;
-                if (root.TryGetProperty("for", out var forValue) && forValue.ValueKind != JsonValueKind.Null)
+                var all = !root.TryGetProperty("for", out var forValue) && root.TryGetProperty("to", out var toValue)
+                    && toValue.ValueKind == JsonValueKind.String && toValue.GetString() == "all";
+                if (forValue.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null))
                 {
                     if (forValue.ValueKind != JsonValueKind.String || forValue.GetString() is not ("any" or "all"))
                     {
