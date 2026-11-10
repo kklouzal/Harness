@@ -1,7 +1,7 @@
 // A team's board and messages (GET /api/conversations/{id}/team/messages; docs/api.md#team-messages), read-only for the
 // user: the main agent talks with its team and relays. Pages of the newest messages before a (createdAt, id) cursor, oldest
 // first; the Chat page's Team messages view (TeamMessages.tsx) keeps the newest page current and loads older ones on request.
-import { isRecord, isOneOf } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 const teamMessageKinds = ['task', 'message', 'post'] as const
 export type TeamMessageKind = typeof teamMessageKinds[number]
@@ -32,7 +32,6 @@ const MAX_TEAM_MESSAGE_CHARACTERS = 16_000
 export const MAX_KEPT_TEAM_MESSAGES = 1_000
 export const MAIN_SENDER = 'main'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const HANDLE = /^[a-z][a-z0-9-]{0,22}[0-9]$/
 const isParticipant = (value: unknown): value is string => value === MAIN_SENDER || (typeof value === 'string' && HANDLE.test(value))
 const isPositive = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
@@ -40,7 +39,7 @@ const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 
 function isTeamMessage(value: unknown): value is TeamMessage {
-  if (!isRecord(value) || typeof value.id !== 'string' || !UUID.test(value.id) || !isOneOf(teamMessageKinds, value.kind)
+  if (!isRecord(value) || !isUuid(value.id) || !isOneOf(teamMessageKinds, value.kind)
     || !isParticipant(value.sender) || typeof value.senderRetired !== 'boolean' || (value.sender === MAIN_SENDER && value.senderRetired)
     || !Array.isArray(value.recipients) || !value.recipients.every(isParticipant)
     || new Set(value.recipients).size !== value.recipients.length

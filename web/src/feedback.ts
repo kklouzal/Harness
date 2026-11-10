@@ -1,6 +1,6 @@
 // Feedback (docs/design/feedback.md): the draft, the client's copy of the server's limits (FeedbackContract.cs, which
 // decides), the diagnostic context and the API's response shapes. No DOM at import time, so node:test can load it.
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 export const FEEDBACK_CATEGORIES = [
   { value: 'bug', label: 'Bug', hint: 'Something does not work as it should.' },
@@ -218,8 +218,7 @@ export type FeedbackDetail = Readonly<{
 }>
 export type FeedbackPage = Readonly<{ items: readonly FeedbackSummary[]; nextBefore: string | null }>
 
-export const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-export const isId = (value: unknown): value is string => typeof value === 'string' && uuid.test(value)
+export const isId = isUuid
 export const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0
 export const isStamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 export const invalid = (what: string): never => { throw new Error(`The server's ${what} could not be read.`) }

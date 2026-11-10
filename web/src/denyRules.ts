@@ -1,4 +1,4 @@
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 
 export type RuleScope = 'global' | 'project' | 'agent'
@@ -29,7 +29,6 @@ export type DenyRule = {
 export type ParserStatus = { available: boolean; error: string | null }
 export type DenyRuleList = { rules: DenyRule[]; parser: ParserStatus; knownTools: string[] }
 
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const scopes: readonly RuleScope[] = ['global', 'project', 'agent']
 const kinds: readonly RuleKind[] = ['tool', 'shell', 'path', 'network']
 const effects: readonly RuleEffect[] = ['deny', 'allow', 'ask']
@@ -38,7 +37,7 @@ const MAX_PATTERN_LENGTH = 1000
 const MAX_NOTE_LENGTH = 2000
 const MAX_POSITION = 1_000_000
 
-const optionalId = (value: unknown) => value === null || typeof value === 'string' && uuid.test(value)
+const optionalId = (value: unknown) => value === null || isUuid(value)
 const optionalText = (value: unknown, maximum: number) => value === null || typeof value === 'string' && value.length <= maximum
 const optionalTimestamp = (value: unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
 
@@ -131,8 +130,8 @@ export function ruleRequestBody(draft: RuleDraft, expectedRevision?: number) {
   if (draft.pattern.length === 0 || draft.pattern.length > MAX_PATTERN_LENGTH || /[\r\n]/.test(draft.pattern))
     throw new Error(`Enter a one-line pattern of up to ${MAX_PATTERN_LENGTH} characters.`)
   if (draft.note.length > MAX_NOTE_LENGTH) throw new Error(`Notes are limited to ${MAX_NOTE_LENGTH} characters.`)
-  if (draft.scope === 'agent' && !uuid.test(draft.agentId)) throw new Error('Choose the agent this rule applies to.')
-  if (draft.scope === 'project' && !uuid.test(draft.projectId)) throw new Error('Enter the project ID this rule applies to.')
+  if (draft.scope === 'agent' && !isUuid(draft.agentId)) throw new Error('Choose the agent this rule applies to.')
+  if (draft.scope === 'project' && !isUuid(draft.projectId)) throw new Error('Enter the project ID this rule applies to.')
   let position: number | undefined
   if (draft.position.trim() !== '') {
     position = Number(draft.position)
@@ -215,8 +214,8 @@ export type EvaluationDraft = { subject: 'command' | 'tool' | 'path'; text: stri
 /** The POST /api/rules/evaluate body. With `projectId`, that project's rules apply as well. */
 export function evaluationRequestBody(draft: EvaluationDraft, projectId: string | null = null) {
   if (draft.text.length === 0) throw new Error(draft.subject === 'tool' ? 'Choose a tool to test.' : `Enter a ${draft.subject} to test.`)
-  if (draft.agentId !== '' && !uuid.test(draft.agentId)) throw new Error('Choose a listed agent.')
-  if (projectId !== null && !uuid.test(projectId)) throw new Error('The project filter is not a valid project.')
+  if (draft.agentId !== '' && !isUuid(draft.agentId)) throw new Error('Choose a listed agent.')
+  if (projectId !== null && !isUuid(projectId)) throw new Error('The project filter is not a valid project.')
   const agentId = draft.agentId === '' ? null : draft.agentId
   const scope = projectId === null ? { agentId } : { agentId, projectId }
   return draft.subject === 'command' ? { ...scope, command: draft.text }

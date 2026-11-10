@@ -1,9 +1,8 @@
 // Device protections (docs/design/device-protections.md): the confirmation cards a conversation's snapshot
 // carries while an agent waits for the owner, their answers, and a device's approved folders. Decoders are
 // strict: a card the client cannot read exactly is refused with the field it failed on, never shown partially.
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 /** The server's bound on pending cards per conversation (as for MCP elicitations). */
 const MAX_DEVICE_CONFIRMATIONS = 8
 // The server's bounds on one card (DeviceConfirmationFinding): its text is bounded in characters, which this
@@ -61,7 +60,7 @@ function fail(path: string): never {
 const record = (value: unknown, path: string): Record<string, unknown> => isRecord(value) ? value : fail(path)
 const text = (value: unknown, path: string): string =>
   typeof value === 'string' && value.length > 0 && value.length <= MAX_TEXT ? value : fail(path)
-const id = (value: unknown, path: string): string => typeof value === 'string' && UUID.test(value) ? value : fail(path)
+const id = (value: unknown, path: string): string => isUuid(value) ? value : fail(path)
 const timestamp = (value: unknown, path: string): string =>
   typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : fail(path)
 const texts = (value: unknown, maximum: number, path: string): string[] =>

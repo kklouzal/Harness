@@ -1,9 +1,7 @@
 // Registered companions and their setup material (docs/api.md#devices).
 import { compactByteCount } from './byteCount.ts'
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type CompanionDevice = {
   id: string
@@ -96,10 +94,9 @@ const date = (value: unknown): value is string => text(value) && Number.isFinite
 const nullableDate = (value: unknown): value is string | null => value === null || date(value)
 const nullableInteger = (value: unknown): value is number | null => value === null || Number.isSafeInteger(value)
 const stringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(text)
-const uuid = (value: unknown): value is string => text(value) && UUID.test(value)
 
 function decodeDevice(value: unknown): CompanionDevice {
-  if (!isRecord(value) || !uuid(value.id) || value.state !== 'active' && value.state !== 'revoked'
+  if (!isRecord(value) || !isUuid(value.id) || value.state !== 'active' && value.state !== 'revoked'
       || !nullableText(value.name) || !text(value.nodeLabel) || value.nodeLabel.length === 0
       || !nullableText(value.platform) || !nullableText(value.osVersion) || !nullableText(value.architecture)
       || !nullableText(value.version) || !nullableText(value.offeredVersion)
@@ -138,7 +135,7 @@ function decodeDevice(value: unknown): CompanionDevice {
 }
 
 function decodePending(value: unknown): PendingSetup {
-  if (!isRecord(value) || !uuid(value.enrollmentId) || !uuid(value.deviceId) || !text(value.platform) || !text(value.architecture)
+  if (!isRecord(value) || !isUuid(value.enrollmentId) || !isUuid(value.deviceId) || !text(value.platform) || !text(value.architecture)
       || value.delivery !== 'installer' && value.delivery !== 'registration' || !text(value.state)
       || !date(value.createdAt) || !date(value.expiresAt) || !nullableText(value.setupSha256) || !nullableText(value.setupFileName)
       || !nullableDate(value.setupDownloadedAt) || typeof value.bound !== 'boolean')
@@ -184,7 +181,7 @@ export function decodeDeviceSupport(value: unknown): DeviceSupport {
 }
 
 export function decodeCreatedSetup(value: unknown): CreatedSetup {
-  if (!isRecord(value) || !uuid(value.enrollmentId) || !uuid(value.deviceId) || !text(value.platform) || !text(value.architecture)
+  if (!isRecord(value) || !isUuid(value.enrollmentId) || !isUuid(value.deviceId) || !text(value.platform) || !text(value.architecture)
       || value.delivery !== 'installer' && value.delivery !== 'registration' || !date(value.expiresAt) || !nullableText(value.fileName ?? null))
     throw new Error('The new setup could not be read. Refresh the page before generating another.')
   return { enrollmentId: value.enrollmentId, deviceId: value.deviceId, platform: value.platform, architecture: value.architecture,

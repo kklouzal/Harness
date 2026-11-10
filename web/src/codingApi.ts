@@ -1,5 +1,5 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 import {
   emptyStorageDraft, MAX_SERVER_LENGTH, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH,
   storageRequestBody, type RemoteStorageKind, type StorageDraft,
@@ -10,7 +10,6 @@ import {
 // documented fields and throws on any shape, enum or bound the server cannot produce, so a
 // changed contract fails visibly instead of rendering partial state.
 
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const shaPattern = /^[0-9a-f]{40}$/
 /** Coding conversation branches (CodingStore: `harness/<slug>`; an isolated subagent's `harness/sub/<stem>/<handle>`). */
 const branchPattern = /^harness\/(?:[a-z0-9][a-z0-9-]{0,62}|sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9])$/
@@ -36,7 +35,7 @@ export const MAX_IMPORT_PATH_LENGTH = 1024
 const MIN_SOFT_QUOTA_BYTES = 1024 * 1024
 const MAX_SOFT_QUOTA_BYTES = 2 ** 50
 
-const isId = (value: unknown): value is string => typeof value === 'string' && uuidPattern.test(value)
+const isId = isUuid
 const optionalId = (value: unknown): value is string | null => value === null || isId(value)
 const isSha = (value: unknown): value is string => typeof value === 'string' && shaPattern.test(value)
 const optionalSha = (value: unknown): value is string | null => value === null || isSha(value)

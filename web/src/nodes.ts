@@ -1,7 +1,6 @@
 // Where tools run: Harness or one enrolled device (docs/api.md#nodes). `id: null` always means Harness.
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export type NodeSummary = {
   id: string | null
@@ -36,7 +35,7 @@ const nullableDate = (value: unknown): boolean =>
 
 function decodeNodeSummary(value: unknown): NodeSummary {
   if (!isRecord(value)
-      || !(value.id === null || typeof value.id === 'string' && UUID.test(value.id))
+      || !(value.id === null || isUuid(value.id))
       || value.kind !== 'harness' && value.kind !== 'device'
       || (value.kind === 'harness') !== (value.id === null)
       || typeof value.label !== 'string' || value.label.length === 0
@@ -64,7 +63,7 @@ export function decodeNodeSelection(value: unknown, conversationId: string): Nod
       || !['web', 'coding', 'binding', 'cron', 'subagent'].includes(value.source as string)
       || typeof value.editable !== 'boolean' || typeof value.hidden !== 'boolean'
       || !(value.reason === null || typeof value.reason === 'string')
-      || !(value.nodeId === null || typeof value.nodeId === 'string' && UUID.test(value.nodeId))
+      || !(value.nodeId === null || isUuid(value.nodeId))
       || !Array.isArray(value.options))
     return invalid('The node selection')
   const node = decodeNodeSummary(value.node)
@@ -79,7 +78,7 @@ export function decodeNodeSelection(value: unknown, conversationId: string): Nod
  * routes mean by an unset node, and writes omit an unchanged node, so this never rewrites one. */
 export function decodeNodeAssignment(item: Record<string, unknown>): NodeAssignment {
   const nodeId = item.nodeId ?? null
-  if (nodeId !== null && (typeof nodeId !== 'string' || !UUID.test(nodeId))) return invalid('The node selection')
+  if (nodeId !== null && !isUuid(nodeId)) return invalid('The node selection')
   const node = item.node === undefined || item.node === null ? null : decodeNodeSummary(item.node)
   if (node && node.id !== nodeId) return invalid('The node selection')
   return { nodeId, node }

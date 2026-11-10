@@ -1,8 +1,7 @@
 // Devices → SSH: keys Harness holds and the hosts agents may reach (docs/design/ssh-implementation.md sections 3, 4 and 6).
 import { ApiError } from './appApi.ts'
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const sshKeyAlgorithms = ['ssh-ed25519', 'ssh-rsa', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521'] as const
 export const sshPlatforms = ['linux', 'routeros', 'windows', 'other'] as const
@@ -64,11 +63,10 @@ const filled = (value: unknown): value is string => text(value) && value.length 
 const nullableText = (value: unknown): value is string | null => value === null || text(value)
 const date = (value: unknown): value is string => text(value) && Number.isFinite(Date.parse(value))
 const nullableDate = (value: unknown): value is string | null => value === null || date(value)
-const uuid = (value: unknown): value is string => text(value) && UUID.test(value)
 const stringArray = (value: unknown): value is string[] => Array.isArray(value) && value.every(text)
 
 export function decodeSshKey(value: unknown): SshKey {
-  if (!isRecord(value) || !uuid(value.id) || !filled(value.name) || !isOneOf(sshKeyAlgorithms, value.algorithm)
+  if (!isRecord(value) || !isUuid(value.id) || !filled(value.name) || !isOneOf(sshKeyAlgorithms, value.algorithm)
       || !filled(value.publicKey) || !filled(value.fingerprint) || value.origin !== 'generated' && value.origin !== 'imported'
       || !date(value.createdAt) || !stringArray(value.hosts))
     throw new Error('SSH key data is invalid.')
@@ -77,9 +75,9 @@ export function decodeSshKey(value: unknown): SshKey {
 }
 
 export function decodeSshHost(value: unknown): SshHost {
-  if (!isRecord(value) || !uuid(value.id) || !filled(value.name) || !filled(value.address)
+  if (!isRecord(value) || !isUuid(value.id) || !filled(value.name) || !filled(value.address)
       || !Number.isSafeInteger(value.port) || (value.port as number) < 1 || (value.port as number) > 65_535
-      || !filled(value.username) || !uuid(value.keyId) || !text(value.keyName) || !isOneOf(sshPlatforms, value.platform)
+      || !filled(value.username) || !isUuid(value.keyId) || !text(value.keyName) || !isOneOf(sshPlatforms, value.platform)
       || !stringArray(value.tags) || !text(value.notes) || typeof value.enabled !== 'boolean' || !isOneOf(hostStates, value.state)
       || !nullableText(value.lastStatus) || !nullableDate(value.lastCheckedAt)
       || !Number.isSafeInteger(value.revision) || !date(value.createdAt) || !date(value.updatedAt))

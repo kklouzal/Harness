@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 
 export type WebSearchSettingsData = {
   settings: {
@@ -13,7 +13,6 @@ export type WebSearchSettingsData = {
   }
   availability: { state: string; checkedAt: string | null; detail: string | null; retryAt: string | null }
 }
-const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 const timestamp = (value: unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
 const codes = (value: unknown, pattern: RegExp): value is string[] => Array.isArray(value) && value.length > 0 && value.length <= 100 &&
   value.every(item => typeof item === 'string' && pattern.test(item)) && new Set(value).size === value.length
@@ -21,7 +20,7 @@ const codes = (value: unknown, pattern: RegExp): value is string[] => Array.isAr
 export function readWebSearchSettings(value: unknown): WebSearchSettingsData {
   if (!isRecord(value) || !isRecord(value.settings) || !isRecord(value.availability)) throw new Error('Invalid Web Search settings response.')
   const s = value.settings, a = value.availability
-  if ('apiKey' in s || 'key' in s || typeof s.revision !== 'string' || !uuid.test(s.revision) ||
+  if ('apiKey' in s || 'key' in s || !isUuid(s.revision) ||
     typeof s.enabled !== 'boolean' || typeof s.keyConfigured !== 'boolean' || s.enabled && !s.keyConfigured ||
     s.safeSearch !== 'off' && s.safeSearch !== 'moderate' && s.safeSearch !== 'strict' ||
     !codes(s.countries, /^(?:[A-Z]{2}|ALL)$/) || !codes(s.languages, /^[a-z]{2}(?:-[a-z]{2,4})?$/) ||
