@@ -7,13 +7,27 @@ export type SubagentSettings = {
   activationMinutes: number
   retirementMinutes: number
   waitTimeoutMinutes: number
+  maxDepth: number
+  activeMembersPerTeam: number
+  messagesPerTurn: number
+  messagesPerActivation: number
+  /** 0 means unlimited; otherwise TEAM_TOKEN_BUDGET_MINIMUM to the limit's maximum. */
+  teamTokenBudget: number
   revision: number
 }
 
 export type SubagentLimit = Exclude<keyof SubagentSettings, 'revision'>
 
-/** Each limit's label, unit, help and the server's range (SubagentSettings.Ranges). */
-export const subagentLimits: { key: SubagentLimit; label: string; unit: string; minimum: number; maximum: number; help: string }[] = [
+/** The team token budget's lowest limited value: below it only 0 (unlimited) is valid. */
+export const TEAM_TOKEN_BUDGET_MINIMUM = 50_000
+
+/**
+ * Each limit's label, unit, help and the server's range (SubagentSettings.Ranges): minimum to maximum, and also 0 where
+ * zeroAllowed (0 meaning unlimited, a value between them being invalid).
+ */
+export const subagentLimits: {
+  key: SubagentLimit; label: string; unit: string; minimum: number; maximum: number; zeroAllowed?: true; help: string
+}[] = [
   { key: 'activeChildrenPerAgent', label: 'Active subagents per agent', unit: 'agents', minimum: 1, maximum: 16,
     help: 'Running at once for one parent; more are queued and start as slots free. Default 4.' },
   { key: 'creationsPerRun', label: 'Subagents created per parent run', unit: 'agents', minimum: 1, maximum: 128,
@@ -24,13 +38,29 @@ export const subagentLimits: { key: SubagentLimit; label: string; unit: string; 
     help: 'A finished, failed or cancelled subagent retires this long after its last activity: it can no longer be continued and leaves the team list. Its transcript stays. Default 60.' },
   { key: 'waitTimeoutMinutes', label: 'Longest wait', unit: 'min', minimum: 1, maximum: 1440,
     help: 'The longest timeout of team wait; a subagent waiting for its parent always times out by then. Default 60.' },
+  { key: 'maxDepth', label: 'Maximum nesting depth', unit: 'levels', minimum: 1, maximum: 4,
+    help: '1 means only the main agent delegates; 2 lets its subagents delegate once more, and so on. Default 1.' },
+  { key: 'activeMembersPerTeam', label: 'Active subagents per team', unit: 'agents', minimum: 1, maximum: 64,
+    help: 'Running at once in one team, all depths together; more are queued. Default 8.' },
+  { key: 'messagesPerTurn', label: 'Team messages per user turn', unit: 'messages', minimum: 10, maximum: 2000,
+    help: 'Messages and board posts the whole team may send during one turn of the main conversation. Default 200.' },
+  { key: 'messagesPerActivation', label: 'Messages per subagent run', unit: 'messages', minimum: 1, maximum: 200,
+    help: 'Messages and board posts one subagent may send during one run. Default 20.' },
+  { key: 'teamTokenBudget', label: 'Team token budget per turn', unit: 'tokens', minimum: TEAM_TOKEN_BUDGET_MINIMUM, maximum: 50_000_000, zeroAllowed: true,
+    help: 'Provider input plus output tokens of all subagents during one turn of the main conversation; 0 means unlimited. When it is used up, running subagents are stopped and report it. Default 0.' },
 ]
+
+const inRange = (limit: typeof subagentLimits[number], value: number): boolean =>
+  (limit.zeroAllowed === true && value === 0) || (value >= limit.minimum && value <= limit.maximum)
+const rangeText = (limit: typeof subagentLimits[number]): string => limit.zeroAllowed
+  ? `0 (unlimited) or from ${limit.minimum.toLocaleString('en-US')} to ${limit.maximum.toLocaleString('en-US')}`
+  : `from ${limit.minimum} to ${limit.maximum}`
 
 export function decodeSubagentSettings(value: unknown): SubagentSettings {
   if (!isRecord(value) || typeof value.revision !== 'number' || !Number.isSafeInteger(value.revision) || value.revision < 0
     || subagentLimits.some(limit => {
       const item = value[limit.key]
-      return typeof item !== 'number' || !Number.isInteger(item) || item < limit.minimum || item > limit.maximum
+      return typeof item !== 'number' || !Number.isInteger(item) || !inRange(limit, item)
     }))
     throw new Error('The subagent settings response is invalid.')
   return value as SubagentSettings
@@ -40,8 +70,7 @@ export function decodeSubagentSettings(value: unknown): SubagentSettings {
 export function subagentSettingsError(draft: Record<SubagentLimit, string>): string | null {
   for (const limit of subagentLimits) {
     const value = Number(draft[limit.key])
-    if (!/^\d+$/.test(draft[limit.key]) || value < limit.minimum || value > limit.maximum)
-      return `${limit.label} must be a whole number from ${limit.minimum} to ${limit.maximum}.`
+    if (!/^\d+$/.test(draft[limit.key]) || !inRange(limit, value)) return `${limit.label} must be a whole number ${rangeText(limit)}.`
   }
   return null
 }

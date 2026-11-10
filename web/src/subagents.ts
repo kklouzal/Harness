@@ -1,6 +1,7 @@
 // A conversation's team of subagents, carried by its conversation-state snapshot (`subagents`, SubagentStore.ReadListAsync
-// on the server; docs/execution.md "Subagents"): every member not yet retired. The Chat page lists them under the composer
-// with Main first and shows a selected member's transcript read-only (SubagentViews.tsx), also after it retired.
+// on the server; docs/execution.md "Subagents"): every member of the whole team not yet retired, nested ones included.
+// The Chat page lists them as a tree under the composer with Main first, shows a selected member's transcript read-only
+// (SubagentViews.tsx), also after it retired, and the team's board and messages read-only (TeamMessages.tsx).
 import { isRecord, isOneOf } from './jsonValues.ts'
 import type { Run } from './appTypes.ts'
 
@@ -8,6 +9,11 @@ export const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'fa
 export type SubagentStatus = typeof subagentStatuses[number]
 /** Main's status adds idle (no run yet); its waiting means no parent run is active while a child still works. */
 export type MainStatus = SubagentStatus | 'idle'
+/** What a waiting member waits for: a message answering its question, or its own subagents' reports. */
+export const waitingReasons = ['reply', 'children'] as const
+export type WaitingFor = typeof waitingReasons[number]
+/** The deepest nesting the server allows (SubagentSettings maxDepth's maximum): 1 means created by Main. */
+export const MAX_SUBAGENT_DEPTH = 4
 
 export type Subagent = {
   /** The member's ID. */
@@ -30,6 +36,12 @@ export type Subagent = {
   /** Derived output phase average of its latest provider call; null when unknown. */
   outputTokensPerSecond: number | null
   error: string | null
+  /** The member that created it; null when the viewed conversation (Main) did. */
+  parentHandle: string | null
+  /** 1 (created by Main) to MAX_SUBAGENT_DEPTH. */
+  depth: number
+  /** Set exactly while its status is waiting. */
+  waitingFor: WaitingFor | null
 }
 
 export type SubagentList = { items: Subagent[]; truncated: boolean }
@@ -59,14 +71,21 @@ function isSubagent(value: unknown, parentConversationId: string): value is Suba
     && (value.outputTokensPerSecond === null
       || (typeof value.outputTokensPerSecond === 'number' && Number.isFinite(value.outputTokensPerSecond) && value.outputTokensPerSecond >= 0))
     && (value.error === null || (typeof value.error === 'string' && value.error.length <= MAX_ERROR_CHARACTERS))
+    && typeof value.depth === 'number' && Number.isInteger(value.depth) && value.depth >= 1 && value.depth <= MAX_SUBAGENT_DEPTH
+    // Created by Main exactly at depth 1; a nested member names another member as its parent.
+    && (value.depth === 1 ? value.parentHandle === null
+      : typeof value.parentHandle === 'string' && HANDLE.test(value.parentHandle) && value.parentHandle !== value.handle)
+    && (value.status === 'waiting' ? isOneOf(waitingReasons, value.waitingFor) : value.waitingFor === null)
 }
 
-/** At most the server's bound of valid members, each member, conversation and handle once. */
+/** At most the server's bound of valid members, each member, conversation and handle once; a listed parent is one level up. */
 function isSubagentItems(items: unknown, parentConversationId: string): items is Subagent[] {
-  return Array.isArray(items) && items.length <= MAX_LISTED_SUBAGENTS && items.every(item => isSubagent(item, parentConversationId))
-    && new Set(items.map(item => item.id)).size === items.length
-    && new Set(items.map(item => item.conversationId)).size === items.length
-    && new Set(items.map(item => item.handle)).size === items.length
+  if (!Array.isArray(items) || items.length > MAX_LISTED_SUBAGENTS || !items.every(item => isSubagent(item, parentConversationId))
+    || new Set(items.map(item => item.id)).size !== items.length
+    || new Set(items.map(item => item.conversationId)).size !== items.length) return false
+  const depths = new Map(items.map(item => [item.handle, item.depth]))
+  return depths.size === items.length
+    && items.every(item => item.parentHandle === null || !depths.has(item.parentHandle) || depths.get(item.parentHandle) === item.depth - 1)
 }
 
 /** The snapshot's `subagents` section: bounded, newest first, each member once, none retired. */
@@ -96,11 +115,44 @@ const statusLabels: Record<MainStatus, string> = {
 }
 export const subagentStatusLabel = (status: MainStatus): string => statusLabels[status]
 
-/** What waiting means for each kind of entry (shown as the status's title). */
-export function subagentStatusDescription(status: MainStatus, main: boolean): string | undefined {
+/** A member's place in the team tree: its nesting level as shown (orphans at the top) and, for an orphan, its unlisted parent. */
+export type SubagentTreeEntry = { subagent: Subagent; level: number; orphanOf: string | null }
+
+/**
+ * The listed team as a tree, flattened in display order: members Main created, and members whose parent is not listed
+ * (retired, or beyond the list's bound), at the top level newest first, each followed by its own members newest first.
+ * The decoder's depth invariant (a listed parent is one level up) keeps it acyclic.
+ */
+export function subagentTree(items: readonly Subagent[]): SubagentTreeEntry[] {
+  const handles = new Set(items.map(item => item.handle))
+  const children = new Map<string, Subagent[]>()
+  for (const item of items) if (item.parentHandle !== null && handles.has(item.parentHandle))
+    children.set(item.parentHandle, [...children.get(item.parentHandle) ?? [], item])
+  const entries: SubagentTreeEntry[] = []
+  const visit = (subagent: Subagent, level: number, orphanOf: string | null) => {
+    entries.push({ subagent, level, orphanOf })
+    for (const child of children.get(subagent.handle) ?? []) visit(child, level + 1, null)
+  }
+  for (const item of items) {
+    if (item.parentHandle === null) visit(item, 1, null)
+    else if (!handles.has(item.parentHandle)) visit(item, 1, item.parentHandle)
+  }
+  return entries
+}
+
+/** Waiting's short reason in the list: what the member waits for. */
+export const waitingForLabel = (waitingFor: WaitingFor): string => waitingFor === 'reply' ? 'reply' : 'its subagents'
+
+/**
+ * What waiting means for each kind of entry (shown as the status's title): Main (member null) waits for reports; a member
+ * for its parent's reply or its own subagents' reports; one shown outside the list (its reason unknown) for either.
+ */
+export function subagentStatusDescription(status: MainStatus, member: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown' | null): string | undefined {
   if (status !== 'waiting') return undefined
-  return main ? 'Waiting for subagent reports; they resume the main conversation automatically.'
-    : 'Asked the main conversation a question and waits for its reply.'
+  if (member === null) return 'Waiting for subagent reports; they resume the main conversation automatically.'
+  if (member === 'unknown') return 'Waits for a reply to its question or for its own subagents’ reports.'
+  if (member.waitingFor === 'children') return 'Waits for the reports of its own subagents.'
+  return `Asked ${member.parentHandle ?? 'the main conversation'} a question and waits for its reply.`
 }
 
 /** The children one transcript row refers to (GET /api/conversations/{id}/subagents): any status, newest first. */

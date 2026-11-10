@@ -103,6 +103,8 @@ function fixture() {
       { kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: '' }],
     /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
     subagents: {}, allSubagents: {}, subagentLinks: {},
+    /** Conversation -> its team's messages, oldest first (addTeam; GET .../team/messages in pages of TEAM_PAGE). */
+    teamMessages: {},
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
     problems: {},
   }
@@ -224,7 +226,8 @@ const listed = (key, title, status, minutes, rate) => ({ id: subagentIds[key], c
   status, createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes),
   completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
   retiresAt: ['finished', 'failed', 'cancelled'].includes(status) ? stamp(minutes + 61) : null,
-  promptTokens: status === 'queued' ? 0 : 12_300, completionTokens: status === 'queued' ? 0 : 950, outputTokensPerSecond: rate, error: null })
+  promptTokens: status === 'queued' ? 0 : 12_300, completionTokens: status === 'queued' ? 0 : 950, outputTokensPerSecond: rate, error: null,
+  parentHandle: null, depth: 1, waitingFor: null })
 function addSubagents(state, conversationId, agentId) {
   const parentRun = uuid(631), creationTool = uuid(634)
   // The parent delegated "Lexer tests" (its subagent_create row) and received its report as a wake turn's input.
@@ -253,6 +256,32 @@ function addSubagents(state, conversationId, agentId) {
       providerCallId: 'call-read-parser', providerTurnId: null, providerToolName: 'file_read', command: 'file_read src/parser.ts', status: 'succeeded',
       stdout: 'export function parse() {}', stderr: '', error: null, exitCode: 0, requestedAt: stamp(23), startedAt: stamp(23), completedAt: stamp(23),
       question: null }] }
+}
+
+// A nested team on top of addSubagents: parser-audit-1 created grammar-check-4 (waiting for its own subagents), which
+// created token-probe-5 (waiting for a reply); fuzz-run-6's parent old-scout-9 retired, so it is listed at the top level.
+// The team's messages: two tasks, a direct message and three board posts (a reply by a retired member, and a long one).
+const TEAM_PAGE = 4
+const teamMessage = (n, kind, sender, recipients, body, minutes, extra = {}) => ({ id: uuid(660 + n), kind, number: null, sender,
+  senderRetired: false, recipients, replyTo: null, body, createdAt: stamp(minutes), ...extra })
+function addTeam(state, conversationId, agentId) {
+  addSubagents(state, conversationId, agentId)
+  const nested = (n, handle, title, status, minutes, extra) => ({ id: uuid(614 + n), conversationId: uuid(624 + n), handle, title, status,
+    createdAt: stamp(minutes), startedAt: stamp(minutes), completedAt: null, retiresAt: null, promptTokens: 2_000, completionTokens: 100,
+    outputTokensPerSecond: null, error: null, waitingFor: null, ...extra })
+  state.subagents[conversationId].items.unshift(
+    nested(2, 'token-probe-5', 'Token probe', 'waiting', 27, { parentHandle: 'grammar-check-4', depth: 3, waitingFor: 'reply' }),
+    nested(1, 'fuzz-run-6', 'Fuzz run', 'running', 26, { parentHandle: 'old-scout-9', depth: 2 }),
+    nested(0, 'grammar-check-4', 'Grammar check', 'waiting', 25, { parentHandle: handles.running, depth: 2, waitingFor: 'children' }))
+  state.allSubagents[conversationId] = [...state.subagents[conversationId].items]
+  state.teamMessages[conversationId] = [
+    teamMessage(1, 'task', 'main', [handles.running], 'Inspect the parser and report evidence.', 23),
+    teamMessage(2, 'task', handles.running, ['grammar-check-4'], 'Check the grammar rules for ambiguity.', 25),
+    teamMessage(3, 'post', handles.running, [], 'The tokenizer drops trailing comments.', 26, { number: 1 }),
+    teamMessage(4, 'message', 'grammar-check-4', ['main', handles.running], 'Rule 12 is ambiguous;\nsee the second alternative.', 27),
+    teamMessage(5, 'post', handles.finished, [handles.running], 'Confirmed by the lexer tests.', 28, { number: 2, replyTo: 1, senderRetired: true }),
+    teamMessage(6, 'post', 'main', [], `Summary so far:\n${Array.from({ length: 12 }, (_, i) => `${i + 1}. Finding ${i + 1} of the audit.`).join('\n')}`, 29,
+      { number: 3 })]
 }
 
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
@@ -635,6 +664,12 @@ async function route(state, request) {
       if ((tool === null) === (subagent === null)) return json({ error: 'Give exactly one selector.' }, 400)
       return json({ items: tool !== null ? state.subagentLinks[tool] ?? []
         : (state.allSubagents[id] ?? []).filter(item => item.id === subagent || item.handle === subagent) })
+    }
+    // The newest TEAM_PAGE messages created strictly before `before`, oldest first (the server's page is 100).
+    if (tail === 'team/messages') {
+      const before = url.searchParams.get('before')
+      const older = (state.teamMessages[id] ?? []).filter(item => before === null || Date.parse(item.createdAt) < Date.parse(before))
+      return json({ items: older.slice(-TEAM_PAGE), hasMore: older.length > TEAM_PAGE })
     }
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
@@ -2093,6 +2128,94 @@ try {
       await shot('subagents-desktop-transcript-links')
     })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  // The whole team as a tree (nested members under their parents, an orphan at the top) and its read-only Team messages view.
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addTeam(s, plain, agentA) })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list')
+    const teamReads = () => state.requests.filter(item => item.path === `/api/conversations/${plain}/team/messages`)
+    await check('team: nested members are indented under their parent, an orphan names its retired parent, waiting says what for', async () => {
+      await list.locator('.subagent-entry').nth(6).waitFor()
+      const rows = await list.locator('.subagent-entry').evaluateAll(items => items.map(item => [
+        item.querySelector('.subagent-handle')?.textContent ?? 'Main', item.dataset.level ?? null,
+        item.querySelector('.subagent-status').textContent.replace(/ · retires \d\d:\d\d.*$/, ''),
+        Math.round(parseFloat(getComputedStyle(item).paddingInlineStart))]))
+      assert.deepEqual(rows.map(row => row.slice(0, 3)), [['Main', null, 'Running'], ['fuzz-run-6', '1', 'Running'], ['docs-sweep-3', '1', 'Queued'],
+        ['parser-audit-1', '1', 'Running'], ['grammar-check-4', '2', 'Waiting · its subagents'], ['token-probe-5', '3', 'Waiting · reply'],
+        ['lexer-tests-2', '1', 'Finished']])
+      const indent = Object.fromEntries(rows.map(row => [row[0], row[3]]))
+      assert.ok(indent['parser-audit-1'] === indent['docs-sweep-3'] && indent['grammar-check-4'] > indent['parser-audit-1']
+        && indent['token-probe-5'] > indent['grammar-check-4'], JSON.stringify(indent))
+      // A listed parent is named for screen readers only; an orphan's is visible.
+      const parentNote = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-parent')
+      assert.equal(await parentNote('fuzz-run-6').textContent(), ' · under old-scout-9')
+      assert.ok((await parentNote('fuzz-run-6').boundingBox()).width > 20)
+      assert.equal(await parentNote('grammar-check-4').textContent(), ' · under parser-audit-1')
+      assert.ok((await parentNote('grammar-check-4').boundingBox()).width <= 1)
+      assert.equal(await parentNote('docs-sweep-3').count(), 0)
+      const status = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-status')
+      assert.equal(await status('token-probe-5').getAttribute('title'), 'Asked grammar-check-4 a question and waits for its reply.')
+      assert.equal(await status('grammar-check-4').getAttribute('title'), 'Waits for the reports of its own subagents.')
+      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 3 active')
+      // Keyboard order is the tree's flat order.
+      await entry(page, 'Main').focus()
+      for (const expected of ['fuzz-run-6', 'docs-sweep-3', 'parser-audit-1', 'grammar-check-4']) {
+        await page.keyboard.press('ArrowDown')
+        assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-handle')?.textContent), expected)
+      }
+      await page.keyboard.press('End')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-handle')?.textContent), 'lexer-tests-2')
+      assert.equal(teamReads().length, 0, 'no team messages read before the view opens')
+      await shot('team-desktop-tree')
+    })
+    await check('team: the Team messages tab shows the board and messages read-only, newest page first, older on request', async () => {
+      const tabs = list.getByRole('tablist', { name: 'Team views' })
+      assert.equal(await tabs.getByRole('tab', { name: 'Members' }).getAttribute('aria-selected'), 'true')
+      await tabs.getByRole('tab', { name: 'Team messages' }).click()
+      assert.equal(await tabs.getByRole('tab', { name: 'Team messages' }).getAttribute('aria-selected'), 'true')
+      const panel = list.getByRole('tabpanel')
+      await panel.getByRole('note').filter({ hasText: 'The board and messages are read-only. The main agent talks with its team; ask it to relay.' }).waitFor()
+      assert.equal(await list.getByRole('toolbar').count(), 0, 'the members are replaced')
+      const board = panel.getByRole('region', { name: /^Board/ }), direct = panel.getByRole('region', { name: /^Messages/ })
+      await board.locator('.team-message').nth(2).waitFor()
+      const metas = (region) => region.locator('.team-message-meta').evaluateAll(items => items.map(item => item.textContent.replace(/\d\d:\d\d.*$/, '').trim()))
+      assert.deepEqual(await metas(board), ['#1parser-audit-1', '#2lexer-tests-2 (retired)reply to #1', '#3Main'])
+      assert.deepEqual(await metas(direct), ['grammar-check-4→ to Main, parser-audit-1'])
+      assert.equal(await direct.locator('.team-message-body').textContent(), 'Rule 12 is ambiguous;\nsee the second alternative.')
+      assert.equal(await direct.locator('.team-message-body').evaluate(item => getComputedStyle(item).whiteSpace), 'pre-wrap')
+      // A long body is collapsed behind Show more.
+      const more = board.getByRole('button', { name: 'Show more' })
+      const collapsed = await board.locator('.team-message-body').nth(2).evaluate(item => item.clientHeight)
+      await more.click()
+      assert.equal(await board.getByRole('button', { name: 'Show less' }).getAttribute('aria-expanded'), 'true')
+      assert.ok(await board.locator('.team-message-body').nth(2).evaluate(item => item.clientHeight) > collapsed)
+      // Nothing to type into: the user cannot post.
+      assert.equal(await panel.locator('input, textarea, [contenteditable="true"]').count(), 0)
+      await panel.getByRole('button', { name: 'Load older messages' }).click()
+      await direct.getByText('Inspect the parser and report evidence.').waitFor()
+      assert.deepEqual(await metas(direct), ['TaskMain→ to parser-audit-1', 'Taskparser-audit-1→ to grammar-check-4',
+        'grammar-check-4→ to Main, parser-audit-1'])
+      assert.equal(await panel.getByRole('button', { name: /Load older/ }).count(), 0, 'no older ones remain')
+      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}`])
+      await shot('team-desktop-messages')
+    })
+    await check('team: a parent snapshot rereads the newest page and keeps the older ones; Members returns the tree', async () => {
+      const panel = list.getByRole('tabpanel')
+      state.teamMessages[plain].push(teamMessage(7, 'message', 'main', ['grammar-check-4'], 'Keep going with rule 13.', 30))
+      await emitState(plain, agentA)
+      await panel.getByText('Keep going with rule 13.').waitFor()
+      assert.equal(await panel.getByText('Check the grammar rules for ambiguity.').count(), 1, 'older pages stay')
+      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}`, ''])
+      await list.getByRole('tab', { name: 'Members' }).click()
+      await list.getByRole('toolbar', { name: 'Main and subagents' }).waitFor()
+      await emitState(plain, agentA)
+      await page.waitForTimeout(200)
+      assert.equal(teamReads().length, 3, 'no reads while the view is closed')
+    })
+    await check('team: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
   {

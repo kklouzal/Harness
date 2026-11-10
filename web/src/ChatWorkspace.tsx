@@ -497,7 +497,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Coding conversations: the snapshot's coding section, dialogs, rail notices and the inspector.
   const [codingSnapshot, setCodingSnapshot] = useState<{ conversationId: string; value: CodingSnapshot } | null>(null)
   // The snapshot's subagent list, and the child whose transcript replaces the conversation's (Main when null).
-  const [subagentSnapshot, setSubagentSnapshot] = useState<{ conversationId: string; value: ListedSubagents } | null>(null)
+  // A new object with every parent snapshot (also without a team list): the Team messages view rereads on it.
+  const [subagentSnapshot, setSubagentSnapshot] = useState<{ conversationId: string; value: ListedSubagents | null } | null>(null)
+  // The conversation whose Team messages view is open under the composer (TeamMessages.tsx); it stays open while the team has no listed member.
+  const [teamViewConversationId, setTeamViewConversationId] = useState<string | null>(null)
   // The listed or looked-up child when known; a navigation to a child knows only its conversation.
   const [viewedSubagent, setViewedSubagent] = useState<{ parentConversationId: string; conversationId: string; subagent: Subagent | null } | null>(null)
   const [codingDialog, setCodingDialog] = useState<CodingDialog | null>(null)
@@ -582,7 +585,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const attachmentScope = JSON.stringify([selectedAgentId, selectedConversationId])
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
   const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
-  const listedSubagents = subagentSnapshot !== null && subagentSnapshot.conversationId === selectedConversationId ? subagentSnapshot.value : null
+  const currentSubagentSnapshot = subagentSnapshot !== null && subagentSnapshot.conversationId === selectedConversationId ? subagentSnapshot : null
+  const listedSubagents = currentSubagentSnapshot?.value ?? null
+  const teamViewOpen = teamViewConversationId !== null && teamViewConversationId === selectedConversationId
   // A shown child keeps its last listed state after the list drops it (the parent's next turn started); one opened
   // by a navigation or a transcript link may never have been listed, so its title falls back to its conversation's.
   const shownSubagent = useMemo(() => {
@@ -590,6 +595,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const details = listedSubagents?.items.find(item => item.conversationId === viewedSubagent.conversationId) ?? viewedSubagent.subagent
     const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
+      waiting: details ?? 'unknown' as const,
       title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   // A shown child reads its own record (SubagentTranscript).
@@ -1152,7 +1158,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
       setCodingSnapshot(snapshot.coding ? { conversationId, value: decodeCodingSnapshot(snapshot.coding) } : null)
-      setSubagentSnapshot(snapshot.subagents ? { conversationId, value: snapshot.subagents } : null)
+      setSubagentSnapshot({ conversationId, value: snapshot.subagents ?? null })
       setPendingCards(snapshot.mcpElicitations || snapshot.deviceConfirmations
         ? { conversationId, elicitations: snapshot.mcpElicitations ?? [], deviceConfirmations: snapshot.deviceConfirmations ?? [] } : null)
       mcpLive.retainProgress(snapshot.toolExecutions, snapshot.runs)
@@ -3146,6 +3152,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       ? { parentConversationId: conversationId, conversationId: subagent.conversationId, subagent } : null)
   })
   const showMain = useStableCallback(() => setViewedSubagent(null))
+  const setTeamOpen = useStableCallback((open: boolean) => setTeamViewConversationId(open ? selectedConversationIdRef.current : null))
   // Another conversation shows its Main, unless the child was opened for that conversation (showSubagent).
   useEffect(() => { setViewedSubagent(current => current?.parentConversationId === selectedConversationId ? current : null) },
     [selectedConversationId])
@@ -3535,9 +3542,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadAttachments={stableUploadAttachments}
           uploadingAttachments={uploadingAttachments}
         />}
-        {selectedConversation && (listedSubagents || shownSubagent) && <SubagentList main={subagentMain}
+        {selectedConversation && (listedSubagents || shownSubagent || teamViewOpen) && <SubagentList main={subagentMain}
           select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
-          truncated={listedSubagents?.truncated ?? false} />}
+          setTeamOpen={setTeamOpen} teamConversationId={selectedConversation.id} teamOpen={teamViewOpen} teamRefreshKey={currentSubagentSnapshot} truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
           <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>

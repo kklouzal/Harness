@@ -47,7 +47,7 @@ export function SubagentSettingsForm() {
       {draft && subagentLimits.map(limit => <div key={limit.key} style={{ display: 'contents' }}>
         <label htmlFor={`subagent-${limit.key}`}>{limit.label}</label>
         <div className="settings-input-suffix"><input aria-describedby={`subagent-${limit.key}-help`} disabled={busy} id={`subagent-${limit.key}`}
-          max={limit.maximum} min={limit.minimum} step="1" type="number" value={draft[limit.key]}
+          max={limit.maximum} min={limit.zeroAllowed ? 0 : limit.minimum} step="1" type="number" value={draft[limit.key]}
           onChange={event => { setDraft({ ...draft, [limit.key]: event.target.value }); setStatus(null); setError(null) }} /><span>{limit.unit}</span></div>
         <small id={`subagent-${limit.key}-help`}>{limit.help}</small>
       </div>)}

@@ -1,8 +1,8 @@
-// The Chat page's subagent views (subagents.ts): the list under the composer, Main first, and the read-only
-// transcript of a selected child conversation. The child's transcript has its own live state, read from the
+// The Chat page's subagent views (subagents.ts): the team tree under the composer, Main first, beside the team's
+// read-only messages (TeamMessages.tsx), and the read-only transcript of a selected child conversation. The child's transcript has its own live state, read from the
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
 import { liveTailCompactions } from './compactionHistory.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
@@ -27,9 +27,10 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, tokenCountLabel, type MainStatus, type Subagent,
-  type SubagentStatus,
+  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, waitingForLabel,
+  type MainStatus, type Subagent, type SubagentStatus,
 } from './subagents.ts'
+import { TeamMessages } from './TeamMessages.tsx'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
@@ -39,30 +40,51 @@ import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 
 type ListEntry = {
-  key: string; title: string; handle: string | null; status: MainStatus; rate: number | null; main: boolean
+  key: string; title: string; handle: string | null; status: MainStatus; rate: number | null
   tokens: { input: number; output: number } | null; retiresAt: string | null
+  /** Null for Main; a member's tree level (1 at the top) and its parent as the tree shows it. */
+  member: { subagent: Subagent; level: number; orphanOf: string | null } | null
 }
 
 const retirementTime = (value: string) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
+const TEAM_TABS = [{ value: 'members', label: 'Members' }, { value: 'messages', label: 'Team messages' }] as const
+
 /**
- * The conversation's entries under the composer: Main, then its listed subagents newest first. A toolbar of
- * buttons (a vertical list on wide screens, a horizontal strip on phones): Tab enters it at the shown entry, either
- * arrow axis, Home and End move between entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status.
+ * The conversation's team under the composer: Main, then its listed subagents as a tree (subagentTree: each member's own
+ * members indented under it, newest first at each level). A toolbar of buttons in the tree's flat order (a vertical list on
+ * wide screens, a horizontal strip on phones): Tab enters it at the shown entry, either arrow axis, Home and End move between
+ * entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status. A tab beside
+ * it shows the team's board and messages instead (TeamMessages.tsx).
  */
-export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select }: {
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedConversationId, select, teamConversationId, teamOpen, teamRefreshKey, setTeamOpen }: {
   main: { status: MainStatus; rate: number | null }
   subagents: readonly Subagent[]
   truncated: boolean
   /** The shown child's conversation, or null when Main is shown. */
   selectedConversationId: string | null
   select: (subagent: Subagent | null) => void
+  /** The team's root conversation, whether its messages are shown, and what rereads them (each parent snapshot). */
+  teamConversationId: string
+  teamOpen: boolean
+  teamRefreshKey: unknown
+  setTeamOpen: (open: boolean) => void
 }) {
   const entries = useMemo((): ListEntry[] => [
-    { key: 'main', title: 'Main', handle: null, status: main.status, rate: main.rate, main: true, tokens: null, retiresAt: null },
-    ...subagents.map(item => ({ key: item.id, title: item.title, handle: item.handle, status: item.status, rate: item.outputTokensPerSecond,
-      main: false, tokens: { input: item.promptTokens, output: item.completionTokens }, retiresAt: item.retiresAt })),
+    { key: 'main', title: 'Main', handle: null, status: main.status, rate: main.rate, tokens: null, retiresAt: null, member: null },
+    ...subagentTree(subagents).map(({ subagent: item, level, orphanOf }) => ({ key: item.id, title: item.title, handle: item.handle,
+      status: item.status, rate: item.outputTokensPerSecond, tokens: { input: item.promptTokens, output: item.completionTokens },
+      retiresAt: item.retiresAt, member: { subagent: item, level, orphanOf } })),
   ], [main.rate, main.status, subagents])
+  const tabsId = useId()
+  const tab = teamOpen ? 'messages' : 'members'
+  const moveTab = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+    event.preventDefault()
+    const next = event.key === 'Home' ? 'members' : event.key === 'End' ? 'messages' : tab === 'members' ? 'messages' : 'members'
+    setTeamOpen(next === 'messages')
+    document.getElementById(`${tabsId}-${next}`)?.focus()
+  }
   const selectedKey = selectedConversationId === null ? 'main'
     : subagents.find(item => item.conversationId === selectedConversationId)?.id ?? null
   const [focusKey, setFocusKey] = useState<string | null>(null)
@@ -82,23 +104,38 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   }
   return (
     <section aria-labelledby="subagent-list-title" className="subagent-list">
-      <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span></h3>
-      <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
+      <div className="subagent-list-header">
+        <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span></h3>
+        <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
+          {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
+            key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}
+            type="button">{item.label}</button>)}
+        </div>
+      </div>
+      <div aria-labelledby={`${tabsId}-${tab}`} className="subagent-list-panel" id={`${tabsId}-panel`} role="tabpanel">
+      {tab === 'messages' ? <TeamMessages conversationId={teamConversationId} refreshKey={teamRefreshKey} />
+        : <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
         {entries.map(entry => {
-          const description = subagentStatusDescription(entry.status, entry.main)
+          const member = entry.member
+          const description = subagentStatusDescription(entry.status, member?.subagent ?? null)
+          const parent = member?.subagent.parentHandle ?? null
           return <button
             aria-current={entry.key === selectedKey ? 'true' : undefined}
-            className={`subagent-entry${!entry.main && !isActiveSubagent(entry.status) ? ' finished' : ''}`}
+            className={`subagent-entry${member && !isActiveSubagent(entry.status) ? ' finished' : ''}`}
             data-entry={entry.key}
+            data-level={member?.level}
             key={entry.key}
-            onClick={() => { setFocusKey(entry.key); select(entry.main ? null : subagents.find(item => item.id === entry.key) ?? null) }}
+            onClick={() => { setFocusKey(entry.key); select(member?.subagent ?? null) }}
             onFocus={() => setFocusKey(entry.key)}
             tabIndex={entry.key === tabKey ? 0 : -1}
             type="button"
           >
             <span className="subagent-entry-title" title={entry.handle ? `${entry.handle}: ${entry.title}` : undefined}>
-              {entry.handle && <span className="subagent-handle">{entry.handle}</span>}{entry.title}</span>
+              {entry.handle && <span className="subagent-handle">{entry.handle}</span>}{entry.title}
+              {/* The tree shows a listed parent by indentation; an orphan (its parent retired or not listed) names it. */}
+              {parent !== null && <span className={`subagent-parent${member?.orphanOf ? ' orphan' : ''}`}> · under {parent}</span>}</span>
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}
+              {member?.subagent.waitingFor && <span className="subagent-waiting-for"> · {waitingForLabel(member.subagent.waitingFor)}</span>}
               {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}</span>
             {entry.tokens ? <span className="subagent-usage" title="Provider tokens of all its activations: input / output">
               {tokenCountLabel(entry.tokens.input)} / {tokenCountLabel(entry.tokens.output)} tok</span>
@@ -109,15 +146,18 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             </span>
           </button>
         })}
+      </div>}
       </div>
-      {truncated && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
+      {truncated && tab === 'members' && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
     </section>
   )
 })
 
 /** The banner above a shown child's transcript. */
-function SubagentBanner({ title, status, pausedFor, error, coding, back }: {
+function SubagentBanner({ title, status, waiting, pausedFor, error, coding, back }: {
   title: string; status: SubagentStatus | null
+  /** What it waits for, from the list or a lookup; unknown when neither supplied it. */
+  waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
   /** What the child's run is paused for (docs/providers.md#provider-outages); null when not paused. */
   pausedFor: string | null
   error: string | null; coding: boolean; back: () => void
@@ -131,7 +171,7 @@ function SubagentBanner({ title, status, pausedFor, error, coding, back }: {
         <p><span>Viewing subagent:</span> <strong>{title}</strong>
           {pausedFor !== null
             ? <span className="subagent-status waiting" title="It resumes by itself when its provider answers again.">Paused · {pausedFor}</span>
-            : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, false)}>{subagentStatusLabel(status)}</span>}</p>
+            : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, waiting)}>{subagentStatusLabel(status)}</span>}</p>
         {coding && <small>It works in this conversation’s worktree; the coding bar and inspector show the main conversation.</small>}
         {error && <small className="subagent-banner-error">{error}</small>}
       </div>
@@ -170,7 +210,7 @@ const HISTORY_PROBLEM = 'The subagent’s full history could not be loaded'
 export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active }: {
   conversationId: string
   /** From the parent's list or a lookup; a status of null is read from the child's own run. */
-  details: { title: string; status: SubagentStatus | null; error: string | null }
+  details: { title: string; status: SubagentStatus | null; error: string | null; waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown' }
   coding: boolean
   back: () => void
   assistantName: string | null
@@ -475,7 +515,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
 
   return <>
-    <SubagentBanner back={back} coding={coding} error={details.error} pausedFor={pausedRun?.providerWait
+    <SubagentBanner back={back} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
       ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
       title={details.title} />
     {view.problem && <div className="subagent-view-problem" role="status">

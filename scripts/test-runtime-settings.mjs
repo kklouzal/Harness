@@ -33,7 +33,8 @@ try {
   let saveFailure = 0, failStatus = false
   let skillMode = 'shadow', skillGets = 0, holdSkillPut = false, releaseSkillPut = null
   const skillPuts = [], failedRequests = []
-  let subagentSettings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60, revision: 3 }
+  let subagentSettings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
+    maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 }
   const subagentPuts = []
   page.on('requestfailed', request => failedRequests.push(request.method() + ' ' + new URL(request.url()).pathname))
   await page.route('**/*', async route => {
@@ -155,13 +156,41 @@ try {
   assert.equal(subagentPuts.length, 0)
   await activeChildren.fill('6'); await saveSubagents.click()
   await subagents.getByRole('status').filter({ hasText: 'Saved.' }).waitFor()
-  assert.deepEqual(subagentPuts.at(-1), { activeChildrenPerAgent: 6, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60, revision: 3 })
+  assert.deepEqual(subagentPuts.at(-1), { activeChildrenPerAgent: 6, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
+    maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 })
   assert.equal(subagentSettings.revision, 4)
+  // The team limits follow the delegation ones, in order; the token budget is 0 (unlimited) or from 50,000 to 50,000,000.
+  assert.deepEqual(await subagents.locator('label').allTextContents(), ['Active subagents per agent', 'Subagents created per parent run',
+    'Activation time limit', 'Retire after inactivity', 'Longest wait', 'Maximum nesting depth', 'Active subagents per team',
+    'Team messages per user turn', 'Messages per subagent run', 'Team token budget per turn'])
+  const budget = subagents.getByLabel('Team token budget per turn', { exact: true })
+  assert.equal(await budget.inputValue(), '0')
+  assert.match(await budget.getAttribute('aria-describedby').then(id => subagents.locator(`#${id}`).textContent()), /0 means unlimited/)
+  const budgetError = subagents.getByRole('alert').filter({ hasText: 'Team token budget per turn must be a whole number 0 (unlimited) or from 50,000 to 50,000,000.' })
+  for (const value of ['49999', '50000001']) {
+    await budget.fill(value)
+    await budgetError.waitFor()
+    assert.equal(await saveSubagents.isDisabled(), true, value)
+  }
+  await subagents.getByLabel('Maximum nesting depth', { exact: true }).fill('5')
+  await budget.fill('50000')
+  await subagents.getByRole('alert').filter({ hasText: 'Maximum nesting depth must be a whole number from 1 to 4.' }).waitFor()
+  await subagents.getByLabel('Maximum nesting depth', { exact: true }).fill('3')
+  await subagents.getByLabel('Messages per subagent run', { exact: true }).fill('40')
+  await saveSubagents.click()
+  await subagents.getByRole('status').filter({ hasText: 'Saved.' }).waitFor()
+  assert.deepEqual(subagentPuts.at(-1), { activeChildrenPerAgent: 6, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
+    maxDepth: 3, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 40, teamTokenBudget: 50_000, revision: 4 })
+  await budget.fill('0'); await saveSubagents.click()
+  await subagents.getByRole('status').filter({ hasText: 'Saved.' }).waitFor()
+  assert.equal(subagentPuts.at(-1).teamTokenBudget, 0)
+  assert.equal(subagentSettings.revision, 6)
   subagentSettings = { ...subagentSettings, revision: 9 }
   await activeChildren.fill('5'); await saveSubagents.click()
   await subagents.getByRole('alert').filter({ hasText: 'Settings changed since they were loaded' }).waitFor()
   assert.equal(subagentSettings.activeChildrenPerAgent, 6)
   checks.push('Subagent limits load, refuse an out-of-range value before saving, save with their own revision, and report a conflict')
+  checks.push('Team limits load in order; the token budget accepts 0 or 50,000 to 50,000,000 and refuses the gap and above; nesting depth is bounded')
   const skillSelect = page.getByLabel('Skill use across all agents', { exact: true })
   await skillSelect.waitFor()
   for (let tries = 0; await skillSelect.isDisabled(); tries++) { assert.ok(tries < 500, 'skill mode loads'); await page.waitForTimeout(20) }
