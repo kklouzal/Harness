@@ -12,6 +12,7 @@ import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
 import { clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
 import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
+import { sectionPool } from '../../scripts/smoke-pool-fixture.mjs'
 
 const withContext = (path) => `${path}${path.includes('?') ? '&' : '?'}sessionContext=${fixtureSessionContext}`
 
@@ -265,8 +266,11 @@ async function open(browser, origin, width, height, s) {
 
 const results = []
 const failures = []
-async function check(name, run) {
-  try { await run(); results.push(name) } catch (error) { failures.push(`${name}: ${error.message}`) }
+// Each check opens its own context with its own fixture state, so the checks run concurrently
+// (scripts/smoke-pool-fixture.mjs); `check` only adds one to the pool, which the run settles before it closes the browser.
+const checks = sectionPool()
+function check(name, run) {
+  checks.add(async () => { try { await run(); results.push(name) } catch (error) { failures.push(`${name}: ${error.message}`) } })
 }
 const go = async (page, origin, view) => { await page.goto(`${origin}/#/${view}`); }
 const noPageOverflow = (page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)
@@ -932,7 +936,9 @@ try {
     await shot(page, 'desktop-binding-tools')
     await context.close()
   })
+  await checks.settle()
 } finally {
+  await checks.settle().catch(() => {})
   await browser?.close()
   await server?.close()
   await app.dispose()

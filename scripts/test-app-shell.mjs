@@ -18,6 +18,7 @@ const COMPOSER_SESSION_KEY = fixtureStorageKey(COMPOSER_SESSION_NAME)
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { COMPOSER_SESSION_KEY as COMPOSER_SESSION_NAME, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 // The whole heading, exactly. Once the conversation's runs have loaded it also holds the last turn's timer, so an exact name
 // matched only if the wait saw the heading before they arrived, which left a load-dependent race in these two waits.
@@ -28,7 +29,8 @@ const require = createRequire(root + '/web/package.json')
 const { build, preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
 const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-app-shell-'))
-const checks = [], failures = []
+// The sections run concurrently (scripts/smoke-pool-fixture.mjs), each with its own context and fixture state.
+const checks = [], failures = [], sections = sectionPool()
 let browser, server
 
 const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -513,7 +515,7 @@ try {
   }
 
   if (!bindingsOnly) {
-  {
+  sections.add(async () => {
     const { context, page, state, gate, counts, delta, requested } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -888,9 +890,9 @@ try {
 
     await check('no page errors in the shell session', async () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, requested } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -939,9 +941,9 @@ try {
 
     await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const fixtureProvider = { id: 'provider-a', name: 'Fixture provider', type: 'codex', baseUrl: null, model: 'fixture-model',
       requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isDefaultChat: false, isDefaultCompaction: false,
       isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
@@ -1097,8 +1099,8 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     // Use for (providers.md#use-for): an embedding server of a type that also chats is offered only where it serves, and a
     // reranking server (Use for Reranking) only as the reranker.
     const useForPlugin = { type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0, capabilityNames: [],
@@ -1159,9 +1161,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, requested, gate } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -1300,9 +1302,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, gate, requested } = await open({ clock: true })
     await page.addInitScript(() => {
       Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined })
@@ -1338,9 +1340,9 @@ try {
       } finally { release() }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const deviceSignIn = { complete: false, polls: 0 }
     const { context, page, state } = await open({ deviceSignIn, plugins: [{ type: 'codex', displayName: 'Device',
       capabilities: 0, capabilityNames: ['interactiveAuthentication'], supportedPurposes: ['chat'], configurationFields: [] }] })
@@ -1368,9 +1370,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = {
       codex: { authenticated: true, complete: false, polls: 0, userCode: 'DEVICE-1111' },
       'claude-code': { authenticated: false, complete: false, polls: 0, userCode: 'OTHER-2222' },
@@ -1505,9 +1507,9 @@ try {
       assert.equal(requested(/^\/api\/providers(?:\/[^/]+)?$/).filter((request) => request.method !== 'GET').length, 0)
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, expiresAt: new Date(0).toISOString(), cancelStatus: 410 } }
     const { context, page, state, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1524,9 +1526,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0, accountStatus: 503 } }
     const { context, page, state, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1545,9 +1547,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0, pollStatus: 'pending' } }
     const { context, page, state, gate, requested } = await open({ clock: true,
       plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
@@ -1584,9 +1586,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0, pollStatus: 'invalid', expiresAt: 'invalid' } }
     const { context, page, state } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1620,9 +1622,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0 } }
     const { context, page, state, gate } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1681,9 +1683,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0, expiresAt: new Date(0).toISOString(),
       cancelStatus: 410, invalidExpiredCancellation: true } }
     const { context, page, state } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
@@ -1717,9 +1719,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = {
       'claude-code': { authenticated: false, complete: false, polls: 0, flowKind: 'browserAuthorizationCode', expectedCode: 'synthetic-authorization#owned-state' },
       codex: { authenticated: false, complete: false, polls: 0, userCode: 'DEVICE-NEW' },
@@ -1841,9 +1843,9 @@ try {
       assert.equal(requested(/^\/api\/providers(?:\/[^/]+)?$/).filter((request) => request.method !== 'GET').length, 0)
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { 'claude-code': { authenticated: false, complete: false, polls: 0, flowKind: 'browserAuthorizationCode', expectedCode: 'synthetic-authorization#owned-state' } }
     const { context, page, state, gate } = await open({ clock: true, plugins: [authenticationPlugin('claude-code', 'Claude Code')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1870,9 +1872,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  for (const variant of [{ flowKind: 'unsupported' }, { flowKind: 'browserAuthorizationCode', challengeUserCode: 'unexpected-device-code' }]) {
+  for (const variant of [{ flowKind: 'unsupported' }, { flowKind: 'browserAuthorizationCode', challengeUserCode: 'unexpected-device-code' }]) sections.add(async () => {
     const signIns = { 'claude-code': { authenticated: false, complete: false, polls: 0, ...variant } }
     const { context, page, state } = await open({ plugins: [authenticationPlugin('claude-code', 'Claude Code')], providerSignIns: signIns })
     const authCard = page.locator('.provider-auth-card')
@@ -1886,9 +1888,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, displayIdentifier: 'before@example.invalid' } }
     const providers = [authenticationProvider('provider-device', 'Initial registry entry', 'codex')]
     const { context, page, state, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providers, providerSignIns: signIns })
@@ -1930,11 +1932,11 @@ try {
       })
     }
     await context.close()
-  }
+  })
 
   for (const outcome of [{ status: 'failed', httpStatus: 200, authenticated: false },
     { status: 'succeeded', httpStatus: 200, authenticated: true },
-    { status: 'cancelled', httpStatus: 410, authenticated: true }, { status: 'expired', httpStatus: 410, authenticated: false }]) {
+    { status: 'cancelled', httpStatus: 410, authenticated: true }, { status: 'expired', httpStatus: 410, authenticated: false }]) sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, displayIdentifier: 'before@example.invalid',
       pollStatus: outcome.status, pollHttpStatus: outcome.httpStatus, afterPollAuthenticated: outcome.authenticated,
       afterPollDisplayIdentifier: 'after-poll@example.invalid' } }
@@ -1959,10 +1961,10 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   for (const outcome of [{ status: 'pending', httpStatus: 404 }, { status: 'expired', httpStatus: 410, expiresAt: '1' },
-    { status: 'cancelled', httpStatus: 410, expiresAt: '2026-02-30T00:00:00Z' }]) {
+    { status: 'cancelled', httpStatus: 410, expiresAt: '2026-02-30T00:00:00Z' }]) sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, pollStatus: outcome.status,
       pollHttpStatus: outcome.httpStatus, pollExpiresAt: outcome.expiresAt } }
     const { context, page, state } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providerSignIns: signIns })
@@ -1982,11 +1984,11 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   for (const outcome of [{ status: 'failed', httpStatus: 200, authenticated: false },
     { status: 'succeeded', httpStatus: 200, authenticated: true },
-    { status: 'cancelled', httpStatus: 410, authenticated: true }, { status: 'expired', httpStatus: 410, authenticated: false }]) {
+    { status: 'cancelled', httpStatus: 410, authenticated: true }, { status: 'expired', httpStatus: 410, authenticated: false }]) sections.add(async () => {
     const signIns = { 'claude-code': { authenticated: true, complete: false, polls: 0, displayIdentifier: 'before@example.invalid',
       flowKind: 'browserAuthorizationCode', expectedCode: 'synthetic-authorization#owned-state',
       codeCompletion: outcome.status, codeStatus: outcome.httpStatus, afterCodeAuthenticated: outcome.authenticated,
@@ -2013,10 +2015,10 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   for (const outcome of [{ status: 'pending', httpStatus: 404 }, { status: 'expired', httpStatus: 410, expiresAt: '1' },
-    { status: 'cancelled', httpStatus: 410, expiresAt: '2026-01-01T00:00:00' }]) {
+    { status: 'cancelled', httpStatus: 410, expiresAt: '2026-01-01T00:00:00' }]) sections.add(async () => {
     const signIns = { 'claude-code': { authenticated: true, complete: false, polls: 0, flowKind: 'browserAuthorizationCode',
       expectedCode: 'synthetic-authorization#owned-state', codeCompletion: outcome.status, codeStatus: outcome.httpStatus,
       codeExpiresAt: outcome.expiresAt } }
@@ -2037,9 +2039,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, afterCancelDisplayIdentifier: 'late@example.invalid' },
       'claude-code': { authenticated: false, complete: false, polls: 0, userCode: 'OTHER-CURRENT' } }
     const { context, page, state, gate, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device'), authenticationPlugin('claude-code', 'Other')], providerSignIns: signIns })
@@ -2074,9 +2076,9 @@ try {
       } finally { release() }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: true, complete: false, polls: 0, afterCancelAuthenticated: false } }
     const providers = [authenticationProvider('provider-device', 'Before registry retry', 'codex')]
     const { context, page, state, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providers, providerSignIns: signIns })
@@ -2106,9 +2108,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const signIns = { codex: { authenticated: false, complete: false, polls: 0, afterCancelAuthenticated: false } }
     const providers = [authenticationProvider('provider-device', 'First settlement snapshot', 'codex')]
     const { context, page, state, gate, requested } = await open({ plugins: [authenticationPlugin('codex', 'Device')], providers, providerSignIns: signIns })
@@ -2163,9 +2165,9 @@ try {
       }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, requested } = await open({ agents: [] })
     await page.goto(origin)
     await check('Skill Library opens without any agent', async () => {
@@ -2176,7 +2178,7 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   }
   const channelFixture = () => {
@@ -2217,7 +2219,7 @@ try {
       authReads: 0, voiceReads: 0, directoryReads: 0, memberReads: [], accessWrites: [], accessConflict: false, chatModels: {}, writes: [] }
   }
 
-  {
+  sections.add(async () => {
     const channels = channelFixture()
     const { context, page, state, gate } = await open({ channels, providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     const selectBinding = async (name) => {
@@ -2534,9 +2536,9 @@ try {
       } finally { release() }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const channels = channelFixture()
     channels.accounts.push(...Array.from({ length: 6 }, (_, index) => ({ ...channels.accounts[0], id: uuid(810 + index), name: 'Community account ' + index, bindingCount: 1 })))
     channels.bindings.push(...Array.from({ length: 6 }, (_, index) => ({ ...channels.bindings[0], id: uuid(830 + index),
@@ -2594,10 +2596,10 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   if (!bindingsOnly) {
-  {
+  sections.add(async () => {
     const { context, page, state, gate, requested } = await open()
     const releaseAgents = gate(/^\/api\/agents$/)
     await page.goto(origin)
@@ -2633,9 +2635,9 @@ try {
       } finally { releaseBeta() }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, gate, requested } = await open()
     await page.goto(origin)
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
@@ -2697,9 +2699,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state, gate, requested } = await open()
     await page.goto(origin)
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
@@ -2732,9 +2734,9 @@ try {
       } finally { release() }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ agents: [] })
     await page.goto(origin)
     await check('empty Chat shows an explicit disabled selector and the first created agent becomes available', async () => {
@@ -2760,9 +2762,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     // Each view's place: Chat returns to an agent's conversation; the Wiki has its own agent and page.
     const threeAgents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
       { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' },
@@ -2896,9 +2898,9 @@ try {
       }
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     // The Wiki seeds from the Chat agent of the moment it is first shown, not of startup.
     const { context, page, state } = await open({})
     state.wikiPages = { [agentB]: [{ id: uuid(805), path: 'beta-only', title: 'Beta only', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }] }
@@ -2913,9 +2915,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ viewport: { width: 360, height: 800 } })
     await page.goto(origin)
     await check('phone Chat agent selector fits the rail and switches conversations', async () => {
@@ -2946,9 +2948,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     await page.goto(origin)
     await check('phone navigation menu names the current view, navigates, and closes on choice, Escape, or an outside press', async () => {
@@ -3007,9 +3009,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     // A restored selection with a queued turn: nothing is sent before that
     // conversation's runs are observed, and a running run then holds the turn.
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-1', content: 'Queued work', phase: 'pending' }] },
@@ -3032,9 +3034,9 @@ try {
     })
     runs[alpha].pop()
     await context.close()
-  }
+  }, { exclusive: true }) // It adds a run to the shared fixture while it runs.
 
-  {
+  sections.add(async () => {
     // The queue head's dispatch starts in an effect, before its 'dispatching' phase renders.
     // A Delete handled in that window (here clicked synchronously from the dispatch's fetch)
     // still sees the pending row; it must neither drop the head nor delete its sent files.
@@ -3067,9 +3069,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     // Health read unavailable at startup (a database restart) is read again while the page is visible.
     const { context, page, state, requested } = await open({ clock: true })
     state.databaseDown = true
@@ -3088,9 +3090,9 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ clock: true })
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
@@ -3117,11 +3119,13 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
+  })
   }
-  }
+  await sections.settle()
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
 } finally {
+  await sections.settle().catch(() => {})
   const cleanup = await Promise.allSettled([browser?.close(),
     server ? new Promise((resolve, reject) => server.httpServer.close((error) => error ? reject(error) : resolve())) : undefined,
     fs.rm(output, { recursive: true, force: true })])

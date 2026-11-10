@@ -7,6 +7,7 @@ import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -57,25 +58,33 @@ const initialSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutS
   goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
   compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 let server, browser
-const results = [], held = new Set()
+// Scenarios run concurrently, each in its own browser context with its own fixture state; results keep their order.
+const results = [], held = new Set(), scenarios = sectionPool()
 // A context estimate is a read whose candidate travels in a POST body: it is not a write, and it
 // must not take a held receipt meant for the write under test.
 const isWrite = (method, path) => method !== 'GET' && path.startsWith('/api/') && !path.endsWith('/context-estimate')
-function gate() {
+// A gate is owned by the scenario that made it (`owned`) and by the run (`held`), so each can release its own.
+function gate(owned) {
   let release, admit
   const promise = new Promise(resolve => { release = resolve })
   const admitted = new Promise(resolve => { admit = resolve })
-  const entry = { promise, admitted, admit, release: () => { held.delete(entry); release() } }; held.add(entry)
+  const entry = { promise, admitted, admit, release: () => { held.delete(entry); owned.delete(entry); release() } }; held.add(entry); owned.add(entry)
   return entry
 }
 
-async function scenario(name, view, body, configure = () => {}) {
+function scenario(...args) {
+  const index = results.length
+  results.push(null)
+  scenarios.add(() => runScenario(index, ...args))
+}
+
+async function runScenario(index, name, view, body, configure = () => {}) {
   if (process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'uploads' && !name.startsWith('upload ')) return
   if (process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'causality' && !name.startsWith('binding causal') && !name.startsWith('account causal')) return
   if (process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'scopes' && !name.startsWith('execution scopes ')) return
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
   page.setDefaultTimeout(12_000)
-  const errors = [], writes = [], requests = []
+  const errors = [], writes = [], requests = [], owned = new Set(), ownedGate = () => gate(owned)
   const state = { bindings: [structuredClone(initialBinding)], jobs: [structuredClone(initialCron)],
     providers: [structuredClone(provider)], accounts: [structuredClone(initialAccount)], createdConversations: [],
     settings: structuredClone(initialSettings), conversationTitle: 'Original conversation', nextWrite: null, nextReceipt: null, nextLocation: undefined,
@@ -347,7 +356,7 @@ async function scenario(name, view, body, configure = () => {}) {
     return json({ error: 'Unexpected fixture route.' }, 404)
   })
   await installSessionRoutes(page)
-  const holdNext = () => { const pending = gate(); state.nextWrite = pending; return pending }
+  const holdNext = () => { const pending = ownedGate(); state.nextWrite = pending; return pending }
   const submit = async button => {
     const dispatched = page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname))
     await button.click(); await dispatched
@@ -359,12 +368,12 @@ async function scenario(name, view, body, configure = () => {}) {
   }
   try {
     await page.goto(`${origin}/#/${view}`)
-    await body({ page, state, writes, requests, holdNext, release, submit })
+    await body({ page, state, writes, requests, holdNext, release, submit, gate: ownedGate })
     assert.deepEqual(errors, [])
-    results.push({ check: name, passed: true })
-  } catch (error) { results.push({ check: name, passed: false, error: error.stack, writes, errors,
-    rendered: (await page.locator('body').textContent()).slice(0, 5000) }) }
-  finally { for (const pending of [...held]) pending.release(); await page.close() }
+    results[index] = { check: name, passed: true }
+  } catch (error) { results[index] = { check: name, passed: false, error: error.stack, writes, errors,
+    rendered: (await page.locator('body').textContent()).slice(0, 5000) } }
+  finally { for (const pending of [...owned]) pending.release(); await page.close() }
 }
 
 try {
@@ -915,7 +924,7 @@ try {
     assert.deepEqual(await pendingPane(page).locator('li').allTextContents(), ['never-sent.txt'])
   })
 
-  await scenario('upload recovery preserves a newer confirmed removal while adopting only the acknowledged upload', 'chat', async ({ page, state, holdNext }) => {
+  await scenario('upload recovery preserves a newer confirmed removal while adopting only the acknowledged upload', 'chat', async ({ page, state, holdNext, gate }) => {
     await waitReady(page, 1)
     const readGate = gate()
     state.nextStagedRead = readGate
@@ -932,7 +941,7 @@ try {
     assert.equal(state.staged[ids.conversation].some(row => row.fileName === 'selected-before.txt'), false)
   }, state => { state.staged[ids.conversation] = [stagedFile('40000000-0000-4000-8000-000000000001', 'selected-before.txt')] })
 
-  await scenario('upload stale review cannot cross conversation ABA or restore rows removed before a newer review', 'chat', async ({ page, state, holdNext }) => {
+  await scenario('upload stale review cannot cross conversation ABA or restore rows removed before a newer review', 'chat', async ({ page, state, holdNext, gate }) => {
     state.nextReceipt = 'transportUnknown'
     const uploadGate = holdNext()
     await selectFiles(page, [payload('unknown.txt'), payload('remaining.txt')])
@@ -1149,11 +1158,14 @@ try {
       state.scopeValues[ids.alternateConversation] = { selectionRequired: true, scopes: [contextScope(otherScopeId)] }
     })
   }
+  await scenarios.settle()
 } finally {
+  await scenarios.settle().catch(() => {})
   for (const pending of [...held]) pending.release()
   await browser?.close(); await server?.close()
 }
+const reported = results.filter(Boolean)
 console.log(JSON.stringify({ scope: process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'scopes' ? 'execution-scopes-only' : process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'uploads' ? 'uploads-only'
-  : process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'causality' ? 'causality-only' : 'full', chromium: browser?.version(), results, passed: results.filter(result => result.passed).length,
-  failed: results.filter(result => !result.passed).length }, null, 2))
-if (results.some(result => !result.passed)) process.exitCode = 1
+  : process.env.HARNESS_TEST_EDITOR_WRITES_SCOPE === 'causality' ? 'causality-only' : 'full', chromium: browser?.version(), results: reported, passed: reported.filter(result => result.passed).length,
+  failed: reported.filter(result => !result.passed).length }, null, 2))
+if (reported.some(result => !result.passed)) process.exitCode = 1

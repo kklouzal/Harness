@@ -9,6 +9,7 @@ import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -189,7 +190,8 @@ const fakeStreams = () => {
   }
 }
 
-const failures = [], checks = []
+// The four Part 1 variants and Part 2 run concurrently (scripts/smoke-pool-fixture.mjs), each in its own context.
+const failures = [], checks = [], sections = sectionPool()
 let browser, autoscroller, server, ownsHtml = false
 // A null label skips the check (one that does not apply to the browser's middle-button behavior).
 const check = async (label, run) => {
@@ -213,7 +215,7 @@ try {
   const middleChecks = ['the middle button held', 'a middle click', 'no page errors'], toggleCheck = 'a middle click toggles autoscroll'
 
   // Part 1, at 100 % and at a fractional device scale, without and with middle-button autoscroll.
-  for (const [scale, autoscroll] of [[1, false], [1.5, false], [1, true], [1.5, true]]) {
+  for (const [scale, autoscroll] of [[1, false], [1.5, false], [1, true], [1.5, true]]) sections.add(async () => {
     const context = await (autoscroll ? autoscroller : browser).newContext({ viewport: { width: 1100, height: 800 }, deviceScaleFactor: scale, hasTouch: true })
     const page = await context.newPage()
     page.setDefaultTimeout(10_000)
@@ -587,10 +589,10 @@ try {
     })
     await check(label('no page errors'), () => assert.deepEqual(errors, []))
     await context.close()
-  }
+  })
 
   // Part 2: the production App in Chat mode.
-  {
+  sections.add(async () => {
     const live = history('22222222-2222-4222-8222-222222222222', 'aaaaaaa', 60, { running: true })
     const other = history('33333333-3333-4333-8333-333333333333', 'bbbbbbb', 60)
     const short = history('55555555-5555-4555-8555-555555555555', 'ccccccc', 2)
@@ -730,9 +732,11 @@ try {
     })
     await check('no unexpected page errors (App)', () => assert.deepEqual(errors, []))
     await context.close()
-  }
+  })
+  await sections.settle()
   console.log(JSON.stringify({ checks, browser: browser.version() }, null, 2))
 } catch (error) { failures.push(error) } finally {
+  await sections.settle().catch(() => {})
   const cleanup = await Promise.allSettled([browser?.close(), autoscroller?.close(), server?.close(), ownsHtml ? fs.unlink(htmlPath) : undefined])
   for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
 }
