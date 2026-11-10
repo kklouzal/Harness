@@ -11,6 +11,8 @@ The model-facing contract uses neutral `memory:<uuid>` references, content and a
 | `memory_edit` | Queue `remember`, `revise` or `forget` with 1–32,768 trimmed Unicode scalar values. |
 | `memory_list` | Recent bounded entries, snippets and curation status without another model call. |
 
+In a [multi-user channel](channels.md#multi-user-channels) (the binding's conversation, its sub-conversations and the subagent children of their runs) `memory_search`, `memory_get` and `memory_list` are not offered and are refused, unless an Administrator allowed memory lookups for that binding: the other people there must not learn the owner's saved facts, Wiki or private conversations. Memory is still created there: `memory_edit` works, the messages are indexed and are Dreaming evidence, and the agent's `memory_search` in the owner's private conversations recalls them. Active memory never runs on a multi-user binding.
+
 Failed `memory_search`/`memory_get`/`memory_list` calls say that nothing changed; only a failed `memory_edit` warns that a write may have happened and should be checked with `memory_get`.
 
 An explicit remember is durably saved and immediately eligible for lexical recall and direct retrieval. Bounded ranking does not guarantee inclusion in every search; use the acknowledged ID to verify that save. Revisions and forgetting require asynchronous curation, so a queued acknowledgement is not a completed mutation.
