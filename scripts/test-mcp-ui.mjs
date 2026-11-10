@@ -1493,20 +1493,32 @@ try {
         'the slow request was cancelled when the value changed')
     })
     await check('M3 chat: a chosen suggestion is inserted, quoted when it has spaces, with the other values as context', async () => {
-      await page.keyboard.press('ArrowDown')
-      assert.match(await composer.getAttribute('aria-activedescendant'), /-0$/)
-      await page.keyboard.press('Enter')
-      assert.equal(await composer.inputValue(), '/github-review acme/web ')
-      assert.equal(state.bodies.some(item => item.path.endsWith('/commands')), false, 'choosing a suggestion does not send')
-      await composer.pressSequentially('focus=err')
-      // “e”, “er” and “err” list the same suggestion.
-      const deadline = Date.now() + 10_000
-      while (completions().at(-1)?.value !== 'err' && Date.now() < deadline) await page.waitForTimeout(25)
-      await suggestions.getByRole('option', { name: 'error handling' }).waitFor()
-      assert.deepEqual(completions().at(-1), { serverId: github, ref: promptRef, argument: 'focus', value: 'err', context: { repo: 'acme/web' } })
-      await page.keyboard.press('Tab')
-      assert.equal(await composer.inputValue(), '/github-review acme/web focus="error handling" ')
-      assert.equal(await composer.evaluate(element => element.selectionStart), '/github-review acme/web focus="error handling" '.length)
+      // Late frames, as on a loaded machine: keys typed right after a choice must keep their order, so the chosen
+      // value's caret cannot wait for a frame (it would jump back before them).
+      await page.evaluate(() => {
+        const frame = window.requestAnimationFrame.bind(window)
+        window.__restoreFrames = () => { window.requestAnimationFrame = frame }
+        window.requestAnimationFrame = callback => { setTimeout(() => frame(callback), 200); return 0 }
+      })
+      try {
+        await page.keyboard.press('ArrowDown')
+        assert.match(await composer.getAttribute('aria-activedescendant'), /-0$/)
+        await page.keyboard.press('Enter')
+        assert.equal(await composer.inputValue(), '/github-review acme/web ')
+        assert.equal(state.bodies.some(item => item.path.endsWith('/commands')), false, 'choosing a suggestion does not send')
+        await composer.pressSequentially('focus=err')
+        assert.equal(await composer.inputValue(), '/github-review acme/web focus=err')
+        // “e”, “er” and “err” list the same suggestion.
+        const deadline = Date.now() + 10_000
+        while (completions().at(-1)?.value !== 'err' && Date.now() < deadline) await page.waitForTimeout(25)
+        await suggestions.getByRole('option', { name: 'error handling' }).waitFor()
+        assert.deepEqual(completions().at(-1), { serverId: github, ref: promptRef, argument: 'focus', value: 'err', context: { repo: 'acme/web' } })
+        await page.keyboard.press('Tab')
+        assert.equal(await composer.inputValue(), '/github-review acme/web focus="error handling" ')
+        assert.equal(await composer.evaluate(element => element.selectionStart), '/github-review acme/web focus="error handling" '.length)
+      } finally {
+        await page.evaluate(() => window.__restoreFrames())
+      }
       await shot('desktop-chat-mcp-arguments')
       // Escape closes the help for this draft.
       await page.keyboard.press('Escape')
