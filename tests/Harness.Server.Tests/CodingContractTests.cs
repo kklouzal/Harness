@@ -72,15 +72,16 @@ public sealed class CodingContractTests
     [Fact]
     public void TheCodingOverlayAddsGitToolsAfterTheBaseCatalogueAndChildrenOnlyInspect()
     {
-        Assert.Equal(HarnessToolCatalog.All.Concat(GitTools.Definitions), HarnessToolCatalog.ForConversation(false, false, coding: true));
+        // A coding root delegates: its subagent and git tools take subagent handles (isolated worktrees, release 4).
+        Assert.Equal(HarnessToolCatalog.CodingRootTools.Concat(GitTools.DelegatorDefinitions), HarnessToolCatalog.ForConversation(false, false, coding: true));
         Assert.Equal(HarnessToolCatalog.ChildTools.Append(GitTools.InspectDefinition), HarnessToolCatalog.ForConversation(true, false, coding: true));
-        Assert.Equal(HarnessToolCatalog.All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions),
+        Assert.Equal(HarnessToolCatalog.CodingRootTools.Concat(GitTools.DelegatorDefinitions).Concat(CloakTools.Definitions),
             HarnessToolCatalog.ForConversation(false, true, coding: true));
         Assert.Equal(HarnessToolCatalog.ChildTools.Append(GitTools.InspectDefinition).Concat(CloakTools.Definitions),
             HarnessToolCatalog.ForConversation(true, true, coding: true));
         Assert.Same(HarnessToolCatalog.All, HarnessToolCatalog.ForConversation(false, false));
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => GitTools.IsKnown(tool.Name));
-        Assert.All(GitTools.Definitions, tool => Assert.Contains(tool, HarnessToolCatalog.KnownTools));
+        Assert.All(GitTools.DelegatorDefinitions, tool => Assert.Contains(tool, HarnessToolCatalog.KnownTools));
         // Coding fingerprints differ from ordinary ones and are stable for the same inputs.
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "p", ProviderTypes.TensorFold, null, "m", TimeSpan.FromSeconds(30), true, 0);
         var coding = HarnessToolCatalog.ForConversation(false, false, coding: true);

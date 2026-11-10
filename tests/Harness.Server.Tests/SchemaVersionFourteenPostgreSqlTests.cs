@@ -16,6 +16,20 @@ public sealed class SchemaVersionFourteenPostgreSqlTests
 {
     internal const string RestoreSchemaThirteenSql = """
         UPDATE harness_schema_version SET version = 13;
+        -- Functions that embed the wake predicates get their schema-13 text back before team_notices goes (SQL-language
+        -- bodies are checked when an older step re-creates them); the schema-13 migration job rewrites them anyway.
+        DO $restore_wake_functions$ DECLARE f record; definition text; BEGIN
+            FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace AND p.prosrc LIKE '%team_notice%' LOOP
+                definition := pg_get_functiondef(f.oid);
+                definition := regexp_replace(definition,
+                    '\s*WHEN ''team_notice'' THEN \(SELECT authority_run_id FROM team_notices WHERE id=wake\.source_id\)', '', 'g');
+                definition := replace(definition, '''agent_message'',''team_wait'',''team_notice''', '''agent_message'',''team_wait''');
+                definition := regexp_replace(definition,
+                    '\s*OR \(wake\.kind = ''team_notice'' AND EXISTS \(\s*SELECT 1 FROM team_notices waking_notice WHERE waking_notice\.id=wake\.source_id AND waking_notice\.wake\)\s*AND NOT EXISTS \(SELECT 1 FROM team_waits notice_wait WHERE notice_wait\.conversation_id=wake\.conversation_id\)\)',
+                    '', 'g');
+                EXECUTE definition;
+            END LOOP;
+        END $restore_wake_functions$;
         DELETE FROM conversation_wakes WHERE kind = 'team_notice';
         ALTER TABLE conversation_wakes DROP CONSTRAINT conversation_wakes_kind_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
@@ -80,6 +94,8 @@ public sealed class SchemaVersionFourteenPostgreSqlTests
 
         await ExecuteAsync(cs, RestoreSchemaThirteenSql);
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_class WHERE relnamespace = current_schema()::regnamespace AND relname = 'team_notices'"));
+        Assert.Equal(0L, await ScalarAsync<long>(cs,
+            "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace AND prosrc LIKE '%team_notice%'"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM project_branches WHERE conversation_id=@m", ("m", member)));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM coding_conversations WHERE conversation_id=@m", ("m", member)));
         Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM conversations WHERE id=@m", ("m", member))); // Transcript kept.
