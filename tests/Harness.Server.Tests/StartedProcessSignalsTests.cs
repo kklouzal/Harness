@@ -88,6 +88,33 @@ public sealed class StartedProcessSignalsTests
         }
     }
 
+    // Only a live child of this process can be mid-exec. Any other live process showing an empty line (a kernel thread
+    // holding a reused PID) or this runtime's own line is another process: reported at once, never waited on.
+    [Theory]
+    [InlineData("empty", true, true, "Starting")]
+    [InlineData("own", true, true, "Starting")]
+    [InlineData("empty", true, false, "Other")]
+    [InlineData("own", true, false, "Other")]
+    [InlineData("empty", false, true, "Other")]
+    [InlineData("other", true, true, "Other")]
+    [InlineData("started", true, false, "Started")]
+    public void OnlyALiveChildOfThisProcessIsWaitedOnWhileItsLineIsUndecided(string line, bool running, bool ours, string expected)
+    {
+        var started = new ProcessStartInfo("/bin/sh");
+        started.ArgumentList.Add("-c");
+        started.ArgumentList.Add("true");
+        var (executable, arguments) = StartedProcessSignals.ExpectedCommandLine(started);
+        byte[] actual = line switch
+        {
+            "empty" => [],
+            "own" => File.ReadAllBytes("/proc/self/cmdline"),
+            "other" => Encoding.UTF8.GetBytes("/bin/sleep\030\0"),
+            _ => [.. executable, 0, .. arguments]
+        };
+        Assert.Equal(Enum.Parse<StartedProcessSignals.Identity>(expected), StartedProcessSignals.Identify(actual, started.FileName, executable, arguments,
+            () => running, () => ours ? Environment.ProcessId : 2));
+    }
+
     [Fact]
     public async Task APidThatNowNamesAnotherProcessIsReportedExitedAndNeverSignaled()
     {

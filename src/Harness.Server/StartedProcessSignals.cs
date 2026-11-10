@@ -50,19 +50,46 @@ internal static class StartedProcessSignals
             var actual = ReadCommandLine(processId, limit);
             if (!Send(handle, 0)) return Outcome.Exited;
             if (actual is null) return Outcome.Exited;
-            if (Matches(actual, started.FileName, executable, arguments))
-                return Send(handle, signal) ? Outcome.Delivered : Outcome.Exited;
-            // Process.Start returns once the child's exec has begun, not finished: until then the live child shows
-            // this runtime's own command line (not yet exec'd) or an empty one (new image, argv not yet mapped). Its
-            // identity is undecided, not disproved, so wait for the exec to finish or the child to die. A process
-            // with any other line (a reused PID) is not the started one. A zombie's line is empty too, and a signal
-            // to it still succeeds, so only its terminated handle tells it apart from a child still in exec.
-            if (actual.Length != 0 && !actual.AsSpan().SequenceEqual(OwnCommandLine)) return Outcome.Exited;
-            if (!Running(handle)) return Outcome.Exited;
+            switch (Identify(actual, started.FileName, executable, arguments, () => Running(handle), () => ParentOf(processId)))
+            {
+                case Identity.Started:
+                    return Send(handle, signal) ? Outcome.Delivered : Outcome.Exited;
+                case Identity.Other:
+                    return Outcome.Exited;
+            }
             if (Stopwatch.GetTimestamp() > deadline)
                 throw new IOException($"Process {processId} did not finish starting within {ExecCompletionLimit.TotalSeconds:0} s; its identity is unproved.");
             Thread.Sleep(1);
         }
+    }
+
+    internal enum Identity { Started, Other, Starting }
+
+    /// <summary>
+    /// What a PID's command line says about the process started with that argv. Process.Start returns once the child's
+    /// exec has begun, not finished: until then the live child shows this runtime's own command line (not yet exec'd) or
+    /// an empty one (new image, argv not yet mapped), and its identity is undecided, not disproved. Only a live child of
+    /// this process can be in that state: a zombie's line is empty too and a signal to it still succeeds, so its
+    /// terminated handle tells it apart, and any other process with an empty line (a kernel thread holding a reused
+    /// PID) or this runtime's line is simply not the started one. Any other line is another process.
+    /// </summary>
+    internal static Identity Identify(ReadOnlySpan<byte> actual, string fileName, ReadOnlySpan<byte> executable,
+        ReadOnlySpan<byte> arguments, Func<bool> running, Func<int?> parent)
+    {
+        if (Matches(actual, fileName, executable, arguments)) return Identity.Started;
+        if (actual.Length != 0 && !actual.SequenceEqual(OwnCommandLine)) return Identity.Other;
+        if (!running()) return Identity.Other;
+        return parent() == Environment.ProcessId ? Identity.Starting : Identity.Other;
+    }
+
+    // The parent PID from /proc/<pid>/stat (after the parenthesized name, which may itself contain ") "); null when gone.
+    private static int? ParentOf(int processId)
+    {
+        var stat = ReadProcFile($"/proc/{processId}/stat", 4096);
+        if (stat is null) return null;
+        var text = System.Text.Encoding.ASCII.GetString(stat);
+        var fields = text[(text.LastIndexOf(')') + 2)..].Split(' ');
+        return fields.Length > 1 && int.TryParse(fields[1], out var parent) ? parent : null;
     }
 
     // A started child finishes its exec in microseconds; this bounds a stall, after which nothing is proved.
