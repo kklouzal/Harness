@@ -62,10 +62,22 @@ internal sealed class TensorFoldContextService(
     internal async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
     {
-        using var models = await SendAsync(provider, "v1/models", null, cancellationToken);
+        // Both reads precede every exact count of a provider step, so they share one round trip.
+        var modelsRead = SendAsync(provider, "v1/models", null, cancellationToken);
+        var healthRead = SendAsync(provider, "health", null, cancellationToken);
+        try { await Task.WhenAll(modelsRead, healthRead); }
+        catch
+        {
+            // A models failure keeps precedence, as when the reads were sequential; a read that succeeded is released.
+            if (modelsRead.IsCompletedSuccessfully) modelsRead.Result.Dispose();
+            if (healthRead.IsCompletedSuccessfully) healthRead.Result.Dispose();
+            await modelsRead;
+            throw;
+        }
+        using var models = modelsRead.Result;
+        using var health = healthRead.Result;
         if (!ReadModels(models.RootElement).Any(model => model.Id == provider.Model))
             throw new ProviderContextDiagnosticException("TensorFold configured model was absent from model metadata.");
-        using var health = await SendAsync(provider, "health", null, cancellationToken);
         return new(new(ProviderContextState.Available, ReadContext(health.RootElement)),
             new(ProviderCompatibilityState.Compatible, null));
     }
