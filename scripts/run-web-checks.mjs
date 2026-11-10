@@ -3,9 +3,10 @@
 // number running at once. The smokes are independent processes (each previews on port 0), so they need no ordering.
 // The smokes that preview the default production build (those importing scripts/web-build-fixture.mjs) share one build:
 // it is made here once, read-only, and named to them in HARNESS_WEB_PREBUILT; they start once it exists, and the other
-// checks start meanwhile. Checks start longest first, by their durations in the previous run (new ones first), so a
-// long smoke does not start last. Each check's full output goes to its own log; the summary lists every check with its
-// exit status and duration, and the process exits non-zero if any check (or the shared build) failed.
+// checks start meanwhile. Checks start in package.json order: starting the longest first ran them, each with its own
+// concurrent sections, all at once and was slower overall. Each check's full output goes to its own log; the summary
+// lists every check with its exit status and duration, and the process exits non-zero if any check (or the shared
+// build) failed.
 //
 // Usage: node scripts/run-web-checks.mjs [--jobs N] [--logs DIR] [--only REGEX]
 import { spawn } from 'node:child_process'
@@ -36,12 +37,7 @@ const usesSharedBuild = name => {
   return file !== undefined && fs.readFileSync(path.resolve(web, file), 'utf8').includes('/web-build-fixture.mjs')
 }
 
-// Durations from the previous run order the queue; a missing or unreadable record only loses the ordering.
-const durationsPath = path.join(web, 'node_modules', '.cache', 'harness-web-checks', 'durations.json')
-let previous = {}
-try { previous = JSON.parse(fs.readFileSync(durationsPath, 'utf8')) } catch {}
-const queue = names.map(name => ({ name, shared: usesSharedBuild(name), expected: Number(previous[name]) || Infinity }))
-  .sort((a, b) => b.expected - a.expected)
+const queue = names.map(name => ({ name, shared: usesSharedBuild(name) }))
 
 const results = []
 const report = result => {
@@ -92,7 +88,7 @@ const run = (name, sharedOutput) => new Promise(resolve => {
 })
 
 const started = performance.now()
-// Each worker takes the longest queued check that can start: one using the shared build waits until it is made.
+// Each worker takes the first queued check that can start: one using the shared build waits until it is made.
 const next = async () => {
   for (;;) {
     const index = queue.findIndex(check => !check.shared || prebuiltSettled)
@@ -109,11 +105,6 @@ try {
   await prebuilt
   if (shared) { setWritable(shared, true); fs.rmSync(shared, { recursive: true, force: true }) }
 }
-try {
-  fs.mkdirSync(path.dirname(durationsPath), { recursive: true })
-  const durations = { ...previous, ...Object.fromEntries(results.filter(result => result.name !== sharedName).map(result => [result.name, result.seconds])) }
-  fs.writeFileSync(durationsPath, JSON.stringify(durations, null, 1))
-} catch (error) { console.log(`durations not recorded: ${error.message}`) }
 const failed = results.filter(result => result.code !== 0)
 console.log(`${results.length} checks, ${failed.length} failed, ${((performance.now() - started) / 1000).toFixed(1)}s with ${jobs} jobs; logs in ${logs}`)
 for (const result of failed) console.log(`failed: ${result.name} (exit ${result.code}) -> ${logPath(result.name)}`)
