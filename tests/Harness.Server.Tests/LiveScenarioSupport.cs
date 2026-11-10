@@ -136,8 +136,16 @@ internal sealed partial class ScenarioRuntime(WorkspaceSettings workspaces) : IE
     [GeneratedRegex(@"^\s*(?:(?:sleep \d{1,3}|echo(?: [\w .,:'""!?=+-]{0,80})?|date|pwd|ls(?: [\w./-]{1,60})?|cat [\w./-]{1,60})\s*(?:&&|;|\|\|)?\s*){1,6}$")]
     private static partial Regex Allowed();
 
-    internal static string Admit(string command) => Allowed().IsMatch(command) && !command.Contains("..", StringComparison.Ordinal)
-        ? command : Refusal;
+    // Harness prefixes every exec command with the conversation's browser session (ExecTool.WithConversationBrowserSession).
+    [GeneratedRegex(@"^export PLAYWRIGHT_CLI_SESSION=conversation-[0-9a-f]{32}\n")]
+    private static partial Regex SessionPrefix();
+
+    internal static string Admit(string command)
+    {
+        var prefix = SessionPrefix().Match(command) is { Success: true } match ? match.Value : "";
+        var body = command[prefix.Length..];
+        return Allowed().IsMatch(body) && !body.Contains("..", StringComparison.Ordinal) ? command : prefix + Refusal;
+    }
 
     public ExecFileFence FileExecutionFence => _files.State().Fence;
     public Task<ExecFileControlResult> RecoverFileExecutionsAsync(CancellationToken token) => _files.ResetAsync(FileExecutionFence, token);
