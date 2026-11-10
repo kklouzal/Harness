@@ -501,12 +501,18 @@ public sealed partial class CodexAppServerClientTests
         await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
 
-        var pending = connection.RequestAsync<JsonElement>("timeout", timeout: TimeSpan.FromMilliseconds(50));
-        await requestReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        var exception = await Assert.ThrowsAsync<TimeoutException>(() => pending);
-
-        Assert.Equal("Codex app-server request 'timeout' exceeded its configured timeout.", exception.Message);
-        Assert.False(connection.HasExited);
+        // The timeout also covers writing the request; under load it can expire before the request is written (then
+        // nothing reached the server). That attempt is repeated with twice the timeout until the server holds the
+        // request unanswered, which is the case this test is about. Either way the connection must stay usable.
+        for (var timeout = TimeSpan.FromMilliseconds(50); ; timeout *= 2)
+        {
+            var exception = await Assert.ThrowsAsync<TimeoutException>(() =>
+                connection.RequestAsync<JsonElement>("timeout", timeout: timeout));
+            Assert.Equal("Codex app-server request 'timeout' exceeded its configured timeout.", exception.Message);
+            Assert.False(connection.HasExited);
+            if (requestReceived.Task.IsCompleted) break;
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the request was never written");
+        }
     }
 
     [Fact]
@@ -1257,9 +1263,11 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, cancel, new { status });
             await process.ServerLifetime;
         });
-        var service = CreateAccountService(factory, loginCancelTimeout: TimeSpan.FromSeconds(1));
+        // The cancel timeout bounds the cancel request too. Only the valid-status case waits it out (no completion
+        // follows), so the malformed case gets a timeout its immediate reply cannot exceed even under load.
+        var service = CreateAccountService(factory, loginCancelTimeout: malformed ? TimeSpan.FromSeconds(30) : TimeSpan.FromSeconds(1));
         var started = await service.StartDeviceCodeLoginAsync();
-        var result = await service.CancelLoginAsync(started.LoginId).WaitAsync(TimeSpan.FromSeconds(15));
+        var result = await service.CancelLoginAsync(started.LoginId).WaitAsync(TimeSpan.FromSeconds(45));
         Assert.Equal(CodexLoginCompletionState.Unavailable, result.State);
         Assert.False(factory.Process!.KillCalled);
         Assert.True(factory.Process.Disposed);
@@ -2628,7 +2636,8 @@ public sealed partial class CodexAppServerClientTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task ContextCheckpointDeadlineIsNotExtendedByObsoleteOutput(bool rejectInterrupt)
+    public async Task ContextCheckpointDeadlineIsNotExtendedByObsoleteOutput(bool rejectInterrupt) => await WithDoublingExecutionTimeoutAsync(
+        TimeSpan.FromSeconds(1), async timeout =>
     {
         var factory = RuntimeFactory(async process =>
         {
@@ -2673,13 +2682,15 @@ public sealed partial class CodexAppServerClientTests
             (_, _) => Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
                 [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("pending")], true,
                 ContextCheckpointRequested: true)),
-            TimeSpan.FromSeconds(1));
+            timeout);
 
-        var failure = await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(TimeSpan.FromSeconds(5)));
+        var failure = await Assert.ThrowsAsync<TimeoutException>(() => pending.WaitAsync(timeout + TimeSpan.FromSeconds(10)));
+        if (IsExecutionSetupTimeout(failure)) return false;
         Assert.Contains("context checkpoint", failure.Message);
         if (rejectInterrupt) Assert.IsType<CodexAppServerRemoteException>(failure.InnerException);
         Assert.True(factory.Process!.Disposed);
-    }
+        return true;
+    });
 
     [Theory]
     [InlineData(false)]
@@ -3246,8 +3257,30 @@ public sealed partial class CodexAppServerClientTests
         Assert.True(factory.Process.Disposed);
     }
 
+    // An execution's timeout is the provider's one request timeout: it bounds every step of the execution
+    // (initialize, thread/start, default reasoning discovery, turn/start, tool responses), not only the window a test
+    // is about. With a short timeout under test, a loaded host can expire it on one of those first. That attempt shows
+    // nothing about the window, so it is repeated with twice the timeout until the window itself is reached and
+    // asserted. A test of discovery itself passes includeDiscovery: false.
+    internal static bool IsExecutionSetupTimeout(Exception exception, bool includeDiscovery = true) => exception is TimeoutException
+        && (System.Text.RegularExpressions.Regex.IsMatch(exception.Message,
+                "^Codex app-server (request|notification) '(initialize|initialized|thread/start|turn/start)' exceeded")
+            || exception.Message.StartsWith("Codex app-server server-request result response exceeded", StringComparison.Ordinal)
+            || includeDiscovery && (exception.Message.StartsWith("Codex default reasoning discovery exceeded", StringComparison.Ordinal)
+                || System.Text.RegularExpressions.Regex.IsMatch(exception.Message, "^Codex app-server request '(config/read|model/list)' exceeded")));
+
+    internal static async Task WithDoublingExecutionTimeoutAsync(TimeSpan first, Func<TimeSpan, Task<bool>> attempt)
+    {
+        for (var timeout = first; ; timeout *= 2)
+        {
+            if (await attempt(timeout)) return;
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the execution never got past its setup requests");
+        }
+    }
+
     [Fact]
-    public async Task RuntimeTimeoutInterruptsAndCleansUp()
+    public async Task RuntimeTimeoutInterruptsAndCleansUp() => await WithDoublingExecutionTimeoutAsync(
+        TimeSpan.FromMilliseconds(100), async timeout =>
     {
         var factory = RuntimeFactory(async process =>
         {
@@ -3262,13 +3295,20 @@ public sealed partial class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        await Assert.ThrowsAsync<TimeoutException>(() => runtime.ExecuteAsync(
+        var timedOut = await Assert.ThrowsAsync<TimeoutException>(() => runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromMilliseconds(100)));
+            new CodexAppServerExecution("hello"), timeout: timeout));
+        if (IsExecutionSetupTimeout(timedOut))
+        {
+            await runtime.DisposeAsync();
+            return false;
+        }
+        Assert.Equal("Codex app-server did not make progress within its configured timeout.", timedOut.Message);
         Assert.False(factory.Process!.Disposed);
         await runtime.DisposeAsync();
         Assert.True(factory.Process.Disposed);
-    }
+        return true;
+    });
 
     [Fact]
     public async Task RuntimeCallerCancellationBoundsCancellationIgnoringDynamicToolAndCleansUp()
@@ -3306,7 +3346,6 @@ public sealed partial class CodexAppServerClientTests
             await process.ServerLifetime;
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
-        var stopwatch = Stopwatch.StartNew();
         using var cancellation = new CancellationTokenSource();
 
         var pending = runtime.ExecuteAsync(
@@ -3316,6 +3355,8 @@ public sealed partial class CodexAppServerClientTests
             TimeSpan.FromSeconds(5),
             cancellationToken: cancellation.Token);
         await toolRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // Measured from the tool call, so setup time under load does not count toward the cancellation bound.
+        var stopwatch = Stopwatch.StartNew();
         cancellation.CancelAfter(TimeSpan.FromMilliseconds(100));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
@@ -3327,7 +3368,8 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task RuntimeProviderInactivityTimeoutIsPausedDuringHarnessToolExecution()
+    public async Task RuntimeProviderInactivityTimeoutIsPausedDuringHarnessToolExecution() => await WithDoublingExecutionTimeoutAsync(
+        TimeSpan.FromMilliseconds(200), async timeout =>
     {
         var factory = RuntimeFactory(async process =>
         {
@@ -3376,21 +3418,32 @@ public sealed partial class CodexAppServerClientTests
         });
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
-        var result = await runtime.ExecuteAsync(
-            CodexAppServerLaunchOptions.Default,
-            ClientInfo,
-            new CodexAppServerExecution("hello"),
-            async (_, _) =>
-            {
-                await Task.Delay(TimeSpan.FromMilliseconds(350));
-                return new CodexAppServerProtocol.DynamicToolCallResponse(
-                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true);
-            },
-            timeout: TimeSpan.FromMilliseconds(200));
+        CodexAppServerResult result;
+        try
+        {
+            result = await runtime.ExecuteAsync(
+                CodexAppServerLaunchOptions.Default,
+                ClientInfo,
+                new CodexAppServerExecution("hello"),
+                async (_, _) =>
+                {
+                    // Longer than the inactivity timeout: it must not count while Harness runs the tool.
+                    await Task.Delay(timeout * 1.75);
+                    return new CodexAppServerProtocol.DynamicToolCallResponse(
+                        [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true);
+                },
+                timeout: timeout);
+        }
+        catch (TimeoutException exception) when (IsExecutionSetupTimeout(exception))
+        {
+            await runtime.DisposeAsync();
+            return false;
+        }
 
         Assert.Equal("done", result.AssistantText);
         await runtime.DisposeAsync();
-    }
+        return true;
+    });
 
     [Fact]
     public async Task RuntimeFailsClosedOnMalformedDynamicToolRequest()
