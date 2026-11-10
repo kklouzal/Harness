@@ -222,6 +222,15 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task<string> TreeOfAsync(ExecRootDescriptor root, string commit, CancellationToken token) =>
         await TextAsync(root, ["rev-parse", "--verify", commit + "^{tree}"], token: token);
 
+    /// <summary>The best common ancestor of two commits (<c>git merge-base</c>), or null when they share none.</summary>
+    internal async Task<string?> MergeBaseAsync(ExecRootDescriptor root, string first, string second, CancellationToken token)
+    {
+        var result = await RunAsync(root, ["merge-base", first, second], token: token);
+        if (result.Status == "failed" && result.ExitCode == 1) return null;
+        Require("find the merge base", result);
+        return Encoding.UTF8.GetString(result.Stdout).Trim();
+    }
+
     internal async Task<bool> IsAncestorAsync(ExecRootDescriptor root, string ancestor, string descendant, CancellationToken token)
     {
         var result = await RunAsync(root, ["merge-base", "--is-ancestor", ancestor, descendant], token: token);

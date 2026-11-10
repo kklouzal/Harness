@@ -67,8 +67,8 @@ public sealed partial class SubagentStoreTests
         internal async Task<GitSyncOutcome> Merge(string handle) => await service.SquashAsync(await Worktree(f.Parent.ConversationId),
             f.Parent.ConversationId, handle, f.Parent.Id, null, "Lead", f.Token);
 
-        internal async Task<GitSyncOutcome> Sync(Guid conversation, string action) => await service.SyncAsync(await Worktree(conversation),
-            action, "rebase", f.Parent.Id, null, "Lead", f.Token);
+        internal async Task<GitSyncOutcome> Sync(Guid conversation, string action, string strategy = "rebase") => await service.SyncAsync(
+            await Worktree(conversation), action, strategy, f.Parent.Id, null, "Lead", f.Token);
 
         // A change committed on the parent's branch, as its turn commit would be.
         internal async Task CommitParent(string message, params (string Path, string Content)[] files)
@@ -589,6 +589,42 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("operation_in_progress", Assert.Single(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token)).Code);
             await File.WriteAllTextAsync(cherryPick, leftover, f.Token);
             Assert.Empty(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token));
+        });
+    }
+
+    // The member resolved a conflict with its parent's branch (git_sync, by rebase or merge); the parent's merge of it then
+    // starts from the parent state the member synced (RecordSyncedSourceAsync), not from its fork, so it neither raises that
+    // conflict again nor shows the parent's own change as the member's work. From the live GB10 conflict scenario: here the
+    // member's new lines sit next to the conflicted one, which a base at the fork turns into a second conflict.
+    [PostgreSqlTheory]
+    [InlineData("rebase")]
+    [InlineData("merge")]
+    public async Task AMemberThatResolvedItsConflictWithItsParentMergesWithoutRaisingItAgain(string strategy)
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            const string resolved = "LIMIT = 20\n\n\ndef square(x):\n    return x * x\n";
+            await rig.CommitParent("Base", ("numbers.py", "LIMIT = 10\n"));
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("numbers.py", "LIMIT = 15\n\n\ndef square(x):\n    return x * x\n"));
+            await rig.CommitParent("Parent work", ("numbers.py", "LIMIT = 20\n"));
+            Assert.Equal("conflicts", (await rig.Sync(member.Conversation, "start", strategy)).Status);
+            await rig.Write(member.Conversation, ("numbers.py", resolved));
+            Assert.Equal("completed", (await rig.Sync(member.Conversation, "continue", strategy)).Status);
+            // The review shows only the member's own change: square, not the parent's LIMIT = 20.
+            var (diff, _, _) = await rig.Service.MemberDiffAsync(await rig.Worktree(f.Parent.ConversationId), f.Parent.ConversationId,
+                member.Handle, null, false, 32_768, f.Token);
+            Assert.Equal("completed", (await rig.Merge(member.Handle)).Status);
+            Assert.Equal((1, 4, 0), (diff.Stats.FilesChanged, diff.Stats.Insertions, diff.Stats.Deletions));
+            Assert.Equal(resolved, await rig.File(f.Parent.ConversationId, "numbers.py"));
+            await rig.Service.RefreshMemberAsync(await rig.Branch(member.Conversation), f.Token);
+            Assert.Null(await rig.Unmerged(member.Conversation));
+            // Syncing again brings the merge commit in; nothing is unmerged after it and the next merge has nothing new.
+            Assert.Contains((await rig.Sync(member.Conversation, "start", strategy)).Status, new[] { "completed", "up_to_date" });
+            await rig.Service.RefreshMemberAsync(await rig.Branch(member.Conversation), f.Token);
+            Assert.Null(await rig.Unmerged(member.Conversation));
+            Assert.Contains((await rig.Merge(member.Handle)).Status, new[] { "up_to_date", "completed" });
+            Assert.Equal(resolved, await rig.File(f.Parent.ConversationId, "numbers.py"));
         });
     }
 }

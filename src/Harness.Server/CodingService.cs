@@ -1563,6 +1563,8 @@ internal sealed partial class CodingService(
                 cancellationToken);
             outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.BaseBranch}." };
         }
+        // An isolated member now contains its parent's branch: its next merge into it starts from there.
+        if (outcome.Status is "completed" or "up_to_date") await RecordSyncedSourceAsync(worktree, branch, cancellationToken);
         Notify(branch.OwnerUserId, branch.ConversationId);
         return outcome;
     }

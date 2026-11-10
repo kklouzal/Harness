@@ -413,7 +413,7 @@ An agent delegates scoped work to **subagents**: helper agents that share its wo
 
 | Tool | Actions |
 |---|---|
-| `subagent` | `create(title, prompt, reasoning_effort?, isolation?)` returns `{handle, state}` (and `branch` for an isolated member); `status(handles?)` lists live members (state, tokens, minutes until retirement; an isolated member's branch and unmerged work) and delivers any report not yet delivered, or with handles shows each one's latest report; `cancel(handles)`; `retire(handles, discard_unmerged?)` |
+| `subagent` | `create(title, prompt, reasoning_effort?, isolation?)` returns `{handle, state}` (and `branch` for an isolated member); a create with the title and prompt of one of the caller's members that is still on that task (an activation not yet reported, or its start pending) is refused with that member's handle; `status(handles?)` lists live members (state, tokens, minutes until retirement; an isolated member's branch and unmerged work) and delivers any report not yet delivered, or with handles shows each one's latest report; `cancel(handles)`; `retire(handles, discard_unmerged?)` |
 | `team` | `send(to, message, wake?)`; `board(message?, reply_to?, wake?)`; `wait(for: any\|all, timeout?)` (final call) |
 
 - **Create.** The task prompt (at most 16,000 characters) is the member's first message, verbatim. `reasoning_effort` must be one the provider model advertises (case-insensitive; anything else is an error naming the valid values) and is fixed for the member's life; omitted, the member uses the parent's effort. Beyond the parent's active limit the member is **queued** and starts as soon as a slot frees: the parent can issue all its tasks in one turn.

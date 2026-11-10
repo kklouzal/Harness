@@ -171,6 +171,34 @@ internal sealed partial class CodingService
         }
     }
 
+    /// <summary>
+    /// After an isolated member's git_sync brought its source branch in (or found it already contained): the member's merged
+    /// state advances to the source commit it now contains, the graph merge base of its branch and the source branch. A later
+    /// merge into the source (its three-way base), the review diff and the unmerged record then start from there, so what the
+    /// sync brought in, and the conflicts the member resolved against it, are not merged a second time. Only ever forward:
+    /// never to a commit the recorded state (its fork, or its last merge) already contains. The caller holds the member's lane.
+    /// </summary>
+    internal async Task RecordSyncedSourceAsync(CodingWorktree worktree, CodingBranch member, CancellationToken cancellationToken)
+    {
+        if (member.SourceConversationId is null) return;
+        var root = worktree.Root;
+        if (await engine.ResolveAsync(root, $"refs/heads/{member.BaseBranch}^{{commit}}", cancellationToken) is not { } sourceTip
+            || await engine.MergeBaseAsync(root, "HEAD", sourceTip, cancellationToken) is not { } integrated)
+            return;
+        var recorded = await SquashedCommitAsync(member.OwnerUserId, member.ConversationId, cancellationToken) ?? member.BaseCommit;
+        if (integrated == recorded || await engine.IsAncestorAsync(root, integrated, recorded, cancellationToken)) return;
+        // The ref keeps the state reachable whatever the source branch does later (a rewind, a deletion), as after a merge.
+        await engine.RunAsync(root, ["update-ref", SubagentWorktrees.SquashRef(member.ConversationId), integrated], token: cancellationToken);
+        await using var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE project_branches SET squashed_commit=@integrated WHERE conversation_id=@member AND owner_user_id=@owner",
+            ownerDb.Connection);
+        command.Parameters.AddWithValue("integrated", integrated);
+        command.Parameters.AddWithValue("member", member.ConversationId);
+        command.Parameters.AddWithValue("owner", member.OwnerUserId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     private async Task<string?> SquashedCommitAsync(Guid ownerUserId, Guid memberConversationId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await Store.ScopeAsync(ownerUserId, cancellationToken);
