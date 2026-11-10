@@ -1396,7 +1396,18 @@ public sealed partial class RunWorkerPostgreSqlTests
         protected override Stream CreateContentReadStream(CancellationToken cancellationToken) => stream;
     }
 
-    private sealed class BlockingStream : Stream
+    private sealed class BlockingReads
+    {
+        private int _entered;
+        private int _aborted;
+        internal int Entered => Volatile.Read(ref _entered);
+        internal int Aborted => Volatile.Read(ref _aborted);
+        internal void Enter() => Interlocked.Increment(ref _entered);
+        internal void Abort() => Interlocked.Increment(ref _aborted);
+    }
+
+    // Never yields a byte; a read ends only when its token is cancelled, which reads (if given) counts.
+    private sealed class BlockingStream(BlockingReads? reads = null) : Stream
     {
         public override bool CanRead => true;
         public override bool CanSeek => false;
@@ -1410,7 +1421,16 @@ public sealed partial class RunWorkerPostgreSqlTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            await Task.Delay(Timeout.Infinite, cancellationToken);
+            reads?.Enter();
+            try
+            {
+                await Task.Delay(Timeout.Infinite, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                reads?.Abort();
+                throw;
+            }
             return 0;
         }
     }
@@ -2568,9 +2588,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             var fixture = await CreateFixture();
             try
             {
+                var reads = new BlockingReads();
                 using var client = new HttpClient(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StreamContent(new BlockingStream())
+                    Content = new StreamContent(new BlockingStream(reads))
                     {
                         Headers = { ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("text/event-stream") }
                     }
@@ -2579,9 +2600,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
                 // No stream byte arrives, so the timeout is retried once (without a real
-                // backoff wait here) before the run fails as a timeout.
+                // backoff wait here) before the run fails as a timeout. The bound only turns a
+                // hang into a failure: the claim's provider timeout is 1 s per attempt.
                 var retryDelays = new RetryDelayTimeProvider();
-                var started = DateTime.UtcNow;
                 var timeout = await Assert.ThrowsAsync<RunWorker.ProviderCallTimeoutException>(() =>
                     ExecuteClaimedRunAsync(
                         fixture.ConnectionString,
@@ -2590,10 +2611,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                         client,
                         claim,
                         providerContextService: CreateProviderContextService(),
-                        timeProvider: retryDelays));
+                        timeProvider: retryDelays).WaitAsync(TimeSpan.FromMinutes(1), TestContext.Current.CancellationToken));
 
-                Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
+                // ProviderCallTimeoutException is raised only when the provider timeout, not the caller's
+                // token, cancelled the call; both attempts' body reads were blocked and that cancellation aborted
+                // them (the client's own timeout is infinite), and the retry's backoff went through the injected
+                // clock, not a real wait.
                 Assert.Equal(2, timeout.Attempts);
+                Assert.Equal(2, reads.Entered);
+                Assert.Equal(2, reads.Aborted);
                 Assert.Single(retryDelays.Delays);
                 Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
             }
