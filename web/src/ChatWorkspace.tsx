@@ -591,7 +591,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const details = listedSubagents?.items.find(item => item.conversationId === viewedSubagent.conversationId) ?? viewedSubagent.subagent
     const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
-      title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
+      branch: details?.branch ?? null, title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   // A shown child reads its own record (SubagentTranscript).
   const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,

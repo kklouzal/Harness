@@ -316,6 +316,9 @@ public sealed partial class SubagentStoreTests
             await rig.Work(member, "Done.", ("x.txt", "x\n"));
             // Left uncommitted after its turn commit (a failed one, or a later write): parking commits it to the branch.
             await rig.Write(member.Conversation, ("late.txt", "late\n"));
+            // Uncommitted work is unmerged work too.
+            await rig.Service.RefreshMemberAsync(await rig.Branch(member.Conversation), f.Token);
+            Assert.Equal(2, (await rig.Unmerged(member.Conversation))!.Files);
             var (done, _) = await rig.CreateIsolated("Merged part");
             await rig.Work(done, "Done.", ("y.txt", "y\n"));
             Assert.Equal("completed", (await rig.Merge(done.Handle)).Status);
