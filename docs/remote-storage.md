@@ -118,7 +118,8 @@ Mount state comes only from `/proc/self/mountinfo`, which never touches a share.
 does touch a share runs in a child process with a deadline and is killed with SIGKILL (NFS and
 CIFS waits are killable): mount 30 s, unmount 10 s per step, `statfs` probe 5 s, compatibility
 probe 30 s. A child that survives SIGKILL fences its project (`operation_blocked`) until it exits,
-so a stalled share cannot accumulate children. One operation per project runs at a time.
+so a stalled share cannot accumulate children. One mount, unmount or compatibility probe per project runs at a
+time, and one `statfs` probe; a probe never queues behind a mount (a second one is answered as still running).
 
 - **Mount**: `mount.nfs <source> <target> -n -o <options>` or `mount.cifs ... -o <options>,credentials=<file>`,
   argv only, no shell. The result must be exactly one mount of the expected type at the target,

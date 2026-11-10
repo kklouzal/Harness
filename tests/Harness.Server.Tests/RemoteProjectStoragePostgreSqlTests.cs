@@ -69,7 +69,6 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         public Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken) =>
             Task.FromResult(_mounted.Contains(projectId) ? Status(projectId, probe, null) : new(projectId, false, null, null, null, null, null));
 
-        public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
         {

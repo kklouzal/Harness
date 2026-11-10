@@ -21,7 +21,6 @@ internal interface IStorageHelper
 
     Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken);
 
-    Task<StorageMountList> ListAsync(CancellationToken cancellationToken);
 
     Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken);
 
@@ -82,9 +81,6 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
     public Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken) =>
         SendAsync<StorageMountStatus>(() => new(HttpMethod.Get, $"{Route(ownerId, projectId)}?probe={(probe ? "true" : "false")}"),
             StatusDeadline, cancellationToken);
-
-    public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) =>
-        SendAsync<StorageMountList>(() => new(HttpMethod.Get, "v1/mounts"), StatusDeadline, cancellationToken);
 
     public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken) =>
         SendAsync<StorageUnmountResult>(() => new(HttpMethod.Delete,

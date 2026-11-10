@@ -794,18 +794,17 @@ public sealed class StorageHelperTests : IDisposable
         {
             using var client = new StorageHelperClient(SocketClient(socket), tokenPath);
             var unauthorized = await Assert.ThrowsAsync<StorageHelperException>(() =>
-                client.ListAsync(TestContext.Current.CancellationToken));
+                client.GetStatusAsync(_owner, _project, probe: false, TestContext.Current.CancellationToken));
             Assert.Equal(StorageHelperException.Unavailable, unauthorized.Code);
 
             // A restarted helper publishes a new token; the client re-reads it after one 401.
             File.WriteAllText(tokenPath, token + "\n");
-            Assert.Empty((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts);
+            Assert.False((await client.GetStatusAsync(_owner, _project, probe: false, TestContext.Current.CancellationToken)).Mounted);
 
             var mounted = await client.MountAsync(_owner, _project, new("nfs", "nas.lan", Export: "/exports/code"), null,
                 TestContext.Current.CancellationToken);
             Assert.True(mounted.Mounted);
             Assert.True(mounted.Responsive);
-            Assert.Equal(_project, Assert.Single((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts).Mount.ProjectId);
             var status = await client.GetStatusAsync(_owner, _project, probe: false, TestContext.Current.CancellationToken);
             Assert.True(status.Mounted);
             Assert.Null(status.Responsive);
@@ -853,11 +852,11 @@ public sealed class StorageHelperTests : IDisposable
         var tokenPath = Path.Combine(_root, "token");
         using var noToken = new StorageHelperClient(SocketClient(Path.Combine(_root, "absent.sock")), tokenPath);
         Assert.Equal(StorageHelperException.Unavailable, (await Assert.ThrowsAsync<StorageHelperException>(() =>
-            noToken.ListAsync(TestContext.Current.CancellationToken))).Code);
+            noToken.GetStatusAsync(Guid.NewGuid(), Guid.NewGuid(), probe: false, TestContext.Current.CancellationToken))).Code);
         File.WriteAllText(tokenPath, new string('t', 40));
         using var noSocket = new StorageHelperClient(SocketClient(Path.Combine(_root, "absent.sock")), tokenPath);
         Assert.Equal(StorageHelperException.Unavailable, (await Assert.ThrowsAsync<StorageHelperException>(() =>
-            noSocket.ListAsync(TestContext.Current.CancellationToken))).Code);
+            noSocket.GetStatusAsync(Guid.NewGuid(), Guid.NewGuid(), probe: false, TestContext.Current.CancellationToken))).Code);
     }
 
     private static HttpClient SocketClient(string socketPath) => new(UnixSocketHttp.Handler(socketPath))

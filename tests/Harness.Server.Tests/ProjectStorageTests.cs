@@ -513,7 +513,6 @@ public sealed class ProjectStorageTests : IDisposable
                 : status;
         }
 
-        public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
         {

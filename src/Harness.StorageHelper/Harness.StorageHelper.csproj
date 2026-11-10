@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk.Web">
   <!--
     The privileged storage-mount helper (docs/remote-storage.md). It is deliberately a separate,
-    small assembly: the only code that runs as root with CAP_SYS_ADMIN is this project and the
+    small assembly: the only code that runs privileged (as root, every capability) is this project and the
     shared validation contract, never the Harness server.
   -->
   <PropertyGroup>
