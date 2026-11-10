@@ -475,22 +475,75 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal async Task<GitSyncOutcome> ContinueSyncAsync(ExecRootDescriptor root, string serverAdministration, bool merge,
         IReadOnlyDictionary<string, string> identity, CancellationToken token)
     {
-        var conflicted = await ConflictedPathsAsync(root, token);
-        if (conflicted.Count > 0)
-        {
-            var markers = await RunAsync(root, ["grep", "-l", "-I", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--",
-                .. conflicted.Select(path => ":(literal)" + path)], token: token);
-            if (markers.Status == "succeeded")
-                return new("conflicts", Encoding.UTF8.GetString(markers.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries),
-                    "Conflict markers remain in these files; resolve them, then call git_sync continue again.");
-            if (markers.ExitCode != 1) throw Failure("check conflict markers", markers);
-            await RequireAsync(root, ["add", "--", .. conflicted.Select(path => ":(literal)" + path)], token: token);
-        }
+        if (await StageResolvedAsync(root, token) is { } unresolved) return unresolved;
         var result = merge
             ? await RunAsync(root, ["commit", "--no-edit", "--quiet"], identity, token: token, timeout: MaintenanceTimeout)
             : await RunAsync(root, ["rebase", "--continue"], identity, token: token, timeout: MaintenanceTimeout);
         return await SyncOutcomeAsync(root, serverAdministration, merge, result, token);
     }
+
+    /// <summary>
+    /// Stages the conflicted files once no conflict marker remains in them; otherwise the <c>conflicts</c> outcome naming
+    /// the files that still have markers (and nothing is staged).
+    /// </summary>
+    internal async Task<GitSyncOutcome?> StageResolvedAsync(ExecRootDescriptor root, CancellationToken token)
+    {
+        var conflicted = await ConflictedPathsAsync(root, token);
+        if (conflicted.Count == 0) return null;
+        var markers = await RunAsync(root, ["grep", "-l", "-I", "-e", "^<<<<<<< ", "-e", "^>>>>>>> ", "--",
+            .. conflicted.Select(path => ":(literal)" + path)], token: token);
+        if (markers.Status == "succeeded")
+            return new("conflicts", Encoding.UTF8.GetString(markers.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries),
+                "Conflict markers remain in these files; resolve them, then call git_sync continue again.");
+        if (markers.ExitCode != 1) throw Failure("check conflict markers", markers);
+        await RequireAsync(root, ["add", "--", .. conflicted.Select(path => ":(literal)" + path)], token: token);
+        return null;
+    }
+
+    // Squash merges of isolated subagent branches (CodingService.SquashAsync) -------------------------
+
+    /// <summary>
+    /// Applies <paramref name="squash"/>'s change against its first parent (the member's last merged state) to the
+    /// worktree and the agent's index without committing: a three-way merge whose base is that parent, so a branch merged
+    /// before brings only what changed since. Conflicts stay in the index and the files (with markers) for
+    /// <c>git_sync continue</c>; the outcome is <c>completed</c> (applied cleanly) or <c>conflicts</c>.
+    /// </summary>
+    internal async Task<GitSyncOutcome> ApplySquashAsync(ExecRootDescriptor root, string squash,
+        IReadOnlyDictionary<string, string> identity, CancellationToken token)
+    {
+        var result = await RunAsync(root, ["cherry-pick", "--no-commit", "-m", "1", squash], identity, token: token,
+            timeout: MaintenanceTimeout);
+        if (result.Status == "succeeded") return new("completed", [], null);
+        var conflicts = await ConflictedPathsAsync(root, token);
+        if (conflicts.Count == 0) throw Failure("apply the squash merge", result);
+        return new("conflicts", conflicts,
+            "Resolve the conflicts in these files (remove every conflict marker), then call git_sync continue; or git_sync abort.");
+    }
+
+    /// <summary>Undoes an applied or conflicted squash merge: index and changed files back to HEAD (<c>reset --merge</c>).</summary>
+    internal Task AbortSquashAsync(ExecRootDescriptor root, CancellationToken token) =>
+        RequireAsync(root, ["reset", "--quiet", "--merge"], token: token, timeout: MaintenanceTimeout);
+
+    /// <summary>
+    /// The tree that merging <paramref name="theirs"/> into <paramref name="ours"/> on <paramref name="mergeBase"/> would
+    /// produce (conflicted files with their markers) and whether it merges cleanly. Its objects stay unreferenced.
+    /// </summary>
+    internal async Task<(string Tree, bool Clean)> MergePreviewAsync(ExecRootDescriptor root, string mergeBase, string ours, string theirs,
+        CancellationToken token)
+    {
+        var result = await RunAsync(root, ["merge-tree", "--write-tree", "--no-messages", "--merge-base=" + mergeBase, ours, theirs],
+            token: token, timeout: MaintenanceTimeout);
+        var clean = result.Status == "succeeded";
+        if (!clean && !(result.Status == "failed" && result.ExitCode == 1)) Require("merge-tree", result);
+        var tree = Text(result).Split('\n', 2)[0];
+        if (!IsSha(tree)) throw new GitOperationException("git merge-tree did not report a tree.");
+        return (tree, clean);
+    }
+
+    /// <summary>Commits reachable from <paramref name="tip"/> but from none of <paramref name="excluded"/>.</summary>
+    internal async Task<int> CountCommitsAsync(ExecRootDescriptor root, string tip, IReadOnlyList<string> excluded, CancellationToken token) =>
+        int.Parse(await TextAsync(root, ["rev-list", "--count", tip, .. excluded.Select(commit => "^" + commit)], token: token),
+            CultureInfo.InvariantCulture);
 
     internal async Task AbortSyncAsync(ExecRootDescriptor root, string serverAdministration, bool merge, CancellationToken token)
     {

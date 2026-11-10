@@ -1,8 +1,8 @@
 import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { ApiError, api, failureText } from './appApi.ts'
 import {
-  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, decodeProblemsAnalyze,
-  decodeProjectProblems, MAX_DIFF_BYTES,
+  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, decodeParkedDiff,
+  decodeParkedMerge, decodeProblemsAnalyze, decodeProjectProblems, MAX_DIFF_BYTES, type ParkedBranch,
   type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
   type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type ProblemCheck, type ProblemFile,
   type ProblemsActivity, type ProblemsFilter, type ProjectProblems, type RewindScope,
@@ -75,6 +75,10 @@ type CodingInspectorProps = {
   reportStorageFailure: (failure: unknown) => boolean
   /** The worktree was archived (snapshot `worktreeState` `removed`): Changes and the branch views are not read. */
   archived: boolean
+  /** Isolated subagents' branches parked here (GET .../coding), shown above Changes for inspect, merge or delete. */
+  parkedBranches: readonly ParkedBranch[]
+  /** Reads the coding state again (after a parked branch was merged or deleted). */
+  refreshState: () => void
 }
 
 /** Every pane's read reports a storage refusal here, so the inspector shows the offline state instead of the error. */
@@ -179,6 +183,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           </div>}
           {treePane && !offline && props.treeWait !== null && !(tab === 'changes' && props.archived) && <p className="muted pane-status" role="status">
             {props.treeWait === 'project' ? 'Loading the project…' : 'Checking the project’s share…'}</p>}
+          {tab === 'changes' && !offline && !props.archived && props.parkedBranches.length > 0 && <ParkedBranches {...props} />}
           {tab === 'changes' && props.archived && <ArchivedWorktree view="changes" />}
           {tab === 'changes' && !props.archived && props.treeWait === null && <ChangesPane {...props} />}
           {tab === 'checkpoints' && <CheckpointsPane {...props} />}
@@ -192,6 +197,99 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
     </aside>
   )
 })
+
+// Parked branches ---------------------------------------------------------------------------
+
+/**
+ * Isolated subagents that retired with unmerged work keep their branch here (docs/coding.md#isolated-subagent-branches):
+ * Inspect reads its work since its last merge, Merge applies it to this conversation's branch as one commit (refused,
+ * with nothing changed, on conflicts: the agent resolves those with git_sync), Delete removes the branch.
+ */
+function ParkedBranches({ conversationId, parkedBranches, refreshState }: CodingInspectorProps) {
+  const headingId = useId()
+  const [inspected, setInspected] = useState<string | null>(null)
+  const [confirm, setConfirm] = useState<{ kind: 'merge' | 'delete'; branch: ParkedBranch } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [outcome, setOutcome] = useState<{ error: boolean; text: string; conflicts: string[] } | null>(null)
+  const diff = usePaneRead(inspected === null ? null : codingPaths.parkedDiff(conversationId, inspected), value => {
+    const decoded = decodeParkedDiff(value)
+    return { diff: decoded, patch: parseGitPatch(decoded.patch, decoded.truncated) }
+  }, 'The parked branch could not be read.')
+  const act = async () => {
+    if (!confirm) return
+    const { kind, branch } = confirm
+    setBusy(true)
+    try {
+      if (kind === 'merge') {
+        const merged = decodeParkedMerge(await api<unknown>(codingPaths.parkedMerge(conversationId, branch.conversationId), { method: 'POST' }))
+        setOutcome({ error: false, conflicts: [], text: merged.status === 'merged'
+          ? `Merged ${branch.handle}: ${merged.filesChanged} ${merged.filesChanged === 1 ? 'file' : 'files'} +${merged.insertions} −${merged.deletions}, one commit on this branch.`
+          : `${branch.handle} had nothing left to merge.` })
+      } else {
+        await api<unknown>(codingPaths.parkedBranch(conversationId, branch.conversationId), { method: 'DELETE' })
+        setOutcome({ error: false, conflicts: [], text: `Deleted ${branch.handle}'s branch.` })
+      }
+      if (inspected === branch.conversationId) setInspected(null)
+      setConfirm(null)
+      refreshState()
+    } catch (failure) {
+      const details = failure instanceof ApiError && failure.code === 'merge_conflicts' && typeof failure.details === 'object' && failure.details !== null
+        ? (failure.details as { conflicts?: unknown }).conflicts : null
+      setOutcome({ error: true, text: failureText(failure, kind === 'merge' ? 'The branch could not be merged.' : 'The branch could not be deleted.'),
+        conflicts: Array.isArray(details) ? details.filter((item): item is string => typeof item === 'string') : [] })
+      setConfirm(null)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <section aria-labelledby={headingId} className="coding-pane-content parked-branches">
+    <h3 id={headingId}>Parked subagent branches</h3>
+    <p className="muted">These isolated subagents retired before their work was merged into this conversation. Their branches are kept
+      until you merge or delete them.</p>
+    {outcome && <p className={outcome.error ? 'error' : 'coding-notice compact'} role={outcome.error ? 'alert' : 'status'}>{outcome.text}
+      {outcome.conflicts.length > 0 && <> Conflicting files: {outcome.conflicts.join(', ')}.</>}</p>}
+    <ul className="parked-branch-list">
+      {parkedBranches.map(branch => <li className="parked-branch" key={branch.conversationId}>
+        <div className="parked-branch-summary">
+          <span className="subagent-handle">{branch.handle}</span>{branch.title && <span>{branch.title}</span>}
+          <code title="Branch">{branch.branch}</code>
+          <small>{branch.unmerged ? `${branch.unmerged.commits} ${branch.unmerged.commits === 1 ? 'commit' : 'commits'}, `
+            + `${branch.unmerged.files} ${branch.unmerged.files === 1 ? 'file' : 'files'} +${branch.unmerged.insertions} −${branch.unmerged.deletions}`
+            : 'Unmerged work'} · parked {new Date(branch.parkedAt).toLocaleString()}</small>
+        </div>
+        <div className="parked-branch-actions">
+          <button aria-expanded={inspected === branch.conversationId} className="secondary-button" type="button"
+            onClick={() => setInspected(current => current === branch.conversationId ? null : branch.conversationId)}>
+            {inspected === branch.conversationId ? 'Hide changes' : 'Inspect'}</button>
+          <button className="secondary-button" disabled={busy} onClick={() => setConfirm({ kind: 'merge', branch })} type="button">Merge…</button>
+          <button className="secondary-button danger" disabled={busy} onClick={() => setConfirm({ kind: 'delete', branch })} type="button">Delete…</button>
+        </div>
+        {inspected === branch.conversationId && <div className="parked-branch-diff">
+          {diff.state.status === 'loading' && <p className="muted pane-status" role="status">Reading the branch…</p>}
+          {diff.state.status === 'failed' && <PaneError message={diff.state.error} retry={diff.retry} />}
+          {diff.state.status === 'loaded' && <>
+            <p className="diff-summary" role="status"><strong>{diff.state.value.diff.filesChanged} {diff.state.value.diff.filesChanged === 1 ? 'file' : 'files'} changed</strong>
+              <span className="file-diff-added">+{diff.state.value.diff.insertions}</span><span className="file-diff-removed">−{diff.state.value.diff.deletions}</span></p>
+            <PatchFileList patch={diff.state.value.patch} truncated={diff.state.value.diff.truncated} />
+          </>}
+        </div>}
+      </li>)}
+    </ul>
+    {confirm && <Dialog busy={busy} onClose={() => setConfirm(null)} size="small"
+      title={confirm.kind === 'merge' ? `Merge ${confirm.branch.handle} into this conversation` : `Delete ${confirm.branch.handle}'s branch`}
+      footer={<>
+        <button className="secondary-button" disabled={busy} onClick={() => setConfirm(null)} type="button">Cancel</button>
+        <button className={confirm.kind === 'merge' ? 'primary-button' : 'danger-button'} data-autofocus disabled={busy} onClick={() => void act()} type="button">
+          {busy ? (confirm.kind === 'merge' ? 'Merging…' : 'Deleting…') : confirm.kind === 'merge' ? 'Merge' : 'Delete branch'}</button>
+      </>}>
+      <p>{confirm.kind === 'merge'
+        ? `Its work since its last merge becomes one commit on this conversation's branch (${confirm.branch.branch} is then deleted). `
+          + 'The conversation must be idle with no uncommitted changes. If the merge conflicts, nothing is changed; ask the agent to merge it '
+          + `with git_sync (source: ${confirm.branch.handle}) and resolve the conflicts.`
+        : `${confirm.branch.branch} and its unmerged work are deleted (kept 30 days in the project's archive refs, then removed).`}</p>
+    </Dialog>}
+  </section>
+}
 
 /** In place of a pane (or a source) that reads the archived worktree or branch. */
 function ArchivedWorktree({ view }: { view: 'changes' | 'files' | 'plan' }) {

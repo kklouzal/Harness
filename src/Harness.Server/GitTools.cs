@@ -36,7 +36,9 @@ internal static class GitTools
         int Limit = DefaultLimit,
         int MaxBytes = DefaultMaxBytes,
         string? Message = null,
-        string? Strategy = null)
+        string? Strategy = null,
+        string? Ref = null,
+        string? Source = null)
     {
         /// <summary>Calls that can change files or history; Harness snapshots after their group.</summary>
         internal bool Mutating => Tool != InspectName;
@@ -58,12 +60,15 @@ internal static class GitTools
         description
     };
 
-    internal static readonly HarnessToolDefinition InspectDefinition = new(
-        InspectName,
+    private const string InspectDescription =
         "Review this coding conversation's git state before committing to a direction or after commands touched the repository: " +
         "status (branch, ahead/behind the base branch, changed files, conflict state), diff (the working tree against the base, " +
         "the last commit or a checkpoint, by path, bounded with a stat summary), history (checkpoints and turn commits with stats) " +
-        "or show (one checkpoint or commit). Read-only; also available in Plan mode.",
+        "or show (one checkpoint or commit). Read-only; also available in Plan mode.";
+
+    internal static readonly HarnessToolDefinition InspectDefinition = new(
+        InspectName,
+        InspectDescription,
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -82,6 +87,35 @@ internal static class GitTools
                 stat_only = new { type = "boolean", description = "diff/show: only the stat summary, no patch." },
                 limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "history only: newest checkpoints to list; default 20." },
                 max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." }
+            },
+            required = new[] { "action" },
+            additionalProperties = false
+        }), RequiresStrictArguments: false);
+
+    // An agent that delegates (docs/design/subagents.md#isolated-worktree-members): diff ref names an isolated subagent
+    // (its work not yet merged here). Fixed per conversation, like the plain definition.
+    internal static readonly HarnessToolDefinition DelegatorInspectDefinition = new(
+        InspectName,
+        InspectDescription,
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                action = new { type = "string", @enum = new[] { "status", "diff", "history", "show" }, description = "What to inspect." },
+                against = new
+                {
+                    type = "string",
+                    @enum = new[] { "base", "head", "checkpoint" },
+                    description = "diff only: base (default; everything this branch changed), head (uncommitted changes since the last commit) or checkpoint (needs checkpoint_id)."
+                },
+                checkpoint_id = CheckpointSchema("diff with against=checkpoint, or show: a checkpoint ID from history."),
+                commit = new { type = "string", minLength = 7, maxLength = 40, description = "show only: a commit hash (7-40 hex digits) instead of checkpoint_id." },
+                paths = PathsSchema("diff only: limit to these workspace-relative paths."),
+                stat_only = new { type = "boolean", description = "diff/show: only the stat summary, no patch." },
+                limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "history only: newest checkpoints to list; default 20." },
+                max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." },
+                @ref = new { type = "string", description = "diff only: an isolated subagent's handle; its unmerged work." }
             },
             required = new[] { "action" },
             additionalProperties = false
@@ -107,12 +141,15 @@ internal static class GitTools
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
-    internal static readonly HarnessToolDefinition SyncDefinition = new(
-        SyncName,
+    private const string SyncDescription =
         "Bring the current base branch into this conversation's branch when it is behind or a pull request conflicts: start " +
         "(rebase by default, or strategy merge) reports any conflicts; after editing the conflicted files to remove every " +
         "conflict marker, continue; abort returns to the state before start. Start needs no uncommitted changes (save a " +
-        "milestone with git_checkpoint first). Not available in Plan mode.",
+        "milestone with git_checkpoint first). Not available in Plan mode.";
+
+    internal static readonly HarnessToolDefinition SyncDefinition = new(
+        SyncName,
+        SyncDescription,
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -125,7 +162,28 @@ internal static class GitTools
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
+    // An agent that delegates: start with source squash-merges an isolated subagent's branch into this one.
+    internal static readonly HarnessToolDefinition DelegatorSyncDefinition = new(
+        SyncName,
+        SyncDescription,
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                action = new { type = "string", @enum = new[] { "start", "continue", "abort" }, description = "Drive the sync." },
+                strategy = new { type = "string", @enum = new[] { "rebase", "merge" }, description = "start only: rebase (default) or merge." },
+                source = new { type = "string", description = "start only: an isolated subagent's handle; squash-merges its new work here." }
+            },
+            required = new[] { "action" },
+            additionalProperties = false
+        }), RequiresStrictArguments: false);
+
     internal static readonly IReadOnlyList<HarnessToolDefinition> Definitions = [InspectDefinition, CheckpointDefinition, SyncDefinition];
+
+    // A coding conversation that can delegate (it has the subagent tool): the same tools with ref and source.
+    internal static readonly IReadOnlyList<HarnessToolDefinition> DelegatorDefinitions =
+        [DelegatorInspectDefinition, CheckpointDefinition, DelegatorSyncDefinition];
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildDefinitions = [InspectDefinition];
 
@@ -158,9 +216,9 @@ internal static class GitTools
             }
             var allowed = name switch
             {
-                InspectName => new[] { "action", "against", "checkpoint_id", "commit", "paths", "stat_only", "limit", "max_bytes" },
+                InspectName => new[] { "action", "against", "checkpoint_id", "commit", "paths", "stat_only", "limit", "max_bytes", "ref" },
                 CheckpointName => ["action", "message", "checkpoint_id", "paths"],
-                SyncName => ["action", "strategy"],
+                SyncName => ["action", "strategy", "source"],
                 _ => throw new ArgumentException("Unknown git tool.", nameof(name))
             };
             var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -203,7 +261,7 @@ internal static class GitTools
                     error = action switch
                     {
                         "status" => Only(),
-                        "diff" => Only("against", "checkpoint_id", "paths", "stat_only", "max_bytes"),
+                        "diff" => Only("against", "checkpoint_id", "paths", "stat_only", "max_bytes", "ref"),
                         "history" => Only("limit"),
                         _ => Only("checkpoint_id", "commit", "stat_only", "max_bytes")
                     };
@@ -217,6 +275,12 @@ internal static class GitTools
                             error = $"{name} against must be base, head or checkpoint.";
                             return false;
                         }
+                    }
+                    if (!TryReference(root, "ref", out var reference, out error, name)) return false;
+                    if (reference is not null && (against is not null || checkpointId.HasValue))
+                    {
+                        error = $"{name} diff with ref compares that subagent's work with what was already merged here; remove against and checkpoint_id.";
+                        return false;
                     }
                     if (action == "diff" && (against == "checkpoint") != checkpointId.HasValue)
                     {
@@ -253,8 +317,8 @@ internal static class GitTools
                     }
                     if (!TryInteger(root, "limit", 1, MaxLimit, DefaultLimit, out var limit, out error, name)) return false;
                     if (!TryInteger(root, "max_bytes", MinMaxBytes, MaxMaxBytes, DefaultMaxBytes, out var maxBytes, out error, name)) return false;
-                    arguments = new(name, action, action == "diff" ? against ?? "base" : null, checkpointId, commit, paths,
-                        statOnly, limit, maxBytes);
+                    arguments = new(name, action, action == "diff" && reference is null ? against ?? "base" : null, checkpointId, commit, paths,
+                        statOnly, limit, maxBytes, Ref: reference);
                     return true;
                 case CheckpointName:
                     error = action == "save" ? Only("message") : Only("checkpoint_id", "paths");
@@ -279,7 +343,7 @@ internal static class GitTools
                     arguments = new(name, action, CheckpointId: checkpointId, Paths: paths, Message: message);
                     return true;
                 default:
-                    error = action == "start" ? Only("strategy") : Only();
+                    error = action == "start" ? Only("strategy", "source") : Only();
                     if (error is not null) return false;
                     string? strategy = null;
                     if (root.TryGetProperty("strategy", out var strategyValue))
@@ -291,10 +355,27 @@ internal static class GitTools
                             return false;
                         }
                     }
-                    arguments = new(name, action, Strategy: action == "start" ? strategy ?? "rebase" : null);
+                    if (!TryReference(root, "source", out var source, out error, name)) return false;
+                    arguments = new(name, action, Strategy: action == "start" ? strategy ?? "rebase" : null, Source: source);
                     return true;
             }
         }
+    }
+
+    // A subagent handle (lowercased; a leading @ is dropped), or parent for an isolated subagent's own source branch.
+    private static bool TryReference(JsonElement root, string property, out string? reference, out string? error, string name)
+    {
+        reference = null;
+        error = null;
+        if (!root.TryGetProperty(property, out var value) || value.ValueKind == JsonValueKind.Null) return true;
+        var text = value.ValueKind == JsonValueKind.String ? value.GetString()?.Trim().TrimStart('@').ToLowerInvariant() : null;
+        if (text is null || !(SubagentTools.IsHandle(text) || text == SubagentTools.ParentAddress))
+        {
+            error = $"{name} {property} must be a subagent handle (from subagent create or status){(property == "source" ? ", or parent" : "")}.";
+            return false;
+        }
+        reference = text;
+        return true;
     }
 
     private static bool TryCheckpoint(JsonElement root, out Guid? checkpointId, out string? error, string name)

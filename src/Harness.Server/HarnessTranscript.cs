@@ -177,29 +177,39 @@ internal static class HarnessToolCatalog
             .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name))
             .ToArray());
 
+    // A coding conversation's root catalogue: subagent also takes isolation (create) and discard_unmerged (retire)
+    // (docs/design/subagents.md#isolated-worktree-members). Same order as All, so only that one definition differs.
+    internal static readonly IReadOnlyList<HarnessToolDefinition> CodingRootTools =
+        Array.AsReadOnly(All.Select(tool => tool.Name == SubagentTools.SubagentName ? SubagentTools.CodingSubagentDefinition : tool).ToArray());
+
     // Known definitions support schema admission without advertising channel, coding or
-    // language capabilities to conversations that do not currently have them.
+    // language capabilities to conversations that do not currently have them. Where a tool has a
+    // coding variant, the variant (a superset of its properties) is the known one.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
-        Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
+        Array.AsReadOnly(CodingRootTools.Concat(GitTools.DelegatorDefinitions).Concat(CloakTools.Definitions).Concat(CloakTools.VoiceDefinitions)
             .Concat(LanguageTools.Definitions).Concat(NodeTools.DeviceDefinitions).Append(SshTool.ToolDefinition)
             .Append(GenerateAudioTool.ToolDefinition).ToArray());
 
-    // One stable list per (audio generation, SSH hosts, node tools, Cloak voice channel, role, Cloak binding, coding
-    // conversation, language packs installed): the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1; a
-    // child shares its parent's branch and receives git_inspect only), Cloak tools (plus cloak_music for
+    // One stable list per (own worktree, audio generation, SSH hosts, node tools, Cloak voice channel, role, Cloak binding,
+    // coding conversation, language packs installed): the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1;
+    // a delegating coding agent's git tools and subagent take subagent handles; a shared child works on its parent's
+    // branch and receives git_inspect only, an isolated child owns its branch and gets all three), Cloak tools (plus cloak_music for
     // a bound voice channel), language tools, then device tools, then ssh, then generate_audio while an audio default is
     // configured. Node tools also add the node parameters to the node-capable tools (companion specification 17.1);
     // without them the list is unchanged.
     private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-        Enumerable.Range(0, 256).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
-            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0)).ToArray();
+        Enumerable.Range(0, 512).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
+            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0, (index & 256) != 0)).ToArray();
 
     private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes,
-        bool ssh, bool audio)
+        bool ssh, bool audio, bool ownWorktree)
     {
         if (!cloak && !coding && !language && !nodes && !ssh && !audio) return child ? ChildTools : All;
-        var tools = (child ? ChildTools : All)
-            .Concat(coding ? child ? GitTools.ChildDefinitions : GitTools.Definitions : [])
+        var role = child ? ChildTools : coding ? CodingRootTools : All;
+        var delegates = role.Any(tool => tool.Name == SubagentTools.SubagentName);
+        var tools = role
+            .Concat(!coding ? [] : delegates ? GitTools.DelegatorDefinitions
+                : child && !ownWorktree ? GitTools.ChildDefinitions : GitTools.Definitions)
             .Concat(cloak ? CloakTools.Definitions : [])
             .Concat(cloak && voice ? CloakTools.VoiceDefinitions : [])
             .Concat(language ? LanguageTools.Definitions : []);
@@ -208,9 +218,11 @@ internal static class HarnessToolCatalog
             : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).Concat(audio ? [GenerateAudioTool.ToolDefinition] : []).ToArray());
     }
 
+    // ownWorktree: the conversation codes in a worktree of its own (always for a root; for a subagent, an isolated member).
     internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
-        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false, bool audioTools = false) =>
-        Conversations[(audioTools ? 128 : 0) + (sshTools ? 64 : 0) + (nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0)
+        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false, bool audioTools = false,
+        bool ownWorktree = false) =>
+        Conversations[(coding && isSubagent && ownWorktree ? 256 : 0) + (audioTools ? 128 : 0) + (sshTools ? 64 : 0) + (nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0)
             + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 
     // Catalogues are rebuilt per run from the static lists plus the run's MCP snapshot, so change

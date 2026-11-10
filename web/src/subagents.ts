@@ -30,7 +30,16 @@ export type Subagent = {
   /** Derived output phase average of its latest provider call; null when unknown. */
   outputTokensPerSecond: number | null
   error: string | null
+  /** An isolated (worktree) member's branch, its state (active; parked or deleted once it retired) and its work not yet
+   * merged into the parent's branch; null (or absent) for a member sharing its parent's workspace. */
+  branch?: string | null
+  branchStatus?: BranchStatus | null
+  unmerged?: UnmergedWork | null
 }
+
+export const branchStatuses = ['active', 'parked', 'abandoned', 'merged'] as const
+export type BranchStatus = typeof branchStatuses[number]
+export type UnmergedWork = { commits: number; files: number; insertions: number; deletions: number }
 
 export type SubagentList = { items: Subagent[]; truncated: boolean }
 
@@ -46,6 +55,10 @@ const isId = (value: unknown): value is string => typeof value === 'string' && v
 /** The server's handle shape (SubagentTools.IsHandle): a lowercase slug ending in the team's number. */
 const HANDLE = /^[a-z][a-z0-9-]{0,22}[0-9]$/
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+/** The server's member branch shape (SubagentWorktrees.MemberBranchName). */
+const MEMBER_BRANCH = /^harness\/sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9]$/
+const isUnmerged = (value: unknown): value is UnmergedWork => isRecord(value) && isCount(value.commits) && isCount(value.files)
+  && isCount(value.insertions) && isCount(value.deletions)
 // The title column bounds Unicode characters (code points, as subagent_create validates them), not UTF-16 units.
 const codePoints = (value: string): number => [...value].length
 
@@ -59,6 +72,18 @@ function isSubagent(value: unknown, parentConversationId: string): value is Suba
     && (value.outputTokensPerSecond === null
       || (typeof value.outputTokensPerSecond === 'number' && Number.isFinite(value.outputTokensPerSecond) && value.outputTokensPerSecond >= 0))
     && (value.error === null || (typeof value.error === 'string' && value.error.length <= MAX_ERROR_CHARACTERS))
+    && (value.branch === undefined || value.branch === null || (typeof value.branch === 'string' && MEMBER_BRANCH.test(value.branch)))
+    && (value.branchStatus === undefined || value.branchStatus === null || isOneOf(branchStatuses, value.branchStatus))
+    && (value.unmerged === undefined || value.unmerged === null || isUnmerged(value.unmerged))
+}
+
+/** An isolated member's branch state for the team list: its unmerged work, parked, or nothing left to merge. */
+export function subagentBranchLabel(item: Pick<Subagent, 'branch' | 'branchStatus' | 'unmerged'>): string | null {
+  if (!item.branch) return null
+  if (item.branchStatus === 'parked') return 'branch parked'
+  if (item.branchStatus === 'abandoned' || item.branchStatus === 'merged') return 'branch deleted'
+  if (!item.unmerged) return 'nothing to merge'
+  return `${item.unmerged.files} ${item.unmerged.files === 1 ? 'file' : 'files'} unmerged`
 }
 
 /** At most the server's bound of valid members, each member, conversation and handle once. */

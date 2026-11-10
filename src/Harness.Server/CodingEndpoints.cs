@@ -34,6 +34,9 @@ internal static class CodingEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind/redo", RedoAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/parked-branches/{memberId:guid}/diff", ParkedDiffAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/parked-branches/{memberId:guid}/merge", MergeParkedAsync);
+        app.MapDelete("/api/conversations/{conversationId:guid}/parked-branches/{memberId:guid}", DeleteParkedAsync);
         app.MapCodingTerminals();
         app.MapProjectDiagnostics();
     }
@@ -375,7 +378,7 @@ internal static class CodingEndpoints
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return Results.NotFound();
         var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: false, cancellationToken))
-            .Where(branch => branch.ConversationExists).ToArray();
+            .Where(branch => branch.ConversationExists && !branch.IsMember).ToArray();
         IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
         if (project.State == "ready" && branches.Length > 0)
         {
@@ -446,10 +449,12 @@ internal static class CodingEndpoints
         var latest = await service.Store.LatestCheckpointAsync(identity.User.Id, conversationId, cancellationToken);
         CodingPendingRewind? pendingRewind;
         Guid? buildRequest;
+        IReadOnlyList<CodingParkedBranch> parked;
         await using (var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken))
         {
             pendingRewind = await CodingStore.PendingRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
             buildRequest = await CodingStore.BuildRequestAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
+            parked = await service.ParkedBranchesAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
         }
         object? git = null;
         string? gitError = null;
@@ -462,7 +467,7 @@ internal static class CodingEndpoints
                 var worktree = service.Worktree(branch) with { Passive = true };
                 var engine = service.Engine;
                 var head = await engine.CurrentBranchAsync(worktree.Root, cancellationToken);
-                var (ahead, behind) = await engine.AheadBehindAsync(worktree.Root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
+                var (ahead, behind) = await engine.AheadBehindAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}", cancellationToken);
                 var (entries, truncated) = await engine.StatusAsync(worktree.Root, 50, cancellationToken);
                 var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(worktree.Root, cancellationToken);
                 var violations = await service.GuardAsync(worktree, null, cancellationToken);
@@ -484,15 +489,72 @@ internal static class CodingEndpoints
         return Results.Ok(new
         {
             conversation = ToResponse(branch),
-            @base = branch.DefaultBranch,
+            @base = branch.BaseBranch,
             planPath = CodingOverlay.PlanPath(branch.ConversationId),
             git,
             gitError,
             latestCheckpoint = latest is null ? null : CheckpointResponse(latest),
             pendingRewind = PendingRewindResponse(pendingRewind),
             buildRequested = BuildRequestedResponse(buildRequest),
-            diagnostics
+            diagnostics,
+            // Isolated subagents of this conversation that retired with unmerged work (docs/coding.md#isolated-subagent-branches).
+            parkedBranches = parked.Select(ParkedResponse)
         });
+    });
+
+    private static object ParkedResponse(CodingParkedBranch branch) => new
+    {
+        conversationId = branch.ConversationId,
+        handle = branch.Handle,
+        title = branch.Title,
+        branch = branch.BranchName,
+        parkedAt = branch.ParkedAt,
+        unmerged = branch.Unmerged is not { } work ? null : new { commits = work.Commits, files = work.Files, insertions = work.Insertions, deletions = work.Deletions }
+    };
+
+    private static Task<IResult> ParkedDiffAsync(Guid conversationId, Guid memberId, int? maxBytes, CodingService service,
+        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        if (!ValidBound(maxBytes, out var bound)) return Invalid($"maxBytes must be from {GitTools.MinMaxBytes} to {GitTools.MaxMaxBytes}.");
+        var (diff, from, member) = await service.ParkedDiffAsync(identity.User.Id, conversationId, memberId, bound, cancellationToken);
+        return Results.Ok(new
+        {
+            branch = member.BranchName,
+            fromCommit = from,
+            filesChanged = diff.Stats.FilesChanged,
+            insertions = diff.Stats.Insertions,
+            deletions = diff.Stats.Deletions,
+            patch = diff.Text,
+            truncated = diff.Truncated
+        });
+    });
+
+    private static Task<IResult> MergeParkedAsync(Guid conversationId, Guid memberId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        try
+        {
+            var merged = await service.MergeParkedAsync(identity.User.Id, conversationId, memberId, cancellationToken);
+            return Results.Ok(new
+            {
+                status = merged.Status,
+                commit = merged.Commit,
+                filesChanged = merged.Stats.FilesChanged,
+                insertions = merged.Stats.Insertions,
+                deletions = merged.Stats.Deletions
+            });
+        }
+        catch (CodingMergeConflictException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, code = "merge_conflicts", conflicts = exception.Conflicts.Take(200) });
+        }
+    });
+
+    private static Task<IResult> DeleteParkedAsync(Guid conversationId, Guid memberId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        await service.DeleteParkedAsync(identity.User.Id, conversationId, memberId, cancellationToken);
+        return Results.NoContent();
     });
 
     private static Task<IResult> SetModeAsync(Guid conversationId, ModeRequest request, CodingService service, CurrentIdentity identity,
@@ -1025,7 +1087,7 @@ internal static class CodingStateSnapshot
     internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string? MainCommit, string Mode,
         long ModeRevision, string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
         object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals,
-        long? ProjectDiagnosticsRevision);
+        long? ProjectDiagnosticsRevision, int ParkedBranches);
 
     /// <summary>An open (or cleanup-unconfirmed) project terminal; its live state comes from the terminal API.</summary>
     internal sealed record Terminal(Guid Id, string Mode, DateTime CreatedAt, string? CleanupError);
@@ -1038,11 +1100,14 @@ internal static class CodingStateSnapshot
         string? sync, mainCommit;
         long revision;
         long? problemsRevision;
-        int count;
+        int count, parked;
         await using (var command = new NpgsqlCommand("""
             SELECT p.id, p.name, b.branch_name, p.default_branch, cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
                 (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit,
-                (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id)
+                (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id),
+                -- Isolated subagents' parked branches (GET .../coding lists them): a change re-reads that view.
+                (SELECT count(*)::int FROM project_branches parked WHERE parked.source_conversation_id = b.conversation_id
+                    AND parked.status = 'parked')
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -1064,6 +1129,7 @@ internal static class CodingStateSnapshot
             count = reader.GetInt32(8);
             mainCommit = reader.IsDBNull(9) ? null : reader.GetString(9);
             problemsRevision = reader.IsDBNull(10) ? null : reader.GetInt64(10);
+            parked = reader.GetInt32(11);
         }
         object? latest = null;
         await using (var command = new NpgsqlCommand($"""
@@ -1094,6 +1160,6 @@ internal static class CodingStateSnapshot
         }
         return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, sync, count, latest,
             CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals,
-            problemsRevision);
+            problemsRevision, parked);
     }
 }

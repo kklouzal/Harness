@@ -47,7 +47,23 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
     {
         if (claim.IsSubagent)
         {
-            // A child's changes are committed with its parent's turn, which then queues the analysis.
+            // A shared child's changes are committed with its parent's turn, which then queues the analysis. An isolated
+            // child (its own coding conversation) commits its activation to its own branch and records its unmerged work,
+            // which its report, the expiry reminders and its retirement read. Its worktree is not analysed automatically.
+            try
+            {
+                if (await Service.Store.GetBranchAsync(claim.OwnerUserId, claim.ConversationId, cancellationToken) is
+                    { IsMember: true, ConversationExists: true, WorktreeState: "present" } member)
+                {
+                    await Service.CommitTurnAsync(Service.Worktree(member), claim.OwnerUserId, claim.Id, cancellationToken);
+                    await Service.RefreshMemberAsync(member, cancellationToken);
+                }
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Turn commit for subagent run {RunId} could not be attempted", claim.Id);
+            }
             Diagnostics?.Scheduler.TurnEnded(claim.Id, changedFiles: false);
             return;
         }
@@ -176,6 +192,25 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>
         _agentName ??= await service.AgentNameAsync(claim.OwnerUserId, Worktree.Branch.AgentId, cancellationToken);
 
+    /// <summary>
+    /// subagent create with isolation worktree: the snapshot of this run's worktree the member's branch starts at
+    /// (docs/design/subagents.md#isolated-worktree-members). Refused in Plan mode (there is nothing to edit).
+    /// </summary>
+    internal async Task<CodingService.SubagentFork> ForkForSubagentAsync(Guid executionId, CancellationToken cancellationToken)
+    {
+        if (Mode == CodingMode.Plan)
+            throw new InvalidOperationException("isolation worktree is refused in Plan mode (nothing may be edited); create a shared subagent, or switch to Build first. Nothing was created.");
+        try
+        {
+            return await service.ForkForSubagentAsync(Worktree, claim.OwnerUserId, claim.Id,
+                await service.Store.ToolRunSequenceAsync(claim.OwnerUserId, executionId, cancellationToken), cancellationToken);
+        }
+        catch (Exception failure) when (failure is GitOperationException or CodingConflictException or ProjectStorageOfflineException)
+        {
+            throw new InvalidOperationException("The isolated subagent's branch could not be forked; nothing was created. " + failure.Message, failure);
+        }
+    }
+
     /// <summary>Runs one git tool call; returns the model-facing JSON result and success.</summary>
     internal async Task<(string Content, bool Success)> ExecuteToolAsync(GitTools.Arguments arguments, Guid executionId,
         CancellationToken cancellationToken)
@@ -209,7 +244,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
             case "status":
                 {
                     var head = await engine.CurrentBranchAsync(root, cancellationToken);
-                    var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
+                    var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.BaseBranch}", cancellationToken);
                     var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
                     var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
                     var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
@@ -219,7 +254,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                         action = "status",
                         branch = branch.BranchName,
                         head = head is null ? "detached" : head["refs/heads/".Length..],
-                        @base = branch.DefaultBranch,
+                        @base = branch.BaseBranch,
                         ahead,
                         behind,
                         mode = CodingModes.Name(Mode),
@@ -228,6 +263,24 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                         sync = branch.SyncOperation is null ? null : new { operation = branch.SyncOperation, conflicts },
                         latest_checkpoint = latest is null ? null : Summary(latest),
                         invariant_violations = violations.Count == 0 ? null : violations.Select(violation => new { violation.Code, violation.Message })
+                    });
+                }
+            case "diff" when arguments.Ref is { } handle && handle != SubagentTools.ParentAddress:
+                {
+                    // An isolated subagent's work since its last merge here: what git_sync start source would bring.
+                    var (memberDiff, memberFrom, memberBranch) = await service.MemberDiffAsync(Worktree, claim.ConversationId, handle,
+                        RelativePaths(arguments.Paths), arguments.StatOnly, arguments.MaxBytes, cancellationToken);
+                    return ModelInputJson.Serialize(new
+                    {
+                        action = "diff",
+                        @ref = handle,
+                        branch = memberBranch,
+                        from = memberFrom,
+                        files_changed = memberDiff.Stats.FilesChanged,
+                        insertions = memberDiff.Stats.Insertions,
+                        deletions = memberDiff.Stats.Deletions,
+                        diff = memberDiff.Text,
+                        truncated = memberDiff.Truncated
                     });
                 }
             case "diff":
@@ -314,8 +367,17 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
 
     private async Task<string> SyncAsync(GitTools.Arguments arguments, int? runSequence, CancellationToken cancellationToken)
     {
-        var outcome = await service.SyncAsync(Worktree, arguments.Action, arguments.Strategy, claim.Id, runSequence,
-            await AgentNameAsync(cancellationToken), cancellationToken);
+        // source: an isolated subagent's handle (squash merge into this branch), or parent for an isolated subagent's own
+        // source branch, which is also its base (plain git_sync).
+        if (arguments.Source == SubagentTools.ParentAddress && !Worktree.Branch.IsMember)
+            throw new ArgumentException("source parent is for an isolated subagent's own branch; this conversation has no parent branch. Name a subagent handle.");
+        var outcome = arguments.Source is { } handle && handle != SubagentTools.ParentAddress
+            ? arguments.Strategy == "merge"
+                ? throw new ArgumentException("A merge from a subagent is always a squash; omit strategy.")
+                : await service.SquashAsync(Worktree, claim.ConversationId, handle, claim.Id, runSequence,
+                    await AgentNameAsync(cancellationToken), cancellationToken)
+            : await service.SyncAsync(Worktree, arguments.Action, arguments.Strategy, claim.Id, runSequence,
+                await AgentNameAsync(cancellationToken), cancellationToken);
         return ModelInputJson.Serialize(new
         {
             action = arguments.Action,

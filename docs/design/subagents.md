@@ -1,6 +1,6 @@
 # Subagent teams: as-built design (release 1)
 
-Status: release 1 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
+Status: releases 1 and 4 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
 schema 11. User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
 implementation record, deviations and measurements: [`review/subagents/implementation-r1.md`](../../review/subagents/implementation-r1.md).
 Later releases (siblings and the board, nesting, isolated worktrees) build on the structures below.
@@ -72,10 +72,76 @@ reasoning effort is a validated string, not a per-provider enum (deviation D3 in
 catalogue, its continuation fingerprint and context counting stay identical everywhere and cache-stable. Members lose
 `subagent`, `yield_until` and `ask_user`. The constant member system block (`SubagentTools.SystemPrompt`) is one text.
 
+## Isolated worktree members (release 4, schema 14)
+
+Plan section 6; implementation record [`implementation-r4.md`](../../review/subagents/implementation-r4.md). Source:
+[`SubagentWorktrees.cs`](../../src/Harness.Server/SubagentWorktrees.cs) (schema, team side: retirement disposition, reminders,
+notices, report line) and [`CodingSubagentBranches.cs`](../../src/Harness.Server/CodingSubagentBranches.cs) (git side).
+
+**An isolated member is a coding conversation of its own.** `subagent create` with `isolation: worktree` (coding
+conversations only; refused in Plan mode) first snapshots the parent's worktree as a tool-group checkpoint of the parent's
+run (tracked and untracked, non-ignored files; the parent's branch does not move), then, in the creation transaction,
+inserts the member's `project_branches` row (branch `harness/sub/<root stem>/<handle>` at the snapshot, worktree `pending`,
+`source_conversation_id` = the coding conversation whose worktree it forked) and its `coding_conversations` row. Everything
+coding mode does for a conversation then applies unchanged: the worktree is created before its first run, the execution root
+is its worktree, tool groups record snapshots, each activation's settlement commits its turn to its branch, the invariant
+guard runs, maintenance measures and reclaims it. The member's **base branch** is its source's branch (`CodingBranch.BaseBranch`),
+so `git_inspect status/diff` count against it and a plain `git_sync` (or `source: parent`) brings the parent's current branch in,
+where the member resolves conflicts in its smaller context. Its catalogue has all three git tools (a shared member keeps
+`git_inspect` only); a delegating coding agent's catalogue has `subagent` with `isolation`/`discard_unmerged`, `git_inspect`
+with `ref` and `git_sync` with `source`. All variants are fixed per conversation; agents without a coding worktree keep the
+release-1 catalogue byte for byte.
+
+**Unmerged work.** After each activation commits its turn (and after each merge), `project_branches.unmerged` records the
+member's work not contained in its source branch: the member's tree (its worktree captured through the private index, so
+uncommitted files count) is merged in memory (`git merge-tree --write-tree`) into the source tip on the member's last merged
+state; a clean merge equal to the source tree means nothing is unmerged. Otherwise it records the files and lines that merge
+would change in the source and the member's commits not reachable from its last merged state or the source. Its report adds
+`Branch: <name>, not merged: N commits, N files +I -D` (or `nothing to merge`), `subagent status` adds `branch` and
+`unmerged`, and the team list shows it.
+
+**Merge (squash).** `git_sync start source: <handle>` needs a clean parent worktree on its branch, no sync in progress and a
+member that is not running (no activation queued, running or unsettled). Under the parent's git lane (then the member's,
+briefly, to capture its tree) it claims the merge in `coding_conversations` (`sync_operation = 'squash'`,
+`sync_source_conversation_id`; the claim also defers the member's retirement), writes a squash commit whose tree is the
+member's work and whose first parent is the member's **last merged state** (`project_branches.squashed_commit`, initially the
+fork snapshot) and second parent the member's tip, and applies it with `git cherry-pick --no-commit -m 1`: a three-way merge
+on the last merged state, so a later merge brings only new changes even after the parent changed what it merged. A clean
+apply is committed at once as one commit on the parent's branch (a `sync` checkpoint); conflicts stay in the index and files
+for `git_sync continue` (refused while markers remain) or `abort` (`git reset --merge`), with the same invariant guard as any
+sync. Completion moves `squashed_commit` (kept by `refs/harness/squash/<member>`) and records the unmerged work again. Only
+the member's own new work is applied; the parent's later changes are never reverted.
+
+**Reminders.** The subagent sweep (`SubagentWorktrees.RemindDueAsync`) reminds a parent of idle isolated members with
+unmerged work at 1/2, 3/4 and 11/12 of the retirement setting after their last activity (30, 45 and 55 minutes of 60);
+every member of the same parent whose next mark falls within 1/12 of the setting of a due one shares one reminder, a missed
+mark is not sent after a newer one, and `project_branches.reminded_at` holds the mark sent. The reminder is a `team_notices`
+row plus a `team_notice` wake under the newest parent run that authorized one of their activations (a Stop revokes it): it
+wakes an idle parent, reaches a running one at its next boundary, and is held while the parent waits in `team wait`
+(whatever ends the wait delivers it). Shared members, merged members, members with a pending message or wait, and members
+being merged are never reminded. Cost: at most three reminders per member's idle hour, only when work would otherwise be parked.
+
+**Retirement.** `subagent retire` refuses an isolated member with unmerged work unless `discard_unmerged: true`
+(`discarded_at`). When a member retires (requested, or at the setting) its branch becomes `parked` when work is unmerged and
+was not discarded, else `abandoned`; the project's branch maintenance is due at once. `reconcile` then removes the worktree
+directory of either. For an abandoned member branch that was not discarded it first checks git again and parks the branch if
+it still holds unmerged work (a stale record never deletes work); for a parked one it commits any uncommitted worktree content
+to the branch first. An abandoned branch is archived (`refs/harness/archive/<member>`) and deleted as any abandoned branch; a
+parked branch stays, listed for the user in the parent's Coding inspector (inspect, merge, delete) and in `GET .../coding`
+(`parkedBranches`). The parent is told once, without being woken (a passive `team_notice`), that the branch was parked; it can
+still merge it with `git_sync source: <handle>`. A parked branch is abandoned (archived, deleted) when the user deletes it,
+when a merge leaves nothing unmerged, or with its parent conversation. The member's transcript stays, as for every member.
+
+**Storage and lifecycle.** Member worktrees live where every worktree of the project lives
+(`projects/<project>/worktrees/<member>`), on the workspace disk or the project's remote share, and every git step passes
+the project storage gate. Deleting the parent conversation, its agent or the account deletes the member conversations; their
+branch records then follow the ordinary rule (a branch whose conversation is gone is abandoned, archived and deleted by
+`reconcile`; a parked branch goes with its parent conversation). Restarts lose nothing: every mark is durable, a crash
+mid-merge leaves `squash` in progress for continue or abort, and the sweep and maintenance resume where they were.
+
 ## Later releases
 
 - Release 2 (siblings, board, budgets): `team_messages.reply_to`, messages without deliveries, digests in status frames.
 - Release 3 (nesting): `parent_member_id`, `depth`, the team lock already keyed by team; members whose depth allows it get
   `subagent`; `harness_owners_with_subagent_work` and the recursive ancestor walks already follow `team_members`.
-- Release 4 (isolated worktrees): `team_members.isolation`; retirement removes the worktree directory and parks or
-  deletes the branch.
+- Release 4 (isolated worktrees): built, above.

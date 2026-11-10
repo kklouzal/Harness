@@ -198,15 +198,25 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
 
     internal async Task<int> ReconcileAsync(Guid ownerUserId, Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
     {
+        // A parked subagent branch (docs/design/subagents.md#isolated-worktree-members) belongs to the conversation it was to be
+        // merged into, and is abandoned with it.
         await ExecuteAsync(ownerUserId, """
             UPDATE project_branches b SET status = 'abandoned', status_changed_at = @now
-            WHERE b.project_id = @project AND b.owner_user_id = @owner AND b.status = 'active'
-              AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = b.conversation_id);
+            WHERE b.project_id = @project AND b.owner_user_id = @owner
+              AND ((b.status = 'active' AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = b.conversation_id))
+                OR (b.status = 'parked' AND NOT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = b.source_conversation_id)));
             """, projectId, cancellationToken, now);
         var removed = 0;
         foreach (var branch in await Store.ListBranchesAsync(ownerUserId, projectId, includeRetired: false, cancellationToken))
         {
-            if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState == "removed") continue;
+            // A retired isolated subagent's worktree goes too; its branch stays while parked (unmerged work for the user).
+            if (branch.Status is not ("abandoned" or "merged" or "parked")) continue;
+            if (branch.WorktreeState == "removed")
+            {
+                // A parked branch the user merged or deleted lost its worktree when it was parked: only the branch goes now.
+                if (branch.IsMember && branch.Status == "abandoned") await ArchiveAndDeleteBranchAsync(project, branch, cancellationToken);
+                continue;
+            }
             // A merged conversation still exists and can still take turns until its worktree is
             // gone. Under the conversation row lock that turn and terminal admission take, the
             // worktree is claimed for removal only while nothing works in it (turn, background
@@ -222,6 +232,19 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             var destructive = false;
             try
             {
+                // A member branch abandoned without being discarded is checked once more (and parked if it still holds
+                // unmerged work); a parked one gets its uncommitted files committed. Then a parked branch loses only its worktree.
+                if (branch.IsMember && await service.SettleMemberWorktreeAsync(branch,
+                        await service.DiscardedAsync(ownerUserId, branch.ConversationId, cancellationToken), cancellationToken) == "parked")
+                {
+                    destructive = true;
+                    diagnostics?.Forget(branch.ConversationId);
+                    await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
+                    await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
+                    RemoveProjectCheckCaches(branch.OwnerUserId, projectId, branch.ConversationId);
+                    removed++;
+                    continue;
+                }
                 var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
                 // The archive ref is written before anything is removed: a failed write leaves the
                 // worktree and branch as they were (the task fails and is retried), so the branch's
@@ -271,6 +294,16 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         return removed;
     }
 
+    // The branch tip is archived (refs/harness/archive/<conversation>) before the branch is deleted; idempotent.
+    private async Task ArchiveAndDeleteBranchAsync(ExecRootDescriptor project, CodingBranch branch, CancellationToken cancellationToken)
+    {
+        if (await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken) is not { } tip) return;
+        Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip], token: cancellationToken),
+            "archive the branch");
+        Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip], token: cancellationToken),
+            "delete the archived branch");
+    }
+
     private static void Require(GitRunResult result, string operation)
     {
         if (result.Status != "succeeded")
@@ -312,6 +345,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             foreach (var prefix in new[] { "snapshots", "checkpoints", "safety" })
                 refs.AddRange(await Engine.ListRefsAsync(project, $"refs/harness/{prefix}/{branch.ConversationId:D}/", cancellationToken));
             refs.Add(GitEngine.ArchiveRef(branch.ConversationId));
+            refs.Add(SubagentWorktrees.SquashRef(branch.ConversationId));
             await Engine.DeleteRefsAsync(project, refs, cancellationToken);
             await ExecuteAsync(ownerUserId, """
                 UPDATE coding_checkpoints SET ref_deleted_at = @now WHERE conversation_id = @conversation AND ref_deleted_at IS NULL;

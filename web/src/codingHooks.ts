@@ -236,7 +236,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   }, [conversationId])
   const snapshotKey = snapshot
     ? [snapshot.latestCheckpoint?.id ?? '', snapshot.modeRevision, snapshot.pendingRewind?.rewindId ?? '', snapshot.mainCommit ?? '',
-      snapshot.syncOperation ?? '', snapshot.worktreeState].join('|')
+      snapshot.syncOperation ?? '', snapshot.worktreeState, snapshot.parkedBranches].join('|')
     : null
 
   // Conversation switches drop the previous conversation's local state.

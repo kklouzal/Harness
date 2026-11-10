@@ -135,7 +135,7 @@ internal sealed class CodingConversationGates
 /// guard. Automatic work (snapshots, turn commits) never throws into a run: failures become
 /// <c>coding_diagnostics</c> rows that the API and the conversation state stream show.
 /// </summary>
-internal sealed class CodingService(
+internal sealed partial class CodingService(
     CodingStore store,
     GitEngine engine,
     WorkspaceSettings workspaces,
@@ -976,7 +976,12 @@ internal sealed class CodingService(
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? (reader.GetString(0), reader.GetString(1)) : ("Agent", "");
+        if (!await reader.ReadAsync(cancellationToken)) return ("Agent", "");
+        // An isolated subagent's resumed activation starts with its message's frame line; the subject is the message.
+        var request = reader.GetString(1);
+        const string Frame = "[Harness agent message]";
+        if (request.StartsWith(Frame, StringComparison.Ordinal) && request.IndexOf('\n') is var end and > 0) request = request[(end + 1)..];
+        return (reader.GetString(0), request);
     }
 
     /// <summary>A named milestone commit on the branch (git_checkpoint save).</summary>
@@ -1491,16 +1496,17 @@ internal sealed class CodingService(
 
     internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken)
     {
-        var result = await engine.RunAsync(worktree.Root, ["merge-base", $"refs/heads/{worktree.Branch.DefaultBranch}", "HEAD"],
+        var result = await engine.RunAsync(worktree.Root, ["merge-base", $"refs/heads/{worktree.Branch.BaseBranch}", "HEAD"],
             token: cancellationToken);
         return result.Status == "succeeded" ? Encoding.UTF8.GetString(result.Stdout).Trim()
-            : throw new GitOperationException($"This branch shares no history with {worktree.Branch.DefaultBranch}.");
+            : throw new GitOperationException($"This branch shares no history with {worktree.Branch.BaseBranch}.");
     }
 
     /// <summary>
-    /// git_sync (GAP-REPORT §4.4): brings the default branch into the conversation branch, keeping
-    /// conflict state in <c>coding_conversations.sync_operation</c> until continue/abort settles it.
-    /// A completed sync is recorded as a branch-commit checkpoint.
+    /// git_sync (GAP-REPORT §4.4): brings the base branch (the default branch, or an isolated subagent's source branch)
+    /// into the conversation branch, keeping conflict state in <c>coding_conversations.sync_operation</c> until
+    /// continue/abort settles it. A completed sync is recorded as a branch-commit checkpoint. Continue and abort also drive
+    /// a squash merge from a subagent (<see cref="SquashAsync"/>).
     /// </summary>
     internal async Task<GitSyncOutcome> SyncAsync(CodingWorktree worktree, string action, string? strategy, Guid runId,
         int? runSequence, string agentName, CancellationToken cancellationToken)
@@ -1511,6 +1517,8 @@ internal sealed class CodingService(
         var identity = engine.AgentIdentity(agentName, branch.AgentId);
         GitSyncOutcome outcome;
         bool merge;
+        if (action != "start" && branch.SyncOperation == "squash")
+            return await ContinueOrAbortSquashAsync(worktree, branch, action, runId, runSequence, agentName, cancellationToken);
         switch (action)
         {
             case "start":
@@ -1523,7 +1531,7 @@ internal sealed class CodingService(
                     throw new CodingConflictException(
                         "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then start the sync.");
                 merge = strategy == "merge";
-                outcome = await engine.StartSyncAsync(root, worktree.ServerAdministration, branch.DefaultBranch, merge,
+                outcome = await engine.StartSyncAsync(root, worktree.ServerAdministration, branch.BaseBranch, merge,
                     branch.BranchName, identity, cancellationToken);
                 if (outcome.Status == "conflicts")
                     await Store.SetSyncOperationAsync(branch.OwnerUserId, branch.ConversationId, merge ? "merge" : "rebase", cancellationToken);
@@ -1551,9 +1559,9 @@ internal sealed class CodingService(
             var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
             await engine.CreateRefAsync(root, reference, head, cancellationToken);
             await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
-                head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.DefaultBranch}", 0, 0, 0, []),
+                head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.BaseBranch}", 0, 0, 0, []),
                 cancellationToken);
-            outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.DefaultBranch}." };
+            outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.BaseBranch}." };
         }
         Notify(branch.OwnerUserId, branch.ConversationId);
         return outcome;

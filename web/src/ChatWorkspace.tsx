@@ -188,7 +188,7 @@ import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
-import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
 import { rewindSummary, treeWait } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
@@ -203,6 +203,7 @@ const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
+const EMPTY_PARKED_BRANCHES: readonly ParkedBranch[] = []
 const EMPTY_SUBAGENTS: Subagent[] = []
 const EMPTY_PENDING_CARDS = { elicitations: [] as McpElicitation[], deviceConfirmations: [] as DeviceConfirmation[] }
 const ChatRuntimeInspector = memo(RuntimeInspector)
@@ -3614,6 +3615,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         terminals={selectedCoding.terminals}
         toggle={toggleCodingInspector}
         violations={codingSession.state?.value?.git?.invariantViolations ?? EMPTY_VIOLATIONS}
+        parkedBranches={codingSession.state?.value?.parkedBranches ?? EMPTY_PARKED_BRANCHES}
+        refreshState={codingSession.retryState}
       /></LazyView> : <ChatRuntimeInspector
         cancellingJobId={cancellingExecJobId}
         conversationId={selectedConversationId}

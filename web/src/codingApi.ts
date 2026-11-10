@@ -12,8 +12,8 @@ import {
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const shaPattern = /^[0-9a-f]{40}$/
-/** Coding conversation branches (CodingStore: `harness/<slug>`). */
-const branchPattern = /^harness\/[a-z0-9][a-z0-9-]{0,62}$/
+/** Coding conversation branches (CodingStore: `harness/<slug>`; an isolated subagent's `harness/sub/<stem>/<handle>`). */
+const branchPattern = /^harness\/(?:[a-z0-9][a-z0-9-]{0,62}|sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9])$/
 /** A project's default branch (CodingSchema.IsValidDefaultBranch). */
 const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 /** CodingSchema.IsValidDefaultBranch: the pattern, and not `*.lock`, `..` or `HEAD`. */
@@ -290,7 +290,8 @@ export function defaultBranchBody(name: string, revision: number) {
 // Coding conversations -----------------------------------------------------------------------
 
 /** `merged` is written by the upstream integration when a pull request merges (docs/upstream.md). */
-export const branchStatuses = ['active', 'merged', 'abandoned'] as const
+/** `parked`: an isolated subagent's branch kept after it retired with unmerged work (docs/coding.md). */
+export const branchStatuses = ['active', 'merged', 'abandoned', 'parked'] as const
 export type BranchStatus = typeof branchStatuses[number]
 export type CodingMode = 'plan' | 'build'
 export type WorktreeState = 'pending' | 'present' | 'removed'
@@ -307,14 +308,15 @@ export type CodingConversation = {
   worktree: { state: WorktreeState; error: string | null }
   mode: CodingMode
   modeRevision: number
-  syncOperation: 'rebase' | 'merge' | null
+  syncOperation: 'rebase' | 'merge' | 'squash' | null
   lastActivityAt: string
   createdAt: string
 }
 
 const worktreeStates = ['pending', 'present', 'removed'] as const
 const modes = ['plan', 'build'] as const
-const syncOperations = ['rebase', 'merge'] as const
+/** `squash`: a merge from an isolated subagent's branch (git_sync start source). */
+const syncOperations = ['rebase', 'merge', 'squash'] as const
 
 export function decodeCodingConversation(value: unknown, projectId?: string): CodingConversation {
   const label = 'The coding conversation'
@@ -506,7 +508,7 @@ export type CodingSnapshot = {
   mode: CodingMode
   modeRevision: number
   worktreeState: WorktreeState
-  syncOperation: 'rebase' | 'merge' | null
+  syncOperation: 'rebase' | 'merge' | 'squash' | null
   checkpointCount: number
   latestCheckpoint: CodingCheckpoint | null
   pendingRewind: PendingRewindView | null
@@ -516,6 +518,8 @@ export type CodingSnapshot = {
   terminals: CodingTerminalEntry[]
   /** The recorded project-diagnostics analysis (it grows with each one recorded); null before the first. */
   projectDiagnosticsRevision: number | null
+  /** How many isolated subagents' branches are parked here (their list is in GET .../coding). */
+  parkedBranches: number
 }
 
 export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
@@ -528,7 +532,8 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
     || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
     || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS
-    || !(value.projectDiagnosticsRevision === null || isRevision(value.projectDiagnosticsRevision)))
+    || !(value.projectDiagnosticsRevision === null || isRevision(value.projectDiagnosticsRevision))
+    || !(value.parkedBranches === undefined || isCount(value.parkedBranches)))
     invalid(label)
   const latestCheckpoint = value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint)
   if ((latestCheckpoint === null) !== (value.checkpointCount === 0)) invalid(label)
@@ -541,6 +546,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
     terminals: list(value.terminals, decodeTerminalEntry, label, item => item.id),
     projectDiagnosticsRevision: value.projectDiagnosticsRevision as number | null,
+    parkedBranches: (value.parkedBranches as number | undefined) ?? 0,
   }
 }
 
@@ -572,11 +578,45 @@ export type CodingState = {
   pendingRewind: PendingRewindView | null
   buildRequested: BuildRequest | null
   diagnostics: CodingDiagnostic[]
+  /** Isolated subagents of this conversation that retired with unmerged work: their branches, kept for the user. */
+  parkedBranches: ParkedBranch[]
+}
+
+/** Work on a subagent branch that its parent's branch does not contain (SubagentWorktrees.Unmerged). */
+export type UnmergedWork = { commits: number; files: number; insertions: number; deletions: number }
+
+export type ParkedBranch = {
+  /** The retired subagent's conversation (its transcript). */
+  conversationId: string
+  handle: string
+  title: string | null
+  branch: string
+  parkedAt: string
+  unmerged: UnmergedWork | null
+}
+
+export function decodeUnmergedWork(value: unknown, label: string): UnmergedWork | null {
+  if (value === null || value === undefined) return null
+  if (!isRecord(value) || !isCount(value.commits) || !isCount(value.files) || !isCount(value.insertions) || !isCount(value.deletions))
+    invalid(label)
+  return { commits: value.commits, files: value.files, insertions: value.insertions, deletions: value.deletions }
+}
+
+const handlePattern = /^[a-z][a-z0-9-]{0,22}[0-9]$/
+
+function decodeParkedBranch(value: unknown): ParkedBranch {
+  const label = 'A parked branch'
+  if (!isRecord(value) || !isId(value.conversationId) || typeof value.handle !== 'string' || !handlePattern.test(value.handle)
+    || !optionalText(value.title, 200) || typeof value.branch !== 'string' || !branchPattern.test(value.branch)
+    || !isTimestamp(value.parkedAt)) invalid(label)
+  return { conversationId: value.conversationId, handle: value.handle, title: value.title, branch: value.branch, parkedAt: value.parkedAt,
+    unmerged: decodeUnmergedWork(value.unmerged, label) }
 }
 
 export function decodeCodingState(value: unknown, conversationId: string): CodingState {
   const label = 'The coding state'
-  if (!isRecord(value) || typeof value.base !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.base)
+  // An isolated subagent's base is its parent's branch.
+  if (!isRecord(value) || typeof value.base !== 'string' || !(DEFAULT_BRANCH_PATTERN.test(value.base) || branchPattern.test(value.base))
     || typeof value.planPath !== 'string' || value.planPath !== `.harness/plans/${conversationId.toLowerCase()}.md`
     || !optionalText(value.gitError, 4000)) invalid(label)
   const conversation = decodeCodingConversation(value.conversation)
@@ -606,7 +646,30 @@ export function decodeCodingState(value: unknown, conversationId: string): Codin
     latestCheckpoint: value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint),
     pendingRewind: decodePendingRewind(value.pendingRewind, label), buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
+    parkedBranches: value.parkedBranches === undefined ? [] : list(value.parkedBranches, decodeParkedBranch, label, item => item.conversationId),
   }
+}
+
+/** GET .../parked-branches/{id}/diff: the parked branch's work since its last merge here. */
+export type ParkedDiff = { branch: string; fromCommit: string; filesChanged: number; insertions: number; deletions: number; patch: string;
+  truncated: boolean }
+
+export function decodeParkedDiff(value: unknown): ParkedDiff {
+  if (!isRecord(value) || typeof value.branch !== 'string' || !branchPattern.test(value.branch) || !isSha(value.fromCommit)
+    || !isCount(value.filesChanged) || !isCount(value.insertions) || !isCount(value.deletions) || typeof value.patch !== 'string'
+    || typeof value.truncated !== 'boolean') invalid('The parked branch diff')
+  return { branch: value.branch, fromCommit: value.fromCommit, filesChanged: value.filesChanged, insertions: value.insertions,
+    deletions: value.deletions, patch: value.patch, truncated: value.truncated }
+}
+
+/** POST .../parked-branches/{id}/merge: merged (one commit on this conversation's branch) or nothing left to merge. */
+export type ParkedMerge = { status: 'merged' | 'up_to_date'; commit: string | null; filesChanged: number; insertions: number; deletions: number }
+
+export function decodeParkedMerge(value: unknown): ParkedMerge {
+  if (!isRecord(value) || !(value.status === 'merged' || value.status === 'up_to_date') || !optionalSha(value.commit)
+    || !isCount(value.filesChanged) || !isCount(value.insertions) || !isCount(value.deletions)) invalid('The merge result')
+  return { status: value.status, commit: value.commit as string | null, filesChanged: value.filesChanged, insertions: value.insertions,
+    deletions: value.deletions }
 }
 
 export type ModeResult = { mode: CodingMode; revision: number }
@@ -1333,6 +1396,12 @@ export const codingPaths = {
   rewind: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind`,
   redo: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind/redo`,
   pullRequest: (conversationId: string) => `/api/conversations/${segment(conversationId)}/pull-request`,
+  parkedBranch: (conversationId: string, memberId: string) =>
+    `/api/conversations/${segment(conversationId)}/parked-branches/${segment(memberId)}`,
+  parkedDiff: (conversationId: string, memberId: string) =>
+    `/api/conversations/${segment(conversationId)}/parked-branches/${segment(memberId)}/diff?maxBytes=${MAX_DIFF_BYTES}`,
+  parkedMerge: (conversationId: string, memberId: string) =>
+    `/api/conversations/${segment(conversationId)}/parked-branches/${segment(memberId)}/merge`,
   terminals: (conversationId: string) => `/api/conversations/${segment(conversationId)}/terminals`,
   terminal: (conversationId: string, terminalId: string) =>
     `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}`,

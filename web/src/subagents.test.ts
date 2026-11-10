@@ -4,7 +4,8 @@ import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isSubagentList, isSubagentTool, mainStatus,
-  subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, tokenCountLabel, type Subagent,
+  subagentBranchLabel, subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, tokenCountLabel,
+  type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
 
@@ -47,6 +48,21 @@ test('the snapshot subagent list decodes its bounded, newest-first contract', ()
   rejects({ items: [subagent({ outputTokensPerSecond: Number.NaN })], truncated: false }, 'non-finite rate')
   rejects({ items: [subagent({ error: 'e'.repeat(501) })], truncated: false }, 'error above its bound')
   rejects({ items: [subagent({ startedAt: 'later' })], truncated: false }, 'invalid timestamp')
+})
+
+test('an isolated member carries its branch and unmerged work; the list labels its merge state', () => {
+  const work = { commits: 2, files: 3, insertions: 40, deletions: 5 }
+  const branch = 'harness/sub/add-tests-0000/parser-audit-1'
+  assert.equal(isSubagentList({ items: [subagent({ branch, branchStatus: 'active', unmerged: work })], truncated: false }, parent), true)
+  assert.equal(isSubagentList({ items: [subagent({ branch: null, branchStatus: null, unmerged: null })], truncated: false }, parent), true)
+  for (const [change, reason] of [[{ branch: 'harness/add-tests' }, 'not a member branch'], [{ branchStatus: 'gone' }, 'unknown branch state'],
+    [{ unmerged: { commits: 1, files: -1, insertions: 0, deletions: 0 } }, 'negative count']] as const)
+    assert.equal(isSubagentList({ items: [subagent({ branch, ...change } as Partial<Subagent>)], truncated: false }, parent), false, reason)
+  assert.equal(subagentBranchLabel(subagent()), null)
+  assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'active', unmerged: work })), '3 files unmerged')
+  assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'active', unmerged: { ...work, files: 1 } })), '1 file unmerged')
+  assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'active', unmerged: null })), 'nothing to merge')
+  assert.equal(subagentBranchLabel(subagent({ branch, branchStatus: 'parked', unmerged: work })), 'branch parked')
 })
 
 test('conversation snapshots accept an optional valid subagents section only', () => {

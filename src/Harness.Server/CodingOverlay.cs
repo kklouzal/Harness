@@ -2,8 +2,9 @@ using System.Text;
 using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
+// Member: an isolated subagent's own worktree; its BaseBranch is its parent's branch (docs/design/subagents.md#isolated-worktree-members).
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false, bool Member = false);
 
 /// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
 internal sealed record LanguagePackNote(string Language, string Notes);
@@ -42,19 +43,33 @@ internal static class CodingOverlay
         var builder = new StringBuilder(BlockOpen).Append('\n');
         builder.Append($"Project: {coding.ProjectName}. Your workspace root is this conversation's own git worktree on branch ")
             .Append(coding.Branch).Append(", based on ").Append(coding.BaseBranch).Append(".\n");
-        if (coding.Child)
+        if (coding.Member)
+        {
+            // Overrides the subagent block's shared-workspace note, which is constant for every member (prompt caching).
+            builder.Append("Unlike other subagents you do not share your parent's workspace: this worktree started as a snapshot of ")
+                .Append("your parent's (its uncommitted files included), and your parent cannot see your changes until it merges ")
+                .Append("this branch. Harness records a checkpoint after each tool group that changes files and commits your work ")
+                .Append("to this branch when each activation ends. git_inspect shows status, diffs and history; git_checkpoint saves ")
+                .Append("a named milestone or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" (your parent's ")
+                .Append("current branch) into this branch, so you can resolve conflicts here before your parent merges.\n");
+            builder.Append("Stay on this branch: do not switch branches, change ").Append(coding.BaseBranch)
+                .Append(" or other branches, or leave a rebase or merge in progress outside git_sync. Your parent reviews and merges ")
+                .Append("this branch; never merge into its branch yourself. Say in your report what is ready to merge.\n");
+        }
+        else if (coding.Child)
             builder.Append("You share the parent conversation's worktree and branch. Use git_inspect to see status, diffs and history; ")
                 .Append("the parent conversation owns checkpoints and syncing.\n");
         else
             builder.Append("Harness records a checkpoint after each tool group that changes files and commits your work to this branch ")
                 .Append("at the end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone ")
                 .Append("or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" into this branch.\n");
-        builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
-            .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
-            .Append(coding.BaseBranch)
-            .Append(coding.HasUpstream
-                ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
-                : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
+        if (!coding.Member)
+            builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
+                .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
+                .Append(coding.BaseBranch)
+                .Append(coding.HasUpstream
+                    ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
+                    : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("The Playwright tools stay rooted at the agent workspace, not this worktree.\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
@@ -85,10 +100,11 @@ internal static class CodingOverlay
         CodingOverlayContext? context;
         Guid project;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id,
-                   EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
+            SELECT p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), b.conversation_id, b.conversation_id <> @conversation,
+                   p.id, EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id), b.source_conversation_id IS NOT NULL
             FROM project_branches b
             JOIN projects p ON p.id = b.project_id
+            LEFT JOIN project_branches source ON source.conversation_id = b.source_conversation_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
             WHERE b.conversation_id = @conversation
                OR b.conversation_id = (SELECT parent_conversation_id FROM team_members WHERE conversation_id = @conversation)
@@ -100,7 +116,7 @@ internal static class CodingOverlay
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return null;
             context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
-                HasUpstream: reader.GetBoolean(6));
+                HasUpstream: reader.GetBoolean(6), Member: reader.GetBoolean(7) && !reader.GetBoolean(4));
             project = reader.GetGuid(5);
         }
         // Installed packs the project's selection admits (all of them when it has none).
