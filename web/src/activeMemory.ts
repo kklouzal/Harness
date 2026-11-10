@@ -5,9 +5,9 @@ import { isOneOf, isRecord } from './jsonValues.ts'
 export type GateThresholds = { minScore: number; minMargin: number; semanticBypass: number }
 export type ActiveMemoryThresholds = { strict: GateThresholds; summarize: GateThresholds }
 
-export const PROFILE_SOURCES = ['none', 'built_in', 'calibration', 'override', 'revert', 'reset'] as const
+const PROFILE_SOURCES = ['none', 'built_in', 'calibration', 'override', 'revert', 'reset'] as const
 export type ProfileSource = typeof PROFILE_SOURCES[number]
-export const CALIBRATION_STATUSES = ['running', 'applied', 'unchanged', 'insufficient', 'failed'] as const
+const CALIBRATION_STATUSES = ['running', 'applied', 'unchanged', 'insufficient', 'failed'] as const
 export type CalibrationStatus = typeof CALIBRATION_STATUSES[number]
 
 export type ThresholdVersion = {
@@ -62,7 +62,7 @@ const timestamp = (value: unknown): value is string => typeof value === 'string'
 const finite = (value: unknown): number | null => typeof value === 'number' && Number.isFinite(value) ? value : null
 
 /** The server's range (ActiveMemoryGateThresholds.IsValid). */
-export function gateThresholdsValid(value: GateThresholds): boolean {
+function gateThresholdsValid(value: GateThresholds): boolean {
   const { minScore, minMargin, semanticBypass } = value
   return [minScore, minMargin, semanticBypass].every(Number.isFinite)
     && minScore >= -1 && minScore <= 1 && minMargin >= 0 && minMargin <= 2 && semanticBypass >= -1 && semanticBypass <= 1.01
@@ -236,7 +236,7 @@ export type BindingSummarize = 'agent' | 'on' | 'off'
 export const BINDING_SUMMARIZE_VALUES = ['agent', 'on', 'off'] as const satisfies readonly BindingSummarize[]
 
 /** The tool active memory needs on a binding (MemoryTools.SearchName). */
-export const MEMORY_SEARCH_TOOL = 'memory_search'
+const MEMORY_SEARCH_TOOL = 'memory_search'
 
 /**
  * Whether a binding can have active memory (ActiveMemorySettings.Available): on a multi-user binding only while it allows

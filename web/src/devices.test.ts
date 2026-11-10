@@ -8,7 +8,6 @@ import {
   deviceStatus,
   lastSeenLabel,
   platformLabel,
-  rootCertificatePath,
   setupDownloadPath,
   setupIsUsable,
   setupRunInstructions,
@@ -64,7 +63,6 @@ test('a created setup keeps its identity, and a registration has no installer fi
 test('download paths are built from the enrollment, by delivery', () => {
   assert.equal(setupDownloadPath({ enrollmentId, delivery: 'installer' }), `/api/devices/enrollments/${enrollmentId}/setup`)
   assert.equal(setupDownloadPath({ enrollmentId, delivery: 'registration' }), `/api/devices/enrollments/${enrollmentId}/registration`)
-  assert.equal(rootCertificatePath(2), '/api/https/ca-certificate?generation=2')
 })
 
 test('status: online, stopped, offline, and unreachable once no companion hostname exists', () => {

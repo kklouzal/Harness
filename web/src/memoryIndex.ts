@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 
 export type MemoryIndexFailure = {
   sourceMessageId: string
@@ -20,7 +20,6 @@ export type MemoryIndexStatus = {
 }
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
-const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const count = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const errorCodes = new Set(['context_exceeded', 'transport', 'storage', 'timeout', 'invalid_response',
@@ -36,7 +35,7 @@ export function decodeMemoryIndexStatus(value: unknown): MemoryIndexStatus {
     throw new Error('Memory index status is invalid.')
   const ids = new Set<string>()
   for (const failure of value.failures) {
-    if (!isRecord(failure) || typeof failure.sourceMessageId !== 'string' || !uuid.test(failure.sourceMessageId) ||
+    if (!isRecord(failure) || !isUuid(failure.sourceMessageId) ||
         !count(failure.attempts) || failure.attempts > value.maxAttempts ||
         ('historicalAttempts' in failure && (!count(failure.historicalAttempts) || failure.historicalAttempts < failure.attempts)) ||
         !['transient', 'permanent', 'configuration', 'protocol', 'unexpected'].includes(failure.failureKind as string) ||
@@ -54,7 +53,7 @@ export async function retryMemoryIndexJobs(
   request: Request, agentId: string, sourceMessageIds: string[], acknowledged: () => void,
 ): Promise<number> {
   if (sourceMessageIds.length < 1 || sourceMessageIds.length > 100 ||
-      sourceMessageIds.some((id) => !uuid.test(id)) ||
+      sourceMessageIds.some((id) => !isUuid(id)) ||
       new Set(sourceMessageIds.map((id) => id.toLowerCase())).size !== sourceMessageIds.length)
     throw new Error('Select 1–100 distinct quarantined source messages.')
   const result = await request<unknown>(`${memoryIndexPath(agentId)}/retry`, {

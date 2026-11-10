@@ -22,7 +22,6 @@ import {
   deviceStatus,
   lastSeenLabel,
   platformLabel,
-  rootCertificatePath,
   setupDownloadPath,
   setupIsUsable,
   setupRunInstructions,
@@ -45,7 +44,8 @@ import {
   folderExample,
   readApprovedFolders,
   type DeviceApprovedFolders,
-} from './deviceProtections.ts'
+} from './approvedFolders.ts'
+import { rootCertificatePath } from './httpsAutomation.ts'
 import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'

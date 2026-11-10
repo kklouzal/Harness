@@ -153,6 +153,35 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
+    public async Task TheListsTeamMessagesVersionChangesWithEveryChangeTheTeamTabCanShow()
+    {
+        await WithStore(async f =>
+        {
+            var alpha = await f.Create("Alpha part");
+            await f.Create("Beta part"); // Keeps the list (and so the version) after alpha retires.
+            var alphaClaim = await f.Running(alpha);
+            var tasks = (await f.List())!.TeamMessagesVersion;
+            // A change the tab does not show (a member's title) keeps the version.
+            await f.Execute("UPDATE team_members SET title='Alpha part, renamed' WHERE conversation_id=@member", ("member", alpha.Conversation));
+            Assert.Equal(tasks, (await f.List())!.TeamMessagesVersion);
+            // A message, a board post and a reply each change it.
+            await f.Send(alphaClaim, "parent", "Question?");
+            var asked = (await f.List())!.TeamMessagesVersion;
+            Assert.NotEqual(tasks, asked);
+            await Board(f, alphaClaim, "A finding.");
+            var posted = (await f.List())!.TeamMessagesVersion;
+            Assert.NotEqual(asked, posted);
+            await Board(f, f.Parent, "Noted.", replyTo: 1);
+            var replied = (await f.List())!.TeamMessagesVersion;
+            Assert.NotEqual(posted, replied);
+            Assert.Equal(replied, (await f.List())!.TeamMessagesVersion);
+            // Its sender retiring ("(retired)" on its messages) changes it.
+            await f.Execute("UPDATE team_members SET retired_at=clock_timestamp() WHERE conversation_id=@member", ("member", alpha.Conversation));
+            Assert.NotEqual(replied, (await f.List())!.TeamMessagesVersion);
+        });
+    }
+
+    [PostgreSqlFact]
     public async Task TheParentsStatusListsChildrenWaitingForItsReply()
     {
         await WithStore(async f =>

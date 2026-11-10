@@ -1,42 +1,10 @@
-// Feedback curation for Administrators (docs/design/feedback.md section 7): the summary with the tab counts and whether
-// curation can run, the review thread with the curator's analyses, and the overview topics. Strict decoders: the curator's
+// Feedback curation for Administrators (docs/design/feedback.md section 7): the review thread with the curator's analyses, and the overview topics. Strict decoders: the curator's
 // text is model output, shown only as text by React, and its links only when they are http(s).
 import { isRecord } from './jsonValues.ts'
 import { invalid, isCount, isId, isStamp, topicStatusValues, type TopicStatus } from './feedback.ts'
 
-export type CurationProvider = Readonly<{ id: string; name: string; model: string; leavesNetwork: boolean }>
-export type FeedbackAdminSummary = Readonly<{
-  awaitingReview: number
-  inDiscussion: number
-  ready: number
-  declined: number
-  topics: number
-  failedJobs: number
-  pendingJobs: number
-  curation: Readonly<{ configured: boolean; paused: boolean; reason: string | null; provider: CurationProvider | null }>
-}>
-
 const text = (value: unknown): value is string => typeof value === 'string'
 const optional = (value: unknown): value is string | null => value === null || typeof value === 'string'
-
-export function decodeFeedbackAdminSummary(value: unknown): FeedbackAdminSummary {
-  if (!isRecord(value) || !isCount(value.awaitingReview) || !isCount(value.inDiscussion) || !isCount(value.ready) || !isCount(value.declined)
-    || !isCount(value.topics) || !isCount(value.failedJobs) || !isCount(value.pendingJobs) || !isRecord(value.curation))
-    return invalid('feedback summary')
-  const curation = value.curation
-  if (typeof curation.configured !== 'boolean' || typeof curation.paused !== 'boolean' || !optional(curation.reason)) return invalid('curation state')
-  const provider = curation.provider
-  if (!(provider === null || isRecord(provider) && isId(provider.id) && text(provider.name) && text(provider.model) && typeof provider.leavesNetwork === 'boolean'))
-    return invalid('curation provider')
-  return {
-    awaitingReview: value.awaitingReview, inDiscussion: value.inDiscussion, ready: value.ready, declined: value.declined, topics: value.topics,
-    failedJobs: value.failedJobs, pendingJobs: value.pendingJobs,
-    curation: {
-      configured: curation.configured, paused: curation.paused, reason: curation.reason,
-      provider: provider === null ? null : { id: provider.id as string, name: provider.name as string, model: provider.model as string, leavesNetwork: provider.leavesNetwork as boolean },
-    },
-  }
-}
 
 export type SourceRef = Readonly<{ path: string; startLine: number; endLine: number; note: string }>
 export type WebLink = Readonly<{ url: string; title: string }>
@@ -85,7 +53,7 @@ export function decodeAnalysis(value: unknown): CuratorAnalysis {
   }
 }
 
-export const MESSAGE_KINDS = ['triage', 'administrator', 'curator', 'ready', 'declined', 'reopened'] as const
+const MESSAGE_KINDS = ['triage', 'administrator', 'curator', 'ready', 'declined', 'reopened'] as const
 export type ReviewMessageKind = typeof MESSAGE_KINDS[number]
 export type ReviewMessage = Readonly<{
   id: string
@@ -186,7 +154,7 @@ export type FeedbackTopic = Readonly<{
 
 const optionalStamp = (value: unknown): value is string | null => value === null || isStamp(value)
 
-export function decodeTopicContent(value: unknown): TopicContent {
+function decodeTopicContent(value: unknown): TopicContent {
   if (!isRecord(value) || !text(value.title) || !text(value.description) || !text(value.category) || !text(value.severity) || !text(value.impact)
     || !text(value.size)) return invalid('topic')
   return {
@@ -199,7 +167,7 @@ export function decodeTopicContent(value: unknown): TopicContent {
   }
 }
 
-export function decodeTopic(value: unknown): FeedbackTopic {
+function decodeTopic(value: unknown): FeedbackTopic {
   if (!isRecord(value) || !isId(value.id) || !topicStatusValues.includes(value.status as TopicStatus) || !isCount(value.version) || !isCount(value.revision)
     || !isCount(value.priority) || !isCount(value.reports) || !optionalStamp(value.firstReport) || !optionalStamp(value.lastReport)
     || typeof value.stale !== 'boolean' || !isStamp(value.createdAt) || !isStamp(value.updatedAt) || !Array.isArray(value.members)) return invalid('topic')

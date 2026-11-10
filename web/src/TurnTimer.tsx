@@ -1,15 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useNow } from './answerDeadline.ts'
 import type { Run } from './appTypes.ts'
 
-// Keep the clock local so ticking does not rerender the conversation transcript.
 export function TurnTimer({ run }: { run: Run }) {
-  const [now, setNow] = useState(Date.now)
   const running = run.status === 'queued' || run.status === 'running'
-  useEffect(() => {
-    if (!running) return
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [running, run.id])
+  const now = useNow(running)
 
   // Creation includes time waiting for a worker and survives navigation/reloads.
   const start = Date.parse(run.createdAt)

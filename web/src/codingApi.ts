@@ -1,5 +1,5 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 import {
   emptyStorageDraft, MAX_SERVER_LENGTH, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH,
   storageRequestBody, type RemoteStorageKind, type StorageDraft,
@@ -10,7 +10,6 @@ import {
 // documented fields and throws on any shape, enum or bound the server cannot produce, so a
 // changed contract fails visibly instead of rendering partial state.
 
-const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const shaPattern = /^[0-9a-f]{40}$/
 /** Coding conversation branches (CodingStore: `harness/<slug>`; an isolated subagent's `harness/sub/<stem>/<handle>`). */
 const branchPattern = /^harness\/(?:[a-z0-9][a-z0-9-]{0,62}|sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9])$/
@@ -36,7 +35,7 @@ export const MAX_IMPORT_PATH_LENGTH = 1024
 const MIN_SOFT_QUOTA_BYTES = 1024 * 1024
 const MAX_SOFT_QUOTA_BYTES = 2 ** 50
 
-const isId = (value: unknown): value is string => typeof value === 'string' && uuidPattern.test(value)
+const isId = isUuid
 const optionalId = (value: unknown): value is string | null => value === null || isId(value)
 const isSha = (value: unknown): value is string => typeof value === 'string' && shaPattern.test(value)
 const optionalSha = (value: unknown): value is string | null => value === null || isSha(value)
@@ -65,7 +64,7 @@ function list<T>(value: unknown, decode: (item: unknown) => T, label: string, id
 // Projects -----------------------------------------------------------------------------------
 
 /** Where a project lives: the workspace disk or a remote share (docs/remote-storage.md). Fixed at creation. */
-export const storageKinds = ['local', 'nfs', 'smb'] as const
+const storageKinds = ['local', 'nfs', 'smb'] as const
 export type StorageKind = typeof storageKinds[number]
 
 /** The non-secret share settings of a remote project, as the user entered them (`options` are only the user's). */
@@ -114,7 +113,7 @@ export type CodingProject = {
 /** docs/language-packs.md#project-settings: `packs` null = every installed pack; `formatOnEdit`
  * null = the repository's .harness/format.json decides. */
 export type ProjectLanguage = { packs: string[] | null; formatOnEdit: boolean | null }
-export const MAX_PROJECT_LANGUAGE_PACKS = 16
+const MAX_PROJECT_LANGUAGE_PACKS = 16
 /** Server manifest identifier rule (LanguagePackManifest.IdentifierPattern); ids are also URL path segments. */
 export const LANGUAGE_PACK_ID_PATTERN = /^[a-z][a-z0-9-]{0,31}$/
 
@@ -318,7 +317,7 @@ const modes = ['plan', 'build'] as const
 /** `squash`: a merge from an isolated subagent's branch (git_sync start source). */
 const syncOperations = ['rebase', 'merge', 'squash'] as const
 
-export function decodeCodingConversation(value: unknown, projectId?: string): CodingConversation {
+function decodeCodingConversation(value: unknown, projectId?: string): CodingConversation {
   const label = 'The coding conversation'
   if (!isRecord(value) || !isId(value.conversationId) || !isId(value.projectId)
     || (projectId !== undefined && value.projectId !== projectId) || !isId(value.agentId)
@@ -392,7 +391,7 @@ export function codingConversationBody(draft: CodingConversationDraft) {
 
 // Checkpoints, diagnostics and the live coding state ----------------------------------------
 
-export const checkpointKinds = ['base', 'snapshot', 'turn', 'milestone', 'sync'] as const
+const checkpointKinds = ['base', 'snapshot', 'turn', 'milestone', 'sync'] as const
 export type CheckpointKind = typeof checkpointKinds[number]
 
 export type CodingCheckpoint = {
@@ -411,7 +410,7 @@ export type CodingCheckpoint = {
   createdAt: string
 }
 
-export function decodeCheckpoint(value: unknown): CodingCheckpoint {
+function decodeCheckpoint(value: unknown): CodingCheckpoint {
   if (!isRecord(value) || !isId(value.id) || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 1
     || !isOneOf(checkpointKinds, value.kind) || !optionalId(value.runId)
     || !(value.runSequence === null || isCount(value.runSequence)) || !optionalText(value.label, 200)
@@ -437,7 +436,7 @@ export function decodeCheckpointPage(value: unknown): CheckpointPage {
   return { checkpoints, more: value.more }
 }
 
-export const diagnosticKinds = ['snapshot_failed', 'turn_commit_failed', 'invariant_violation', 'worktree_unavailable',
+const diagnosticKinds = ['snapshot_failed', 'turn_commit_failed', 'invariant_violation', 'worktree_unavailable',
   'large_files_omitted', 'maintenance_failed', 'storage_warning'] as const
 export type DiagnosticKind = typeof diagnosticKinds[number]
 
@@ -595,7 +594,7 @@ export type ParkedBranch = {
   unmerged: UnmergedWork | null
 }
 
-export function decodeUnmergedWork(value: unknown, label: string): UnmergedWork | null {
+function decodeUnmergedWork(value: unknown, label: string): UnmergedWork | null {
   if (value === null || value === undefined) return null
   if (!isRecord(value) || !isCount(value.commits) || !isCount(value.files) || !isCount(value.insertions) || !isCount(value.deletions))
     invalid(label)
@@ -822,7 +821,7 @@ export type StorageMeasurement = {
   measuredAt: string
 }
 
-export const storageStates = ['online', 'offline', 'unknown'] as const
+const storageStates = ['online', 'offline', 'unknown'] as const
 export type StorageState = typeof storageStates[number]
 
 /** What the API shows of a stored SMB credential: never the password. */
@@ -1059,7 +1058,7 @@ export function decodeUpstreamSync(value: unknown): UpstreamSyncResult {
 
 export type PullRequestError = { code: string; message: string | null }
 
-export const checkStates = ['pending', 'success', 'failure', 'neutral', 'none', 'unavailable'] as const
+const checkStates = ['pending', 'success', 'failure', 'neutral', 'none', 'unavailable'] as const
 export type CheckState = typeof checkStates[number]
 
 /** CI results of the pull request's head commit (commit statuses and check runs); null until read for it. */
@@ -1102,7 +1101,7 @@ function decodePullRequestError(value: unknown): PullRequestError | null {
   return { code: value.code, message: value.message }
 }
 
-export function decodePullRequest(value: unknown, conversationId: string): PullRequest | null {
+function decodePullRequest(value: unknown, conversationId: string): PullRequest | null {
   if (value === null) return null
   const label = 'The pull request'
   if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.projectId) || !isText(value.remoteBranch, 200)
@@ -1220,7 +1219,7 @@ export function terminalInputBody(bytes: Uint8Array): { data: string } {
 // Project-wide diagnostics (docs/api.md#project-diagnostics) ---------------------------------
 
 /** ProjectDiagnosticsEndpoints.MaximumLimit: the most problems one page may carry. */
-export const MAX_PROBLEMS_PAGE = 500
+const MAX_PROBLEMS_PAGE = 500
 /** The largest check list a response carries (packs × checks, bounded by the server). */
 const MAX_PROBLEM_CHECKS = 128
 /** ProjectDiagnostics.MaximumPathLength / MaximumMessageLength / MaximumLabelLength. */
@@ -1232,14 +1231,14 @@ const problemsCursorPattern = /^[A-Za-z0-9_-]{1,2048}$/
 const problemCheckPattern = /^[a-z][a-z0-9_.-]{0,63}$/
 const problemIdPattern = /^[0-9]{1,20}$/
 
-export const problemSeverities = ['error', 'warning', 'information', 'hint'] as const
+const problemSeverities = ['error', 'warning', 'information', 'hint'] as const
 export type ProblemSeverity = typeof problemSeverities[number]
 /** The page filter: errors only, errors and warnings, or every severity. */
 export type ProblemsFilter = 'error' | 'warning' | 'all'
-export const problemActivities = ['idle', 'queued', 'running'] as const
+const problemActivities = ['idle', 'queued', 'running'] as const
 /** The server scheduler's in-memory state for the conversation's worktree. */
 export type ProblemsActivity = typeof problemActivities[number]
-export const problemCheckStatuses = ['ok', 'timeout', 'failed', 'unavailable', 'skipped'] as const
+const problemCheckStatuses = ['ok', 'timeout', 'failed', 'unavailable', 'skipped'] as const
 export type ProblemCheckStatus = typeof problemCheckStatuses[number]
 const problemCoverages = ['root', 'files', 'open_files'] as const
 /** The pseudo-check of the running language servers' already-known diagnostics. */

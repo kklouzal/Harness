@@ -2,6 +2,10 @@
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+/** True for a UUID in its canonical 8-4-4-4-12 hexadecimal form, either case. */
+export const isUuid = (value: unknown): value is string => typeof value === 'string' && uuidPattern.test(value)
+
 /** True when `value` is one of the decoder's own enum `values`. */
 export const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
   typeof value === 'string' && (values as readonly string[]).includes(value)

@@ -326,8 +326,13 @@ const snapshot = (state, conversationId, agentId) => {
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
   interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}),
-  ...(state.subagents[conversationId] ? { subagents: state.subagents[conversationId] } : {}) }
+  ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
+    teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
 }
+// The server's marker (SubagentStore.ReadListAsync): the newest message's time and id, and the team's retired senders (the
+// fixture marks retirement on the messages; the server counts retired members).
+const teamMessagesVersion = (messages) => [messages.at(-1)?.createdAt ?? '', messages.at(-1)?.id ?? '',
+  new Set(messages.filter(item => item.senderRetired).map(item => item.sender)).size].join(':')
 
 function pageSetup() {
   const sources = []
@@ -2235,6 +2240,18 @@ try {
       assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}&beforeId=${uuid(663)}`])
       await shot('team-desktop-messages')
     })
+    await check('team: snapshots that leave the team messages unchanged reread nothing', async () => {
+      // Twenty parent snapshots 50 ms apart, as a running parent's tool calls produce them (the client does not compare
+      // snapshots, so sending the same one stands for any change outside the team's messages).
+      const before = teamReads().length
+      for (let index = 0; index < 20; index += 1) {
+        await emitState(plain, agentA)
+        await page.waitForTimeout(50)
+      }
+      await page.waitForTimeout(200)
+      console.log(`team: ${teamReads().length - before} team message reads for 20 snapshots without a team change`)
+      assert.equal(teamReads().length - before, 0)
+    })
     await check('team: a parent snapshot rereads the newest page and keeps the older ones; Members returns the tree', async () => {
       const panel = list.getByRole('tabpanel')
       state.teamMessages[plain].push(teamMessage(7, 'message', 'main', ['grammar-check-4'], 'Keep going with rule 13.', 30))
@@ -2242,11 +2259,17 @@ try {
       await panel.getByText('Keep going with rule 13.').waitFor()
       assert.equal(await panel.getByText('Check the grammar rules for ambiguity.').count(), 1, 'older pages stay')
       assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}&beforeId=${uuid(663)}`, ''])
+      // A sender retiring changes what the newest page shows: one more read, and its posts say so.
+      state.teamMessages[plain] = state.teamMessages[plain].map(item => item.sender === 'grammar-check-4' ? { ...item, senderRetired: true } : item)
+      await emitState(plain, agentA)
+      await panel.locator('.team-message-meta', { hasText: 'grammar-check-4 (retired)' }).waitFor()
+      assert.equal(teamReads().length, 4)
       await list.getByRole('tab', { name: 'Members' }).click()
       await list.getByRole('toolbar', { name: 'Main and subagents' }).waitFor()
+      state.teamMessages[plain].push(teamMessage(8, 'post', 'main', [], 'Rule 13 is clear.', 31, { number: 4 }))
       await emitState(plain, agentA)
       await page.waitForTimeout(200)
-      assert.equal(teamReads().length, 3, 'no reads while the view is closed')
+      assert.equal(teamReads().length, 4, 'no reads while the view is closed')
     })
     await check('team: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()

@@ -6,6 +6,10 @@ import {
   approvedFoldersFailure,
   approvedFoldersPath,
   checkApprovedFolder,
+  readApprovedFolders,
+  type DevicePathOs,
+} from './approvedFolders.ts'
+import {
   conversationGrantFolders,
   defaultFolderChoice,
   deviceConfirmationBody,
@@ -13,11 +17,9 @@ import {
   deviceConfirmationPath,
   deviceConfirmationScopes,
   isDeviceConfirmationList,
-  readApprovedFolders,
   readDeviceConfirmationAnswer,
   readDeviceConfirmations,
   type DeviceActionFinding,
-  type DevicePathOs,
 } from './deviceProtections.ts'
 import { isConversationState } from './appState.ts'
 import { createMcpLiveStore } from './mcpLiveActivity.ts'

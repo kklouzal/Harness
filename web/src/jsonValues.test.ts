@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isOneOf, isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 
 for (const value of [null, undefined, true, false, 0, 1, NaN, Infinity, '', 'text', [], [1], () => ({}), Symbol('key'), 1n]) {
   test(`rejects non-record ${typeof value}: ${String(value)}`, () => assert.equal(isRecord(value), false))
@@ -38,4 +38,13 @@ test('enum membership accepts only the listed strings', () => {
   const modes = ['plan', 'build'] as const
   assert.equal(isOneOf(modes, 'plan'), true)
   for (const value of ['Plan', 'plan ', '', 'toString', null, undefined, 0, ['plan'], { plan: true }]) assert.equal(isOneOf(modes, value), false)
+})
+
+test('a UUID is the canonical 8-4-4-4-12 hex form in either case, and nothing else', () => {
+  for (const value of ['10000000-0000-4000-8000-000000000001', 'ABCDEF01-2345-6789-ABCD-EF0123456789', '00000000-0000-0000-0000-000000000000'])
+    assert.equal(isUuid(value), true, value)
+  for (const value of [null, undefined, 1, {}, '', '10000000000040008000000000000001', '{10000000-0000-4000-8000-000000000001}',
+    ' 10000000-0000-4000-8000-000000000001', '10000000-0000-4000-8000-000000000001\n', '1000000-00000-4000-8000-000000000001',
+    '10000000-0000-4000-8000-00000000000g'])
+    assert.equal(isUuid(value), false, String(value))
 })

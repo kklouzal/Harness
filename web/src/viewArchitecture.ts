@@ -23,7 +23,7 @@ export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = 
 /** Views only an Administrator has. Others neither list nor mount them; the server enforces the same independently. */
 export const administrativeViewIds: readonly WorkspaceViewId[] = ['channel-bindings', 'settings']
 
-export const isAdministrativeView = (view: WorkspaceViewId): boolean => administrativeViewIds.includes(view)
+const isAdministrativeView = (view: WorkspaceViewId): boolean => administrativeViewIds.includes(view)
 
 export const visibleWorkspaceViewIds = (role: 'User' | 'Administrator'): readonly WorkspaceViewId[] =>
   role === 'Administrator' ? workspaceViewIds : workspaceViewIds.filter((view) => !isAdministrativeView(view))

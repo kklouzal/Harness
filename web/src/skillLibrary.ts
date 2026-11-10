@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isUuid } from './jsonValues.ts'
 type SkillMode = 'disabled' | 'shadow' | 'active'
 
 export const SKILL_LIBRARY_PATH = '/api/skills'
@@ -17,31 +17,30 @@ export type MiningStatus = {
   lastFailure?: string | null
 }
 export type SkillLibraryRequest = <T>(path: string, init?: RequestInit) => Promise<T>
-const uuid = (v: unknown): v is string => typeof v === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(v)
 const status = (v: unknown): v is SkillSummary['status'] => v === 'active' || v === 'shadow' || v === 'retired'
 const revision = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0
 const nullableText = (v: unknown) => v === null || typeof v === 'string'
 
 export function libraryListPath(after: string | null = null): string {
-  if (after !== null && !uuid(after)) throw new Error('Invalid Skill Library page cursor.')
+  if (after !== null && !isUuid(after)) throw new Error('Invalid Skill Library page cursor.')
   return SKILL_LIBRARY_PATH + (after ? `?after=${encodeURIComponent(after)}` : '')
 }
 export function librarySkillPath(id: string, action: 'activate' | 'retire' | null = null): string {
-  if (!uuid(id)) throw new Error('Invalid skill identity.')
+  if (!isUuid(id)) throw new Error('Invalid skill identity.')
   return `${SKILL_LIBRARY_PATH}/${encodeURIComponent(id)}${action ? `/${action}` : ''}`
 }
 export function decodeSkillPage(value: unknown, after: string | null): SkillPage {
   if (!isRecord(value) || !Array.isArray(value.skills) || value.skills.length > 50 || typeof value.hasMore !== 'boolean')
     throw new Error('Invalid Skill Library response.')
-  if (after !== null && !uuid(after)) throw new Error('Invalid Skill Library page cursor.')
+  if (after !== null && !isUuid(after)) throw new Error('Invalid Skill Library page cursor.')
   // PostgreSQL UUID order agrees with canonical fixed-width lowercase text.
   // Check every row, including a final page: a stale, repeated or reversed page
   // must not silently navigate back to previously visited skills.
   let previous = after?.toLowerCase() ?? null
   for (const item of value.skills) {
-    if (!isRecord(item) || !uuid(item.id) || typeof item.title !== 'string' || !status(item.status) ||
+    if (!isRecord(item) || !isUuid(item.id) || typeof item.title !== 'string' || !status(item.status) ||
         !revision(item.revision) || !nullableText(item.retirementReason) ||
-        !(item.originAgentId === null || uuid(item.originAgentId)) || !nullableText(item.originAgentName))
+        !(item.originAgentId === null || isUuid(item.originAgentId)) || !nullableText(item.originAgentName))
       throw new Error('Invalid Skill Library entry.')
     const canonicalId = item.id.toLowerCase()
     if (previous !== null && canonicalId <= previous)
@@ -56,7 +55,7 @@ export function decodeSkillPage(value: unknown, after: string | null): SkillPage
 export function decodeSkillDetail(value: unknown, id: string): SkillDetail {
   if (!isRecord(value) || value.id !== id || !revision(value.revision) || !status(value.status) ||
       typeof value.body !== 'string' || new TextEncoder().encode(value.body).length > 8192 ||
-      typeof value.validation !== 'string' || !(value.originAgentId === null || uuid(value.originAgentId)) || !nullableText(value.originAgentName))
+      typeof value.validation !== 'string' || !(value.originAgentId === null || isUuid(value.originAgentId)) || !nullableText(value.originAgentName))
     throw new Error('Invalid skill detail response.')
   return value as SkillDetail
 }
