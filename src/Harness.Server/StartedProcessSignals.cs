@@ -54,9 +54,11 @@ internal static class StartedProcessSignals
                 return Send(handle, signal) ? Outcome.Delivered : Outcome.Exited;
             // Process.Start returns once the child's exec has begun, not finished: until then the live child shows
             // this runtime's own command line (not yet exec'd) or an empty one (new image, argv not yet mapped). Its
-            // identity is undecided, not disproved, so wait for the exec to finish or the child to die. A live process
-            // with any other line (a reused PID) is not the started one; a zombie's line is empty and Send fails.
+            // identity is undecided, not disproved, so wait for the exec to finish or the child to die. A process
+            // with any other line (a reused PID) is not the started one. A zombie's line is empty too, and a signal
+            // to it still succeeds, so only its terminated handle tells it apart from a child still in exec.
             if (actual.Length != 0 && !actual.AsSpan().SequenceEqual(OwnCommandLine)) return Outcome.Exited;
+            if (!Running(handle)) return Outcome.Exited;
             if (Stopwatch.GetTimestamp() > deadline)
                 throw new IOException($"Process {processId} did not finish starting within {ExecCompletionLimit.TotalSeconds:0} s; its identity is unproved.");
             Thread.Sleep(1);

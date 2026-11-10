@@ -56,6 +56,38 @@ public sealed class StartedProcessSignalsTests
         Assert.Equal(0, outcomes.Sum());
     }
 
+    // A zombie's command line is empty, like a child still in exec, and a signal to it still succeeds: only its
+    // terminated handle shows it has exited. It must be reported exited at once, not waited on as if starting.
+    [Fact]
+    public async Task AnExitedButUnreapedChildIsReportedExitedAtOnce()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Process handles are a Linux contract.");
+        // The inner shell exits; its parent then becomes sleep, which never reaps it.
+        using var parent = StartShell("/bin/sh -c true & exec /bin/sleep 30");
+        try
+        {
+            var children = $"/proc/{parent.Id}/task/{parent.Id}/children";
+            int zombie = 0;
+            for (var attempt = 0; attempt < 200 && zombie == 0; attempt++)
+            {
+                if (File.ReadAllText(children).Split(' ', StringSplitOptions.RemoveEmptyEntries) is [var only]
+                    && File.ReadAllText($"/proc/{only}/stat").Split(") ")[1].StartsWith('Z'))
+                    zombie = int.Parse(only);
+                else await Task.Delay(10, TestContext.Current.CancellationToken);
+            }
+            Assert.NotEqual(0, zombie);
+            var started = new ProcessStartInfo("/bin/sh");
+            started.ArgumentList.Add("-c");
+            started.ArgumentList.Add("true");
+            Assert.Equal(StartedProcessSignals.Outcome.Exited, StartedProcessSignals.Signal(zombie, started, StartedProcessSignals.SigKill));
+        }
+        finally
+        {
+            parent.Kill();
+            await parent.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
     [Fact]
     public async Task APidThatNowNamesAnotherProcessIsReportedExitedAndNeverSignaled()
     {
