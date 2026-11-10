@@ -94,18 +94,23 @@ pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
     if max < 0 || max as usize > READ_MAX_BYTES {
         return Err(invalid(format!("max_bytes must be 0 to {READ_MAX_BYTES}.")));
     }
-    let metadata = regular_file(&path)?;
+    regular_file(&path)?;
     let mut file = std::fs::File::open(&path).map_err(|e| io_error(&path, e))?;
+    let size = file.metadata().map_err(|e| io_error(&path, e))?.len();
     file.seek(SeekFrom::Start(offset as u64)).map_err(|e| io_error(&path, e))?;
     let mut data = Vec::new();
-    file.take(max as u64).read_to_end(&mut data).map_err(|e| io_error(&path, e))?;
-    Ok(ReadResult {
-        path: params.path.clone(),
-        data_b64: STANDARD.encode(&data),
-        offset,
-        size: metadata.len() as i64,
-        sha256: digest_within(&path, metadata.len()).unwrap_or_default(),
-    })
+    (&mut file).take(max as u64).read_to_end(&mut data).map_err(|e| io_error(&path, e))?;
+    // The digest must describe the version these bytes came from: it is the compare-and-swap token of a
+    // later edit. A second open by path could digest a file renamed into place in between.
+    let sha256 = if offset == 0 && data.len() as u64 == size {
+        harness_companion_trust::hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref())
+    } else if size <= DIGEST_MAX_BYTES {
+        file.seek(SeekFrom::Start(0)).map_err(|e| io_error(&path, e))?;
+        crate::artifacts::digest_reader(&mut file).map_err(|e| io_error(&path, e))?.1
+    } else {
+        String::new()
+    };
+    Ok(ReadResult { path: params.path.clone(), data_b64: STANDARD.encode(&data), offset, size: size as i64, sha256 })
 }
 
 pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Result<ListResult, CallError> {
@@ -346,6 +351,43 @@ pub fn publish(temp: &Path, target: &Path, create_only: bool) -> Result<(), Call
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// An editor's atomic save renames a same-size version into place. Whatever version a read returns,
+    /// its digest is that version's, or a later edit's compare-and-swap would accept the other one.
+    /// Unix only: Windows refuses to rename over a file another handle has open.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_digest_describes_the_bytes_it_returned_while_the_file_is_replaced() {
+        let dir = dir();
+        let path = dir.join("file");
+        std::fs::write(&path, [b'a'; 4096]).unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let replacer = {
+            let (dir, path, stop) = (dir.clone(), path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                for round in 0u64.. {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let staged = dir.join("staged");
+                    std::fs::write(&staged, [if round % 2 == 0 { b'b' } else { b'a' }; 4096]).unwrap();
+                    std::fs::rename(&staged, &path).unwrap();
+                }
+            })
+        };
+        let params = ReadParams { path: path.display().to_string(), offset: None, max_bytes: None };
+        let started = Instant::now();
+        let mut reads = 0;
+        while started.elapsed() < Duration::from_secs(2) {
+            let result = read(&params).unwrap();
+            let data = STANDARD.decode(&result.data_b64).unwrap();
+            let expected = harness_companion_trust::hex(ring::digest::digest(&ring::digest::SHA256, &data).as_ref());
+            assert_eq!(result.sha256, expected, "read {reads} returned one version and the digest of another");
+            reads += 1;
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        replacer.join().unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

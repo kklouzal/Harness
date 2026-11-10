@@ -241,7 +241,11 @@ impl ArtifactStore {
 
 /// Size and SHA-256 of a file, streaming.
 pub fn digest_file(path: &Path) -> std::io::Result<(u64, String)> {
-    let mut file = std::fs::File::open(path)?;
+    digest_reader(&mut std::fs::File::open(path)?)
+}
+
+/// Size and SHA-256 of everything `reader` yields from where it stands.
+pub fn digest_reader(file: &mut impl Read) -> std::io::Result<(u64, String)> {
     let mut context = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buffer = vec![0u8; 256 * 1024];
     let mut size = 0u64;
