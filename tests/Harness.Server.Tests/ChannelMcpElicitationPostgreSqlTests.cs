@@ -138,97 +138,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
         return receipt;
     }
 
-    [PostgreSqlFact]
-    public async Task ASimpleRequestIsAQuestionWhoseAnswersResolveItWithoutWaitingForTheRun() =>
-        await RunElicitationFixtureAsync("question", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            // An earlier message waits for the active run: answers must not queue behind it.
-            var waiting = await ReceiveAndProcessAsync(fixture, Envelope("waiting", "allowed", "Also check the logs"), token);
-            Assert.StartsWith("received/waiting_for_", await Disposition(fixture, waiting.Id), StringComparison.Ordinal);
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
-                waiting.Id, fixture.OwnerId);
-
-            // Enum: presented as a question naming the server, answered with its button.
-            var answered = Ask(fixture, Form("Where should it go?", EnumSchema), token);
-            var id = await PendingAsync(fixture, "Where should it go?");
-            var presentation = JsonDocument.Parse(await ScalarAsync<string>(cs,
-                "SELECT presentation::text FROM channel_outbox WHERE source_elicitation_id=@id AND NOT presentation_pending", id)).RootElement;
-            Assert.Equal("question", presentation.GetProperty("kind").GetString());
-            var question = presentation.GetProperty("question");
-            Assert.Equal(id.ToString("D"), question.GetProperty("id").GetString());
-            Assert.Equal("MCP server 'deploy' asks: Where should it go?\n\nTarget", question.GetProperty("prompt").GetString());
-            Assert.Equal(["Staging", "Production", "Decline request", "Cancel request"],
-                question.GetProperty("choices").EnumerateArray().Select(choice => choice.GetProperty("label").GetString()));
-            // It replies to the message that started the run, like the run's own replies.
-            Assert.Equal(await ScalarAsync<Guid>(cs, "SELECT channel_origin_event_id FROM runs WHERE id=@id", fixture.RunId),
-                await ScalarAsync<Guid>(cs, "SELECT source_event_id FROM channel_outbox WHERE source_elicitation_id=@id", id));
-            Assert.StartsWith("MCP server 'deploy' asks: Where should it go?\n\nTarget\n\n1. Staging\n2. Production\n3. Decline request",
-                await ScalarAsync<string>(cs, "SELECT content FROM channel_outbox WHERE source_elicitation_id=@id", id), StringComparison.Ordinal);
-
-            var press = await ReceiveAndProcessAsync(fixture, Envelope("interaction:1", "allowed", "Production") with { QuestionId = id }, token);
-            var response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
-            Assert.Equal(("accept", "production"), (response.Action, response.Content!["target"].GetString()));
-            Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, press.Id));
-            Assert.True(await ScalarAsync<bool>(cs, "SELECT run_id IS NULL FROM channel_inbound_events WHERE id=@id", press.Id));
-            Assert.Equal("Sent “Production” to MCP server 'deploy'.", await Reply(fixture, press.Id));
-            Assert.Equal("accepted", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
-
-            // Boolean: a numbered reply.
-            answered = Ask(fixture, Form("Proceed with the rollout?",
-                """{"type":"object","properties":{"confirm":{"type":"boolean","title":"Proceed"}}}"""), token);
-            id = await PendingAsync(fixture, "Proceed with the rollout?");
-            var numbered = await ReceiveAndProcessAsync(fixture, Envelope("yes", "allowed", "1"), token);
-            response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
-            Assert.Equal(("accept", JsonValueKind.True), (response.Action, response.Content!["confirm"].ValueKind));
-            Assert.Equal("Sent “Yes” to MCP server 'deploy'.", await Reply(fixture, numbered.Id));
-
-            // Decline by its number, cancel by its label (ignoring case).
-            answered = Ask(fixture, Form("Which region?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Which region?");
-            var decline = await ReceiveAndProcessAsync(fixture, Envelope("decline", "allowed", "3"), token);
-            response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
-            Assert.Equal("decline", response.Action);
-            Assert.Null(response.Content);
-            Assert.Equal("Declined the request from MCP server 'deploy'.", await Reply(fixture, decline.Id));
-            answered = Ask(fixture, Form("Which region now?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Which region now?");
-            var cancel = await ReceiveAndProcessAsync(fixture, Envelope("cancel", "allowed", "cancel REQUEST"), token);
-            Assert.Equal("cancel", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
-            Assert.Equal("Cancelled the request from MCP server 'deploy'.", await Reply(fixture, cancel.Id));
-
-            // While a question is pending, other text is not an answer and keeps its FIFO place.
-            answered = Ask(fixture, Form("Last question?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Last question?");
-            var chatter = await ReceiveAndProcessAsync(fixture, Envelope("chatter", "allowed", "What is going on?"), token);
-            Assert.Equal("received/waiting_for_earlier_message", await Disposition(fixture, chatter.Id));
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
-                chatter.Id, fixture.OwnerId);
-            // With two questions pending a typed number is ambiguous, so it is not an answer either.
-            var second = Ask(fixture, Form("Another question?", EnumSchema), token);
-            var secondId = await PendingAsync(fixture, "Another question?");
-            var ambiguous = await ReceiveAndProcessAsync(fixture, Envelope("ambiguous", "allowed", "1"), token);
-            Assert.Equal("received/waiting_for_earlier_message", await Disposition(fixture, ambiguous.Id));
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
-                ambiguous.Id, fixture.OwnerId);
-            Assert.Equal(2, (await McpElicitationServicePendingAsync(fixture)).Count);
-
-            // A control of a request answered elsewhere (the web UI) is stale.
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
-            Assert.Equal("decline", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
-            var stale = await ReceiveAndProcessAsync(fixture, Envelope("interaction:2", "allowed", "Staging") with { QuestionId = id }, token);
-            Assert.Equal("ignored/stale_mcp_elicitation", await Disposition(fixture, stale.Id));
-            Assert.Equal("That MCP request for input is no longer pending. Please use the current conversation instead.", await Reply(fixture, stale.Id));
-            var cancelPress = await ReceiveAndProcessAsync(fixture, Envelope("interaction:3", "allowed", "cancel") with { QuestionId = secondId }, token);
-            Assert.Equal("cancel", (await second.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
-            Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, cancelPress.Id));
-
-            // No answer became a turn or steering: the run's input and the conversation's runs are unchanged.
-            Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", fixture.ConversationId));
-            Assert.Equal("Ship the release", await ScalarAsync<string>(cs, "SELECT string_agg(content, '|') FROM messages WHERE run_id=@id AND role='user'", fixture.RunId));
-            Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
-        });
-
     private static async Task<IReadOnlyList<McpElicitationService.View>> McpElicitationServicePendingAsync(ElicitationFixture fixture)
     {
         await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -236,49 +145,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
         return await McpElicitationService.ListPendingAsync(connection, null, fixture.OwnerId, fixture.ConversationId,
             TestContext.Current.CancellationToken);
     }
-
-    [PostgreSqlFact]
-    public async Task OtherRequestsAreAWebUiNoticeAndWebRunsPresentNothing() =>
-        await RunElicitationFixtureAsync("notice", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            var form = Ask(fixture, Form("Tell me about the release", """
-                {"type":"object","properties":{"version":{"type":"string","title":"Version"},"notes":{"type":"string"}}}
-                """), token);
-            var formId = await PendingAsync(fixture, "Tell me about the release");
-            Assert.Equal("notice", await ScalarAsync<string>(cs,
-                "SELECT presentation->>'kind' FROM channel_outbox WHERE source_elicitation_id=@id AND NOT presentation_pending", formId));
-            var content = await ScalarAsync<string>(cs, "SELECT content FROM channel_outbox WHERE source_elicitation_id=@id", formId);
-            Assert.StartsWith("MCP server 'deploy' asks: Tell me about the release\n\nIts form has 2 fields (Version, notes)", content, StringComparison.Ordinal);
-            Assert.Contains("Open this conversation in the Harness web UI to answer it.", content, StringComparison.Ordinal);
-            // Text is not an answer to a notice: it stays an ordinary message (here: waiting for the run).
-            var text = await ReceiveAndProcessAsync(fixture, Envelope("text", "allowed", "1"), token);
-            Assert.StartsWith("received/waiting_for_", await Disposition(fixture, text.Id), StringComparison.Ordinal);
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
-                text.Id, fixture.OwnerId);
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, formId, "decline", null, token));
-            await form.WaitAsync(TimeSpan.FromSeconds(10), token);
-
-            // A URL request never puts its link into the channel.
-            const string url = "https://auth.example.com/consent?state=SECRET-STATE";
-            var link = Ask(fixture, new McpElicitationRequest("url", $"Open {url} to connect your account", null, url), token);
-            var linkId = await PendingAsync(fixture, $"Open {url} to connect your account");
-            var delivery = await ScalarAsync<string>(cs, "SELECT content || presentation::text FROM channel_outbox WHERE source_elicitation_id=@id", linkId);
-            Assert.DoesNotContain("auth.example.com", delivery, StringComparison.Ordinal);
-            Assert.DoesNotContain("SECRET-STATE", delivery, StringComparison.Ordinal);
-            Assert.Contains("The link is shown only in the Harness web UI", delivery, StringComparison.Ordinal);
-            Assert.Equal("cancelled", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, linkId, "cancel", null, token));
-            await link.WaitAsync(TimeSpan.FromSeconds(10), token);
-
-            // A run started elsewhere (the Web: no channel origin) presents nothing in the channel.
-            await ExecuteAsync(cs, "UPDATE runs SET channel_origin_event_id=NULL WHERE id=@id", fixture.RunId, fixture.OwnerId);
-            var web = Ask(fixture, Form("Asked from the web?", EnumSchema), token);
-            var webId = await PendingAsync(fixture, "Asked from the web?", presented: false);
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, webId, "decline", null, token));
-            // The answer completes only after every observer has run.
-            await web.WaitAsync(TimeSpan.FromSeconds(10), token);
-            Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_elicitation_id=@id", webId));
-        });
 
     // --- Retiring the question card once its request is no longer pending -------------------
 
@@ -319,247 +185,385 @@ public sealed partial class ChannelTransportPostgreSqlTests
         ScalarAsync<bool>(fixture.ConnectionString,
             "SELECT elicitation_retired_at IS NOT NULL FROM channel_outbox WHERE source_elicitation_id=@id", elicitationId);
 
-    [PostgreSqlFact]
-    public async Task TheWebAnswerRouteValidatesItsBodyAndRepliesWithTheSettledStatus() =>
-        await RunElicitationFixtureAsync("route", async (fixture, token) =>
-        {
-            // The route answers through the application's service, which holds the waiting call.
-            var service = fixture.Services.GetRequiredService<McpElicitationService>();
-            var asked = Ask(fixture, Form("Which target?", EnumSchema), token, service);
-            var id = await PendingAsync(fixture, "Which target?", presented: false);
-            var path = $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{id}";
-            async Task<JsonElement> PostAsync(object body, HttpStatusCode expected) =>
-                await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(path, body, token), expected);
+    /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelMcpElicitationPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task ASimpleRequestIsAQuestionWhoseAnswersResolveItWithoutWaitingForTheRun() =>
+            await RunElicitationFixtureAsync("question", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                // An earlier message waits for the active run: answers must not queue behind it.
+                var waiting = await ReceiveAndProcessAsync(fixture, Envelope("waiting", "allowed", "Also check the logs"), token);
+                Assert.StartsWith("received/waiting_for_", await Disposition(fixture, waiting.Id), StringComparison.Ordinal);
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                    waiting.Id, fixture.OwnerId);
 
-            McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "staging" }, extra = 1 }, HttpStatusCode.BadRequest), "extra");
-            McpWireContract.BadRequest(await PostAsync(new { action = "approve" }, HttpStatusCode.BadRequest), "action");
-            McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "moon" } }, HttpStatusCode.BadRequest), "content.target");
-            var unknown = await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(
-                $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{Guid.NewGuid()}", new { action = "decline" }, token), HttpStatusCode.NotFound);
-            Assert.Equal(["error"], unknown.EnumerateObject().Select(property => property.Name));
-            var answered = await PostAsync(new { action = "accept", content = new { target = "staging" } }, HttpStatusCode.OK);
-            Assert.Equal((id, "accepted"), (answered.GetProperty("id").GetGuid(), answered.GetProperty("status").GetString()));
-            Assert.Equal(["id", "status"], answered.EnumerateObject().Select(property => property.Name));
-            Assert.Equal("accept", (await asked).Action);
-            McpWireContract.Conflict(await PostAsync(new { action = "decline" }, HttpStatusCode.Conflict));
-        });
+                // Enum: presented as a question naming the server, answered with its button.
+                var answered = Ask(fixture, Form("Where should it go?", EnumSchema), token);
+                var id = await PendingAsync(fixture, "Where should it go?");
+                var presentation = JsonDocument.Parse(await ScalarAsync<string>(cs,
+                    "SELECT presentation::text FROM channel_outbox WHERE source_elicitation_id=@id AND NOT presentation_pending", id)).RootElement;
+                Assert.Equal("question", presentation.GetProperty("kind").GetString());
+                var question = presentation.GetProperty("question");
+                Assert.Equal(id.ToString("D"), question.GetProperty("id").GetString());
+                Assert.Equal("MCP server 'deploy' asks: Where should it go?\n\nTarget", question.GetProperty("prompt").GetString());
+                Assert.Equal(["Staging", "Production", "Decline request", "Cancel request"],
+                    question.GetProperty("choices").EnumerateArray().Select(choice => choice.GetProperty("label").GetString()));
+                // It replies to the message that started the run, like the run's own replies.
+                Assert.Equal(await ScalarAsync<Guid>(cs, "SELECT channel_origin_event_id FROM runs WHERE id=@id", fixture.RunId),
+                    await ScalarAsync<Guid>(cs, "SELECT source_event_id FROM channel_outbox WHERE source_elicitation_id=@id", id));
+                Assert.StartsWith("MCP server 'deploy' asks: Where should it go?\n\nTarget\n\n1. Staging\n2. Production\n3. Decline request",
+                    await ScalarAsync<string>(cs, "SELECT content FROM channel_outbox WHERE source_elicitation_id=@id", id), StringComparison.Ordinal);
 
-    [PostgreSqlFact]
-    public async Task AQuestionCardIsRetiredWithItsOutcomeOnceItsRequestIsAnsweredAnywhere() =>
-        await RunElicitationFixtureAsync("retire-answer", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            // Answered in the web UI: the card is retired with the outcome, once.
-            var answered = Ask(fixture, Form("Where should it go?", EnumSchema), token);
-            var id = await PendingAsync(fixture, "Where should it go?");
-            await SentAsync(fixture, id, "card-1");
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
-            Assert.False(await RetiredAsync(fixture, id), "a pending request keeps its card");
-            Assert.Equal("accepted", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "accept",
-                JsonSerializer.SerializeToElement(new { target = "staging" }), token));
-            Assert.Equal("accept", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            var retired = Assert.Single(fixture.Cards.Retired);
-            Assert.Equal(("group", "server", "channel", null), (retired.ConversationKind, retired.Address.ScopeId, retired.Address.ConversationId,
-                retired.Address.ThreadId));
-            Assert.Equal(("card-1", id.ToString("D"), "Request answered"), (retired.NativeMessageId, retired.QuestionId, retired.Outcome));
-            Assert.NotNull(retired.SentAt);
-            Assert.True(await RetiredAsync(fixture, id));
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Single(fixture.Cards.Retired);
+                var press = await ReceiveAndProcessAsync(fixture, Envelope("interaction:1", "allowed", "Production") with { QuestionId = id }, token);
+                var response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                Assert.Equal(("accept", "production"), (response.Action, response.Content!["target"].GetString()));
+                Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, press.Id));
+                Assert.True(await ScalarAsync<bool>(cs, "SELECT run_id IS NULL FROM channel_inbound_events WHERE id=@id", press.Id));
+                Assert.Equal("Sent “Production” to MCP server 'deploy'.", await Reply(fixture, press.Id));
+                Assert.Equal("accepted", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
 
-            // Answered with the card's own control: retired too (Cloak already removed the controls), and
-            // the confirmation is the only message posted for the answer.
-            fixture.Cards.Retired.Clear();
-            answered = Ask(fixture, Form("Which region?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Which region?");
-            await SentAsync(fixture, id, "card-2");
-            var press = await ReceiveAndProcessAsync(fixture, Envelope("interaction:retire", "allowed", "Production") with { QuestionId = id }, token);
-            Assert.Equal("accept", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal(("card-2", "Request answered"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
-            Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_event_id=@id", press.Id));
-            Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_elicitation_id=@id", id));
+                // Boolean: a numbered reply.
+                answered = Ask(fixture, Form("Proceed with the rollout?",
+                    """{"type":"object","properties":{"confirm":{"type":"boolean","title":"Proceed"}}}"""), token);
+                id = await PendingAsync(fixture, "Proceed with the rollout?");
+                var numbered = await ReceiveAndProcessAsync(fixture, Envelope("yes", "allowed", "1"), token);
+                response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                Assert.Equal(("accept", JsonValueKind.True), (response.Action, response.Content!["confirm"].ValueKind));
+                Assert.Equal("Sent “Yes” to MCP server 'deploy'.", await Reply(fixture, numbered.Id));
 
-            // Declined in the web UI; a channel that has lost the card settles it without retrying.
-            fixture.Cards.Retired.Clear();
-            answered = Ask(fixture, Form("Which zone?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Which zone?");
-            await SentAsync(fixture, id, "card-3");
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
-            await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
-            fixture.Cards.Gone = true;
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.True(await RetiredAsync(fixture, id));
-            Assert.Equal("Cloak could not find the question card in its conversation.", await ScalarAsync<string>(cs,
-                "SELECT elicitation_retirement_error FROM channel_outbox WHERE source_elicitation_id=@id", id));
-            fixture.Cards.Gone = false;
+                // Decline by its number, cancel by its label (ignoring case).
+                answered = Ask(fixture, Form("Which region?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Which region?");
+                var decline = await ReceiveAndProcessAsync(fixture, Envelope("decline", "allowed", "3"), token);
+                response = await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                Assert.Equal("decline", response.Action);
+                Assert.Null(response.Content);
+                Assert.Equal("Declined the request from MCP server 'deploy'.", await Reply(fixture, decline.Id));
+                answered = Ask(fixture, Form("Which region now?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Which region now?");
+                var cancel = await ReceiveAndProcessAsync(fixture, Envelope("cancel", "allowed", "cancel REQUEST"), token);
+                Assert.Equal("cancel", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
+                Assert.Equal("Cancelled the request from MCP server 'deploy'.", await Reply(fixture, cancel.Id));
 
-            // A card still queued when its request is answered is retired once it has been sent.
-            answered = Ask(fixture, Form("Which rack?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Which rack?");
-            Assert.Equal("cancelled", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "cancel", null, token));
-            await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
-            await SentAsync(fixture, id, "card-4");
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal(("card-4", "Request cancelled"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+                // While a question is pending, other text is not an answer and keeps its FIFO place.
+                answered = Ask(fixture, Form("Last question?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Last question?");
+                var chatter = await ReceiveAndProcessAsync(fixture, Envelope("chatter", "allowed", "What is going on?"), token);
+                Assert.Equal("received/waiting_for_earlier_message", await Disposition(fixture, chatter.Id));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                    chatter.Id, fixture.OwnerId);
+                // With two questions pending a typed number is ambiguous, so it is not an answer either.
+                var second = Ask(fixture, Form("Another question?", EnumSchema), token);
+                var secondId = await PendingAsync(fixture, "Another question?");
+                var ambiguous = await ReceiveAndProcessAsync(fixture, Envelope("ambiguous", "allowed", "1"), token);
+                Assert.Equal("received/waiting_for_earlier_message", await Disposition(fixture, ambiguous.Id));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                    ambiguous.Id, fixture.OwnerId);
+                Assert.Equal(2, (await McpElicitationServicePendingAsync(fixture)).Count);
 
-            // Notices have no controls and are left as posted.
-            var form = Ask(fixture, Form("Tell me more", """{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"""), token);
-            var noticeId = await PendingAsync(fixture, "Tell me more");
-            await SentAsync(fixture, noticeId, "notice-1");
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, noticeId, "decline", null, token));
-            await form.WaitAsync(TimeSpan.FromSeconds(10), token);
-            fixture.Cards.Retired.Clear();
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
-            Assert.False(await RetiredAsync(fixture, noticeId));
-        });
+                // A control of a request answered elsewhere (the web UI) is stale.
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
+                Assert.Equal("decline", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
+                var stale = await ReceiveAndProcessAsync(fixture, Envelope("interaction:2", "allowed", "Staging") with { QuestionId = id }, token);
+                Assert.Equal("ignored/stale_mcp_elicitation", await Disposition(fixture, stale.Id));
+                Assert.Equal("That MCP request for input is no longer pending. Please use the current conversation instead.", await Reply(fixture, stale.Id));
+                var cancelPress = await ReceiveAndProcessAsync(fixture, Envelope("interaction:3", "allowed", "cancel") with { QuestionId = secondId }, token);
+                Assert.Equal("cancel", (await second.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
+                Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, cancelPress.Id));
 
-    [PostgreSqlFact]
-    public async Task QuestionCardsOfExpiredAndRestartClosedRequestsAreRetiredAndFailuresAreBounded() =>
-        await RunElicitationFixtureAsync("retire-expiry", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            var wake = new ChannelMcpElicitationCardWakeSignal();
-            var presenter = new ChannelMcpElicitationPresenter(new ConfigurationBuilder()
-                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build(),
-                new ChannelTransportWakeSignal(), wake);
-            // Expired by the service: its resolution wakes the card worker, which retires the card as expired.
-            var quick = McpTestServices.Elicitations(fixture.Store, fixture.Broadcaster, TimeSpan.FromSeconds(3), presenter);
-            var expiring = Ask(fixture, Form("Ship now?", EnumSchema), token, quick);
-            var id = await PendingAsync(fixture, "Ship now?");
-            await SentAsync(fixture, id, "card-expired");
-            Assert.Equal("decline", (await expiring.WaitAsync(TimeSpan.FromSeconds(15), token)).Action);
-            Assert.Equal("expired", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
-            Assert.True(await wake.WaitAsync(TimeSpan.Zero, token), "the resolution woke the card worker");
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.StartsWith("Request expired: Not answered within", Assert.Single(fixture.Cards.Retired).Outcome, StringComparison.Ordinal);
+                // No answer became a turn or steering: the run's input and the conversation's runs are unchanged.
+                Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", fixture.ConversationId));
+                Assert.Equal("Ship the release", await ScalarAsync<string>(cs, "SELECT string_agg(content, '|') FROM messages WHERE run_id=@id AND role='user'", fixture.RunId));
+                Assert.Equal("received", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", waiting.Id));
+            });
 
-            // Past its expiry with its row still pending (nobody closed it): it can no longer be answered,
-            // so its card is retired as expired too.
-            fixture.Cards.Retired.Clear();
-            _ = Ask(fixture, Form("Ship later?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Ship later?");
-            await SentAsync(fixture, id, "card-stuck");
-            await ExecuteAsync(cs, "UPDATE mcp_elicitations SET expires_at=clock_timestamp() - interval '1 second' WHERE id=@id", id, fixture.OwnerId);
-            var refused = await Assert.ThrowsAsync<McpException>(() => fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id,
-                "decline", null, token));
-            Assert.Equal("elicitation_closed", refused.Code);
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal(("card-stuck", "Request expired"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+        [PostgreSqlFact]
+        public async Task OtherRequestsAreAWebUiNoticeAndWebRunsPresentNothing() =>
+            await RunElicitationFixtureAsync("notice", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                var form = Ask(fixture, Form("Tell me about the release", """
+                    {"type":"object","properties":{"version":{"type":"string","title":"Version"},"notes":{"type":"string"}}}
+                    """), token);
+                var formId = await PendingAsync(fixture, "Tell me about the release");
+                Assert.Equal("notice", await ScalarAsync<string>(cs,
+                    "SELECT presentation->>'kind' FROM channel_outbox WHERE source_elicitation_id=@id AND NOT presentation_pending", formId));
+                var content = await ScalarAsync<string>(cs, "SELECT content FROM channel_outbox WHERE source_elicitation_id=@id", formId);
+                Assert.StartsWith("MCP server 'deploy' asks: Tell me about the release\n\nIts form has 2 fields (Version, notes)", content, StringComparison.Ordinal);
+                Assert.Contains("Open this conversation in the Harness web UI to answer it.", content, StringComparison.Ordinal);
+                // Text is not an answer to a notice: it stays an ordinary message (here: waiting for the run).
+                var text = await ReceiveAndProcessAsync(fixture, Envelope("text", "allowed", "1"), token);
+                Assert.StartsWith("received/waiting_for_", await Disposition(fixture, text.Id), StringComparison.Ordinal);
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET available_at=clock_timestamp() + interval '1 hour' WHERE id=@id",
+                    text.Id, fixture.OwnerId);
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, formId, "decline", null, token));
+                await form.WaitAsync(TimeSpan.FromSeconds(10), token);
 
-            // Closed at startup (requests live in the process): retired after the restart, with why.
-            fixture.Cards.Retired.Clear();
-            _ = Ask(fixture, Form("Ship tomorrow?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Ship tomorrow?");
-            await SentAsync(fixture, id, "card-restart");
-            var restarted = McpTestServices.Elicitations(fixture.Store, fixture.Broadcaster, TimeSpan.FromMinutes(2), presenter);
-            await restarted.StartAsync(token);
-            Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal(("card-restart", "Request cancelled: Harness restarted before an answer."),
-                (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Single(fixture.Cards.Retired);
+                // A URL request never puts its link into the channel.
+                const string url = "https://auth.example.com/consent?state=SECRET-STATE";
+                var link = Ask(fixture, new McpElicitationRequest("url", $"Open {url} to connect your account", null, url), token);
+                var linkId = await PendingAsync(fixture, $"Open {url} to connect your account");
+                var delivery = await ScalarAsync<string>(cs, "SELECT content || presentation::text FROM channel_outbox WHERE source_elicitation_id=@id", linkId);
+                Assert.DoesNotContain("auth.example.com", delivery, StringComparison.Ordinal);
+                Assert.DoesNotContain("SECRET-STATE", delivery, StringComparison.Ordinal);
+                Assert.Contains("The link is shown only in the Harness web UI", delivery, StringComparison.Ordinal);
+                Assert.Equal("cancelled", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, linkId, "cancel", null, token));
+                await link.WaitAsync(TimeSpan.FromSeconds(10), token);
 
-            // A failing channel is retried with backoff and settled after the attempt bound.
-            fixture.Cards.Retired.Clear();
-            var failing = Ask(fixture, Form("Ship never?", EnumSchema), token);
-            id = await PendingAsync(fixture, "Ship never?");
-            await SentAsync(fixture, id, "card-failing");
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
-            await failing.WaitAsync(TimeSpan.FromSeconds(10), token);
-            fixture.Cards.FailuresRemaining = 1;
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal((1, false), (await ScalarAsync<int>(cs, "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id),
-                await RetiredAsync(fixture, id)));
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired); // backing off
-            await ExecuteAsync(cs, $"UPDATE channel_outbox SET elicitation_retirement_attempts={ChannelMcpElicitationCardWorker.MaxAttempts - 1} WHERE source_elicitation_id=@id",
-                id, fixture.OwnerId);
-            var fresh = new ChannelMcpElicitationCardWorker(new ConfigurationBuilder()
-                .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build(),
-                new ChannelAdapterCatalog([fixture.Cards]), wake, new DatabaseInitializationReadiness(), TimeProvider.System,
-                NullLogger<ChannelMcpElicitationCardWorker>.Instance);
-            fixture.Cards.FailuresRemaining = 1;
-            await fresh.ReconcileOnceAsync(token);
-            Assert.True(await RetiredAsync(fixture, id), "settled after the last attempt");
-            Assert.Equal(ChannelMcpElicitationCardWorker.MaxAttempts, await ScalarAsync<int>(cs,
-                "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id));
-            Assert.Empty(fixture.Cards.Retired);
-            await restarted.StopAsync(CancellationToken.None);
-            await quick.StopAsync(CancellationToken.None);
-        });
+                // A run started elsewhere (the Web: no channel origin) presents nothing in the channel.
+                await ExecuteAsync(cs, "UPDATE runs SET channel_origin_event_id=NULL WHERE id=@id", fixture.RunId, fixture.OwnerId);
+                var web = Ask(fixture, Form("Asked from the web?", EnumSchema), token);
+                var webId = await PendingAsync(fixture, "Asked from the web?", presented: false);
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, webId, "decline", null, token));
+                // The answer completes only after every observer has run.
+                await web.WaitAsync(TimeSpan.FromSeconds(10), token);
+                Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_elicitation_id=@id", webId));
+            });
 
-    // A card whose account is not connected waits without using an attempt. It is retired as soon as that account connects
-    // again (CloakRuntimeHost reports it where it releases the account's deferred sends), not a minute later.
-    [PostgreSqlFact]
-    public async Task AQuestionCardWaitingForItsAccountIsRetiredWhenTheAccountConnects() =>
-        await RunElicitationFixtureAsync("retire-reconnect", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            var wake = fixture.Services.GetRequiredService<ChannelMcpElicitationCardWakeSignal>();
-            var asked = Ask(fixture, Form("Ship it?", EnumSchema), token);
-            var id = await PendingAsync(fixture, "Ship it?");
-            await SentAsync(fixture, id, "card-offline");
-            Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
-            await asked.WaitAsync(TimeSpan.FromSeconds(10), token);
+        [PostgreSqlFact]
+        public async Task TheWebAnswerRouteValidatesItsBodyAndRepliesWithTheSettledStatus() =>
+            await RunElicitationFixtureAsync("route", async (fixture, token) =>
+            {
+                // The route answers through the application's service, which holds the waiting call.
+                var service = fixture.Services.GetRequiredService<McpElicitationService>();
+                var asked = Ask(fixture, Form("Which target?", EnumSchema), token, service);
+                var id = await PendingAsync(fixture, "Which target?", presented: false);
+                var path = $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{id}";
+                async Task<JsonElement> PostAsync(object body, HttpStatusCode expected) =>
+                    await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(path, body, token), expected);
 
-            fixture.Cards.Disconnected = true;
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
-            Assert.Equal(0, await ScalarAsync<int>(cs,
-                "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id));
-            // The account is back, but nothing said so: the card still waits.
-            fixture.Cards.Disconnected = false;
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
-            // Another account connecting does not end its wait.
-            wake.AccountConnected(Guid.NewGuid());
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Empty(fixture.Cards.Retired);
+                McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "staging" }, extra = 1 }, HttpStatusCode.BadRequest), "extra");
+                McpWireContract.BadRequest(await PostAsync(new { action = "approve" }, HttpStatusCode.BadRequest), "action");
+                McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "moon" } }, HttpStatusCode.BadRequest), "content.target");
+                var unknown = await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(
+                    $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{Guid.NewGuid()}", new { action = "decline" }, token), HttpStatusCode.NotFound);
+                Assert.Equal(["error"], unknown.EnumerateObject().Select(property => property.Name));
+                var answered = await PostAsync(new { action = "accept", content = new { target = "staging" } }, HttpStatusCode.OK);
+                Assert.Equal((id, "accepted"), (answered.GetProperty("id").GetGuid(), answered.GetProperty("status").GetString()));
+                Assert.Equal(["id", "status"], answered.EnumerateObject().Select(property => property.Name));
+                Assert.Equal("accept", (await asked).Action);
+                McpWireContract.Conflict(await PostAsync(new { action = "decline" }, HttpStatusCode.Conflict));
+            });
 
-            while (await wake.WaitAsync(TimeSpan.Zero, token)) { }
-            wake.AccountConnected(fixture.Account.Id);
-            Assert.True(await wake.WaitAsync(TimeSpan.Zero, token), "the reconnection woke the card worker");
-            await fixture.CardWorker.ReconcileOnceAsync(token);
-            Assert.Equal("card-offline", Assert.Single(fixture.Cards.Retired).NativeMessageId);
-            Assert.StartsWith("Request declined", fixture.Cards.Retired[0].Outcome, StringComparison.Ordinal);
-            Assert.True(await RetiredAsync(fixture, id));
-        });
+        [PostgreSqlFact]
+        public async Task AQuestionCardIsRetiredWithItsOutcomeOnceItsRequestIsAnsweredAnywhere() =>
+            await RunElicitationFixtureAsync("retire-answer", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                // Answered in the web UI: the card is retired with the outcome, once.
+                var answered = Ask(fixture, Form("Where should it go?", EnumSchema), token);
+                var id = await PendingAsync(fixture, "Where should it go?");
+                await SentAsync(fixture, id, "card-1");
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+                Assert.False(await RetiredAsync(fixture, id), "a pending request keeps its card");
+                Assert.Equal("accepted", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "accept",
+                    JsonSerializer.SerializeToElement(new { target = "staging" }), token));
+                Assert.Equal("accept", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                var retired = Assert.Single(fixture.Cards.Retired);
+                Assert.Equal(("group", "server", "channel", null), (retired.ConversationKind, retired.Address.ScopeId, retired.Address.ConversationId,
+                    retired.Address.ThreadId));
+                Assert.Equal(("card-1", id.ToString("D"), "Request answered"), (retired.NativeMessageId, retired.QuestionId, retired.Outcome));
+                Assert.NotNull(retired.SentAt);
+                Assert.True(await RetiredAsync(fixture, id));
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Single(fixture.Cards.Retired);
 
-    [PostgreSqlFact]
-    public async Task AChannelAnswerCommitsWithItsInboundEventOrNotAtAll() =>
-        await RunElicitationFixtureAsync("answer-atomic", async (fixture, token) =>
-        {
-            var cs = fixture.ConnectionString;
-            var answered = Ask(fixture, Form("Where to?", EnumSchema), token);
-            var id = await PendingAsync(fixture, "Where to?");
-            // The inbox's claim on the answer is lost before it is processed (its lease was taken over):
-            // nothing is answered, nothing is replied, and the request stays pending.
-            await fixture.Inbox.ReceiveAsync(fixture.Account, Envelope("interaction:lost", "allowed", "Staging") with { QuestionId = id }, token);
-            var lost = Require(await fixture.Inbox.ClaimAsync(token));
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET attempt_count=attempt_count + 1 WHERE id=@id", lost.Id, fixture.OwnerId);
-            await fixture.Worker.ProcessAsync(lost, token);
-            Assert.Equal("pending", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
-            Assert.False(answered.IsCompleted);
-            Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_event_id=@id", lost.Id));
-            Assert.Equal("processing", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", lost.Id));
+                // Answered with the card's own control: retired too (Cloak already removed the controls), and
+                // the confirmation is the only message posted for the answer.
+                fixture.Cards.Retired.Clear();
+                answered = Ask(fixture, Form("Which region?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Which region?");
+                await SentAsync(fixture, id, "card-2");
+                var press = await ReceiveAndProcessAsync(fixture, Envelope("interaction:retire", "allowed", "Production") with { QuestionId = id }, token);
+                Assert.Equal("accept", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal(("card-2", "Request answered"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+                Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_event_id=@id", press.Id));
+                Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_elicitation_id=@id", id));
 
-            // The claim that holds it answers, finishes the event and enqueues the confirmation together.
-            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET lease_until=clock_timestamp() - interval '1 second' WHERE id=@id",
-                lost.Id, fixture.OwnerId);
-            var retried = Require(await fixture.Inbox.ClaimAsync(token));
-            Assert.Equal(lost.Id, retried.Id);
-            await fixture.Worker.ProcessAsync(retried, token);
-            Assert.Equal(("accept", "staging"), ((await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action,
-                (await answered).Content!["target"].GetString()));
-            Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, lost.Id));
-            Assert.Equal("Sent “Staging” to MCP server 'deploy'.", await Reply(fixture, lost.Id));
-            Assert.Equal("accepted", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
-        });
+                // Declined in the web UI; a channel that has lost the card settles it without retrying.
+                fixture.Cards.Retired.Clear();
+                answered = Ask(fixture, Form("Which zone?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Which zone?");
+                await SentAsync(fixture, id, "card-3");
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
+                await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                fixture.Cards.Gone = true;
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.True(await RetiredAsync(fixture, id));
+                Assert.Equal("Cloak could not find the question card in its conversation.", await ScalarAsync<string>(cs,
+                    "SELECT elicitation_retirement_error FROM channel_outbox WHERE source_elicitation_id=@id", id));
+                fixture.Cards.Gone = false;
+
+                // A card still queued when its request is answered is retired once it has been sent.
+                answered = Ask(fixture, Form("Which rack?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Which rack?");
+                Assert.Equal("cancelled", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "cancel", null, token));
+                await answered.WaitAsync(TimeSpan.FromSeconds(10), token);
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+                await SentAsync(fixture, id, "card-4");
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal(("card-4", "Request cancelled"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+
+                // Notices have no controls and are left as posted.
+                var form = Ask(fixture, Form("Tell me more", """{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}}}"""), token);
+                var noticeId = await PendingAsync(fixture, "Tell me more");
+                await SentAsync(fixture, noticeId, "notice-1");
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, noticeId, "decline", null, token));
+                await form.WaitAsync(TimeSpan.FromSeconds(10), token);
+                fixture.Cards.Retired.Clear();
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+                Assert.False(await RetiredAsync(fixture, noticeId));
+            });
+
+        [PostgreSqlFact]
+        public async Task QuestionCardsOfExpiredAndRestartClosedRequestsAreRetiredAndFailuresAreBounded() =>
+            await RunElicitationFixtureAsync("retire-expiry", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                var wake = new ChannelMcpElicitationCardWakeSignal();
+                var presenter = new ChannelMcpElicitationPresenter(new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build(),
+                    new ChannelTransportWakeSignal(), wake);
+                // Expired by the service: its resolution wakes the card worker, which retires the card as expired.
+                var quick = McpTestServices.Elicitations(fixture.Store, fixture.Broadcaster, TimeSpan.FromSeconds(3), presenter);
+                var expiring = Ask(fixture, Form("Ship now?", EnumSchema), token, quick);
+                var id = await PendingAsync(fixture, "Ship now?");
+                await SentAsync(fixture, id, "card-expired");
+                Assert.Equal("decline", (await expiring.WaitAsync(TimeSpan.FromSeconds(15), token)).Action);
+                Assert.Equal("expired", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
+                Assert.True(await wake.WaitAsync(TimeSpan.Zero, token), "the resolution woke the card worker");
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.StartsWith("Request expired: Not answered within", Assert.Single(fixture.Cards.Retired).Outcome, StringComparison.Ordinal);
+
+                // Past its expiry with its row still pending (nobody closed it): it can no longer be answered,
+                // so its card is retired as expired too.
+                fixture.Cards.Retired.Clear();
+                _ = Ask(fixture, Form("Ship later?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Ship later?");
+                await SentAsync(fixture, id, "card-stuck");
+                await ExecuteAsync(cs, "UPDATE mcp_elicitations SET expires_at=clock_timestamp() - interval '1 second' WHERE id=@id", id, fixture.OwnerId);
+                var refused = await Assert.ThrowsAsync<McpException>(() => fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id,
+                    "decline", null, token));
+                Assert.Equal("elicitation_closed", refused.Code);
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal(("card-stuck", "Request expired"), (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+
+                // Closed at startup (requests live in the process): retired after the restart, with why.
+                fixture.Cards.Retired.Clear();
+                _ = Ask(fixture, Form("Ship tomorrow?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Ship tomorrow?");
+                await SentAsync(fixture, id, "card-restart");
+                var restarted = McpTestServices.Elicitations(fixture.Store, fixture.Broadcaster, TimeSpan.FromMinutes(2), presenter);
+                await restarted.StartAsync(token);
+                Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal(("card-restart", "Request cancelled: Harness restarted before an answer."),
+                    (Assert.Single(fixture.Cards.Retired).NativeMessageId, fixture.Cards.Retired[0].Outcome));
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Single(fixture.Cards.Retired);
+
+                // A failing channel is retried with backoff and settled after the attempt bound.
+                fixture.Cards.Retired.Clear();
+                var failing = Ask(fixture, Form("Ship never?", EnumSchema), token);
+                id = await PendingAsync(fixture, "Ship never?");
+                await SentAsync(fixture, id, "card-failing");
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
+                await failing.WaitAsync(TimeSpan.FromSeconds(10), token);
+                fixture.Cards.FailuresRemaining = 1;
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal((1, false), (await ScalarAsync<int>(cs, "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id),
+                    await RetiredAsync(fixture, id)));
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired); // backing off
+                await ExecuteAsync(cs, $"UPDATE channel_outbox SET elicitation_retirement_attempts={ChannelMcpElicitationCardWorker.MaxAttempts - 1} WHERE source_elicitation_id=@id",
+                    id, fixture.OwnerId);
+                var fresh = new ChannelMcpElicitationCardWorker(new ConfigurationBuilder()
+                    .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = cs }).Build(),
+                    new ChannelAdapterCatalog([fixture.Cards]), wake, new DatabaseInitializationReadiness(), TimeProvider.System,
+                    NullLogger<ChannelMcpElicitationCardWorker>.Instance);
+                fixture.Cards.FailuresRemaining = 1;
+                await fresh.ReconcileOnceAsync(token);
+                Assert.True(await RetiredAsync(fixture, id), "settled after the last attempt");
+                Assert.Equal(ChannelMcpElicitationCardWorker.MaxAttempts, await ScalarAsync<int>(cs,
+                    "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id));
+                Assert.Empty(fixture.Cards.Retired);
+                await restarted.StopAsync(CancellationToken.None);
+                await quick.StopAsync(CancellationToken.None);
+            });
+
+        // A card whose account is not connected waits without using an attempt. It is retired as soon as that account connects
+        // again (CloakRuntimeHost reports it where it releases the account's deferred sends), not a minute later.
+        [PostgreSqlFact]
+        public async Task AQuestionCardWaitingForItsAccountIsRetiredWhenTheAccountConnects() =>
+            await RunElicitationFixtureAsync("retire-reconnect", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                var wake = fixture.Services.GetRequiredService<ChannelMcpElicitationCardWakeSignal>();
+                var asked = Ask(fixture, Form("Ship it?", EnumSchema), token);
+                var id = await PendingAsync(fixture, "Ship it?");
+                await SentAsync(fixture, id, "card-offline");
+                Assert.Equal("declined", await fixture.Service.AnswerAsync(fixture.OwnerId, fixture.ConversationId, id, "decline", null, token));
+                await asked.WaitAsync(TimeSpan.FromSeconds(10), token);
+
+                fixture.Cards.Disconnected = true;
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+                Assert.Equal(0, await ScalarAsync<int>(cs,
+                    "SELECT elicitation_retirement_attempts FROM channel_outbox WHERE source_elicitation_id=@id", id));
+                // The account is back, but nothing said so: the card still waits.
+                fixture.Cards.Disconnected = false;
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+                // Another account connecting does not end its wait.
+                wake.AccountConnected(Guid.NewGuid());
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Empty(fixture.Cards.Retired);
+
+                while (await wake.WaitAsync(TimeSpan.Zero, token)) { }
+                wake.AccountConnected(fixture.Account.Id);
+                Assert.True(await wake.WaitAsync(TimeSpan.Zero, token), "the reconnection woke the card worker");
+                await fixture.CardWorker.ReconcileOnceAsync(token);
+                Assert.Equal("card-offline", Assert.Single(fixture.Cards.Retired).NativeMessageId);
+                Assert.StartsWith("Request declined", fixture.Cards.Retired[0].Outcome, StringComparison.Ordinal);
+                Assert.True(await RetiredAsync(fixture, id));
+            });
+
+        [PostgreSqlFact]
+        public async Task AChannelAnswerCommitsWithItsInboundEventOrNotAtAll() =>
+            await RunElicitationFixtureAsync("answer-atomic", async (fixture, token) =>
+            {
+                var cs = fixture.ConnectionString;
+                var answered = Ask(fixture, Form("Where to?", EnumSchema), token);
+                var id = await PendingAsync(fixture, "Where to?");
+                // The inbox's claim on the answer is lost before it is processed (its lease was taken over):
+                // nothing is answered, nothing is replied, and the request stays pending.
+                await fixture.Inbox.ReceiveAsync(fixture.Account, Envelope("interaction:lost", "allowed", "Staging") with { QuestionId = id }, token);
+                var lost = Require(await fixture.Inbox.ClaimAsync(token));
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET attempt_count=attempt_count + 1 WHERE id=@id", lost.Id, fixture.OwnerId);
+                await fixture.Worker.ProcessAsync(lost, token);
+                Assert.Equal("pending", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
+                Assert.False(answered.IsCompleted);
+                Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM channel_outbox WHERE source_event_id=@id", lost.Id));
+                Assert.Equal("processing", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", lost.Id));
+
+                // The claim that holds it answers, finishes the event and enqueues the confirmation together.
+                await ExecuteAsync(cs, "UPDATE channel_inbound_events SET lease_until=clock_timestamp() - interval '1 second' WHERE id=@id",
+                    lost.Id, fixture.OwnerId);
+                var retried = Require(await fixture.Inbox.ClaimAsync(token));
+                Assert.Equal(lost.Id, retried.Id);
+                await fixture.Worker.ProcessAsync(retried, token);
+                Assert.Equal(("accept", "staging"), ((await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action,
+                    (await answered).Content!["target"].GetString()));
+                Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, lost.Id));
+                Assert.Equal("Sent “Staging” to MCP server 'deploy'.", await Reply(fixture, lost.Id));
+                Assert.Equal("accepted", await ScalarAsync<string>(cs, "SELECT status FROM mcp_elicitations WHERE id=@id", id));
+            });
+    }
 }

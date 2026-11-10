@@ -9,10 +9,11 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureRoutes, clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -29,7 +30,8 @@ const plain = uuid(11), notes = uuid(12), c1 = uuid(31), c2 = uuid(32), c3 = uui
 const p1 = uuid(21), p2 = uuid(22), p3 = uuid(23), p4 = uuid(26), c4 = uuid(36)
 const runA = uuid(41), runB = uuid(42), runQ = uuid(43), job = uuid(51), questionTool = uuid(61), questionMessage = uuid(802)
 const providerId = uuid(62)
-const checks = [], failures = []
+// The numbered sections run concurrently (scripts/smoke-pool-fixture.mjs), each with its own context and fixture state.
+const checks = [], failures = [], sections = sectionPool()
 let server, browser
 
 const project = (id, name, overrides = {}) => ({ id, name, defaultBranch: 'main', defaultAgentId: agentA, defaultProviderId: null,
@@ -722,10 +724,9 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   await page.addInitScript(pageSetup)
   if (navigation) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  await page.route('**/*', async (handle) => {
+  await page.route(fixtureRoutes(origin), async (handle) => {
     const request = handle.request(), url = new URL(request.url())
     if (url.origin !== origin) { state.errors.push('external request: ' + url.origin); return handle.abort() }
-    if (!url.pathname.startsWith('/api/')) return handle.continue()
     state.requests.push({ method: request.method(), path: url.pathname, search: url.search, at: Date.now() })
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)
@@ -764,7 +765,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // 1. Mode switch, project creation, conversation list and creation.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     await check('Chat mode is the default and the switch shows Coding', async () => {
@@ -850,11 +851,11 @@ try {
     })
     await check('no unexpected requests or page errors (creation)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 1b. The two modes keep separate selections (the owner's report): a Conversation-mode selection never shows in
   // Coding mode and a coding conversation never shows in, or is listed by, Chat mode; both survive a reload.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
@@ -988,11 +989,11 @@ try {
     })
     await check('separate selections: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 1c. Opening a coding conversation from Chat mode (Needs input) carries the UI into Coding mode,
   // and Chat mode keeps its own selection.
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ setup: (value) => planQuestion(value, c2, agentB) })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
@@ -1008,10 +1009,10 @@ try {
     })
     await check('needs input: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
     const bar = page.locator('.coding-bar')
     const inspector = page.locator('.coding-inspector')
@@ -1265,10 +1266,10 @@ try {
     })
     await check('no unexpected requests or page errors (conversation)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
     planQuestion(state, c2, agentB)
     state.rewinds[c2] = { rewindId: uuid(96), scope: 'files', checkpointId: uuid(103), sequence: 3, restoredFileCount: 1, createdAt: stamp(9) }
@@ -1305,10 +1306,10 @@ try {
     })
     await check('no unexpected requests or page errors (reload)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3b. A git view that cannot be read is an actionable issue, and a /btw side answer is announced and rendered safely.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: coding, setup: value => {
       value.codingReadFailures[c1] = 1
       // One settled turn, so its message can be edited and resent.
@@ -1395,10 +1396,10 @@ try {
     })
     await check('no unexpected requests or page errors (issues and side answers)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3c. A failed project list read: the alert and Retry sit beside the Projects list, which owns only its items.
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ navigation: coding, setup: value => { value.projectsUnavailable = true } })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const roles = () => rail.getByRole('list', { name: 'Projects' }).evaluate(list => [...list.children].map(child => child.getAttribute('role')))
@@ -1412,12 +1413,12 @@ try {
     })
     await check('no unexpected requests or page errors (project read failure)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3d. While the project list cannot be read, the selected conversation's project is shown expanded but
   // its kind is unknown: the rail must not read its storage on every update (a local project never gets
   // a storage entry, so each re-run of the rail's effect would read it again).
-  {
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.projectsUnavailable = true } })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     await check('an unlisted project is not read for storage on every rail update', async () => {
@@ -1439,11 +1440,11 @@ try {
     })
     await check('no unexpected requests or page errors (unlisted project)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3e. An archived conversation (maintenance removed its worktree and moved its branch to the archive ref):
   // the coding views say so instead of reading the live tree or the branch, and the checkpoint history stays.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.worktreeStates = { [c1]: 'removed' } } })
     const bar = page.locator('.coding-bar')
     const inspector = page.locator('.coding-inspector')
@@ -1473,10 +1474,10 @@ try {
     })
     await check('no unexpected requests or page errors (archived worktree)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 4. Project terminals: open, stream, type, resize, reconnect by offset, dropped output, exit, Plan refusal, read-only.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
     const bar = page.locator('.coding-bar')
     const inspector = page.locator('.coding-inspector')
@@ -1534,8 +1535,11 @@ try {
       assert.equal(terminalInput(state, first.id), 'ls -la\ré€\x1b', 'Escape still reaches the shell, the Tab does not')
     })
     await check('a dropped connection reattaches from its output offset; skipped output is marked', async () => {
+      // The reconnect waits a random 0-1 s, so its stream is held open until "Reconnecting…" has been seen.
+      await page.evaluate(() => { window.__holdEventStreams = new Promise(resolve => { window.__releaseEventStreams = resolve }) })
       await page.evaluate((id) => window.__sources.find(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)).onerror(new Event('error')), first.id)
       await inspector.getByText('Reconnecting…').waitFor()
+      await page.evaluate(() => { window.__holdEventStreams = null; window.__releaseEventStreams() })
       await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.endsWith(`/terminals/${id}/events?offset=18`)), first.id, { timeout: 5000 })
       await emitFrame(first, 'terminal-output', frame(first, { output: 'total 48\r\n', startOffset: 2_000_000, nextOffset: 2_000_010, outputBytes: 2_000_010 }))
       await page.waitForFunction(() => document.querySelector('.coding-terminal-view .xterm-rows')?.textContent?.includes('earlier output is no longer retained'))
@@ -1602,10 +1606,10 @@ try {
     })
     await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 4b. Problems: cached project-wide diagnostics, freshness, checks, grouping, filter, paging, re-run polling and empty states.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: addProblems })
     const inspector = page.locator('.coding-inspector')
     const pane = inspector.locator('.problems-pane')
@@ -1741,10 +1745,10 @@ try {
     })
     await check('problems: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 5. Remote project storage: NFS and SMB creation, settings, credential replacement, offline state and recovery.
-  {
+  sections.add(async () => {
     const { context, page, state, shot } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     await rail.getByRole('button', { name: 'Coding', exact: true }).click()
@@ -1899,8 +1903,8 @@ try {
     })
     await check('storage: no unexpected requests or page errors (creation and settings)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject })
     const bar = page.locator('.coding-bar')
     const inspector = page.locator('.coding-inspector')
@@ -1976,10 +1980,10 @@ try {
     })
     await check('storage: no unexpected requests or page errors (offline and recovery)', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 6. Phone layouts and the forced-colors palette.
-  {
+  sections.add(async () => {
     const { context, page, state, overflow } = await open({ viewport: { width: 390, height: 844 } })
     await check('phone: switching to a mode without a selection keeps the rail shown, and its content is the empty state', async () => {
       await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
@@ -1993,7 +1997,7 @@ try {
     })
     await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
   // Subagents under the composer: Main first, live rates, drill-down into a child's live transcript, Back to Main,
   // finished children cleared at the parent's next turn, the coding variant, phones and forced colors.
   const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
@@ -2003,7 +2007,7 @@ try {
     `/conversations/${conversationId}/events`)
   // An entry's name is its handle and title, then status, usage and rate; Main has no handle.
   const entry = (page, name) => page.locator('.subagent-entries').getByRole('button', { name: new RegExp(`^(?:[a-z0-9-]+)?${name}`) })
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addSubagents(s, plain, agentA) })
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
     await emitState(plain, agentA)
@@ -2154,9 +2158,9 @@ try {
     })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
   // The whole team as a tree (nested members under their parents, an orphan at the top) and its read-only Team messages view.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addTeam(s, plain, agentA) })
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
     await emitState(plain, agentA)
@@ -2242,8 +2246,8 @@ try {
     })
     await check('team: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: s => addSubagents(s, c1, agentA) })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
@@ -2315,10 +2319,10 @@ try {
     })
     await check('subagents (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
   // The bottom lock in Coding mode and in a subagent's transcript (test-scroll-lock.mjs covers Chat mode): each opens at its
   // bottom, follows growth there, and switching conversations or modes, or coming Back to Main, keeps it.
-  {
+  sections.add(async () => {
     const paragraph = 'The step records what changed, why, and the checks that verified it before the next one started.'
     const filler = (conversationId, title, base) => Array.from({ length: 36 }, (_, i) => ({ id: uuid(base + i), conversationId, runId: null,
       runSequence: null, role: i % 2 ? 'assistant' : 'user', content: `${title} ${i + 1}. ${paragraph}`,
@@ -2407,8 +2411,8 @@ try {
     })
     await check('scroll lock (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ search: `?agent=${agentA}&conversation=${childConversations.running}`,
       setup: s => addSubagents(s, plain, agentA) })
     await check('subagents: a link to a child opens its parent with the child shown, in the parent’s mode', async () => {
@@ -2428,8 +2432,8 @@ try {
     })
     await check('subagents (link): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: { ...coding, conversationId: childConversations.finished },
       setup: s => addSubagents(s, c1, agentA) })
     await check('subagents (coding): a restored child opens inside its coding parent; neither rail lists children', async () => {
@@ -2445,8 +2449,8 @@ try {
     })
     await check('subagents (restored): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  for (const width of [390, 320]) {
+  })
+  for (const width of [390, 320]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: chat,
       setup: s => addSubagents(s, plain, agentA) })
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
@@ -2470,8 +2474,8 @@ try {
     })
     await check(`subagents phone ${width}px: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addSubagents(s, plain, agentA), forcedColors: 'active' })
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
     await emitState(plain, agentA)
@@ -2488,8 +2492,8 @@ try {
     })
     await check('subagents forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  for (const width of [390, 320]) {
+  })
+  for (const width of [390, 320]) sections.add(async () => {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
@@ -2578,8 +2582,8 @@ try {
       await check(`phone ${width}px storage: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
       await context.close()
     }
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding, forcedColors: 'active' })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
@@ -2593,8 +2597,8 @@ try {
     })
     await check('forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
-  {
+  })
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject, forcedColors: 'active' })
     await page.locator('#messages-title', { hasText: 'Tune the build' }).waitFor()
     await emitState(c4, agentA)
@@ -2608,10 +2612,12 @@ try {
     })
     await check('forced colors storage: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
+  await sections.settle()
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
 } finally {
+  await sections.settle().catch(() => {})
   await Promise.allSettled([browser?.close(), server?.close()])
 }
 console.log(JSON.stringify({ checks, failures, node: process.version, chromium: browser?.version(),

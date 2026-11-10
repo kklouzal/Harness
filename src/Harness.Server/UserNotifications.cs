@@ -772,9 +772,16 @@ internal sealed class UserNotificationWorker(
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
     private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
     private readonly OwnerRotation _rotation = new();
+    // Who releases the push transport: nobody yet, the loop (it entered first), or already released.
+    private const int TransportUnclaimed = 0, TransportOwnedByLoop = 1, TransportReleased = 2;
+    private int _transport;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        // Dispose released the transport before the loop got to run: it must not use it.
+        // Dispose has cancelled the token by then, so this ends canceled as the loop would have.
+        if (Interlocked.CompareExchange(ref _transport, TransportOwnedByLoop, TransportUnclaimed) != TransportUnclaimed)
+            throw new OperationCanceledException(stoppingToken);
         try
         {
             await readiness.WaitAsync(stoppingToken);
@@ -805,23 +812,23 @@ internal sealed class UserNotificationWorker(
                 await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
         }
-        finally { _push?.Dispose(); }
+        finally
+        {
+            Volatile.Write(ref _transport, TransportReleased);
+            _push?.Dispose();
+        }
     }
 
+    // The push transport is released before ExecuteTask completes, whichever way the service ends. A loop that
+    // entered holds it until its finally, which runs before its task completes. .NET 10 starts ExecuteAsync through
+    // Task.Run with the stopping token, so a service disposed before the thread pool ran it completes canceled
+    // without entering ExecuteAsync: Dispose claims the transport first and releases it before returning, and a
+    // loop that starts after that returns without touching it. Never-started services release it here too.
     public override void Dispose()
     {
         base.Dispose();
-        // An active loop retains its signing/client resources until its finally
-        // joins. Never-started or completed services have no outstanding borrow.
-        // .NET 10 starts ExecuteAsync through Task.Run with the stopping token, so a
-        // service stopped before the thread pool ran it completes canceled without
-        // entering ExecuteAsync or its finally; release on completion in that case.
-        // Transport disposal is idempotent if the loop's finally released it first.
-        var execution = ExecuteTask;
-        if (execution is null || execution.IsCompleted) _push?.Dispose();
-        else if (_push is { } push)
-            _ = execution.ContinueWith(static (_, state) => ((WebPushTransport)state!).Dispose(), push,
-                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        if (Interlocked.CompareExchange(ref _transport, TransportReleased, TransportUnclaimed) == TransportUnclaimed)
+            _push?.Dispose();
     }
 
     // One round trip for an owner with nothing due: enqueue due reminders, claim events to publish,

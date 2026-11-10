@@ -230,7 +230,7 @@ internal static class DenyRuleEndpoints
         };
     }
 
-    private sealed record RuleRequest(
+    internal sealed record RuleRequest(
         string? Scope,
         Guid? ProjectId,
         Guid? AgentId,
@@ -243,7 +243,7 @@ internal static class DenyRuleEndpoints
         int? Position,
         long? ExpectedRevision);
 
-    private sealed record EvaluateRequest(
+    internal sealed record EvaluateRequest(
         Guid? AgentId,
         Guid? ProjectId,
         string? Command,

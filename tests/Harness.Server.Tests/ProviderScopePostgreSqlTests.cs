@@ -9,7 +9,6 @@ namespace Harness.Server.Tests;
 
 // AC13, AC14, AC21, AC22, AC24, AC25, AC87: the fixed provider scope through the routes and the database, with two
 // Users and two Administrators. Application code runs as the restricted serving role.
-[Collection(InstanceScope.Name)]
 public sealed class ProviderScopePostgreSqlTests
 {
     private static string Cs => InstanceScope.ConnectionString!;

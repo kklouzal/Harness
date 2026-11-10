@@ -64,51 +64,6 @@ public sealed class ProviderVisualInputTests
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ModelVisualRestrictionFailsBeforeFileReadInBothExecutionModes(bool inline)
-    {
-        var fixture = await CreateFixture();
-        try
-        {
-            await ConfigureCodexProvider(fixture);
-            var turns = 0;
-            var inner = new DelegateTurnExecutor(async (_, request, token) =>
-            {
-                turns++;
-                var call = new HarnessToolCall("model-view", MediaViewTool.Name, "{\"path\":\"does-not-exist.png\"}");
-                if (inline)
-                {
-                    var result = await request.OrderedToolCallback!(new(call, []), token);
-                    Assert.False(result.Success);
-                    Assert.Null(result.Image);
-                    Assert.Contains("No media was read or sent", result.Content);
-                    return new("restricted-thread", "restricted-turn", "Image viewing unavailable.", null, [],
-                        new(null, null, null), HarnessFinishReason.Completed);
-                }
-                if (turns == 1)
-                    return new(null, null, null, null, [call], new(null, null, null), HarnessFinishReason.ToolCalls);
-                var receipt = Assert.Single(request.Messages, message => message.ToolCallId == call.CallId);
-                Assert.Contains("No media was read or sent", receipt.Content);
-                Assert.All(request.Messages, message => Assert.False(message.HasMediaInput));
-                return new(null, null, "Image viewing unavailable.", null, [], new(null, null, null), HarnessFinishReason.Completed);
-            }, supportsImageToolResults: true, supportsVideoToolResults: true);
-            var executor = new RestrictedVisualExecutor(inner);
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
-                providerTurnExecutor: executor, providerPromptMetrics: inline ? null : new RuntimeStatusPromptMetrics(),
-                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100),
-                providerCapabilities: inline
-                    ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
-                    : ProviderCapabilities.DeferredToolExecution);
-            Assert.Equal(1, executor.SupportCalls);
-            Assert.Equal(inline ? 1 : 2, turns);
-            Assert.Equal(claim.ProviderModel, executor.SelectedModel);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
     private sealed class RestrictedVisualExecutor(IProviderTurnExecutor inner) : IProviderTurnExecutor
     {
         public string ProviderType => inner.ProviderType;
@@ -125,5 +80,54 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
             CancellationToken cancellationToken) => inner.ExecuteTurnAsync(provider, request, cancellationToken);
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ProviderVisualInputCases
+    {
+        [PostgreSqlTheory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task ModelVisualRestrictionFailsBeforeFileReadInBothExecutionModes(bool inline)
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var turns = 0;
+                var inner = new DelegateTurnExecutor(async (_, request, token) =>
+                {
+                    turns++;
+                    var call = new HarnessToolCall("model-view", MediaViewTool.Name, "{\"path\":\"does-not-exist.png\"}");
+                    if (inline)
+                    {
+                        var result = await request.OrderedToolCallback!(new(call, []), token);
+                        Assert.False(result.Success);
+                        Assert.Null(result.Image);
+                        Assert.Contains("No media was read or sent", result.Content);
+                        return new("restricted-thread", "restricted-turn", "Image viewing unavailable.", null, [],
+                            new(null, null, null), HarnessFinishReason.Completed);
+                    }
+                    if (turns == 1)
+                        return new(null, null, null, null, [call], new(null, null, null), HarnessFinishReason.ToolCalls);
+                    var receipt = Assert.Single(request.Messages, message => message.ToolCallId == call.CallId);
+                    Assert.Contains("No media was read or sent", receipt.Content);
+                    Assert.All(request.Messages, message => Assert.False(message.HasMediaInput));
+                    return new(null, null, "Image viewing unavailable.", null, [], new(null, null, null), HarnessFinishReason.Completed);
+                }, supportsImageToolResults: true, supportsVideoToolResults: true);
+                var executor = new RestrictedVisualExecutor(inner);
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: executor, providerPromptMetrics: inline ? null : new RuntimeStatusPromptMetrics(),
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100),
+                    providerCapabilities: inline
+                        ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
+                        : ProviderCapabilities.DeferredToolExecution);
+                Assert.Equal(1, executor.SupportCalls);
+                Assert.Equal(inline ? 1 : 2, turns);
+                Assert.Equal(claim.ProviderModel, executor.SelectedModel);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
     }
 }

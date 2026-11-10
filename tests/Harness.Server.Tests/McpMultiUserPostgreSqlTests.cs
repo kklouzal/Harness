@@ -16,7 +16,6 @@ namespace Harness.Server.Tests;
 
 // Spec 9.3, 9.4; AC11, AC22, AC23, AC98, AC99: shared MCP configuration and private consuming sessions. One real host
 // serves two or more real accounts over the restricted database role against in-process MCP and authorization servers.
-[Collection(InstanceScope.Name)]
 public sealed class McpMultiUserPostgreSqlTests
 {
     private const string Redirect = "https://harness.test/api/mcp/oauth/callback";

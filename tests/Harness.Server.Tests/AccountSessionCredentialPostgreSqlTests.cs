@@ -97,335 +97,6 @@ public sealed partial class AccountSessionPostgreSqlTests
     private static async Task<string?> CodeAsync(HttpResponseMessage response) =>
         (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("code").GetString();
 
-    // Spec 5.3: a password change ends every other session at once, not only through a stamp a later write could carry forward.
-    // A recovery-address change carries forward only the sessions that were current, so it revives none that a change fenced.
-    [PostgreSqlFact]
-    public async Task APasswordChangeEndsOtherSessionsAndAnAddressChangeRevivesNoFencedOne()
-    {
-        await using var fixture = await StartAsync();
-        var (id, username) = await fixture.AccountAsync();
-        using var owner = await fixture.LoggedInAsync(username);
-        using var stolen = await fixture.LoggedInAsync(username);
-        using (var changed = await owner.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = Password, newPassword = NextPassword }))
-            Assert.Equal(HttpStatusCode.NoContent, changed.StatusCode);
-        Assert.Equal(true, await ScalarAsync(fixture.ConnectionString, "SELECT revoked_at IS NOT NULL FROM user_sessions WHERE id=@id", Guid.Parse(stolen.Context!)));
-        using (var ended = await stolen.SendAsync(HttpMethod.Get, "/api/me"))
-            Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
-
-        // A stamp moved outside this process fences a session without revoking its row.
-        using var fenced = await fixture.LoggedInAsync(username, NextPassword);
-        await ScalarAsync(fixture.ConnectionString, "UPDATE user_credentials SET security_stamp=md5(random()::text) WHERE user_id=@id", id);
-        using var current = await fixture.LoggedInAsync(username, NextPassword);
-        using (var list = await current.SendAsync(HttpMethod.Get, "/api/account/sessions"))
-        {
-            var listed = (await list.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Select(session => session.GetProperty("id").GetString()).ToArray();
-            Assert.Equal([current.Context], listed);
-        }
-        var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
-        var capability = await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None);
-        Assert.True(await resets.CompleteEmailChangeAsync(capability, CancellationToken.None));
-        using (var still = await fenced.SendAsync(HttpMethod.Get, "/api/me"))
-            Assert.Equal(HttpStatusCode.Unauthorized, still.StatusCode);
-        using var kept = await current.SendAsync(HttpMethod.Get, "/api/me");
-        Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
-    }
-
-    // AC77: a session is created only for the credential and authorization the password was checked against. A reset or role
-    // change committing while a login verifies the old password leaves that login with nothing.
-    [PostgreSqlFact]
-    public async Task ALoginRacingACredentialOrRoleChangeGetsNoSession()
-    {
-        var hasher = new GatedHasher();
-        await using var fixture = await StartAsync(With(hasher));
-        var (id, username) = await fixture.AccountAsync();
-        foreach (var change in new[]
-        {
-            "UPDATE user_credentials SET security_stamp=md5(random()::text) WHERE user_id=@id",
-            "UPDATE users SET authorization_revision=authorization_revision+1 WHERE id=@id"
-        })
-        {
-            using var browser = fixture.Factory.NewBrowser();
-            await browser.StateAsync();
-            hasher.Hold(1);
-            var login = browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = Password });
-            await hasher.ArrivedAsync();
-            await ScalarAsync(fixture.ConnectionString, change, id);
-            hasher.Release();
-            using var response = await login;
-            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-            Assert.Equal("invalid_credentials", await CodeAsync(response));
-            Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM user_sessions WHERE user_id=@id AND revoked_at IS NULL", id));
-        }
-        using var undisturbed = await fixture.LoggedInAsync(username);
-        using var me = await undisturbed.SendAsync(HttpMethod.Get, "/api/me");
-        Assert.Equal(HttpStatusCode.OK, me.StatusCode);
-    }
-
-    // Spec 20.3: ten failures lock login. Every failure here reads the account before any of them writes, which is when a count
-    // kept on each request's copy came out as one.
-    [PostgreSqlFact]
-    public async Task ConcurrentFailuresAllCountTowardTheLockout()
-    {
-        var hasher = new GatedHasher();
-        await using var fixture = await StartAsync(With(hasher));
-        var (id, username) = await fixture.AccountAsync();
-        var browsers = Enumerable.Range(0, 10).Select(_ => fixture.Factory.NewBrowser()).ToArray();
-        try
-        {
-            foreach (var browser in browsers) await browser.StateAsync();
-            hasher.Hold(browsers.Length);
-            var attempts = browsers.Select(browser => browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = WrongPassword })).ToArray();
-            await hasher.ArrivedAsync();
-            hasher.Release();
-            foreach (var attempt in await Task.WhenAll(attempts))
-                using (attempt) Assert.Equal(HttpStatusCode.Unauthorized, attempt.StatusCode);
-        }
-        finally
-        {
-            foreach (var browser in browsers) browser.Dispose();
-        }
-        var end = Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
-        Assert.True(end > DateTime.UtcNow);
-        using var locked = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
-        Assert.Equal(HttpStatusCode.Unauthorized, locked.StatusCode);
-    }
-
-    // A password change verifies the current password, so it counts failures and honours the lockout as login does.
-    [PostgreSqlFact]
-    public async Task APasswordChangeCountsWrongPasswordsTowardTheLockout()
-    {
-        await using var fixture = await StartAsync();
-        var (id, username) = await fixture.AccountAsync();
-        using var browser = await fixture.LoggedInAsync(username);
-        for (var attempt = 0; attempt < 10; attempt++)
-        {
-            using var wrong = await browser.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = WrongPassword, newPassword = NextPassword });
-            Assert.Equal(HttpStatusCode.BadRequest, wrong.StatusCode);
-        }
-        using (var locked = await browser.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = Password, newPassword = NextPassword }))
-        {
-            Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
-            Assert.Equal("locked_out", await CodeAsync(locked));
-        }
-        Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
-        // Unchanged, and locked like any login.
-        using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
-        Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
-    }
-
-    // A failed login's update must not write back what it read: an operator recovery or an address change committing while it
-    // verified would otherwise be undone, and the old password would work again.
-    [PostgreSqlFact]
-    public async Task AFailedLoginCannotWriteBackCredentialsOrAnAddressChangedWhileItRan()
-    {
-        var hasher = new GatedHasher();
-        await using var fixture = await StartAsync(With(hasher));
-        var (id, username) = await fixture.AccountAsync();
-        async Task FailWhileAsync(Func<Task> change)
-        {
-            using var browser = fixture.Factory.NewBrowser();
-            await browser.StateAsync();
-            hasher.Hold(1);
-            var login = browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = WrongPassword });
-            await hasher.ArrivedAsync();
-            await change();
-            hasher.Release();
-            using var response = await login;
-            Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
-        }
-
-        var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
-        await FailWhileAsync(async () =>
-            Assert.True(await resets.CompleteEmailChangeAsync(await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None), CancellationToken.None)));
-        Assert.Equal(true, await ScalarAsync(fixture.ConnectionString,
-            "SELECT recovery_email_confirmed AND recovery_email='new@example.test' FROM users WHERE id=@id", id));
-
-        var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
-        await FailWhileAsync(async () => Assert.NotNull(await store.OperatorRecoverAsync(id, CancellationToken.None)));
-        Assert.Equal(true, await ScalarAsync(fixture.ConnectionString, "SELECT password_hash IS NULL FROM user_credentials WHERE user_id=@id", id));
-        using var old = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
-        Assert.Equal(HttpStatusCode.Unauthorized, old.StatusCode);
-    }
-
-    // The operator command builds its link from Accounts:PublicOrigin. Without one it must refuse before it changes anything: a
-    // recovery that revoked the password and then could not print its link would lock the person out with no way back in.
-    [PostgreSqlFact]
-    public async Task OperatorRecoveryWithoutAPublicOriginChangesNothing()
-    {
-        await using var fixture = await StartAsync();
-        var (id, username) = await fixture.AccountAsync();
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-        {
-            ["ConnectionStrings:Postgres"] = fixture.ConnectionString
-        }).Build();
-
-        Assert.Equal(78, await AccountOperatorCommand.RunAsync([AccountOperatorCommand.Recover, "--target", id.ToString("D")], configuration));
-
-        Assert.Equal(false, await ScalarAsync(fixture.ConnectionString, "SELECT password_hash IS NULL FROM user_credentials WHERE user_id=@id", id));
-        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM account_invitations WHERE user_id=@id", id));
-        using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
-        Assert.Equal(HttpStatusCode.OK, login.StatusCode);
-    }
-
-    // AC02: redemption takes the account row before the invitation, as every administrative writer does. A reissue holding the
-    // account and revoking its links then makes the redemption wait and find its link gone, instead of deadlocking with it.
-    [PostgreSqlFact]
-    public async Task ARedemptionWaitingOnAnAccountWriterFindsItsLinkRevokedInsteadOfDeadlocking()
-    {
-        await using var fixture = await StartAsync();
-        var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
-        var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
-        var issued = await store.CreatePendingAsync(admin, "n-" + Guid.NewGuid().ToString("N")[..16], "New", AccountRoles.User, CancellationToken.None);
-        fixture.Users.Add(issued!.UserId);
-
-        await using var writer = new NpgsqlConnection(fixture.ConnectionString);
-        await writer.OpenAsync();
-        await using var transaction = await writer.BeginTransactionAsync();
-        await using (var hold = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@id FOR UPDATE", writer, transaction))
-        {
-            hold.Parameters.AddWithValue("id", issued.UserId);
-            await hold.ExecuteNonQueryAsync();
-        }
-        using var scope = fixture.Factory.Services.CreateScope();
-        var redeem = store.RedeemAsync(issued.Capability, Password, scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>(), CancellationToken.None);
-        await using (var blocked = new NpgsqlCommand(
-            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", writer, transaction))
-        {
-            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-            while (await blocked.ExecuteScalarAsync() is not true)
-            {
-                Assert.True(DateTime.UtcNow < deadline, "The redemption never waited on the account row.");
-                Assert.False(redeem.IsCompleted);
-                await Task.Delay(20);
-            }
-        }
-        await using (var revoke = new NpgsqlCommand(
-            "UPDATE account_invitations SET revoked_at=clock_timestamp() WHERE user_id=@id AND consumed_at IS NULL AND revoked_at IS NULL", writer, transaction))
-        {
-            revoke.Parameters.AddWithValue("id", issued.UserId);
-            Assert.Equal(1, await revoke.ExecuteNonQueryAsync());
-        }
-        await transaction.CommitAsync();
-        var result = await redeem;
-        Assert.False(result.Succeeded);
-        Assert.Equal("capability_invalid", Assert.Single(result.Errors).Code);
-        Assert.Equal(AccountStates.Pending, (await store.GetAsync(issued.UserId, CancellationToken.None))!.State);
-    }
-
-    // Reset tokens come only from self-service recovery. Without saved mail or a verified address that route is absent, so a token
-    // reaching it anyway is refused like a forged one, and spends nothing.
-    [PostgreSqlFact]
-    public async Task AResetNeedsSavedMailAndAVerifiedAddress()
-    {
-        await using (var unmailed = await StartAsync())
-        {
-            var (id, username) = await unmailed.AccountAsync();
-            await VerifyRecoveryAddressAsync(unmailed.ConnectionString, id);
-            using var browser = unmailed.Factory.NewBrowser();
-            await browser.StateAsync();
-            using (var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete",
-                new { capability = await ResetCapabilityAsync(unmailed.Factory, id), password = NextPassword }))
-                Assert.Equal("capability_invalid", await CodeAsync(refused));
-            using var unchanged = await unmailed.Factory.NewBrowser().LoginAsync(username, Password);
-            Assert.Equal(HttpStatusCode.OK, unchanged.StatusCode);
-        }
-
-        var (schema, fixture) = await StartWithMailAsync();
-        await using var schemaScope = schema;
-        await using var fixtureScope = fixture;
-        var (accountId, accountName) = await fixture.AccountAsync();
-        using var page = fixture.Factory.NewBrowser();
-        await page.StateAsync();
-        var capability = await ResetCapabilityAsync(fixture.Factory, accountId);
-        using (var unverified = await page.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = NextPassword }))
-            Assert.Equal("capability_invalid", await CodeAsync(unverified));
-        await VerifyRecoveryAddressAsync(fixture.ConnectionString, accountId);
-        using (var completed = await page.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = NextPassword }))
-            Assert.Equal(HttpStatusCode.NoContent, completed.StatusCode);
-        using var signedIn = await fixture.Factory.NewBrowser().LoginAsync(accountName, NextPassword);
-        Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
-    }
-
-    // Spec 20.1 audits service changes; and a recovery address costs a verification mail, so its route is limited per account
-    // before it can crowd reset mail out of the bounded queue.
-    [PostgreSqlFact]
-    public async Task MailSettingChangesAreAuditedAndRecoveryAddressMailIsLimitedPerAccount()
-    {
-        var (schema, fixture) = await StartWithMailAsync();
-        await using var schemaScope = schema;
-        await using var fixtureScope = fixture;
-        var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
-        using var admin = await fixture.LoggedInAsync(adminName);
-        var settings = new { host = "mail.invalid", port = 587, fromAddress = "from@example.test" };
-        using (var saved = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings", settings))
-            Assert.Equal(HttpStatusCode.NoContent, saved.StatusCode);
-        using (var cleared = await admin.SendAsync(HttpMethod.Delete, "/api/admin/mail-settings"))
-            Assert.Equal(HttpStatusCode.NoContent, cleared.StatusCode);
-        Assert.Equal(new[] { "mail.settings.save", "mail.settings.clear" }, (string[])(await ScalarAsync(fixture.ConnectionString,
-            "SELECT array_agg(action ORDER BY id) FROM account_audit_events WHERE actor_user_id=@id AND action LIKE 'mail.%'", adminId))!);
-        using (var again = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings", settings))
-            Assert.Equal(HttpStatusCode.NoContent, again.StatusCode);
-
-        var (_, userName) = await fixture.AccountAsync();
-        using var user = await fixture.LoggedInAsync(userName);
-        for (var attempt = 0; attempt < 20; attempt++)
-        {
-            using var accepted = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = $"owner{attempt}@example.test" });
-            Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
-        }
-        using var limited = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = "one-more@example.test" });
-        Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
-    }
-
-    // Without a credential key an SMTP password cannot be stored: the Administrator is told why, and nothing is saved. A password
-    // longer than delivery can decrypt again is refused before it is stored.
-    [PostgreSqlFact]
-    public async Task AnSmtpPasswordThatCannotBeStoredIsRefusedPlainly()
-    {
-        await using var fixture = await StartAsync();
-        var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
-        using var admin = await fixture.LoggedInAsync(adminName);
-        using (var tooLong = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
-            new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = new string('p', AccountMailService.MaximumPasswordBytes + 1) }))
-            Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
-        using (var unavailable = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
-            new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = "smtp password" }))
-        {
-            Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
-            Assert.Equal("credential_storage_unavailable", await CodeAsync(unavailable));
-        }
-        Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString,
-            "SELECT count(*) FROM account_audit_events WHERE actor_user_id=@id AND action='mail.settings.save'", adminId));
-    }
-
-    // Setting the role an account already has changes nothing: no revision, and not reported as applied, so the endpoint runs
-    // none of a role change's consequences (a demotion suspends the account's channel bindings).
-    [PostgreSqlFact]
-    public async Task SettingTheRoleAnAccountAlreadyHasIsNotAChange()
-    {
-        await using var fixture = await StartAsync();
-        var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
-        var (user, _) = await fixture.AccountAsync();
-        var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
-        var revision = await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user);
-        Assert.Equal(AccountChange.Unchanged, await store.ChangeRoleAsync(admin, user, AccountRoles.User, CancellationToken.None));
-        Assert.Equal(revision, await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user));
-        Assert.Equal(AccountChange.Applied, await store.ChangeRoleAsync(admin, user, AccountRoles.Administrator, CancellationToken.None));
-    }
-
-    // A User on an administrative route is told it needs an Administrator, not asked to confirm a password first.
-    [PostgreSqlFact]
-    public async Task AUserOnAFreshGatedAdministrativeRouteLearnsTheRoleFirst()
-    {
-        await using var fixture = await StartAsync();
-        var (_, userName) = await fixture.AccountAsync();
-        using var user = await fixture.LoggedInAsync(userName);
-        fixture.Factory.Time.Advance(AccountSessionLimits.FreshAuthenticationWindow + TimeSpan.FromMinutes(1));
-        using var refused = await user.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = "n-" + Guid.NewGuid().ToString("N")[..16], role = AccountRoles.User });
-        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
-        Assert.Equal("administrator_required", await CodeAsync(refused));
-    }
-
     /// <summary>Time that moves only when a test moves it, firing whatever timers fall due on the way.</summary>
     private sealed class ManualTime : TimeProvider
     {
@@ -504,36 +175,369 @@ public sealed partial class AccountSessionPostgreSqlTests
         }
     }
 
-    // Spec 16.2, 20.3: a check that never answers fences what is live within five seconds of the last one, its wait included.
-    [Fact]
-    public async Task AC74_AnOverdueRecheckClosesLiveStreamsWithinFiveSeconds()
+    /// <summary>One of AccountSessionPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class AccountSessionCredentialPostgreSqlCases
     {
-        var token = TestContext.Current.CancellationToken;
-        Assert.True(AccountAuthorityMonitor.RecheckInterval + AccountAuthorityMonitor.RecheckDeadline <= TimeSpan.FromSeconds(5));
-        // A database that takes the connection and never answers: the check is overdue, not refused.
-        using var silent = new TcpListener(IPAddress.Loopback, 0);
-        silent.Start();
-        var accepted = silent.AcceptTcpClientAsync(token).AsTask();
-        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        // Spec 5.3: a password change ends every other session at once, not only through a stamp a later write could carry forward.
+        // A recovery-address change carries forward only the sessions that were current, so it revives none that a change fenced.
+        [PostgreSqlFact]
+        public async Task APasswordChangeEndsOtherSessionsAndAnAddressChangeRevivesNoFencedOne()
         {
-            ["ConnectionStrings:Postgres"] = $"Host=127.0.0.1;Port={((IPEndPoint)silent.LocalEndpoint).Port};Database=none;Username=none;Password=none;Timeout=60;Pooling=false"
-        }).Build();
-        var time = new ManualTime();
-        var registry = new AccountAuthorityRegistry();
-        var stream = registry.Register(Guid.NewGuid(), Guid.NewGuid());
-        using var monitor = new AccountAuthorityMonitor(configuration, registry, time, Microsoft.Extensions.Logging.Abstractions.NullLogger<AccountAuthorityMonitor>.Instance);
-        await monitor.StartAsync(token);
-        try
-        {
-            Assert.True(await time.Created.WaitAsync(TimeSpan.FromSeconds(30), token), "The monitor never started its timer.");
-            time.Advance(AccountAuthorityMonitor.RecheckInterval);
-            using var connection = await accepted.WaitAsync(TimeSpan.FromSeconds(30), token);
-            Assert.False(stream.Cancellation.IsCancellationRequested);
-            time.Advance(TimeSpan.FromSeconds(5) - AccountAuthorityMonitor.RecheckInterval);
-            var closed = new TaskCompletionSource();
-            using var registration = stream.Cancellation.Token.Register(() => closed.TrySetResult());
-            await closed.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            using var owner = await fixture.LoggedInAsync(username);
+            using var stolen = await fixture.LoggedInAsync(username);
+            using (var changed = await owner.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = Password, newPassword = NextPassword }))
+                Assert.Equal(HttpStatusCode.NoContent, changed.StatusCode);
+            Assert.Equal(true, await ScalarAsync(fixture.ConnectionString, "SELECT revoked_at IS NOT NULL FROM user_sessions WHERE id=@id", Guid.Parse(stolen.Context!)));
+            using (var ended = await stolen.SendAsync(HttpMethod.Get, "/api/me"))
+                Assert.Equal(HttpStatusCode.Unauthorized, ended.StatusCode);
+
+            // A stamp moved outside this process fences a session without revoking its row.
+            using var fenced = await fixture.LoggedInAsync(username, NextPassword);
+            await ScalarAsync(fixture.ConnectionString, "UPDATE user_credentials SET security_stamp=md5(random()::text) WHERE user_id=@id", id);
+            using var current = await fixture.LoggedInAsync(username, NextPassword);
+            using (var list = await current.SendAsync(HttpMethod.Get, "/api/account/sessions"))
+            {
+                var listed = (await list.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Select(session => session.GetProperty("id").GetString()).ToArray();
+                Assert.Equal([current.Context], listed);
+            }
+            var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
+            var capability = await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None);
+            Assert.True(await resets.CompleteEmailChangeAsync(capability, CancellationToken.None));
+            using (var still = await fenced.SendAsync(HttpMethod.Get, "/api/me"))
+                Assert.Equal(HttpStatusCode.Unauthorized, still.StatusCode);
+            using var kept = await current.SendAsync(HttpMethod.Get, "/api/me");
+            Assert.Equal(HttpStatusCode.OK, kept.StatusCode);
         }
-        finally { await monitor.StopAsync(CancellationToken.None); }
+
+        // AC77: a session is created only for the credential and authorization the password was checked against. A reset or role
+        // change committing while a login verifies the old password leaves that login with nothing.
+        [PostgreSqlFact]
+        public async Task ALoginRacingACredentialOrRoleChangeGetsNoSession()
+        {
+            var hasher = new GatedHasher();
+            await using var fixture = await StartAsync(With(hasher));
+            var (id, username) = await fixture.AccountAsync();
+            foreach (var change in new[]
+            {
+                "UPDATE user_credentials SET security_stamp=md5(random()::text) WHERE user_id=@id",
+                "UPDATE users SET authorization_revision=authorization_revision+1 WHERE id=@id"
+            })
+            {
+                using var browser = fixture.Factory.NewBrowser();
+                await browser.StateAsync();
+                hasher.Hold(1);
+                var login = browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = Password });
+                await hasher.ArrivedAsync();
+                await ScalarAsync(fixture.ConnectionString, change, id);
+                hasher.Release();
+                using var response = await login;
+                Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+                Assert.Equal("invalid_credentials", await CodeAsync(response));
+                Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM user_sessions WHERE user_id=@id AND revoked_at IS NULL", id));
+            }
+            using var undisturbed = await fixture.LoggedInAsync(username);
+            using var me = await undisturbed.SendAsync(HttpMethod.Get, "/api/me");
+            Assert.Equal(HttpStatusCode.OK, me.StatusCode);
+        }
+
+        // Spec 20.3: ten failures lock login. Every failure here reads the account before any of them writes, which is when a count
+        // kept on each request's copy came out as one.
+        [PostgreSqlFact]
+        public async Task ConcurrentFailuresAllCountTowardTheLockout()
+        {
+            var hasher = new GatedHasher();
+            await using var fixture = await StartAsync(With(hasher));
+            var (id, username) = await fixture.AccountAsync();
+            var browsers = Enumerable.Range(0, 10).Select(_ => fixture.Factory.NewBrowser()).ToArray();
+            try
+            {
+                foreach (var browser in browsers) await browser.StateAsync();
+                hasher.Hold(browsers.Length);
+                var attempts = browsers.Select(browser => browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = WrongPassword })).ToArray();
+                await hasher.ArrivedAsync();
+                hasher.Release();
+                foreach (var attempt in await Task.WhenAll(attempts))
+                    using (attempt) Assert.Equal(HttpStatusCode.Unauthorized, attempt.StatusCode);
+            }
+            finally
+            {
+                foreach (var browser in browsers) browser.Dispose();
+            }
+            var end = Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
+            Assert.True(end > DateTime.UtcNow);
+            using var locked = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
+            Assert.Equal(HttpStatusCode.Unauthorized, locked.StatusCode);
+        }
+
+        // A password change verifies the current password, so it counts failures and honours the lockout as login does.
+        [PostgreSqlFact]
+        public async Task APasswordChangeCountsWrongPasswordsTowardTheLockout()
+        {
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            using var browser = await fixture.LoggedInAsync(username);
+            for (var attempt = 0; attempt < 10; attempt++)
+            {
+                using var wrong = await browser.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = WrongPassword, newPassword = NextPassword });
+                Assert.Equal(HttpStatusCode.BadRequest, wrong.StatusCode);
+            }
+            using (var locked = await browser.SendAsync(HttpMethod.Post, "/api/account/password", new { currentPassword = Password, newPassword = NextPassword }))
+            {
+                Assert.Equal(HttpStatusCode.BadRequest, locked.StatusCode);
+                Assert.Equal("locked_out", await CodeAsync(locked));
+            }
+            Assert.IsType<DateTime>(await ScalarAsync(fixture.ConnectionString, "SELECT lockout_end FROM user_credentials WHERE user_id=@id", id));
+            // Unchanged, and locked like any login.
+            using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
+            Assert.Equal(HttpStatusCode.Unauthorized, login.StatusCode);
+        }
+
+        // A failed login's update must not write back what it read: an operator recovery or an address change committing while it
+        // verified would otherwise be undone, and the old password would work again.
+        [PostgreSqlFact]
+        public async Task AFailedLoginCannotWriteBackCredentialsOrAnAddressChangedWhileItRan()
+        {
+            var hasher = new GatedHasher();
+            await using var fixture = await StartAsync(With(hasher));
+            var (id, username) = await fixture.AccountAsync();
+            async Task FailWhileAsync(Func<Task> change)
+            {
+                using var browser = fixture.Factory.NewBrowser();
+                await browser.StateAsync();
+                hasher.Hold(1);
+                var login = browser.SendAsync(HttpMethod.Post, "/api/auth/login", new { username, password = WrongPassword });
+                await hasher.ArrivedAsync();
+                await change();
+                hasher.Release();
+                using var response = await login;
+                Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+            }
+
+            var resets = fixture.Factory.Services.GetRequiredService<AccountResetStore>();
+            await FailWhileAsync(async () =>
+                Assert.True(await resets.CompleteEmailChangeAsync(await resets.BeginEmailChangeAsync(id, "new@example.test", CancellationToken.None), CancellationToken.None)));
+            Assert.Equal(true, await ScalarAsync(fixture.ConnectionString,
+                "SELECT recovery_email_confirmed AND recovery_email='new@example.test' FROM users WHERE id=@id", id));
+
+            var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
+            await FailWhileAsync(async () => Assert.NotNull(await store.OperatorRecoverAsync(id, CancellationToken.None)));
+            Assert.Equal(true, await ScalarAsync(fixture.ConnectionString, "SELECT password_hash IS NULL FROM user_credentials WHERE user_id=@id", id));
+            using var old = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
+            Assert.Equal(HttpStatusCode.Unauthorized, old.StatusCode);
+        }
+
+        // The operator command builds its link from Accounts:PublicOrigin. Without one it must refuse before it changes anything: a
+        // recovery that revoked the password and then could not print its link would lock the person out with no way back in.
+        [PostgreSqlFact]
+        public async Task OperatorRecoveryWithoutAPublicOriginChangesNothing()
+        {
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = fixture.ConnectionString
+            }).Build();
+
+            Assert.Equal(78, await AccountOperatorCommand.RunAsync([AccountOperatorCommand.Recover, "--target", id.ToString("D")], configuration));
+
+            Assert.Equal(false, await ScalarAsync(fixture.ConnectionString, "SELECT password_hash IS NULL FROM user_credentials WHERE user_id=@id", id));
+            Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString, "SELECT count(*) FROM account_invitations WHERE user_id=@id", id));
+            using var login = await fixture.Factory.NewBrowser().LoginAsync(username, Password);
+            Assert.Equal(HttpStatusCode.OK, login.StatusCode);
+        }
+
+        // AC02: redemption takes the account row before the invitation, as every administrative writer does. A reissue holding the
+        // account and revoking its links then makes the redemption wait and find its link gone, instead of deadlocking with it.
+        [PostgreSqlFact]
+        public async Task ARedemptionWaitingOnAnAccountWriterFindsItsLinkRevokedInsteadOfDeadlocking()
+        {
+            await using var fixture = await StartAsync();
+            var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
+            var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
+            var issued = await store.CreatePendingAsync(admin, "n-" + Guid.NewGuid().ToString("N")[..16], "New", AccountRoles.User, CancellationToken.None);
+            fixture.Users.Add(issued!.UserId);
+
+            await using var writer = new NpgsqlConnection(fixture.ConnectionString);
+            await writer.OpenAsync();
+            await using var transaction = await writer.BeginTransactionAsync();
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@id FOR UPDATE", writer, transaction))
+            {
+                hold.Parameters.AddWithValue("id", issued.UserId);
+                await hold.ExecuteNonQueryAsync();
+            }
+            using var scope = fixture.Factory.Services.CreateScope();
+            var redeem = store.RedeemAsync(issued.Capability, Password, scope.ServiceProvider.GetRequiredService<UserManager<HarnessAccount>>(), CancellationToken.None);
+            await using (var blocked = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", writer, transaction))
+            {
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                while (await blocked.ExecuteScalarAsync() is not true)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "The redemption never waited on the account row.");
+                    Assert.False(redeem.IsCompleted);
+                    await Task.Delay(20);
+                }
+            }
+            await using (var revoke = new NpgsqlCommand(
+                "UPDATE account_invitations SET revoked_at=clock_timestamp() WHERE user_id=@id AND consumed_at IS NULL AND revoked_at IS NULL", writer, transaction))
+            {
+                revoke.Parameters.AddWithValue("id", issued.UserId);
+                Assert.Equal(1, await revoke.ExecuteNonQueryAsync());
+            }
+            await transaction.CommitAsync();
+            var result = await redeem;
+            Assert.False(result.Succeeded);
+            Assert.Equal("capability_invalid", Assert.Single(result.Errors).Code);
+            Assert.Equal(AccountStates.Pending, (await store.GetAsync(issued.UserId, CancellationToken.None))!.State);
+        }
+
+        // Reset tokens come only from self-service recovery. Without saved mail or a verified address that route is absent, so a token
+        // reaching it anyway is refused like a forged one, and spends nothing.
+        [PostgreSqlFact]
+        public async Task AResetNeedsSavedMailAndAVerifiedAddress()
+        {
+            await using (var unmailed = await StartAsync())
+            {
+                var (id, username) = await unmailed.AccountAsync();
+                await VerifyRecoveryAddressAsync(unmailed.ConnectionString, id);
+                using var browser = unmailed.Factory.NewBrowser();
+                await browser.StateAsync();
+                using (var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete",
+                    new { capability = await ResetCapabilityAsync(unmailed.Factory, id), password = NextPassword }))
+                    Assert.Equal("capability_invalid", await CodeAsync(refused));
+                using var unchanged = await unmailed.Factory.NewBrowser().LoginAsync(username, Password);
+                Assert.Equal(HttpStatusCode.OK, unchanged.StatusCode);
+            }
+
+            var (schema, fixture) = await StartWithMailAsync();
+            await using var schemaScope = schema;
+            await using var fixtureScope = fixture;
+            var (accountId, accountName) = await fixture.AccountAsync();
+            using var page = fixture.Factory.NewBrowser();
+            await page.StateAsync();
+            var capability = await ResetCapabilityAsync(fixture.Factory, accountId);
+            using (var unverified = await page.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = NextPassword }))
+                Assert.Equal("capability_invalid", await CodeAsync(unverified));
+            await VerifyRecoveryAddressAsync(fixture.ConnectionString, accountId);
+            using (var completed = await page.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability, password = NextPassword }))
+                Assert.Equal(HttpStatusCode.NoContent, completed.StatusCode);
+            using var signedIn = await fixture.Factory.NewBrowser().LoginAsync(accountName, NextPassword);
+            Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
+        }
+
+        // Spec 20.1 audits service changes; and a recovery address costs a verification mail, so its route is limited per account
+        // before it can crowd reset mail out of the bounded queue.
+        [PostgreSqlFact]
+        public async Task MailSettingChangesAreAuditedAndRecoveryAddressMailIsLimitedPerAccount()
+        {
+            var (schema, fixture) = await StartWithMailAsync();
+            await using var schemaScope = schema;
+            await using var fixtureScope = fixture;
+            var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            using var admin = await fixture.LoggedInAsync(adminName);
+            var settings = new { host = "mail.invalid", port = 587, fromAddress = "from@example.test" };
+            using (var saved = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings", settings))
+                Assert.Equal(HttpStatusCode.NoContent, saved.StatusCode);
+            using (var cleared = await admin.SendAsync(HttpMethod.Delete, "/api/admin/mail-settings"))
+                Assert.Equal(HttpStatusCode.NoContent, cleared.StatusCode);
+            Assert.Equal(new[] { "mail.settings.save", "mail.settings.clear" }, (string[])(await ScalarAsync(fixture.ConnectionString,
+                "SELECT array_agg(action ORDER BY id) FROM account_audit_events WHERE actor_user_id=@id AND action LIKE 'mail.%'", adminId))!);
+            using (var again = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings", settings))
+                Assert.Equal(HttpStatusCode.NoContent, again.StatusCode);
+
+            var (_, userName) = await fixture.AccountAsync();
+            using var user = await fixture.LoggedInAsync(userName);
+            for (var attempt = 0; attempt < 20; attempt++)
+            {
+                using var accepted = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = $"owner{attempt}@example.test" });
+                Assert.Equal(HttpStatusCode.Accepted, accepted.StatusCode);
+            }
+            using var limited = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = "one-more@example.test" });
+            Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        }
+
+        // Without a credential key an SMTP password cannot be stored: the Administrator is told why, and nothing is saved. A password
+        // longer than delivery can decrypt again is refused before it is stored.
+        [PostgreSqlFact]
+        public async Task AnSmtpPasswordThatCannotBeStoredIsRefusedPlainly()
+        {
+            await using var fixture = await StartAsync();
+            var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            using var admin = await fixture.LoggedInAsync(adminName);
+            using (var tooLong = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
+                new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = new string('p', AccountMailService.MaximumPasswordBytes + 1) }))
+                Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+            using (var unavailable = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings",
+                new { host = "mail.invalid", port = 587, fromAddress = "from@example.test", password = "smtp password" }))
+            {
+                Assert.Equal(HttpStatusCode.ServiceUnavailable, unavailable.StatusCode);
+                Assert.Equal("credential_storage_unavailable", await CodeAsync(unavailable));
+            }
+            Assert.Equal(0L, await ScalarAsync(fixture.ConnectionString,
+                "SELECT count(*) FROM account_audit_events WHERE actor_user_id=@id AND action='mail.settings.save'", adminId));
+        }
+
+        // Setting the role an account already has changes nothing: no revision, and not reported as applied, so the endpoint runs
+        // none of a role change's consequences (a demotion suspends the account's channel bindings).
+        [PostgreSqlFact]
+        public async Task SettingTheRoleAnAccountAlreadyHasIsNotAChange()
+        {
+            await using var fixture = await StartAsync();
+            var (admin, _) = await fixture.AccountAsync(AccountRoles.Administrator);
+            var (user, _) = await fixture.AccountAsync();
+            var store = fixture.Factory.Services.GetRequiredService<AccountStore>();
+            var revision = await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user);
+            Assert.Equal(AccountChange.Unchanged, await store.ChangeRoleAsync(admin, user, AccountRoles.User, CancellationToken.None));
+            Assert.Equal(revision, await ScalarAsync(fixture.ConnectionString, "SELECT authorization_revision FROM users WHERE id=@id", user));
+            Assert.Equal(AccountChange.Applied, await store.ChangeRoleAsync(admin, user, AccountRoles.Administrator, CancellationToken.None));
+        }
+
+        // A User on an administrative route is told it needs an Administrator, not asked to confirm a password first.
+        [PostgreSqlFact]
+        public async Task AUserOnAFreshGatedAdministrativeRouteLearnsTheRoleFirst()
+        {
+            await using var fixture = await StartAsync();
+            var (_, userName) = await fixture.AccountAsync();
+            using var user = await fixture.LoggedInAsync(userName);
+            fixture.Factory.Time.Advance(AccountSessionLimits.FreshAuthenticationWindow + TimeSpan.FromMinutes(1));
+            using var refused = await user.SendAsync(HttpMethod.Post, "/api/admin/accounts", new { username = "n-" + Guid.NewGuid().ToString("N")[..16], role = AccountRoles.User });
+            Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+            Assert.Equal("administrator_required", await CodeAsync(refused));
+        }
+
+        // Spec 16.2, 20.3: a check that never answers fences what is live within five seconds of the last one, its wait included.
+        [Fact]
+        public async Task AC74_AnOverdueRecheckClosesLiveStreamsWithinFiveSeconds()
+        {
+            var token = TestContext.Current.CancellationToken;
+            Assert.True(AccountAuthorityMonitor.RecheckInterval + AccountAuthorityMonitor.RecheckDeadline <= TimeSpan.FromSeconds(5));
+            // A database that takes the connection and never answers: the check is overdue, not refused.
+            using var silent = new TcpListener(IPAddress.Loopback, 0);
+            silent.Start();
+            var accepted = silent.AcceptTcpClientAsync(token).AsTask();
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["ConnectionStrings:Postgres"] = $"Host=127.0.0.1;Port={((IPEndPoint)silent.LocalEndpoint).Port};Database=none;Username=none;Password=none;Timeout=60;Pooling=false"
+            }).Build();
+            var time = new ManualTime();
+            var registry = new AccountAuthorityRegistry();
+            var stream = registry.Register(Guid.NewGuid(), Guid.NewGuid());
+            using var monitor = new AccountAuthorityMonitor(configuration, registry, time, Microsoft.Extensions.Logging.Abstractions.NullLogger<AccountAuthorityMonitor>.Instance);
+            await monitor.StartAsync(token);
+            try
+            {
+                Assert.True(await time.Created.WaitAsync(TimeSpan.FromSeconds(30), token), "The monitor never started its timer.");
+                time.Advance(AccountAuthorityMonitor.RecheckInterval);
+                using var connection = await accepted.WaitAsync(TimeSpan.FromSeconds(30), token);
+                Assert.False(stream.Cancellation.IsCancellationRequested);
+                time.Advance(TimeSpan.FromSeconds(5) - AccountAuthorityMonitor.RecheckInterval);
+                var closed = new TaskCompletionSource();
+                using var registration = stream.Cancellation.Token.Register(() => closed.TrySetResult());
+                await closed.Task.WaitAsync(TimeSpan.FromSeconds(30), token);
+            }
+            finally { await monitor.StopAsync(CancellationToken.None); }
+        }
     }
 }

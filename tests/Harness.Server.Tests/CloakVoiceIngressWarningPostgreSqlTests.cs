@@ -8,80 +8,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task SuccessfulVoiceIngressPersistsOnlyWarningClearAndRetriesAFailedClear()
-    {
-        await WithVoiceNameFixtureAsync(async fixture =>
-        {
-            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
-            var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
-            using var registration = new VoiceIngressObservationRegistration(host, account);
-            await CloakRuntimeHost.WriteStatusAsync(connectionString, account,
-                "ready", "test-bot", "Test Bot", null, default);
-            var initial = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
-
-            await host.ReportVoiceIngressAsync(account, succeeded: true);
-            Assert.Equal(initial, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
-            await host.ReportVoiceIngressAsync(account, succeeded: false);
-            var failed = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
-            Assert.Contains("could not complete transcription", failed.Warning);
-
-            var schema = $"voice_warning_{Guid.NewGuid():N}";
-            var trigger = $"reject_warning_{Guid.NewGuid():N}";
-            Exception? primary = null;
-            try
-            {
-                await using (var install = new NpgsqlCommand($"""
-                    CREATE SCHEMA "{schema}";
-                    CREATE FUNCTION "{schema}".reject_warning() RETURNS trigger LANGUAGE plpgsql AS $body$
-                    BEGIN RAISE EXCEPTION 'Injected voice warning persistence failure'; END;
-                    $body$;
-                    CREATE TRIGGER "{trigger}" BEFORE UPDATE ON channel_account_runtime
-                    FOR EACH ROW WHEN (NEW.account_id='{account.Id:D}'::uuid)
-                    EXECUTE FUNCTION "{schema}".reject_warning();
-                    """, connection))
-                    await install.ExecuteNonQueryAsync();
-
-                var error = await Assert.ThrowsAsync<PostgresException>(() =>
-                    host.ReportVoiceIngressAsync(account, succeeded: true));
-                Assert.Equal(PostgresErrorCodes.RaiseException, error.SqlState);
-                Assert.Equal(failed, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
-            }
-            catch (Exception exception) { primary = exception; throw; }
-            finally
-            {
-                try
-                {
-                    await using var cleanup = new NpgsqlCommand($"""
-                        DROP TRIGGER IF EXISTS "{trigger}" ON channel_account_runtime;
-                        DROP SCHEMA IF EXISTS "{schema}" CASCADE;
-                        """, connection);
-                    await cleanup.ExecuteNonQueryAsync();
-                }
-                catch (Exception cleanup) when (primary is not null)
-                { throw new AggregateException("Voice warning persistence test and trigger cleanup failed.", primary, cleanup); }
-            }
-
-            await host.ReportVoiceIngressAsync(account, succeeded: true);
-            var cleared = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
-            Assert.Null(cleared.Warning);
-            Assert.NotEqual(failed.Version, cleared.Version);
-            await host.ReportVoiceIngressAsync(account, succeeded: true);
-            Assert.Equal(cleared, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
-
-            // A replacement account-context object cannot clear this runtime's warning.
-            await host.ReportVoiceIngressAsync(account, succeeded: false);
-            var warning = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
-            await host.ReportVoiceIngressAsync(account with { }, succeeded: true);
-            Assert.Equal(warning, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
-            await host.ReportVoiceIngressAsync(account, succeeded: true);
-            Assert.Null((await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
-        });
-    }
-
     private sealed record VoiceRuntimeObservation(string? Warning, string Version, DateTime UpdatedAt);
 
     private static async Task<VoiceRuntimeObservation> ReadVoiceRuntimeObservationAsync(
@@ -118,5 +44,83 @@ public sealed partial class ChannelManagementPostgreSqlTests
         }
 
         public void Dispose() => _running.Remove(_account);
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class CloakVoiceIngressWarningPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public async Task SuccessfulVoiceIngressPersistsOnlyWarningClearAndRetriesAFailedClear()
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
+                var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
+                using var registration = new VoiceIngressObservationRegistration(host, account);
+                await CloakRuntimeHost.WriteStatusAsync(connectionString, account,
+                    "ready", "test-bot", "Test Bot", null, default);
+                var initial = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
+
+                await host.ReportVoiceIngressAsync(account, succeeded: true);
+                Assert.Equal(initial, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+                await host.ReportVoiceIngressAsync(account, succeeded: false);
+                var failed = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
+                Assert.Contains("could not complete transcription", failed.Warning);
+
+                var schema = $"voice_warning_{Guid.NewGuid():N}";
+                var trigger = $"reject_warning_{Guid.NewGuid():N}";
+                Exception? primary = null;
+                try
+                {
+                    await using (var install = new NpgsqlCommand($"""
+                        CREATE SCHEMA "{schema}";
+                        CREATE FUNCTION "{schema}".reject_warning() RETURNS trigger LANGUAGE plpgsql AS $body$
+                        BEGIN RAISE EXCEPTION 'Injected voice warning persistence failure'; END;
+                        $body$;
+                        CREATE TRIGGER "{trigger}" BEFORE UPDATE ON channel_account_runtime
+                        FOR EACH ROW WHEN (NEW.account_id='{account.Id:D}'::uuid)
+                        EXECUTE FUNCTION "{schema}".reject_warning();
+                        """, connection))
+                        await install.ExecuteNonQueryAsync();
+
+                    var error = await Assert.ThrowsAsync<PostgresException>(() =>
+                        host.ReportVoiceIngressAsync(account, succeeded: true));
+                    Assert.Equal(PostgresErrorCodes.RaiseException, error.SqlState);
+                    Assert.Equal(failed, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+                }
+                catch (Exception exception) { primary = exception; throw; }
+                finally
+                {
+                    try
+                    {
+                        await using var cleanup = new NpgsqlCommand($"""
+                            DROP TRIGGER IF EXISTS "{trigger}" ON channel_account_runtime;
+                            DROP SCHEMA IF EXISTS "{schema}" CASCADE;
+                            """, connection);
+                        await cleanup.ExecuteNonQueryAsync();
+                    }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Voice warning persistence test and trigger cleanup failed.", primary, cleanup); }
+                }
+
+                await host.ReportVoiceIngressAsync(account, succeeded: true);
+                var cleared = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
+                Assert.Null(cleared.Warning);
+                Assert.NotEqual(failed.Version, cleared.Version);
+                await host.ReportVoiceIngressAsync(account, succeeded: true);
+                Assert.Equal(cleared, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+
+                // A replacement account-context object cannot clear this runtime's warning.
+                await host.ReportVoiceIngressAsync(account, succeeded: false);
+                var warning = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
+                await host.ReportVoiceIngressAsync(account with { }, succeeded: true);
+                Assert.Equal(warning, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+                await host.ReportVoiceIngressAsync(account, succeeded: true);
+                Assert.Null((await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+            });
+        }
     }
 }

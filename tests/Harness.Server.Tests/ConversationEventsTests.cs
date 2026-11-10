@@ -14,186 +14,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ConversationEventsTests
 {
-    [PostgreSqlTheory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task CapturedProgressFromAnOlderBoundaryCannotBlockOrOverwriteTheNewerTurn(bool oldWasReset)
-    {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"sse-captured-progress-{Guid.NewGuid():N}", "SSE captured progress"));
-        var barrier = new CapturedProgressWriteBarrier();
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
-                services.AddSingleton<IStartupFilter>(new CapturedProgressStartupFilter(barrier)));
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var run = Guid.NewGuid();
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            cancellation.CancelAfter(TimeSpan.FromSeconds(30));
-            try
-            {
-                using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
-                    HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
-                response.EnsureSuccessStatusCode();
-                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
-                await ReadStateEvent(reader, cancellation.Token);
-                await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
-                if (!oldWasReset)
-                    for (var sequence = 1; sequence <= 2; sequence++)
-                    {
-                        broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
-                            new(HarnessProviderProgressPhase.InputProcessing, 100, 0, sequence, 1));
-                        Assert.Equal(sequence, (await ReadNamedFrame(reader, "provider-progress", cancellation.Token))
-                            .Data.GetProperty("sequence").GetInt64());
-                    }
-
-                // Tool-write admission occurs only after all four pending reads
-                // exist. Hold actual HTTP output while an earlier progress read
-                // consumes its item, then replace its queued delta baselines.
-                var progress = ExactSseProgressStream(broadcaster, user.Id, conversation.Id);
-                broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("held-tool", "exec"));
-                await barrier.Entered.Task.WaitAsync(cancellation.Token);
-                if (oldWasReset) broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
-                else broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
-                    new(HarnessProviderProgressPhase.InputProcessing, 100, 0, 3, 1));
-                await WaitForCapturedProgressAsync(progress, oldWasReset, cancellation.Token);
-                broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
-                broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
-                    new(HarnessProviderProgressPhase.InputProcessing, 200, 0, 1, 1));
-                barrier.Release.TrySetResult();
-
-                var reset = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
-                Assert.True(reset.GetProperty("reset").GetBoolean());
-                Assert.Equal(0, reset.GetProperty("sequence").GetInt64());
-                var fresh = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
-                Assert.False(fresh.GetProperty("reset").GetBoolean());
-                Assert.Equal(1, fresh.GetProperty("sequence").GetInt64());
-                Assert.Equal(200, fresh.GetProperty("totalInputTokens").GetInt64());
-
-                using var saved = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/messages",
-                    new { content = "Durable state after superseded progress." }, cancellation.Token);
-                saved.EnsureSuccessStatusCode();
-                var durable = (await ReadNamedFrame(reader, "conversation-state", cancellation.Token)).Data;
-                Assert.Contains(durable.GetProperty("messages").EnumerateArray(),
-                    item => item.GetProperty("content").GetString() == "Durable state after superseded progress.");
-                if (oldWasReset)
-                {
-                    string? line;
-                    do { line = await reader.ReadLineAsync(cancellation.Token); Assert.NotNull(line); }
-                    while (line != ": heartbeat");
-                }
-            }
-            finally { barrier.Release.TrySetResult(); cancellation.Cancel(); }
-        }
-        finally { barrier.Release.TrySetResult(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
-    }
-
-    [PostgreSqlTheory]
-    [InlineData("io-held")]
-    [InlineData("already-canceled-callback-fault")]
-    [InlineData("foreign-cancellation")]
-    [InlineData("producer-fault")]
-    public async Task ActualConversationStreamJoinsItsReadsTimerAndFirstCancellationReceipt(string scenario)
-    {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"sse-retirement-{Guid.NewGuid():N}", "SSE retirement"));
-        using var probe = new ConversationRetirementProbe();
-        using var foreign = new CancellationTokenSource();
-        var primary = scenario == "foreign-cancellation"
-            ? (Exception)new OperationCanceledException(foreign.Token)
-            : new IOException("Controlled conversation socket failure.");
-        var callbackFailure = new InvalidOperationException("Controlled conversation cancellation callback failure.");
-        var producerFailure = new InvalidOperationException("Controlled conversation activity producer failure.");
-        probe.Primary = primary;
-        if (scenario == "io-held") probe.Callback = () => Assert.True(probe.ReleaseCancellation.Wait(TimeSpan.FromSeconds(10)));
-        if (scenario == "already-canceled-callback-fault") probe.Callback = () => throw callbackFailure;
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
-                services.AddSingleton<IStartupFilter>(new ConversationRetirementStartupFilter(probe)));
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var run = Guid.NewGuid();
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
-            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-            cancellation.CancelAfter(TimeSpan.FromSeconds(20));
-            try
-            {
-                using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
-                    HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
-                response.EnsureSuccessStatusCode();
-                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
-                await ReadStateEvent(reader, cancellation.Token);
-                await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
-                var subscriber = ExactSseSubscriber(broadcaster, user.Id, conversation.Id);
-                const System.Reflection.BindingFlags memberFlags = System.Reflection.BindingFlags.Instance
-                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
-                object SubscriberProperty(string name) => subscriber.GetType().GetProperty(name, memberFlags)!.GetValue(subscriber)!;
-                var delta = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.DeltaEvent>)SubscriberProperty("Channel");
-                var tools = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.ToolCallStartedEvent>)SubscriberProperty("ToolCalls");
-                var durable = (System.Threading.Channels.Channel<bool>)SubscriberProperty("DurableStateChanges");
-                var progress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>)SubscriberProperty("ProviderProgress");
-                var progressAvailable = (System.Threading.Channels.Channel<bool>)progress.GetType()
-                    .GetField("_available", memberFlags)!.GetValue(progress)!;
-                var toolProgress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ToolProgressEvent>)SubscriberProperty("ToolProgress");
-                var toolProgressAvailable = (System.Threading.Channels.Channel<bool>)toolProgress.GetType()
-                    .GetField("_available", memberFlags)!.GetValue(toolProgress)!;
-                broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("retiring-tool", "exec"));
-                await probe.WriteEntered.Task.WaitAsync(cancellation.Token);
-                Assert.NotEqual(probe.Context!.RequestAborted, probe.OwnerToken);
-                if (scenario == "already-canceled-callback-fault")
-                {
-                    probe.Context.Abort();
-                    await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
-                }
-                if (scenario == "producer-fault")
-                    Assert.True(delta.Writer.TryComplete(producerFailure));
-                probe.ReleaseWrite.TrySetResult();
-                await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
-                if (scenario == "io-held")
-                {
-                    Assert.False(probe.Finished.Task.IsCompleted);
-                    probe.ReleaseCancellation.Set();
-                }
-                var outcome = await probe.Finished.Task.WaitAsync(cancellation.Token);
-                Assert.True(probe.OwnerToken.IsCancellationRequested);
-                if (scenario == "io-held") Assert.Null(outcome);
-                else if (scenario == "foreign-cancellation") Assert.Same(primary, outcome);
-                else
-                {
-                    var causes = Assert.IsType<AggregateException>(outcome).Flatten().InnerExceptions;
-                    Assert.Contains(primary, causes);
-                    if (scenario == "already-canceled-callback-fault") Assert.Contains(callbackFailure, causes);
-                    else Assert.Contains(causes, error => error is System.Threading.Channels.ChannelClosedException closed
-                        && ReferenceEquals(closed.InnerException, producerFailure));
-                }
-                // The request returns after the actual subscriber's five channel
-                // owners retire; no replacement channel is used as an oracle.
-                Task[] completions = [delta.Reader.Completion, tools.Reader.Completion,
-                    durable.Reader.Completion, progressAvailable.Reader.Completion, toolProgressAvailable.Reader.Completion];
-                for (var index = 0; index < completions.Length; index++)
-                {
-                    var completion = completions[index];
-                    if (scenario == "producer-fault" && index == 0)
-                        Assert.Same(producerFailure, await Assert.ThrowsAsync<InvalidOperationException>(
-                            () => completion.WaitAsync(cancellation.Token)));
-                    else await completion.WaitAsync(cancellation.Token);
-                    Assert.True(completion.IsCompleted);
-                }
-            }
-            finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); cancellation.Cancel(); }
-        }
-        finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
-    }
-
     // Read-only scheduling barrier on the exact actual subscription. No receipt
     // is acknowledged or invented, and all acceptance assertions use SSE/REST.
     private static AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent> ExactSseProgressStream(
@@ -387,928 +207,6 @@ public sealed partial class ConversationEventsTests
             });
             next(app);
         };
-    }
-
-    [PostgreSqlFact]
-    public async Task SnapshotCarriesRealUnsettledLeaseAndPreSummaryFailureContracts()
-    {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(cs, $"sse-maintenance-{Guid.NewGuid():N}", "SSE maintenance owner");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(cs, owner);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var job = Guid.NewGuid();
-            await using var connection = new NpgsqlConnection(cs);
-            await connection.OpenAsync();
-            await using (var insert = new NpgsqlCommand("""
-                INSERT INTO runs(id,owner_user_id,conversation_id,status)
-                    VALUES(@run,@owner,@conversation,'succeeded');
-                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
-                    sequence,run_sequence,provider_call_id,command,status)
-                    VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'background-fixture','true','pending');
-                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,
-                    tool_execution_id,command,status,started_at,completed_at)
-                    VALUES(@job,@owner,@agent,@conversation,@run,@tool,'true','cancelled',clock_timestamp(),clock_timestamp());
-                """, connection))
-            {
-                insert.Parameters.AddWithValue("run", run); insert.Parameters.AddWithValue("owner", owner.Id);
-                insert.Parameters.AddWithValue("conversation", conversation.Id); insert.Parameters.AddWithValue("agent", conversation.AgentId);
-                insert.Parameters.AddWithValue("tool", tool); insert.Parameters.AddWithValue("job", job);
-                await insert.ExecuteNonQueryAsync();
-            }
-            await using var scopeQuery = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run", connection);
-            scopeQuery.Parameters.AddWithValue("run", run);
-            var scope = Assert.IsType<Guid>(await scopeQuery.ExecuteScalarAsync());
-            await ConversationMaintenanceFailures.RecordAsync(cs, owner.Id, conversation.Id, scope,
-                "conversation", "measurement", null, new ProviderContextDiagnosticException("private input"), CancellationToken.None);
-            using var stream = await OpenStream(client, conversation.Id, null);
-            using var reader = new StreamReader(stream.Stream);
-            var snapshot = (await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token)).Data;
-            var observed = Assert.Single(snapshot.GetProperty("execJobs").EnumerateArray());
-            Assert.Equal(job, observed.GetProperty("id").GetGuid());
-            var scheduling = observed.GetProperty("scheduling");
-            Assert.Equal("finite", scheduling.GetProperty("lane").GetString());
-            Assert.True(scheduling.GetProperty("leaseHeld").GetBoolean());
-            Assert.Equal("unconfirmed", scheduling.GetProperty("settlement").GetString());
-            Assert.Equal(JsonValueKind.Null, scheduling.GetProperty("serviceReady").ValueKind);
-            Assert.Equal(1, scheduling.GetProperty("capacity").GetProperty("ownerOutstanding").GetInt64());
-            var failure = Assert.Single(snapshot.GetProperty("maintenanceFailures").EnumerateArray());
-            Assert.Equal("failed", failure.GetProperty("state").GetString());
-            Assert.Equal("measurement", failure.GetProperty("phase").GetString());
-            Assert.DoesNotContain("private", failure.GetProperty("diagnostic").GetString());
-        }
-        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_HidesMissingAndAnotherUsersConversationsBeforeOpening()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var firstUser = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-owner-a-{Guid.NewGuid():N}", "SSE Owner A"));
-        var secondUser = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-owner-b-{Guid.NewGuid():N}", "SSE Owner B"));
-
-        try
-        {
-            await using var firstFactory = new DatabaseApplicationFactory(connectionString, firstUser);
-            await using var secondFactory = new DatabaseApplicationFactory(connectionString, secondUser);
-            using var firstClient = firstFactory.CreateClient();
-            using var secondClient = secondFactory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(firstClient);
-
-            using var missing = await firstClient.GetAsync($"/api/conversations/{Guid.NewGuid()}/events");
-            using var notOwned = await secondClient.GetAsync($"/api/conversations/{conversation.Id}/events");
-
-            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-            Assert.Equal(HttpStatusCode.NotFound, notOwned.StatusCode);
-            Assert.Equal("application/json", missing.Content.Headers.ContentType?.MediaType);
-            Assert.Equal("application/json", notOwned.Content.Headers.ContentType?.MediaType);
-            Assert.NotEqual("text/event-stream", missing.Content.Headers.ContentType?.MediaType);
-            Assert.NotEqual("text/event-stream", notOwned.Content.Headers.ContentType?.MediaType);
-            Assert.DoesNotContain("event:", await missing.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-            Assert.DoesNotContain("event:", await notOwned.Content.ReadAsStringAsync(), StringComparison.Ordinal);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, firstUser.Id, secondUser.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_WithoutToolOutputOmitsOnlyOlderSucceededOutput()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-tool-output-{Guid.NewGuid():N}", "SSE Tool Output User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            await FeatureEndpointTests.InsertToolRows(connectionString, user.Id, conversation,
-                new FeatureEndpointTests.ToolRow("old-succeeded", "succeeded", "old \u2192 out", "old err", 600),
-                new FeatureEndpointTests.ToolRow("recent-succeeded", "succeeded", "recent out", "", 5),
-                new FeatureEndpointTests.ToolRow("old-failed", "failed", "failed out", "failed err", 600));
-
-            async Task<Dictionary<string, JsonElement>> FirstSnapshotTools(string query)
-            {
-                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-                using var response = await client.GetAsync(
-                    $"/api/conversations/{conversation.Id}/events{query}", HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
-                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-                using var reader = new StreamReader(stream);
-                var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
-                return frame.Data.GetProperty("toolExecutions").EnumerateArray()
-                    .ToDictionary(row => row.GetProperty("providerCallId").GetString()!, row => row.Clone());
-            }
-
-            var outputless = await FirstSnapshotTools("?includeOutput=false");
-            Assert.False(outputless["old-succeeded"].TryGetProperty("stdout", out _));
-            Assert.False(outputless["old-succeeded"].TryGetProperty("stderr", out _));
-            Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("old \u2192 out"), outputless["old-succeeded"].GetProperty("stdoutBytes").GetInt32());
-            Assert.Equal(7, outputless["old-succeeded"].GetProperty("stderrBytes").GetInt32());
-            Assert.Equal("recent out", outputless["recent-succeeded"].GetProperty("stdout").GetString());
-            Assert.Equal("failed err", outputless["old-failed"].GetProperty("stderr").GetString());
-            Assert.False(outputless["old-failed"].TryGetProperty("stdoutBytes", out _));
-
-            var live = await FirstSnapshotTools("?includeOutput=false&liveWindow=true");
-            Assert.False(live["old-succeeded"].TryGetProperty("stdout", out _));
-            Assert.Equal("recent out", live["recent-succeeded"].GetProperty("stdout").GetString());
-            Assert.Equal("failed err", live["old-failed"].GetProperty("stderr").GetString());
-            var liveFull = await FirstSnapshotTools("?includeOutput=true&liveWindow=true");
-            Assert.Equal("old \u2192 out", liveFull["old-succeeded"].GetProperty("stdout").GetString());
-
-            var full = await FirstSnapshotTools("");
-            Assert.Equal("old \u2192 out", full["old-succeeded"].GetProperty("stdout").GetString());
-            Assert.All(full.Values, row => Assert.False(row.TryGetProperty("stdoutBytes", out _)));
-
-            using var rejected = await client.GetAsync($"/api/conversations/{conversation.Id}/events?includeOutput=maybe");
-            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
-            using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
-            Assert.Equal("includeOutput must be true or false.", error.RootElement.GetProperty("error").GetString());
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_EmitsOrderedInitialSnapshotAndRelevantDurableUpdatesWithoutLeakage()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-state-{Guid.NewGuid():N}", "SSE State User"));
-
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var otherConversation = await CreateSecondConversation(client);
-            var fixture = await InsertInitialState(connectionString, user.Id, conversation, otherConversation.Id);
-
-            using var requestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                requestCancellation.Token);
-
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
-            Assert.Contains("no-cache", response.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
-            Assert.Contains("no-store", response.Headers.CacheControl.ToString(), StringComparison.Ordinal);
-            Assert.Equal("no", Assert.Single(response.Headers.GetValues("X-Accel-Buffering")));
-
-            await using var stream = await response.Content.ReadAsStreamAsync(requestCancellation.Token);
-            using var reader = new StreamReader(stream);
-            var initialFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
-            var initial = initialFrame.Data;
-            AssertBaselineId(initialFrame.Id);
-
-            Assert.Equal(conversation.Id, initial.GetProperty("conversationId").GetGuid());
-            Assert.Equal(
-                ["first", "second"],
-                initial.GetProperty("messages").EnumerateArray()
-                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
-            Assert.DoesNotContain(
-                initial.GetProperty("messages").EnumerateArray(),
-                message => message.GetProperty("content").GetString() == "other secret");
-            Assert.Equal(
-                ["initial reasoning"],
-                initial.GetProperty("reasoningMessages").EnumerateArray()
-                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
-            Assert.Equal(3, initial.GetProperty("reasoningMessages")[0].GetProperty("runSequence").GetInt32());
-            Assert.DoesNotContain(
-                initial.GetProperty("reasoningMessages").EnumerateArray(),
-                message => message.GetProperty("content").GetString() == "other reasoning secret");
-            Assert.Equal(
-                [fixture.OlderRunId, fixture.ActiveRunId],
-                initial.GetProperty("runs").EnumerateArray()
-                    .Select(run => run.GetProperty("id").GetGuid()).ToArray());
-            Assert.All(initial.GetProperty("runs").EnumerateArray(),
-                run => AssertProviderSnapshot(run, fixture.Provider));
-            Assert.False(initial.TryGetProperty("latestRunId", out _));
-            Assert.Equal(
-                [1, 1, 2],
-                initial.GetProperty("toolExecutions").EnumerateArray()
-                    .Select(tool => tool.GetProperty("sequence").GetInt32()).ToArray());
-            Assert.Equal(
-                [fixture.OlderRunId, fixture.ActiveRunId, fixture.ActiveRunId],
-                initial.GetProperty("toolExecutions").EnumerateArray()
-                    .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
-            Assert.Equal(
-                ["ask_user", "file_read", "write_memory"],
-                initial.GetProperty("toolExecutions").EnumerateArray()
-                    .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
-            var projectedQuestion = initial.GetProperty("toolExecutions")[0]
-                .GetProperty("question");
-            Assert.Equal("Choose an environment.",
-                projectedQuestion.GetProperty("prompt").GetString());
-            Assert.Equal(["Staging", "Production"],
-                projectedQuestion.GetProperty("choices").EnumerateArray()
-                    .Select(choice => choice.GetProperty("label").GetString()).ToArray());
-            Assert.True(projectedQuestion.GetProperty("allowCustomResponse").GetBoolean());
-            Assert.Equal(JsonValueKind.Null,
-                initial.GetProperty("toolExecutions")[1].GetProperty("question").ValueKind);
-            Assert.All(initial.GetProperty("toolExecutions").EnumerateArray(), tool =>
-                Assert.False(tool.TryGetProperty("providerArgumentsJson", out _)));
-
-            var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
-            factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
-                .NotifyDurableStateChanged(user.Id, conversation.Id);
-            var updatedFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
-            var updated = updatedFrame.Data;
-            AssertSameEpochAndIncreasing(initialFrame.Id!, updatedFrame.Id!);
-
-            Assert.Equal(
-                ["first", "second", "assistant done"],
-                updated.GetProperty("messages").EnumerateArray()
-                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
-            Assert.Equal(
-                newMessageId,
-                updated.GetProperty("messages")[2].GetProperty("id").GetGuid());
-            Assert.Equal(
-                fixture.ActiveRunId,
-                updated.GetProperty("messages")[2].GetProperty("runId").GetGuid());
-            Assert.Equal(215, updated.GetProperty("messages")[2].GetProperty("completionTokens").GetInt64());
-            Assert.Equal(JsonValueKind.Null, initial.GetProperty("messages")[0].GetProperty("completionTokens").ValueKind);
-            Assert.Equal(
-                ["initial reasoning", "final reasoning"],
-                updated.GetProperty("reasoningMessages").EnumerateArray()
-                    .Select(message => message.GetProperty("content").GetString()!).ToArray());
-            Assert.Equal(
-                [3, 4],
-                updated.GetProperty("reasoningMessages").EnumerateArray()
-                    .Select(message => message.GetProperty("runSequence").GetInt32()).ToArray());
-            var latestRun = updated.GetProperty("runs")[1];
-            Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
-            Assert.All(updated.GetProperty("runs").EnumerateArray(),
-                run => AssertProviderSnapshot(run, fixture.Provider));
-            Assert.Equal(
-                ["succeeded", "succeeded", "failed"],
-                updated.GetProperty("toolExecutions").EnumerateArray()
-                    .Select(tool => tool.GetProperty("status").GetString()!).ToArray());
-            Assert.All(updated.GetProperty("toolExecutions").EnumerateArray(), tool =>
-                Assert.True(tool.TryGetProperty("providerTurnId", out _)));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_ReportsAllAuthoritativeInteractiveSessionsForTheActiveRunOnly()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(
-                connectionString, $"sse-interactive-{Guid.NewGuid():N}", "SSE Interactive User"));
-        var runtime = new ObservabilityExecRuntime { SessionCount = 2 };
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(
-                connectionString,
-                user,
-                configureServices: services =>
-                {
-                    services.RemoveAll<IOwnerRuntimes>();
-                    services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
-                });
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var otherConversation = await CreateSecondConversation(client);
-            var fixture = await InsertInitialState(
-                connectionString, user.Id, conversation, otherConversation.Id);
-
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            using var reader = new StreamReader(stream);
-            var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
-            var sessions = frame.Data.GetProperty("interactiveSessions").EnumerateArray().ToArray();
-
-            Assert.Equal(conversation.AgentId, frame.Data.GetProperty("agentId").GetGuid());
-            Assert.Equal(runtime.SessionIds, sessions
-                .Select(session => session.GetProperty("sessionId").GetGuid()).ToArray());
-            Assert.All(sessions, session =>
-            {
-                Assert.Equal(fixture.ActiveRunId, session.GetProperty("runId").GetGuid());
-                Assert.Equal("running", session.GetProperty("status").GetString());
-            });
-            Assert.Equal(conversation.AgentId, runtime.AgentId);
-            Assert.Equal(fixture.ActiveRunId, runtime.RunId);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_PreservesLiveInteractiveSessionAcrossTransientRuntimeFailure()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(
-                connectionString, $"sse-interactive-retry-{Guid.NewGuid():N}",
-                "SSE Interactive Retry User"));
-        var runtime = new ObservabilityExecRuntime();
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(
-                connectionString,
-                user,
-                configureServices: services =>
-                {
-                    services.RemoveAll<IOwnerRuntimes>();
-                    services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
-                });
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var otherConversation = await CreateSecondConversation(client);
-            _ = await InsertInitialState(
-                connectionString, user.Id, conversation, otherConversation.Id);
-
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            using var reader = new StreamReader(stream);
-            var initial = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
-            Assert.Equal("running", Assert.Single(initial.Data.GetProperty("interactiveSessions")
-                .EnumerateArray()).GetProperty("status").GetString());
-
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            runtime.FailListing = true;
-            broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
-            await runtime.ListingFailed.Task.WaitAsync(cancellation.Token);
-            runtime.FailListing = false;
-            runtime.SessionStatus = "succeeded";
-            broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
-
-            var recovered = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
-            var session = Assert.Single(recovered.Data.GetProperty("interactiveSessions")
-                .EnumerateArray());
-            Assert.Equal("succeeded", session.GetProperty("status").GetString());
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task StreamGoalLedgerStaysWithSelectedOccurrenceAfterAnotherScopeObservation()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(connectionString,
-            $"sse-scoped-goal-{Guid.NewGuid():N}", "Scoped Goal User");
-        var owner = await TestDatabase.InitializeAsync(configuration);
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var ordinaryRun = Guid.NewGuid();
-            var isolatedRun = Guid.NewGuid();
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var insert = new NpgsqlCommand("""
-                    INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at)
-                    VALUES(@ordinary,@owner,@conversation,'succeeded',clock_timestamp()-interval '1 minute');
-                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                    VALUES(gen_random_uuid(),@owner,@conversation,@ordinary,0,'user','Ordinary task');
-                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
-                    VALUES(@isolated,@owner,@conversation,'isolated',@isolated);
-                    INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,started_at)
-                    VALUES(@isolated,@owner,@conversation,@isolated,'running',clock_timestamp());
-                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                    VALUES(gen_random_uuid(),@owner,@conversation,@isolated,0,'user','Private occurrence task');
-                    """, connection);
-                insert.Parameters.AddWithValue("ordinary", ordinaryRun);
-                insert.Parameters.AddWithValue("isolated", isolatedRun);
-                insert.Parameters.AddWithValue("owner", owner.Id);
-                insert.Parameters.AddWithValue("conversation", conversation.Id);
-                await insert.ExecuteNonQueryAsync();
-            }
-            var store = new GoalLedgerStore(configuration);
-            var selected = await store.BeginAsync(owner.Id, conversation.Id, isolatedRun, true, null,
-                TestContext.Current.CancellationToken);
-            await store.FailAsync(selected, owner.Id, conversation.Id, "Selected occurrence observation",
-                TestContext.Current.CancellationToken);
-            var later = await store.BeginAsync(owner.Id, conversation.Id, ordinaryRun, false, null,
-                TestContext.Current.CancellationToken);
-            await store.FailAsync(later, owner.Id, conversation.Id, "Other scope observation",
-                TestContext.Current.CancellationToken);
-            Assert.True(later.Revision > selected.Revision);
-            using var stream = await OpenStream(client, conversation.Id, null);
-            using var reader = new StreamReader(stream.Stream);
-            var snapshot = await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token);
-            var ledger = snapshot.Data.GetProperty("goalLedger");
-            Assert.Equal(selected.AttemptId, ledger.GetProperty("updateId").GetGuid());
-            Assert.True(ledger.GetProperty("isolated").GetBoolean());
-            Assert.True(ledger.GetProperty("catchUpPending").GetBoolean());
-            Assert.True(ledger.GetProperty("failureHeld").GetBoolean());
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
-    }
-
-    [PostgreSqlFact]
-    public async Task CompactionHistoryPagesCoverTimestampTiesAndRejectForeignCursors()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"compaction-pages-{Guid.NewGuid():N}", "Compaction Pages"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var otherConversation = await PostgresTestSupport.CreateConversation(client);
-            var activeId = await InsertActiveCompactionFollowedByFailures(
-                connectionString, user.Id, conversation.Id, 120);
-            var foreignId = await InsertActiveCompactionFollowedByFailures(
-                connectionString, user.Id, otherConversation.Id);
-            var expected = new List<Guid>();
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var command = new NpgsqlCommand("""
-                    SELECT id FROM conversation_compactions WHERE conversation_id=@conversation
-                    ORDER BY created_at, id
-                    """, connection);
-                command.Parameters.AddWithValue("conversation", conversation.Id);
-                await using var reader = await command.ExecuteReaderAsync();
-                while (await reader.ReadAsync()) expected.Add(reader.GetGuid(0));
-            }
-
-            var path = $"/api/conversations/{conversation.Id}/compactions";
-            var initial = await client.GetFromJsonAsync<JsonElement[]>(path);
-            Assert.Equal(50, initial!.Length);
-            Assert.Contains(initial, row => row.GetProperty("id").GetGuid() == activeId);
-            var loaded = new List<Guid>();
-            string query = "?history=true";
-            foreach (var count in new[] { 50, 50, 21, 0 })
-            {
-                var page = await client.GetFromJsonAsync<JsonElement[]>(path + query);
-                Assert.Equal(count, page!.Length);
-                var ids = page.Select(row => row.GetProperty("id").GetGuid()).ToArray();
-                Assert.Equal(expected.Skip(Math.Max(0, expected.Count - loaded.Count - count)).Take(count), ids);
-                loaded.InsertRange(0, ids);
-                if (ids.Length > 0) query = $"?beforeId={ids[0]}";
-            }
-            Assert.Equal(expected, loaded);
-            Assert.Equal(121, loaded.Distinct().Count());
-            using var missing = await client.GetAsync(path + $"?beforeId={Guid.NewGuid()}");
-            using var foreign = await client.GetAsync(path + $"?beforeId={foreignId}");
-            using var wrongConversation = await client.GetAsync(
-                $"/api/conversations/{Guid.NewGuid()}/compactions?beforeId={activeId}");
-            using var malformed = await client.GetAsync(path + "?beforeId=invalid");
-            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
-            Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
-            Assert.Equal(HttpStatusCode.NotFound, wrongConversation.StatusCode);
-            Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
-    }
-
-    [PostgreSqlFact]
-    public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(
-                connectionString, $"sse-active-compaction-{Guid.NewGuid():N}",
-                "SSE Compaction User"));
-
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var activeCompactionId = await InsertActiveCompactionFollowedByFailures(
-                connectionString, user.Id, conversation.Id);
-
-            var rest = await client.GetFromJsonAsync<JsonElement[]>(
-                $"/api/conversations/{conversation.Id}/compactions");
-            Assert.Equal(50, rest!.Length);
-            Assert.Contains(rest, item =>
-                item.GetProperty("id").GetGuid() == activeCompactionId
-                && item.GetProperty("active").GetBoolean());
-
-            var stream = await OpenStream(client, conversation.Id, null);
-            await using var responseStream = stream.Stream;
-            using var reader = new StreamReader(responseStream);
-            var snapshot = await ReadNamedFrame(
-                reader, "conversation-state", stream.Cancellation.Token);
-            var compactions = snapshot.Data.GetProperty("compactions")
-                .EnumerateArray().ToArray();
-            Assert.Equal(50, compactions.Length);
-            Assert.Contains(compactions, item =>
-                item.GetProperty("id").GetGuid() == activeCompactionId
-                && item.GetProperty("active").GetBoolean());
-            stream.Dispose();
-            // A failed first attempt or an invalidated summary can leave history
-            // without an active compaction. Both transports must still load it.
-            await using (var connection = new NpgsqlConnection(connectionString))
-            {
-                await connection.OpenAsync();
-                await using var clearActive = new NpgsqlCommand(
-                    "UPDATE execution_scopes SET active_compaction_id = NULL WHERE conversation_id = @conversation AND kind='ordinary'", connection);
-                clearActive.Parameters.AddWithValue("conversation", conversation.Id);
-                Assert.Equal(1, await clearActive.ExecuteNonQueryAsync());
-            }
-
-            var inactiveRest = await client.GetFromJsonAsync<JsonElement[]>(
-                $"/api/conversations/{conversation.Id}/compactions");
-            Assert.Equal(50, inactiveRest!.Length);
-            Assert.All(inactiveRest, item => Assert.False(item.GetProperty("active").GetBoolean()));
-
-            using var inactiveStream = await OpenStream(client, conversation.Id, null);
-            using var inactiveReader = new StreamReader(inactiveStream.Stream);
-            var inactiveSnapshot = await ReadNamedFrame(
-                inactiveReader, "conversation-state", inactiveStream.Cancellation.Token);
-            var inactiveCompactions = inactiveSnapshot.Data.GetProperty("compactions")
-                .EnumerateArray().ToArray();
-            Assert.Equal(50, inactiveCompactions.Length);
-            Assert.All(inactiveCompactions, item => Assert.False(item.GetProperty("active").GetBoolean()));
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_EmitsOwnedTransientDeltaAndResetBetweenDurableNotifications()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var runId = Guid.NewGuid();
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            using var reader = new StreamReader(stream);
-            await ReadStateEvent(reader, cancellation.Token);
-            var resetFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
-            var reset = resetFrame.Data;
-            AssertBaselineId(resetFrame.Id);
-            Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
-            Assert.True(reset.GetProperty("reset").GetBoolean());
-
-            broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
-                HarnessProviderProgressPhase.InputProcessing, 12, 4, 8, 25.5));
-            var progressFrame = await ReadNamedFrame(
-                reader, "provider-progress", cancellation.Token);
-            Assert.Null(progressFrame.Id);
-            Assert.Equal(conversation.Id,
-                progressFrame.Data.GetProperty("conversationId").GetGuid());
-            Assert.Equal(runId, progressFrame.Data.GetProperty("runId").GetGuid());
-            Assert.Equal("input_processing",
-                progressFrame.Data.GetProperty("phase").GetString());
-            Assert.False(progressFrame.Data.GetProperty("reset").GetBoolean());
-            Assert.Equal(12, progressFrame.Data.GetProperty("totalInputTokens").GetInt64());
-            Assert.Equal(4, progressFrame.Data.GetProperty("cachedInputTokens").GetInt64());
-            Assert.Equal(8, progressFrame.Data.GetProperty("processedInputTokens").GetInt64());
-            Assert.Equal(25.5,
-                progressFrame.Data.GetProperty("elapsedMilliseconds").GetDouble());
-
-            broadcaster.PublishReasoning(user.Id, conversation.Id, runId, "thinking");
-            var reasoningBaseline = await ReadNamedFrame(
-                reader, "assistant-reset", cancellation.Token);
-            Assert.True(reasoningBaseline.Data.GetProperty("reasoning").GetBoolean());
-            var reasoningDelta = await ReadNamedFrame(
-                reader, "assistant-delta", cancellation.Token);
-            Assert.True(reasoningDelta.Data.GetProperty("reasoning").GetBoolean());
-
-            broadcaster.ResetProviderTurn(user.Id, conversation.Id, runId);
-            var providerBoundary = await ReadNamedFrame(
-                reader, "assistant-reset", cancellation.Token);
-            Assert.True(providerBoundary.Data.GetProperty("reset").GetBoolean());
-            Assert.False(providerBoundary.Data.GetProperty("reasoning").GetBoolean());
-            var reasoningBoundary = await ReadNamedFrame(
-                reader, "assistant-reset", cancellation.Token);
-            Assert.True(reasoningBoundary.Data.GetProperty("reasoning").GetBoolean());
-            var progressReset = await ReadNamedFrame(
-                reader, "provider-progress", cancellation.Token);
-            Assert.True(progressReset.Data.GetProperty("reset").GetBoolean());
-            Assert.Equal(0, progressReset.Data.GetProperty("sequence").GetInt64());
-            Assert.False(progressReset.Data.TryGetProperty("phase", out _));
-
-            broadcaster.PublishToolCallStarted(
-                user.Id, conversation.Id, runId,
-                new HarnessToolCallStart("call-live", "exec"));
-            var toolFrame = await ReadNamedFrame(
-                reader, "tool-call-started", cancellation.Token);
-            Assert.Null(toolFrame.Id);
-            Assert.Equal(conversation.Id,
-                toolFrame.Data.GetProperty("conversationId").GetGuid());
-            Assert.Equal(runId, toolFrame.Data.GetProperty("runId").GetGuid());
-            Assert.Equal(1, toolFrame.Data.GetProperty("sequence").GetInt64());
-            Assert.Equal("call-live",
-                toolFrame.Data.GetProperty("providerCallId").GetString());
-            Assert.Equal("exec", toolFrame.Data.GetProperty("name").GetString());
-
-            broadcaster.Publish(user.Id, conversation.Id, runId, "partial");
-            var deltaFrame = await ReadNamedFrame(reader, "assistant-delta", cancellation.Token);
-            var delta = deltaFrame.Data;
-            Assert.Null(deltaFrame.Id);
-            Assert.Equal(conversation.Id, delta.GetProperty("conversationId").GetGuid());
-            Assert.Equal(runId, delta.GetProperty("runId").GetGuid());
-            Assert.Equal(1, delta.GetProperty("sequence").GetInt64());
-            Assert.Equal("partial", delta.GetProperty("text").GetString());
-
-            broadcaster.Complete(user.Id, conversation.Id, runId);
-            var completionFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
-            var completion = completionFrame.Data;
-            AssertSameEpochAndIncreasing(resetFrame.Id!, completionFrame.Id!);
-            Assert.True(completion.GetProperty("complete").GetBoolean());
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_ReconnectIgnoresLastEventIdAndEmitsFreshSnapshotAndActiveResetBaselines()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-reconnect-{Guid.NewGuid():N}", "SSE Reconnect User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var runId = Guid.NewGuid();
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
-            broadcaster.Publish(user.Id, conversation.Id, runId, "accumulated");
-            broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
-                HarnessProviderProgressPhase.InputProcessing, 12, 4, 12, 30));
-
-            var first = await OpenStream(client, conversation.Id, null);
-            await using var firstStream = first.Stream;
-            using var firstReader = new StreamReader(firstStream);
-            var firstState = await ReadNamedFrame(firstReader, "conversation-state", first.Cancellation.Token);
-            var firstReset = await ReadNamedFrame(firstReader, "assistant-reset", first.Cancellation.Token);
-            var firstProgress = await ReadNamedFrame(
-                firstReader, "provider-progress", first.Cancellation.Token);
-            AssertBaselineId(firstState.Id);
-            AssertSameEpochAndIncreasing(firstState.Id!, firstReset.Id!);
-            Assert.Equal("accumulated", firstReset.Data.GetProperty("text").GetString());
-            Assert.Equal(12,
-                firstProgress.Data.GetProperty("processedInputTokens").GetInt64());
-            first.Dispose();
-
-            var reconnect = await OpenStream(
-                client, conversation.Id, "v1.00000000000000000000000000000000.999999");
-            await using var reconnectStream = reconnect.Stream;
-            using var reconnectReader = new StreamReader(reconnectStream);
-            var reconnectState = await ReadNamedFrame(
-                reconnectReader, "conversation-state", reconnect.Cancellation.Token);
-            var reconnectReset = await ReadNamedFrame(
-                reconnectReader, "assistant-reset", reconnect.Cancellation.Token);
-            var reconnectProgress = await ReadNamedFrame(
-                reconnectReader, "provider-progress", reconnect.Cancellation.Token);
-
-            AssertSameEpochAndIncreasing(firstReset.Id!, reconnectState.Id!);
-            AssertSameEpochAndIncreasing(reconnectState.Id!, reconnectReset.Id!);
-            Assert.Equal(conversation.Id, reconnectState.Data.GetProperty("conversationId").GetGuid());
-            Assert.Equal("accumulated", reconnectReset.Data.GetProperty("text").GetString());
-            Assert.Equal(12,
-                reconnectProgress.Data.GetProperty("processedInputTokens").GetInt64());
-            reconnect.Dispose();
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task RestAndReconnectSnapshotsProjectAllNineToolsOnceInStableRunOrder()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-nine-tools-{Guid.NewGuid():N}", "SSE Nine Tools User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var expectedIds = await InsertNinePendingTools(
-                connectionString, user.Id, conversation.Id, conversation.AgentId);
-
-            var rest = await client.GetFromJsonAsync<JsonElement[]>(
-                $"/api/conversations/{conversation.Id}/tool-executions");
-            AssertNinePendingTools(rest!, expectedIds);
-
-            var first = await OpenStream(client, conversation.Id, null);
-            await using var firstStream = first.Stream;
-            using var firstReader = new StreamReader(firstStream);
-            var firstState = await ReadNamedFrame(
-                firstReader, "conversation-state", first.Cancellation.Token);
-            AssertBaselineId(firstState.Id);
-            AssertNinePendingTools(
-                firstState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
-            first.Dispose();
-
-            var reconnect = await OpenStream(client, conversation.Id, firstState.Id);
-            await using var reconnectStream = reconnect.Stream;
-            using var reconnectReader = new StreamReader(reconnectStream);
-            var reconnectState = await ReadNamedFrame(
-                reconnectReader, "conversation-state", reconnect.Cancellation.Token);
-            AssertSameEpochAndIncreasing(firstState.Id!, reconnectState.Id!);
-            AssertNinePendingTools(
-                reconnectState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
-            reconnect.Dispose();
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_EmitsFailedTerminalStateOnlyAfterFailureCommit()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-failure-{Guid.NewGuid():N}", "SSE Failure User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var runId = await InsertRunningRun(connectionString, user.Id, conversation.Id);
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            using var reader = new StreamReader(stream);
-            var initial = await ReadStateEvent(reader, cancellation.Token);
-            Assert.Equal("running", initial.GetProperty("runs")[0].GetProperty("status").GetString());
-
-            await RunWorker.MarkFailedAsync(
-                connectionString,
-                user.Id,
-                runId,
-                "synthetic failure",
-                cancellation.Token,
-                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>());
-
-            var terminal = await ReadStateEvent(reader, cancellation.Token);
-            var run = Assert.Single(terminal.GetProperty("runs").EnumerateArray());
-            Assert.Equal("failed", run.GetProperty("status").GetString());
-            Assert.Equal("synthetic failure", run.GetProperty("error").GetString());
-            Assert.NotEqual(JsonValueKind.Null, run.GetProperty("completedAt").ValueKind);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_EmitsNotifiedDurableStatePromptlyWhileDeltasRemainContinuouslyActive()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"sse-cadence-{Guid.NewGuid():N}", "SSE Cadence User"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var runId = Guid.NewGuid();
-            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
-            Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
-            using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
-            using var reader = new StreamReader(stream);
-            await ReadStateEvent(reader, cancellation.Token);
-            await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
-
-            using var producerCancellation = new CancellationTokenSource();
-            var producer = Task.Run(async () =>
-            {
-                for (var index = 0; index < 150; index++)
-                {
-                    broadcaster.Publish(user.Id, conversation.Id, runId, "x");
-                    await Task.Delay(15, producerCancellation.Token);
-                }
-            }, producerCancellation.Token);
-            try
-            {
-                await Task.Delay(100, cancellation.Token);
-                var startedAt = DateTime.UtcNow;
-                var messageId = await InsertDurableMessage(connectionString, user.Id, conversation.Id);
-                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
-                using var promptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
-                promptCancellation.CancelAfter(TimeSpan.FromMilliseconds(750));
-                var reconciled = await ReadStateEvent(reader, promptCancellation.Token);
-
-                Assert.Contains(reconciled.GetProperty("messages").EnumerateArray(),
-                    message => message.GetProperty("id").GetGuid() == messageId);
-                Assert.True(DateTime.UtcNow - startedAt < TimeSpan.FromMilliseconds(750),
-                    "Durable state should follow commit notification rather than a polling cadence.");
-                Assert.False(producer.IsCompleted,
-                    "Durable notification must be handled before the sustained delta stream ends.");
-            }
-            finally
-            {
-                producerCancellation.Cancel();
-                try { await producer; }
-                catch (OperationCanceledException) { }
-            }
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Stream_ClientCancellationDoesNotKeepDatabaseConnectionOpen()
-    {
-        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var applicationName = $"harness-sse-cancel-{Guid.NewGuid():N}";
-        var endpointConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
-        {
-            ApplicationName = applicationName,
-            Pooling = false
-        }.ConnectionString;
-        var user = await TestDatabase.InitializeAsync(
-            PostgresTestSupport.Configuration(endpointConnectionString, $"sse-cancel-{Guid.NewGuid():N}", "SSE Cancel User"));
-
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(endpointConnectionString, user);
-            using var client = factory.CreateClient();
-            client.Timeout = Timeout.InfiniteTimeSpan;
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            using var cancellation = new CancellationTokenSource();
-            using var response = await client.GetAsync(
-                $"/api/conversations/{conversation.Id}/events",
-                HttpCompletionOption.ResponseHeadersRead,
-                cancellation.Token);
-            await using var stream = await response.Content.ReadAsStreamAsync();
-            using var reader = new StreamReader(stream);
-            await ReadStateEvent(reader, CancellationToken.None);
-
-            cancellation.Cancel();
-            response.Dispose();
-
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            while (await CountApplicationConnections(administrativeConnectionString, applicationName) != 0)
-            {
-                await Task.Delay(25, timeout.Token);
-            }
-        }
-        finally
-        {
-            NpgsqlConnection.ClearAllPools();
-            await PostgresTestSupport.DeleteUsers(administrativeConnectionString, user.Id);
-        }
     }
 
     private static Task<JsonElement> ReadStateEvent(StreamReader reader, CancellationToken cancellationToken) =>
@@ -1782,6 +680,1112 @@ public sealed partial class ConversationEventsTests
             Cancellation.Cancel();
             response.Dispose();
             Cancellation.Dispose();
+        }
+    }
+
+    /// <summary>One of ConversationEventsTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ConversationEventsCases
+    {
+        [PostgreSqlTheory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public async Task CapturedProgressFromAnOlderBoundaryCannotBlockOrOverwriteTheNewerTurn(bool oldWasReset)
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"sse-captured-progress-{Guid.NewGuid():N}", "SSE captured progress"));
+            var barrier = new CapturedProgressWriteBarrier();
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
+                    services.AddSingleton<IStartupFilter>(new CapturedProgressStartupFilter(barrier)));
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var run = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
+                using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+                cancellation.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
+                        HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                    response.EnsureSuccessStatusCode();
+                    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
+                    await ReadStateEvent(reader, cancellation.Token);
+                    await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                    if (!oldWasReset)
+                        for (var sequence = 1; sequence <= 2; sequence++)
+                        {
+                            broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                                new(HarnessProviderProgressPhase.InputProcessing, 100, 0, sequence, 1));
+                            Assert.Equal(sequence, (await ReadNamedFrame(reader, "provider-progress", cancellation.Token))
+                                .Data.GetProperty("sequence").GetInt64());
+                        }
+
+                    // Tool-write admission occurs only after all four pending reads
+                    // exist. Hold actual HTTP output while an earlier progress read
+                    // consumes its item, then replace its queued delta baselines.
+                    var progress = ExactSseProgressStream(broadcaster, user.Id, conversation.Id);
+                    broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("held-tool", "exec"));
+                    await barrier.Entered.Task.WaitAsync(cancellation.Token);
+                    if (oldWasReset) broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
+                    else broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                        new(HarnessProviderProgressPhase.InputProcessing, 100, 0, 3, 1));
+                    await WaitForCapturedProgressAsync(progress, oldWasReset, cancellation.Token);
+                    broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
+                    broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                        new(HarnessProviderProgressPhase.InputProcessing, 200, 0, 1, 1));
+                    barrier.Release.TrySetResult();
+
+                    var reset = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
+                    Assert.True(reset.GetProperty("reset").GetBoolean());
+                    Assert.Equal(0, reset.GetProperty("sequence").GetInt64());
+                    var fresh = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
+                    Assert.False(fresh.GetProperty("reset").GetBoolean());
+                    Assert.Equal(1, fresh.GetProperty("sequence").GetInt64());
+                    Assert.Equal(200, fresh.GetProperty("totalInputTokens").GetInt64());
+
+                    using var saved = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/messages",
+                        new { content = "Durable state after superseded progress." }, cancellation.Token);
+                    saved.EnsureSuccessStatusCode();
+                    var durable = (await ReadNamedFrame(reader, "conversation-state", cancellation.Token)).Data;
+                    Assert.Contains(durable.GetProperty("messages").EnumerateArray(),
+                        item => item.GetProperty("content").GetString() == "Durable state after superseded progress.");
+                    if (oldWasReset)
+                    {
+                        string? line;
+                        do { line = await reader.ReadLineAsync(cancellation.Token); Assert.NotNull(line); }
+                        while (line != ": heartbeat");
+                    }
+                }
+                finally { barrier.Release.TrySetResult(); cancellation.Cancel(); }
+            }
+            finally { barrier.Release.TrySetResult(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
+        }
+
+        [PostgreSqlTheory]
+        [InlineData("io-held")]
+        [InlineData("already-canceled-callback-fault")]
+        [InlineData("foreign-cancellation")]
+        [InlineData("producer-fault")]
+        public async Task ActualConversationStreamJoinsItsReadsTimerAndFirstCancellationReceipt(string scenario)
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"sse-retirement-{Guid.NewGuid():N}", "SSE retirement"));
+            using var probe = new ConversationRetirementProbe();
+            using var foreign = new CancellationTokenSource();
+            var primary = scenario == "foreign-cancellation"
+                ? (Exception)new OperationCanceledException(foreign.Token)
+                : new IOException("Controlled conversation socket failure.");
+            var callbackFailure = new InvalidOperationException("Controlled conversation cancellation callback failure.");
+            var producerFailure = new InvalidOperationException("Controlled conversation activity producer failure.");
+            probe.Primary = primary;
+            if (scenario == "io-held") probe.Callback = () => Assert.True(probe.ReleaseCancellation.Wait(TimeSpan.FromSeconds(10)));
+            if (scenario == "already-canceled-callback-fault") probe.Callback = () => throw callbackFailure;
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
+                    services.AddSingleton<IStartupFilter>(new ConversationRetirementStartupFilter(probe)));
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var run = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
+                using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+                cancellation.CancelAfter(TimeSpan.FromSeconds(20));
+                try
+                {
+                    using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
+                        HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                    response.EnsureSuccessStatusCode();
+                    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
+                    await ReadStateEvent(reader, cancellation.Token);
+                    await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                    var subscriber = ExactSseSubscriber(broadcaster, user.Id, conversation.Id);
+                    const System.Reflection.BindingFlags memberFlags = System.Reflection.BindingFlags.Instance
+                        | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+                    object SubscriberProperty(string name) => subscriber.GetType().GetProperty(name, memberFlags)!.GetValue(subscriber)!;
+                    var delta = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.DeltaEvent>)SubscriberProperty("Channel");
+                    var tools = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.ToolCallStartedEvent>)SubscriberProperty("ToolCalls");
+                    var durable = (System.Threading.Channels.Channel<bool>)SubscriberProperty("DurableStateChanges");
+                    var progress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>)SubscriberProperty("ProviderProgress");
+                    var progressAvailable = (System.Threading.Channels.Channel<bool>)progress.GetType()
+                        .GetField("_available", memberFlags)!.GetValue(progress)!;
+                    var toolProgress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ToolProgressEvent>)SubscriberProperty("ToolProgress");
+                    var toolProgressAvailable = (System.Threading.Channels.Channel<bool>)toolProgress.GetType()
+                        .GetField("_available", memberFlags)!.GetValue(toolProgress)!;
+                    broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("retiring-tool", "exec"));
+                    await probe.WriteEntered.Task.WaitAsync(cancellation.Token);
+                    Assert.NotEqual(probe.Context!.RequestAborted, probe.OwnerToken);
+                    if (scenario == "already-canceled-callback-fault")
+                    {
+                        probe.Context.Abort();
+                        await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
+                    }
+                    if (scenario == "producer-fault")
+                        Assert.True(delta.Writer.TryComplete(producerFailure));
+                    probe.ReleaseWrite.TrySetResult();
+                    await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
+                    if (scenario == "io-held")
+                    {
+                        Assert.False(probe.Finished.Task.IsCompleted);
+                        probe.ReleaseCancellation.Set();
+                    }
+                    var outcome = await probe.Finished.Task.WaitAsync(cancellation.Token);
+                    Assert.True(probe.OwnerToken.IsCancellationRequested);
+                    if (scenario == "io-held") Assert.Null(outcome);
+                    else if (scenario == "foreign-cancellation") Assert.Same(primary, outcome);
+                    else
+                    {
+                        var causes = Assert.IsType<AggregateException>(outcome).Flatten().InnerExceptions;
+                        Assert.Contains(primary, causes);
+                        if (scenario == "already-canceled-callback-fault") Assert.Contains(callbackFailure, causes);
+                        else Assert.Contains(causes, error => error is System.Threading.Channels.ChannelClosedException closed
+                            && ReferenceEquals(closed.InnerException, producerFailure));
+                    }
+                    // The request returns after the actual subscriber's five channel
+                    // owners retire; no replacement channel is used as an oracle.
+                    Task[] completions = [delta.Reader.Completion, tools.Reader.Completion,
+                        durable.Reader.Completion, progressAvailable.Reader.Completion, toolProgressAvailable.Reader.Completion];
+                    for (var index = 0; index < completions.Length; index++)
+                    {
+                        var completion = completions[index];
+                        if (scenario == "producer-fault" && index == 0)
+                            Assert.Same(producerFailure, await Assert.ThrowsAsync<InvalidOperationException>(
+                                () => completion.WaitAsync(cancellation.Token)));
+                        else await completion.WaitAsync(cancellation.Token);
+                        Assert.True(completion.IsCompleted);
+                    }
+                }
+                finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); cancellation.Cancel(); }
+            }
+            finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task SnapshotCarriesRealUnsettledLeaseAndPreSummaryFailureContracts()
+        {
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var configuration = PostgresTestSupport.Configuration(cs, $"sse-maintenance-{Guid.NewGuid():N}", "SSE maintenance owner");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var job = Guid.NewGuid();
+                await using var connection = new NpgsqlConnection(cs);
+                await connection.OpenAsync();
+                await using (var insert = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status)
+                        VALUES(@run,@owner,@conversation,'succeeded');
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
+                        sequence,run_sequence,provider_call_id,command,status)
+                        VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'background-fixture','true','pending');
+                    INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,
+                        tool_execution_id,command,status,started_at,completed_at)
+                        VALUES(@job,@owner,@agent,@conversation,@run,@tool,'true','cancelled',clock_timestamp(),clock_timestamp());
+                    """, connection))
+                {
+                    insert.Parameters.AddWithValue("run", run); insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id); insert.Parameters.AddWithValue("agent", conversation.AgentId);
+                    insert.Parameters.AddWithValue("tool", tool); insert.Parameters.AddWithValue("job", job);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                await using var scopeQuery = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run", connection);
+                scopeQuery.Parameters.AddWithValue("run", run);
+                var scope = Assert.IsType<Guid>(await scopeQuery.ExecuteScalarAsync());
+                await ConversationMaintenanceFailures.RecordAsync(cs, owner.Id, conversation.Id, scope,
+                    "conversation", "measurement", null, new ProviderContextDiagnosticException("private input"), CancellationToken.None);
+                using var stream = await OpenStream(client, conversation.Id, null);
+                using var reader = new StreamReader(stream.Stream);
+                var snapshot = (await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token)).Data;
+                var observed = Assert.Single(snapshot.GetProperty("execJobs").EnumerateArray());
+                Assert.Equal(job, observed.GetProperty("id").GetGuid());
+                var scheduling = observed.GetProperty("scheduling");
+                Assert.Equal("finite", scheduling.GetProperty("lane").GetString());
+                Assert.True(scheduling.GetProperty("leaseHeld").GetBoolean());
+                Assert.Equal("unconfirmed", scheduling.GetProperty("settlement").GetString());
+                Assert.Equal(JsonValueKind.Null, scheduling.GetProperty("serviceReady").ValueKind);
+                Assert.Equal(1, scheduling.GetProperty("capacity").GetProperty("ownerOutstanding").GetInt64());
+                var failure = Assert.Single(snapshot.GetProperty("maintenanceFailures").EnumerateArray());
+                Assert.Equal("failed", failure.GetProperty("state").GetString());
+                Assert.Equal("measurement", failure.GetProperty("phase").GetString());
+                Assert.DoesNotContain("private", failure.GetProperty("diagnostic").GetString());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_HidesMissingAndAnotherUsersConversationsBeforeOpening()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var firstUser = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-owner-a-{Guid.NewGuid():N}", "SSE Owner A"));
+            var secondUser = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-owner-b-{Guid.NewGuid():N}", "SSE Owner B"));
+
+            try
+            {
+                await using var firstFactory = new DatabaseApplicationFactory(connectionString, firstUser);
+                await using var secondFactory = new DatabaseApplicationFactory(connectionString, secondUser);
+                using var firstClient = firstFactory.CreateClient();
+                using var secondClient = secondFactory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(firstClient);
+
+                using var missing = await firstClient.GetAsync($"/api/conversations/{Guid.NewGuid()}/events");
+                using var notOwned = await secondClient.GetAsync($"/api/conversations/{conversation.Id}/events");
+
+                Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, notOwned.StatusCode);
+                Assert.Equal("application/json", missing.Content.Headers.ContentType?.MediaType);
+                Assert.Equal("application/json", notOwned.Content.Headers.ContentType?.MediaType);
+                Assert.NotEqual("text/event-stream", missing.Content.Headers.ContentType?.MediaType);
+                Assert.NotEqual("text/event-stream", notOwned.Content.Headers.ContentType?.MediaType);
+                Assert.DoesNotContain("event:", await missing.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                Assert.DoesNotContain("event:", await notOwned.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, firstUser.Id, secondUser.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_WithoutToolOutputOmitsOnlyOlderSucceededOutput()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-tool-output-{Guid.NewGuid():N}", "SSE Tool Output User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                await FeatureEndpointTests.InsertToolRows(connectionString, user.Id, conversation,
+                    new FeatureEndpointTests.ToolRow("old-succeeded", "succeeded", "old \u2192 out", "old err", 600),
+                    new FeatureEndpointTests.ToolRow("recent-succeeded", "succeeded", "recent out", "", 5),
+                    new FeatureEndpointTests.ToolRow("old-failed", "failed", "failed out", "failed err", 600));
+
+                async Task<Dictionary<string, JsonElement>> FirstSnapshotTools(string query)
+                {
+                    using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    using var response = await client.GetAsync(
+                        $"/api/conversations/{conversation.Id}/events{query}", HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                    Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                    await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                    using var reader = new StreamReader(stream);
+                    var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+                    return frame.Data.GetProperty("toolExecutions").EnumerateArray()
+                        .ToDictionary(row => row.GetProperty("providerCallId").GetString()!, row => row.Clone());
+                }
+
+                var outputless = await FirstSnapshotTools("?includeOutput=false");
+                Assert.False(outputless["old-succeeded"].TryGetProperty("stdout", out _));
+                Assert.False(outputless["old-succeeded"].TryGetProperty("stderr", out _));
+                Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("old \u2192 out"), outputless["old-succeeded"].GetProperty("stdoutBytes").GetInt32());
+                Assert.Equal(7, outputless["old-succeeded"].GetProperty("stderrBytes").GetInt32());
+                Assert.Equal("recent out", outputless["recent-succeeded"].GetProperty("stdout").GetString());
+                Assert.Equal("failed err", outputless["old-failed"].GetProperty("stderr").GetString());
+                Assert.False(outputless["old-failed"].TryGetProperty("stdoutBytes", out _));
+
+                var live = await FirstSnapshotTools("?includeOutput=false&liveWindow=true");
+                Assert.False(live["old-succeeded"].TryGetProperty("stdout", out _));
+                Assert.Equal("recent out", live["recent-succeeded"].GetProperty("stdout").GetString());
+                Assert.Equal("failed err", live["old-failed"].GetProperty("stderr").GetString());
+                var liveFull = await FirstSnapshotTools("?includeOutput=true&liveWindow=true");
+                Assert.Equal("old \u2192 out", liveFull["old-succeeded"].GetProperty("stdout").GetString());
+
+                var full = await FirstSnapshotTools("");
+                Assert.Equal("old \u2192 out", full["old-succeeded"].GetProperty("stdout").GetString());
+                Assert.All(full.Values, row => Assert.False(row.TryGetProperty("stdoutBytes", out _)));
+
+                using var rejected = await client.GetAsync($"/api/conversations/{conversation.Id}/events?includeOutput=maybe");
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+                using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+                Assert.Equal("includeOutput must be true or false.", error.RootElement.GetProperty("error").GetString());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_EmitsOrderedInitialSnapshotAndRelevantDurableUpdatesWithoutLeakage()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-state-{Guid.NewGuid():N}", "SSE State User"));
+
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var otherConversation = await CreateSecondConversation(client);
+                var fixture = await InsertInitialState(connectionString, user.Id, conversation, otherConversation.Id);
+
+                using var requestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    requestCancellation.Token);
+
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
+                Assert.Contains("no-cache", response.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
+                Assert.Contains("no-store", response.Headers.CacheControl.ToString(), StringComparison.Ordinal);
+                Assert.Equal("no", Assert.Single(response.Headers.GetValues("X-Accel-Buffering")));
+
+                await using var stream = await response.Content.ReadAsStreamAsync(requestCancellation.Token);
+                using var reader = new StreamReader(stream);
+                var initialFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
+                var initial = initialFrame.Data;
+                AssertBaselineId(initialFrame.Id);
+
+                Assert.Equal(conversation.Id, initial.GetProperty("conversationId").GetGuid());
+                Assert.Equal(
+                    ["first", "second"],
+                    initial.GetProperty("messages").EnumerateArray()
+                        .Select(message => message.GetProperty("content").GetString()!).ToArray());
+                Assert.DoesNotContain(
+                    initial.GetProperty("messages").EnumerateArray(),
+                    message => message.GetProperty("content").GetString() == "other secret");
+                Assert.Equal(
+                    ["initial reasoning"],
+                    initial.GetProperty("reasoningMessages").EnumerateArray()
+                        .Select(message => message.GetProperty("content").GetString()!).ToArray());
+                Assert.Equal(3, initial.GetProperty("reasoningMessages")[0].GetProperty("runSequence").GetInt32());
+                Assert.DoesNotContain(
+                    initial.GetProperty("reasoningMessages").EnumerateArray(),
+                    message => message.GetProperty("content").GetString() == "other reasoning secret");
+                Assert.Equal(
+                    [fixture.OlderRunId, fixture.ActiveRunId],
+                    initial.GetProperty("runs").EnumerateArray()
+                        .Select(run => run.GetProperty("id").GetGuid()).ToArray());
+                Assert.All(initial.GetProperty("runs").EnumerateArray(),
+                    run => AssertProviderSnapshot(run, fixture.Provider));
+                Assert.False(initial.TryGetProperty("latestRunId", out _));
+                Assert.Equal(
+                    [1, 1, 2],
+                    initial.GetProperty("toolExecutions").EnumerateArray()
+                        .Select(tool => tool.GetProperty("sequence").GetInt32()).ToArray());
+                Assert.Equal(
+                    [fixture.OlderRunId, fixture.ActiveRunId, fixture.ActiveRunId],
+                    initial.GetProperty("toolExecutions").EnumerateArray()
+                        .Select(tool => tool.GetProperty("runId").GetGuid()).ToArray());
+                Assert.Equal(
+                    ["ask_user", "file_read", "write_memory"],
+                    initial.GetProperty("toolExecutions").EnumerateArray()
+                        .Select(tool => tool.GetProperty("providerToolName").GetString()!).ToArray());
+                var projectedQuestion = initial.GetProperty("toolExecutions")[0]
+                    .GetProperty("question");
+                Assert.Equal("Choose an environment.",
+                    projectedQuestion.GetProperty("prompt").GetString());
+                Assert.Equal(["Staging", "Production"],
+                    projectedQuestion.GetProperty("choices").EnumerateArray()
+                        .Select(choice => choice.GetProperty("label").GetString()).ToArray());
+                Assert.True(projectedQuestion.GetProperty("allowCustomResponse").GetBoolean());
+                Assert.Equal(JsonValueKind.Null,
+                    initial.GetProperty("toolExecutions")[1].GetProperty("question").ValueKind);
+                Assert.All(initial.GetProperty("toolExecutions").EnumerateArray(), tool =>
+                    Assert.False(tool.TryGetProperty("providerArgumentsJson", out _)));
+
+                var newMessageId = await PersistUpdate(connectionString, conversation.Id, fixture.ActiveRunId);
+                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>()
+                    .NotifyDurableStateChanged(user.Id, conversation.Id);
+                var updatedFrame = await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token);
+                var updated = updatedFrame.Data;
+                AssertSameEpochAndIncreasing(initialFrame.Id!, updatedFrame.Id!);
+
+                Assert.Equal(
+                    ["first", "second", "assistant done"],
+                    updated.GetProperty("messages").EnumerateArray()
+                        .Select(message => message.GetProperty("content").GetString()!).ToArray());
+                Assert.Equal(
+                    newMessageId,
+                    updated.GetProperty("messages")[2].GetProperty("id").GetGuid());
+                Assert.Equal(
+                    fixture.ActiveRunId,
+                    updated.GetProperty("messages")[2].GetProperty("runId").GetGuid());
+                Assert.Equal(215, updated.GetProperty("messages")[2].GetProperty("completionTokens").GetInt64());
+                Assert.Equal(JsonValueKind.Null, initial.GetProperty("messages")[0].GetProperty("completionTokens").ValueKind);
+                Assert.Equal(
+                    ["initial reasoning", "final reasoning"],
+                    updated.GetProperty("reasoningMessages").EnumerateArray()
+                        .Select(message => message.GetProperty("content").GetString()!).ToArray());
+                Assert.Equal(
+                    [3, 4],
+                    updated.GetProperty("reasoningMessages").EnumerateArray()
+                        .Select(message => message.GetProperty("runSequence").GetInt32()).ToArray());
+                var latestRun = updated.GetProperty("runs")[1];
+                Assert.Equal("succeeded", latestRun.GetProperty("status").GetString());
+                Assert.All(updated.GetProperty("runs").EnumerateArray(),
+                    run => AssertProviderSnapshot(run, fixture.Provider));
+                Assert.Equal(
+                    ["succeeded", "succeeded", "failed"],
+                    updated.GetProperty("toolExecutions").EnumerateArray()
+                        .Select(tool => tool.GetProperty("status").GetString()!).ToArray());
+                Assert.All(updated.GetProperty("toolExecutions").EnumerateArray(), tool =>
+                    Assert.True(tool.TryGetProperty("providerTurnId", out _)));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_ReportsAllAuthoritativeInteractiveSessionsForTheActiveRunOnly()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(
+                    connectionString, $"sse-interactive-{Guid.NewGuid():N}", "SSE Interactive User"));
+            var runtime = new ObservabilityExecRuntime { SessionCount = 2 };
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(
+                    connectionString,
+                    user,
+                    configureServices: services =>
+                    {
+                        services.RemoveAll<IOwnerRuntimes>();
+                        services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
+                    });
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var otherConversation = await CreateSecondConversation(client);
+                var fixture = await InsertInitialState(
+                    connectionString, user.Id, conversation, otherConversation.Id);
+
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+                var sessions = frame.Data.GetProperty("interactiveSessions").EnumerateArray().ToArray();
+
+                Assert.Equal(conversation.AgentId, frame.Data.GetProperty("agentId").GetGuid());
+                Assert.Equal(runtime.SessionIds, sessions
+                    .Select(session => session.GetProperty("sessionId").GetGuid()).ToArray());
+                Assert.All(sessions, session =>
+                {
+                    Assert.Equal(fixture.ActiveRunId, session.GetProperty("runId").GetGuid());
+                    Assert.Equal("running", session.GetProperty("status").GetString());
+                });
+                Assert.Equal(conversation.AgentId, runtime.AgentId);
+                Assert.Equal(fixture.ActiveRunId, runtime.RunId);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_PreservesLiveInteractiveSessionAcrossTransientRuntimeFailure()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(
+                    connectionString, $"sse-interactive-retry-{Guid.NewGuid():N}",
+                    "SSE Interactive Retry User"));
+            var runtime = new ObservabilityExecRuntime();
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(
+                    connectionString,
+                    user,
+                    configureServices: services =>
+                    {
+                        services.RemoveAll<IOwnerRuntimes>();
+                        services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
+                    });
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var otherConversation = await CreateSecondConversation(client);
+                _ = await InsertInitialState(
+                    connectionString, user.Id, conversation, otherConversation.Id);
+
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                var initial = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+                Assert.Equal("running", Assert.Single(initial.Data.GetProperty("interactiveSessions")
+                    .EnumerateArray()).GetProperty("status").GetString());
+
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                runtime.FailListing = true;
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                await runtime.ListingFailed.Task.WaitAsync(cancellation.Token);
+                runtime.FailListing = false;
+                runtime.SessionStatus = "succeeded";
+                broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+
+                var recovered = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+                var session = Assert.Single(recovered.Data.GetProperty("interactiveSessions")
+                    .EnumerateArray());
+                Assert.Equal("succeeded", session.GetProperty("status").GetString());
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task StreamGoalLedgerStaysWithSelectedOccurrenceAfterAnotherScopeObservation()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var configuration = PostgresTestSupport.Configuration(connectionString,
+                $"sse-scoped-goal-{Guid.NewGuid():N}", "Scoped Goal User");
+            var owner = await TestDatabase.InitializeAsync(configuration);
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var ordinaryRun = Guid.NewGuid();
+                var isolatedRun = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at)
+                        VALUES(@ordinary,@owner,@conversation,'succeeded',clock_timestamp()-interval '1 minute');
+                        INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                        VALUES(gen_random_uuid(),@owner,@conversation,@ordinary,0,'user','Ordinary task');
+                        INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                        VALUES(@isolated,@owner,@conversation,'isolated',@isolated);
+                        INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,started_at)
+                        VALUES(@isolated,@owner,@conversation,@isolated,'running',clock_timestamp());
+                        INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                        VALUES(gen_random_uuid(),@owner,@conversation,@isolated,0,'user','Private occurrence task');
+                        """, connection);
+                    insert.Parameters.AddWithValue("ordinary", ordinaryRun);
+                    insert.Parameters.AddWithValue("isolated", isolatedRun);
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                var store = new GoalLedgerStore(configuration);
+                var selected = await store.BeginAsync(owner.Id, conversation.Id, isolatedRun, true, null,
+                    TestContext.Current.CancellationToken);
+                await store.FailAsync(selected, owner.Id, conversation.Id, "Selected occurrence observation",
+                    TestContext.Current.CancellationToken);
+                var later = await store.BeginAsync(owner.Id, conversation.Id, ordinaryRun, false, null,
+                    TestContext.Current.CancellationToken);
+                await store.FailAsync(later, owner.Id, conversation.Id, "Other scope observation",
+                    TestContext.Current.CancellationToken);
+                Assert.True(later.Revision > selected.Revision);
+                using var stream = await OpenStream(client, conversation.Id, null);
+                using var reader = new StreamReader(stream.Stream);
+                var snapshot = await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token);
+                var ledger = snapshot.Data.GetProperty("goalLedger");
+                Assert.Equal(selected.AttemptId, ledger.GetProperty("updateId").GetGuid());
+                Assert.True(ledger.GetProperty("isolated").GetBoolean());
+                Assert.True(ledger.GetProperty("catchUpPending").GetBoolean());
+                Assert.True(ledger.GetProperty("failureHeld").GetBoolean());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task CompactionHistoryPagesCoverTimestampTiesAndRejectForeignCursors()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"compaction-pages-{Guid.NewGuid():N}", "Compaction Pages"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var otherConversation = await PostgresTestSupport.CreateConversation(client);
+                var activeId = await InsertActiveCompactionFollowedByFailures(
+                    connectionString, user.Id, conversation.Id, 120);
+                var foreignId = await InsertActiveCompactionFollowedByFailures(
+                    connectionString, user.Id, otherConversation.Id);
+                var expected = new List<Guid>();
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand("""
+                        SELECT id FROM conversation_compactions WHERE conversation_id=@conversation
+                        ORDER BY created_at, id
+                        """, connection);
+                    command.Parameters.AddWithValue("conversation", conversation.Id);
+                    await using var reader = await command.ExecuteReaderAsync();
+                    while (await reader.ReadAsync()) expected.Add(reader.GetGuid(0));
+                }
+
+                var path = $"/api/conversations/{conversation.Id}/compactions";
+                var initial = await client.GetFromJsonAsync<JsonElement[]>(path);
+                Assert.Equal(50, initial!.Length);
+                Assert.Contains(initial, row => row.GetProperty("id").GetGuid() == activeId);
+                var loaded = new List<Guid>();
+                string query = "?history=true";
+                foreach (var count in new[] { 50, 50, 21, 0 })
+                {
+                    var page = await client.GetFromJsonAsync<JsonElement[]>(path + query);
+                    Assert.Equal(count, page!.Length);
+                    var ids = page.Select(row => row.GetProperty("id").GetGuid()).ToArray();
+                    Assert.Equal(expected.Skip(Math.Max(0, expected.Count - loaded.Count - count)).Take(count), ids);
+                    loaded.InsertRange(0, ids);
+                    if (ids.Length > 0) query = $"?beforeId={ids[0]}";
+                }
+                Assert.Equal(expected, loaded);
+                Assert.Equal(121, loaded.Distinct().Count());
+                using var missing = await client.GetAsync(path + $"?beforeId={Guid.NewGuid()}");
+                using var foreign = await client.GetAsync(path + $"?beforeId={foreignId}");
+                using var wrongConversation = await client.GetAsync(
+                    $"/api/conversations/{Guid.NewGuid()}/compactions?beforeId={activeId}");
+                using var malformed = await client.GetAsync(path + "?beforeId=invalid");
+                Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+                Assert.Equal(HttpStatusCode.NotFound, wrongConversation.StatusCode);
+                Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+        }
+
+        [PostgreSqlFact]
+        public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(
+                    connectionString, $"sse-active-compaction-{Guid.NewGuid():N}",
+                    "SSE Compaction User"));
+
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var activeCompactionId = await InsertActiveCompactionFollowedByFailures(
+                    connectionString, user.Id, conversation.Id);
+
+                var rest = await client.GetFromJsonAsync<JsonElement[]>(
+                    $"/api/conversations/{conversation.Id}/compactions");
+                Assert.Equal(50, rest!.Length);
+                Assert.Contains(rest, item =>
+                    item.GetProperty("id").GetGuid() == activeCompactionId
+                    && item.GetProperty("active").GetBoolean());
+
+                var stream = await OpenStream(client, conversation.Id, null);
+                await using var responseStream = stream.Stream;
+                using var reader = new StreamReader(responseStream);
+                var snapshot = await ReadNamedFrame(
+                    reader, "conversation-state", stream.Cancellation.Token);
+                var compactions = snapshot.Data.GetProperty("compactions")
+                    .EnumerateArray().ToArray();
+                Assert.Equal(50, compactions.Length);
+                Assert.Contains(compactions, item =>
+                    item.GetProperty("id").GetGuid() == activeCompactionId
+                    && item.GetProperty("active").GetBoolean());
+                stream.Dispose();
+                // A failed first attempt or an invalidated summary can leave history
+                // without an active compaction. Both transports must still load it.
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var clearActive = new NpgsqlCommand(
+                        "UPDATE execution_scopes SET active_compaction_id = NULL WHERE conversation_id = @conversation AND kind='ordinary'", connection);
+                    clearActive.Parameters.AddWithValue("conversation", conversation.Id);
+                    Assert.Equal(1, await clearActive.ExecuteNonQueryAsync());
+                }
+
+                var inactiveRest = await client.GetFromJsonAsync<JsonElement[]>(
+                    $"/api/conversations/{conversation.Id}/compactions");
+                Assert.Equal(50, inactiveRest!.Length);
+                Assert.All(inactiveRest, item => Assert.False(item.GetProperty("active").GetBoolean()));
+
+                using var inactiveStream = await OpenStream(client, conversation.Id, null);
+                using var inactiveReader = new StreamReader(inactiveStream.Stream);
+                var inactiveSnapshot = await ReadNamedFrame(
+                    inactiveReader, "conversation-state", inactiveStream.Cancellation.Token);
+                var inactiveCompactions = inactiveSnapshot.Data.GetProperty("compactions")
+                    .EnumerateArray().ToArray();
+                Assert.Equal(50, inactiveCompactions.Length);
+                Assert.All(inactiveCompactions, item => Assert.False(item.GetProperty("active").GetBoolean()));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_EmitsOwnedTransientDeltaAndResetBetweenDurableNotifications()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-delta-{Guid.NewGuid():N}", "SSE Delta User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var runId = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                await ReadStateEvent(reader, cancellation.Token);
+                var resetFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                var reset = resetFrame.Data;
+                AssertBaselineId(resetFrame.Id);
+                Assert.Equal(runId, reset.GetProperty("runId").GetGuid());
+                Assert.True(reset.GetProperty("reset").GetBoolean());
+
+                broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
+                    HarnessProviderProgressPhase.InputProcessing, 12, 4, 8, 25.5));
+                var progressFrame = await ReadNamedFrame(
+                    reader, "provider-progress", cancellation.Token);
+                Assert.Null(progressFrame.Id);
+                Assert.Equal(conversation.Id,
+                    progressFrame.Data.GetProperty("conversationId").GetGuid());
+                Assert.Equal(runId, progressFrame.Data.GetProperty("runId").GetGuid());
+                Assert.Equal("input_processing",
+                    progressFrame.Data.GetProperty("phase").GetString());
+                Assert.False(progressFrame.Data.GetProperty("reset").GetBoolean());
+                Assert.Equal(12, progressFrame.Data.GetProperty("totalInputTokens").GetInt64());
+                Assert.Equal(4, progressFrame.Data.GetProperty("cachedInputTokens").GetInt64());
+                Assert.Equal(8, progressFrame.Data.GetProperty("processedInputTokens").GetInt64());
+                Assert.Equal(25.5,
+                    progressFrame.Data.GetProperty("elapsedMilliseconds").GetDouble());
+
+                broadcaster.PublishReasoning(user.Id, conversation.Id, runId, "thinking");
+                var reasoningBaseline = await ReadNamedFrame(
+                    reader, "assistant-reset", cancellation.Token);
+                Assert.True(reasoningBaseline.Data.GetProperty("reasoning").GetBoolean());
+                var reasoningDelta = await ReadNamedFrame(
+                    reader, "assistant-delta", cancellation.Token);
+                Assert.True(reasoningDelta.Data.GetProperty("reasoning").GetBoolean());
+
+                broadcaster.ResetProviderTurn(user.Id, conversation.Id, runId);
+                var providerBoundary = await ReadNamedFrame(
+                    reader, "assistant-reset", cancellation.Token);
+                Assert.True(providerBoundary.Data.GetProperty("reset").GetBoolean());
+                Assert.False(providerBoundary.Data.GetProperty("reasoning").GetBoolean());
+                var reasoningBoundary = await ReadNamedFrame(
+                    reader, "assistant-reset", cancellation.Token);
+                Assert.True(reasoningBoundary.Data.GetProperty("reasoning").GetBoolean());
+                var progressReset = await ReadNamedFrame(
+                    reader, "provider-progress", cancellation.Token);
+                Assert.True(progressReset.Data.GetProperty("reset").GetBoolean());
+                Assert.Equal(0, progressReset.Data.GetProperty("sequence").GetInt64());
+                Assert.False(progressReset.Data.TryGetProperty("phase", out _));
+
+                broadcaster.PublishToolCallStarted(
+                    user.Id, conversation.Id, runId,
+                    new HarnessToolCallStart("call-live", "exec"));
+                var toolFrame = await ReadNamedFrame(
+                    reader, "tool-call-started", cancellation.Token);
+                Assert.Null(toolFrame.Id);
+                Assert.Equal(conversation.Id,
+                    toolFrame.Data.GetProperty("conversationId").GetGuid());
+                Assert.Equal(runId, toolFrame.Data.GetProperty("runId").GetGuid());
+                Assert.Equal(1, toolFrame.Data.GetProperty("sequence").GetInt64());
+                Assert.Equal("call-live",
+                    toolFrame.Data.GetProperty("providerCallId").GetString());
+                Assert.Equal("exec", toolFrame.Data.GetProperty("name").GetString());
+
+                broadcaster.Publish(user.Id, conversation.Id, runId, "partial");
+                var deltaFrame = await ReadNamedFrame(reader, "assistant-delta", cancellation.Token);
+                var delta = deltaFrame.Data;
+                Assert.Null(deltaFrame.Id);
+                Assert.Equal(conversation.Id, delta.GetProperty("conversationId").GetGuid());
+                Assert.Equal(runId, delta.GetProperty("runId").GetGuid());
+                Assert.Equal(1, delta.GetProperty("sequence").GetInt64());
+                Assert.Equal("partial", delta.GetProperty("text").GetString());
+
+                broadcaster.Complete(user.Id, conversation.Id, runId);
+                var completionFrame = await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                var completion = completionFrame.Data;
+                AssertSameEpochAndIncreasing(resetFrame.Id!, completionFrame.Id!);
+                Assert.True(completion.GetProperty("complete").GetBoolean());
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_ReconnectIgnoresLastEventIdAndEmitsFreshSnapshotAndActiveResetBaselines()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-reconnect-{Guid.NewGuid():N}", "SSE Reconnect User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var runId = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+                broadcaster.Publish(user.Id, conversation.Id, runId, "accumulated");
+                broadcaster.PublishProviderProgress(user.Id, conversation.Id, runId, new(
+                    HarnessProviderProgressPhase.InputProcessing, 12, 4, 12, 30));
+
+                var first = await OpenStream(client, conversation.Id, null);
+                await using var firstStream = first.Stream;
+                using var firstReader = new StreamReader(firstStream);
+                var firstState = await ReadNamedFrame(firstReader, "conversation-state", first.Cancellation.Token);
+                var firstReset = await ReadNamedFrame(firstReader, "assistant-reset", first.Cancellation.Token);
+                var firstProgress = await ReadNamedFrame(
+                    firstReader, "provider-progress", first.Cancellation.Token);
+                AssertBaselineId(firstState.Id);
+                AssertSameEpochAndIncreasing(firstState.Id!, firstReset.Id!);
+                Assert.Equal("accumulated", firstReset.Data.GetProperty("text").GetString());
+                Assert.Equal(12,
+                    firstProgress.Data.GetProperty("processedInputTokens").GetInt64());
+                first.Dispose();
+
+                var reconnect = await OpenStream(
+                    client, conversation.Id, "v1.00000000000000000000000000000000.999999");
+                await using var reconnectStream = reconnect.Stream;
+                using var reconnectReader = new StreamReader(reconnectStream);
+                var reconnectState = await ReadNamedFrame(
+                    reconnectReader, "conversation-state", reconnect.Cancellation.Token);
+                var reconnectReset = await ReadNamedFrame(
+                    reconnectReader, "assistant-reset", reconnect.Cancellation.Token);
+                var reconnectProgress = await ReadNamedFrame(
+                    reconnectReader, "provider-progress", reconnect.Cancellation.Token);
+
+                AssertSameEpochAndIncreasing(firstReset.Id!, reconnectState.Id!);
+                AssertSameEpochAndIncreasing(reconnectState.Id!, reconnectReset.Id!);
+                Assert.Equal(conversation.Id, reconnectState.Data.GetProperty("conversationId").GetGuid());
+                Assert.Equal("accumulated", reconnectReset.Data.GetProperty("text").GetString());
+                Assert.Equal(12,
+                    reconnectProgress.Data.GetProperty("processedInputTokens").GetInt64());
+                reconnect.Dispose();
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task RestAndReconnectSnapshotsProjectAllNineToolsOnceInStableRunOrder()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-nine-tools-{Guid.NewGuid():N}", "SSE Nine Tools User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var expectedIds = await InsertNinePendingTools(
+                    connectionString, user.Id, conversation.Id, conversation.AgentId);
+
+                var rest = await client.GetFromJsonAsync<JsonElement[]>(
+                    $"/api/conversations/{conversation.Id}/tool-executions");
+                AssertNinePendingTools(rest!, expectedIds);
+
+                var first = await OpenStream(client, conversation.Id, null);
+                await using var firstStream = first.Stream;
+                using var firstReader = new StreamReader(firstStream);
+                var firstState = await ReadNamedFrame(
+                    firstReader, "conversation-state", first.Cancellation.Token);
+                AssertBaselineId(firstState.Id);
+                AssertNinePendingTools(
+                    firstState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
+                first.Dispose();
+
+                var reconnect = await OpenStream(client, conversation.Id, firstState.Id);
+                await using var reconnectStream = reconnect.Stream;
+                using var reconnectReader = new StreamReader(reconnectStream);
+                var reconnectState = await ReadNamedFrame(
+                    reconnectReader, "conversation-state", reconnect.Cancellation.Token);
+                AssertSameEpochAndIncreasing(firstState.Id!, reconnectState.Id!);
+                AssertNinePendingTools(
+                    reconnectState.Data.GetProperty("toolExecutions").EnumerateArray().ToArray(), expectedIds);
+                reconnect.Dispose();
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_EmitsFailedTerminalStateOnlyAfterFailureCommit()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-failure-{Guid.NewGuid():N}", "SSE Failure User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var runId = await InsertRunningRun(connectionString, user.Id, conversation.Id);
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                var initial = await ReadStateEvent(reader, cancellation.Token);
+                Assert.Equal("running", initial.GetProperty("runs")[0].GetProperty("status").GetString());
+
+                await RunWorker.MarkFailedAsync(
+                    connectionString,
+                    user.Id,
+                    runId,
+                    "synthetic failure",
+                    cancellation.Token,
+                    factory.Services.GetRequiredService<AssistantDeltaBroadcaster>());
+
+                var terminal = await ReadStateEvent(reader, cancellation.Token);
+                var run = Assert.Single(terminal.GetProperty("runs").EnumerateArray());
+                Assert.Equal("failed", run.GetProperty("status").GetString());
+                Assert.Equal("synthetic failure", run.GetProperty("error").GetString());
+                Assert.NotEqual(JsonValueKind.Null, run.GetProperty("completedAt").ValueKind);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_EmitsNotifiedDurableStatePromptlyWhileDeltasRemainContinuouslyActive()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(connectionString, $"sse-cadence-{Guid.NewGuid():N}", "SSE Cadence User"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var runId = Guid.NewGuid();
+                var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+                Assert.True(broadcaster.Start(user.Id, conversation.Id, runId));
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                await ReadStateEvent(reader, cancellation.Token);
+                await ReadNamedEvent(reader, "assistant-reset", cancellation.Token);
+
+                using var producerCancellation = new CancellationTokenSource();
+                var producer = Task.Run(async () =>
+                {
+                    for (var index = 0; index < 150; index++)
+                    {
+                        broadcaster.Publish(user.Id, conversation.Id, runId, "x");
+                        await Task.Delay(15, producerCancellation.Token);
+                    }
+                }, producerCancellation.Token);
+                try
+                {
+                    await Task.Delay(100, cancellation.Token);
+                    var startedAt = DateTime.UtcNow;
+                    var messageId = await InsertDurableMessage(connectionString, user.Id, conversation.Id);
+                    broadcaster.NotifyDurableStateChanged(user.Id, conversation.Id);
+                    using var promptCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                    promptCancellation.CancelAfter(TimeSpan.FromMilliseconds(750));
+                    var reconciled = await ReadStateEvent(reader, promptCancellation.Token);
+
+                    Assert.Contains(reconciled.GetProperty("messages").EnumerateArray(),
+                        message => message.GetProperty("id").GetGuid() == messageId);
+                    Assert.True(DateTime.UtcNow - startedAt < TimeSpan.FromMilliseconds(750),
+                        "Durable state should follow commit notification rather than a polling cadence.");
+                    Assert.False(producer.IsCompleted,
+                        "Durable notification must be handled before the sustained delta stream ends.");
+                }
+                finally
+                {
+                    producerCancellation.Cancel();
+                    try { await producer; }
+                    catch (OperationCanceledException) { }
+                }
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, user.Id);
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Stream_ClientCancellationDoesNotKeepDatabaseConnectionOpen()
+        {
+            var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var applicationName = $"harness-sse-cancel-{Guid.NewGuid():N}";
+            var endpointConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+            {
+                ApplicationName = applicationName,
+                Pooling = false
+            }.ConnectionString;
+            var user = await TestDatabase.InitializeAsync(
+                PostgresTestSupport.Configuration(endpointConnectionString, $"sse-cancel-{Guid.NewGuid():N}", "SSE Cancel User"));
+
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(endpointConnectionString, user);
+                using var client = factory.CreateClient();
+                client.Timeout = Timeout.InfiniteTimeSpan;
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                using var cancellation = new CancellationTokenSource();
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events",
+                    HttpCompletionOption.ResponseHeadersRead,
+                    cancellation.Token);
+                await using var stream = await response.Content.ReadAsStreamAsync();
+                using var reader = new StreamReader(stream);
+                await ReadStateEvent(reader, CancellationToken.None);
+
+                cancellation.Cancel();
+                response.Dispose();
+
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                while (await CountApplicationConnections(administrativeConnectionString, applicationName) != 0)
+                {
+                    await Task.Delay(25, timeout.Token);
+                }
+            }
+            finally
+            {
+                NpgsqlConnection.ClearAllPools();
+                await PostgresTestSupport.DeleteUsers(administrativeConnectionString, user.Id);
+            }
         }
     }
 }

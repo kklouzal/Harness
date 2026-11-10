@@ -6,7 +6,6 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[Collection(InstanceScope.Name)]
 public sealed class DenyRuleApiPostgreSqlTests
 {
     private static async Task<JsonElement> Json(HttpResponseMessage response)

@@ -109,7 +109,7 @@ internal static partial class ChannelManagementEndpoints
         return users.AsReadOnly();
     }
 
-    private sealed record UpdateBindingAllowedUsersRequest(
+    internal sealed record UpdateBindingAllowedUsersRequest(
         [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision,
         [property: System.Text.Json.Serialization.JsonRequired] IReadOnlyList<SaveAllowedUserRequest?>? AllowedUsers);
 }

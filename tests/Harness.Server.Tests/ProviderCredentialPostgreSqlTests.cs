@@ -12,7 +12,6 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 // The write-only provider credential API over the real schema (docs/providers.md#credentials).
-[Collection(InstanceScope.Name)]
 public sealed class ProviderCredentialPostgreSqlTests
 {
     private const string Password = "pa55-Secret-Value";

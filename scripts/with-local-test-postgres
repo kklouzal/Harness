@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Runs COMMAND against a disposable local PostgreSQL for the backend integration suite.
+set -euo pipefail
+IFS=$'\n\t'
+
+# The cluster's PostgreSQL 17.10 with pgvector 0.8.2, pinned by digest.
+readonly IMAGE='pgvector/pgvector:0.8.2-pg17@sha256:feb68f4f15446397d8cac7f4fe48fe4586de83160d1fc48b46283312d1a33966'
+readonly LABEL='harness.local-test-postgres'
+container="${HARNESS_LOCAL_TEST_POSTGRES_CONTAINER:-harness-local-test-postgres}"
+
+die() {
+  printf 'error: %s\n' "$1" >&2
+  exit "${2:-1}"
+}
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage: scripts/with-local-test-postgres COMMAND [ARG ...]
+       scripts/with-local-test-postgres --remove
+
+Starts (or reuses) a disposable PostgreSQL container on 127.0.0.1, with its data
+on tmpfs and durability turned off, and runs COMMAND with HARNESS_TEST_POSTGRES and
+a fresh HARNESS_TEST_SCHEMA. Every schema and database the run created under that name is dropped
+afterwards. Each test class gets a copy of one database this run migrates once (the
+harness_test_template database, created here, holds only the extension; the role gets
+CREATEDB for that). The database, roles and extension match the Kubernetes test database:
+database harness_test owned by the LOGIN role harness_test (NOBYPASSRLS), the
+NOLOGIN role harness_test_runtime granted to it, and the vector extension.
+
+--remove deletes the container and its data.
+
+Override: HARNESS_LOCAL_TEST_POSTGRES_CONTAINER (default: harness-local-test-postgres)
+USAGE
+}
+
+(( $# > 0 )) || { usage; exit 64; }
+[[ "$container" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || die 'invalid container name override'
+command -v docker >/dev/null 2>&1 || die 'docker is required'
+unset HARNESS_TEST_POSTGRES HARNESS_TEST_SCHEMA
+
+if [[ "$1" == "--remove" ]]; then
+  docker rm --force --volumes "$container" >/dev/null
+  exit 0
+fi
+
+owned() {
+  [[ "$(docker inspect --format "{{index .Config.Labels \"$LABEL\"}}" "$container" 2>/dev/null)" == "1" ]]
+}
+
+if docker inspect "$container" >/dev/null 2>&1; then
+  owned || die "container $container exists and was not created by this script"
+  [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == "true" ]] || docker start "$container" >/dev/null
+else
+  password="$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+  # The host port is ephemeral, so several checkouts' containers never collide.
+  docker run --detach --name "$container" --label "$LABEL=1" \
+    --label "harness.test-password=$password" \
+    --publish 127.0.0.1::5432 \
+    --tmpfs /var/lib/postgresql/data:rw,size=8g \
+    --shm-size 1g \
+    --env POSTGRES_PASSWORD="$password" \
+    "$IMAGE" \
+    -c fsync=off -c synchronous_commit=off -c full_page_writes=off \
+    -c max_connections=400 -c shared_buffers=512MB >/dev/null
+fi
+
+password="$(docker inspect --format '{{index .Config.Labels "harness.test-password"}}' "$container")"
+[[ -n "$password" ]] || die "container $container has no test password label"
+
+# During first initialization the image's temporary server listens only on its socket, so TCP readiness is the final server.
+for _ in $(seq 1 120); do
+  docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username postgres 2>/dev/null && break
+  sleep 0.5
+done
+docker exec "$container" pg_isready --quiet --host 127.0.0.1 --username postgres || die 'PostgreSQL did not become ready'
+
+psql_admin() {
+  docker exec --interactive --env PGOPTIONS=-cclient_min_messages=warning "$container" psql --quiet --no-psqlrc --set ON_ERROR_STOP=1 \
+    --host 127.0.0.1 --username postgres "$@"
+}
+
+psql_admin --dbname postgres --set password="$password" <<'SQL' >/dev/null
+SELECT format('CREATE ROLE harness_test LOGIN NOBYPASSRLS PASSWORD %L', :'password')
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'harness_test') \gexec
+SELECT 'CREATE ROLE harness_test_runtime NOLOGIN'
+WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'harness_test_runtime') \gexec
+GRANT harness_test_runtime TO harness_test;
+SELECT 'CREATE DATABASE harness_test OWNER harness_test'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'harness_test') \gexec
+-- Local only: the suite copies one migrated database per test class from this template (CREATE DATABASE needs it).
+ALTER ROLE harness_test CREATEDB;
+SELECT 'CREATE DATABASE harness_test_template OWNER harness_test'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'harness_test_template') \gexec
+SQL
+for database in harness_test harness_test_template; do
+  psql_admin --dbname "$database" <<'SQL' >/dev/null
+CREATE EXTENSION IF NOT EXISTS vector;
+SQL
+done
+
+port="$(docker port "$container" 5432/tcp | head -n 1)"
+port="${port##*:}"
+[[ "$port" =~ ^[0-9]+$ ]] || die 'could not resolve the container port'
+
+schema="local_$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+cleanup() {
+  # The suite's per-class schemas share this prefix; '_' is escaped so it matches only itself.
+  psql_admin --dbname harness_test --set schema="$schema" <<'SQL' >/dev/null 2>&1 || true
+SELECT format('DROP SCHEMA IF EXISTS %I CASCADE', nspname) FROM pg_namespace
+WHERE nspname = :'schema' OR nspname LIKE replace(:'schema', '_', '\_') || '\_%' \gexec
+SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database
+WHERE datname LIKE replace(:'schema', '_', '\_') || '\_%' \gexec
+SQL
+}
+trap cleanup EXIT
+
+export HARNESS_TEST_POSTGRES="Host=127.0.0.1;Port=$port;Database=harness_test;Username=harness_test;Password=$password"
+export HARNESS_TEST_SCHEMA="$schema"
+export HARNESS_TEST_TEMPLATE_DATABASE=harness_test_template
+"$@"

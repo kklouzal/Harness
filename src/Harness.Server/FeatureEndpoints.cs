@@ -3256,15 +3256,15 @@ internal static class FeatureEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    private sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null);
-    private sealed record CreateConversationRequest(string? Title);
-    private sealed record CreateMessageRequest(string? Content);
-    private sealed record CreateTurnRequest(
+    internal sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null);
+    internal sealed record CreateConversationRequest(string? Title);
+    internal sealed record CreateMessageRequest(string? Content);
+    internal sealed record CreateTurnRequest(
         string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
-    private sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
-    private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
-    private sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
-    private sealed record ProviderMutationRequest(
+    internal sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
+    internal sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
+    internal sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
+    internal sealed record ProviderMutationRequest(
         string? Name, string? Type, string? BaseUrl, string? Model,
         int RequestTimeoutSeconds, [property: System.Text.Json.Serialization.JsonRequired] bool Enabled, int DisplayOrder,
         int? EmbeddingDimensions, JsonElement? Configuration, ProviderCredentialInput? Credential = null,
@@ -3307,7 +3307,7 @@ internal static class FeatureEndpoints
         }
         return true;
     }
-    private sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
+    internal sealed record ReorderProvidersRequest(IReadOnlyList<Guid>? ProviderIds);
     private sealed record ProviderResponse(
         Guid Id, Guid? OwnerUserId, string Name, string Type, string? BaseUrl, string Model,
         int RequestTimeoutSeconds, bool Enabled, int DisplayOrder, int? EmbeddingDimensions,

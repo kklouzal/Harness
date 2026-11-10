@@ -228,7 +228,11 @@ public sealed partial class CronJobStorePostgreSqlTests
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync(token);
                     await using var command = new NpgsqlCommand(
-                        "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=1214715)", connection);
+                        """
+                        SELECT EXISTS (SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+                            WHERE l.locktype='advisory' AND NOT l.granted AND l.classid=1214715
+                              AND a.application_name = current_setting('application_name'))
+                        """, connection);
                     return await command.ExecuteScalarAsync(token) is true;
                 });
                 Assert.False(sameOwner.IsCompleted);
@@ -876,7 +880,7 @@ internal sealed class AccountRowBarrier : IAsyncDisposable
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'
-                AND query LIKE '%FROM users WHERE id = $1 AND state = ''active'' FOR KEY SHARE%')
+                AND application_name = current_setting('application_name') AND query LIKE '%FROM users WHERE id = $1 AND state = ''active'' FOR KEY SHARE%')
             """, connection);
         return await command.ExecuteScalarAsync(token) is true;
     });

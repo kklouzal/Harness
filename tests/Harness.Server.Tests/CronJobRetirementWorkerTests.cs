@@ -374,8 +374,10 @@ public sealed class CronJobRetirementWorkerTests
             Fixture? fixture = null;
             try
             {
+                // Pooled: a sweep retires 256 jobs, and an unpooled connection per statement made that alone outlast the
+                // fixture deadline. Disposal clears the pool before dropping the schema.
                 var cs = new NpgsqlConnectionStringBuilder(administrative)
-                { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
+                { SearchPath = $"{schema},public" }.ConnectionString;
                 var configuration = PostgresTestSupport.Configuration(cs, $"cron-retirement-{Guid.NewGuid():N}", "Cron retirement");
                 var owner = await TestDatabase.InitializeAsync(configuration, TestContext.Current.CancellationToken);
                 fixture = new(administrative, schema, cs, configuration, owner);
@@ -545,6 +547,7 @@ public sealed class CronJobRetirementWorkerTests
                 catch (Exception failure) { failures.Add(failure); }
             try
             {
+                await using (var pooled = new NpgsqlConnection(connectionString)) NpgsqlConnection.ClearPool(pooled);
                 await using var connection = new NpgsqlConnection(administrativeConnection);
                 await connection.OpenAsync();
                 await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);

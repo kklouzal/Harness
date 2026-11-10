@@ -157,162 +157,167 @@ public sealed class ChannelSourceGenerationPostgreSqlTests
 
 public sealed partial class ChannelTransportPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task MissedOldSteeringCannotCancelAnAcknowledgedNewerAbaEdit()
+
+    /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelSourceGenerationPostgreSqlCases
     {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"channel-aba-steer-{Guid.NewGuid():N}", "Channel ABA steering"));
-        try
+        [PostgreSqlFact]
+        public async Task MissedOldSteeringCannotCancelAnAcknowledgedNewerAbaEdit()
         {
-            await using var factory = new DatabaseApplicationFactory(cs, owner);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            await ExecuteAsync(cs, """
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
-                VALUES (gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb);
-                UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
-                WHERE id=@id AND owner_user_id=@owner;
-                """, conversation.Id, owner.Id);
-            var accountId = Guid.NewGuid();
-            await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
-            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
-            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
-            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
-            var steering = factory.Services.GetRequiredService<RunSteeringCoordinator>();
-            await inbox.ReceiveAsync(account, Envelope("aba", "allowed", "A"), CancellationToken.None);
-            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
-            var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
-            await ExecuteAsync(cs, "UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@id", run);
-            using var lane = steering.Register(run);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await using var reader = lane.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
-            var old = mutations.ReceiveAsync(account, new("B1", "edit", "aba", "server", "channel", "B"), deadline.Token);
-            Assert.True(await reader.MoveNextAsync());
-            var heldOld = reader.Current;
-            foreach (var (key, content) in new[] { ("C", "C"), ("B2", "B") })
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-aba-steer-{Guid.NewGuid():N}", "Channel ABA steering"));
+            try
             {
-                var newer = mutations.ReceiveAsync(account, new(key, "edit", "aba", "server", "channel", content), deadline.Token);
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                await ExecuteAsync(cs, """
+                    INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+                    VALUES (gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb);
+                    UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
+                    WHERE id=@id AND owner_user_id=@owner;
+                    """, conversation.Id, owner.Id);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var steering = factory.Services.GetRequiredService<RunSteeringCoordinator>();
+                await inbox.ReceiveAsync(account, Envelope("aba", "allowed", "A"), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+                var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+                await ExecuteAsync(cs, "UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@id", run);
+                using var lane = steering.Register(run);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await using var reader = lane.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
+                var old = mutations.ReceiveAsync(account, new("B1", "edit", "aba", "server", "channel", "B"), deadline.Token);
                 Assert.True(await reader.MoveNextAsync());
-                reader.Current.Accept();
-                await newer;
+                var heldOld = reader.Current;
+                foreach (var (key, content) in new[] { ("C", "C"), ("B2", "B") })
+                {
+                    var newer = mutations.ReceiveAsync(account, new(key, "edit", "aba", "server", "channel", content), deadline.Token);
+                    Assert.True(await reader.MoveNextAsync());
+                    reader.Current.Accept();
+                    await newer;
+                }
+                heldOld.Close();
+                await old;
+                Assert.Equal("running", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
+                Assert.Equal("B", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
+                Assert.Equal(3L, await ScalarAsync<long>(cs, "SELECT source_mutation_revision FROM channel_inbound_events WHERE id=@id", receipt.Id));
+                Assert.Equal("running_edit_superseded_before_steer", await ScalarAsync<string>(cs,
+                    "SELECT disposition FROM channel_message_mutations WHERE account_id=@id AND event_key='B1'", accountId));
+                Assert.Equal("admitted", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
+                steering.Complete(run);
             }
-            heldOld.Close();
-            await old;
-            Assert.Equal("running", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
-            Assert.Equal("B", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
-            Assert.Equal(3L, await ScalarAsync<long>(cs, "SELECT source_mutation_revision FROM channel_inbound_events WHERE id=@id", receipt.Id));
-            Assert.Equal("running_edit_superseded_before_steer", await ScalarAsync<string>(cs,
-                "SELECT disposition FROM channel_message_mutations WHERE account_id=@id AND event_key='B1'", accountId));
-            Assert.Equal("admitted", await ScalarAsync<string>(cs, "SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
-            steering.Complete(run);
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
-    }
 
-    // An edit's commit reaches the conversation's open streams at once, not after the steering handoff that follows it
-    // (up to 15 s, and a failure there would have withheld it). The handoff's own commit, here a missed steer that
-    // cancels the run and re-admits the edit, is announced as well.
-    [PostgreSqlFact]
-    public async Task AnEditIsAnnouncedAtItsCommitBeforeTheSteeringHandoffAndAgainAfterItsReadmission()
-    {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"channel-edit-notice-{Guid.NewGuid():N}", "Channel edit notice"));
-        try
+        // An edit's commit reaches the conversation's open streams at once, not after the steering handoff that follows it
+        // (up to 15 s, and a failure there would have withheld it). The handoff's own commit, here a missed steer that
+        // cancels the run and re-admits the edit, is announced as well.
+        [PostgreSqlFact]
+        public async Task AnEditIsAnnouncedAtItsCommitBeforeTheSteeringHandoffAndAgainAfterItsReadmission()
         {
-            await using var factory = new DatabaseApplicationFactory(cs, owner);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            await ExecuteAsync(cs, """
-                INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
-                VALUES (gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb);
-                UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
-                WHERE id=@id AND owner_user_id=@owner;
-                """, conversation.Id, owner.Id);
-            var accountId = Guid.NewGuid();
-            await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
-            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
-            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
-            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
-            var steering = factory.Services.GetRequiredService<RunSteeringCoordinator>();
-            await inbox.ReceiveAsync(account, Envelope("notice", "allowed", "A"), CancellationToken.None);
-            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
-            var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
-            await ExecuteAsync(cs, "UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@id", run);
-            using var subscription = Assert.IsType<AssistantDeltaBroadcaster.Subscription>(
-                factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(owner.Id, conversation.Id));
-            while (subscription.DurableStateChanges.TryRead(out _)) { }
-            using var lane = steering.Register(run);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await using var reader = lane.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
-            var edit = mutations.ReceiveAsync(account, new("B", "edit", "notice", "server", "channel", "B"), deadline.Token);
-            // The handoff now waits for the run to take the replacement; the edit is already committed and announced.
-            Assert.True(await reader.MoveNextAsync());
-            Assert.Equal("B", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
-            Assert.True(subscription.DurableStateChanges.TryRead(out _));
-            reader.Current.Close();
-            await edit;
-            Assert.Equal("running_edit_requeued_after_steer_race", await ScalarAsync<string>(cs,
-                "SELECT disposition FROM channel_message_mutations WHERE account_id=@id AND event_key='B'", accountId));
-            Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
-            Assert.True(subscription.DurableStateChanges.TryRead(out _));
-            steering.Complete(run);
-        }
-        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
-    }
-
-    [PostgreSqlFact]
-    public async Task DelayedOldAttachmentCleanupCannotUnlinkNewGenerationStagedCopy()
-    {
-        var cs = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            cs, $"channel-cleanup-generation-{Guid.NewGuid():N}", "Channel cleanup generation"));
-        var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-owned-generation-{Guid.NewGuid():N}");
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(cs, owner, workspaceRoot);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var accountId = Guid.NewGuid();
-            await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id, AttachmentPlugin.Type);
-            var account = new ChannelAccountContext(accountId, owner.Id, AttachmentPlugin.Type, JsonSerializer.SerializeToElement(new { }));
-            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
-            var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
-            var ingress = new ChannelAttachmentIngressService(factory.Services.GetRequiredService<IConfiguration>(), factory.Services,
-                new ChannelAdapterCatalog([new AttachmentPlugin("owned bytes"u8.ToArray())]));
-            await inbox.ReceiveAsync(account, Envelope("cleanup", "allowed", "old") with
-            { Attachments = [new("file", "old.txt", "file", "text/plain", null, new("server", "channel", null))] }, CancellationToken.None);
-            var old = Require(await inbox.ClaimAsync(CancellationToken.None));
-            _ = await ingress.StageAsync(old, conversation.Id, conversation.AgentId, CancellationToken.None);
-            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var staleCleanup = Task.Run(async () =>
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-edit-notice-{Guid.NewGuid():N}", "Channel edit notice"));
+            try
             {
-                entered.SetResult();
-                await release.Task;
-                return await ingress.DiscardExceptAsync(ChannelSourceGeneration.FromReceipt(old), [], CancellationToken.None);
-            });
-            await entered.Task;
-            await mutations.ReceiveAsync(account, new("edit-cleanup", "edit", "cleanup", "server", "channel", "new",
-                [new("file", "new.txt", "file", "text/plain")]), CancellationToken.None);
-            await inbox.RequeueAsync(old, TimeSpan.Zero, "test_reclaim", CancellationToken.None);
-            var current = Require(await inbox.ClaimAsync(CancellationToken.None));
-            var staged = Assert.Single((await ingress.StageAsync(current, conversation.Id, conversation.AgentId, CancellationToken.None)).Ids);
-            release.SetResult();
-            Assert.False(await staleCleanup);
-            Assert.Equal("new.txt", await ScalarAsync<string>(cs, "SELECT original_file_name FROM message_attachments WHERE id=@id", staged));
-            var path = await ScalarAsync<string>(cs, "SELECT workspace_relative_path FROM message_attachments WHERE id=@id", staged);
-            var workspace = factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(conversation.OwnerUserId, conversation.AgentId);
-            Assert.True(File.Exists(Path.Combine(workspace, path)));
-            Assert.Equal("owned bytes", await File.ReadAllTextAsync(Path.Combine(workspace, path)));
+                await using var factory = new DatabaseApplicationFactory(cs, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                await ExecuteAsync(cs, """
+                    INSERT INTO providers (id, owner_user_id, name, type, base_url, model, request_timeout_seconds, enabled, display_order, configuration)
+                    VALUES (gen_random_uuid(), @owner, 'Steerable', 'codex', NULL, 'test-model', 120, TRUE, 0, '{}'::jsonb);
+                    UPDATE conversations SET provider_id=(SELECT id FROM providers WHERE owner_user_id=@owner AND name='Steerable')
+                    WHERE id=@id AND owner_user_id=@owner;
+                    """, conversation.Id, owner.Id);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var steering = factory.Services.GetRequiredService<RunSteeringCoordinator>();
+                await inbox.ReceiveAsync(account, Envelope("notice", "allowed", "A"), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+                var run = await ScalarAsync<Guid>(cs, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+                await ExecuteAsync(cs, "UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@id", run);
+                using var subscription = Assert.IsType<AssistantDeltaBroadcaster.Subscription>(
+                    factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(owner.Id, conversation.Id));
+                while (subscription.DurableStateChanges.TryRead(out _)) { }
+                using var lane = steering.Register(run);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await using var reader = lane.ReadAllAsync(deadline.Token).GetAsyncEnumerator();
+                var edit = mutations.ReceiveAsync(account, new("B", "edit", "notice", "server", "channel", "B"), deadline.Token);
+                // The handoff now waits for the run to take the replacement; the edit is already committed and announced.
+                Assert.True(await reader.MoveNextAsync());
+                Assert.Equal("B", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
+                Assert.True(subscription.DurableStateChanges.TryRead(out _));
+                reader.Current.Close();
+                await edit;
+                Assert.Equal("running_edit_requeued_after_steer_race", await ScalarAsync<string>(cs,
+                    "SELECT disposition FROM channel_message_mutations WHERE account_id=@id AND event_key='B'", accountId));
+                Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
+                Assert.True(subscription.DurableStateChanges.TryRead(out _));
+                steering.Complete(run);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
         }
-        finally
+
+        [PostgreSqlFact]
+        public async Task DelayedOldAttachmentCleanupCannotUnlinkNewGenerationStagedCopy()
         {
-            await PostgresTestSupport.DeleteUsers(cs, owner.Id);
-            if (Directory.Exists(workspaceRoot)) Directory.Delete(workspaceRoot, recursive: true);
+            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                cs, $"channel-cleanup-generation-{Guid.NewGuid():N}", "Channel cleanup generation"));
+            var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-owned-generation-{Guid.NewGuid():N}");
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(cs, owner, workspaceRoot);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(cs, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id, AttachmentPlugin.Type);
+                var account = new ChannelAccountContext(accountId, owner.Id, AttachmentPlugin.Type, JsonSerializer.SerializeToElement(new { }));
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var ingress = new ChannelAttachmentIngressService(factory.Services.GetRequiredService<IConfiguration>(), factory.Services,
+                    new ChannelAdapterCatalog([new AttachmentPlugin("owned bytes"u8.ToArray())]));
+                await inbox.ReceiveAsync(account, Envelope("cleanup", "allowed", "old") with
+                { Attachments = [new("file", "old.txt", "file", "text/plain", null, new("server", "channel", null))] }, CancellationToken.None);
+                var old = Require(await inbox.ClaimAsync(CancellationToken.None));
+                _ = await ingress.StageAsync(old, conversation.Id, conversation.AgentId, CancellationToken.None);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var staleCleanup = Task.Run(async () =>
+                {
+                    entered.SetResult();
+                    await release.Task;
+                    return await ingress.DiscardExceptAsync(ChannelSourceGeneration.FromReceipt(old), [], CancellationToken.None);
+                });
+                await entered.Task;
+                await mutations.ReceiveAsync(account, new("edit-cleanup", "edit", "cleanup", "server", "channel", "new",
+                    [new("file", "new.txt", "file", "text/plain")]), CancellationToken.None);
+                await inbox.RequeueAsync(old, TimeSpan.Zero, "test_reclaim", CancellationToken.None);
+                var current = Require(await inbox.ClaimAsync(CancellationToken.None));
+                var staged = Assert.Single((await ingress.StageAsync(current, conversation.Id, conversation.AgentId, CancellationToken.None)).Ids);
+                release.SetResult();
+                Assert.False(await staleCleanup);
+                Assert.Equal("new.txt", await ScalarAsync<string>(cs, "SELECT original_file_name FROM message_attachments WHERE id=@id", staged));
+                var path = await ScalarAsync<string>(cs, "SELECT workspace_relative_path FROM message_attachments WHERE id=@id", staged);
+                var workspace = factory.Services.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(conversation.OwnerUserId, conversation.AgentId);
+                Assert.True(File.Exists(Path.Combine(workspace, path)));
+                Assert.Equal("owned bytes", await File.ReadAllTextAsync(Path.Combine(workspace, path)));
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+                if (Directory.Exists(workspaceRoot)) Directory.Delete(workspaceRoot, recursive: true);
+            }
         }
     }
 }

@@ -264,7 +264,7 @@ internal static class CronJobEndpoints
             ? Results.Conflict(new { error })
             : Results.BadRequest(new { error }));
 
-    private sealed record CronJobMutationRequest(
+    internal sealed record CronJobMutationRequest(
         string? Prompt,
         int IntervalSeconds,
         int MaxRunDurationSeconds,

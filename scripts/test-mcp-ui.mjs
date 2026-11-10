@@ -14,7 +14,8 @@ import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
-import { authState, fixtureStorageKey, fixtureUserId, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureRoutes, authState, fixtureStorageKey, fixtureUserId, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 
@@ -36,7 +37,8 @@ const sha = (c) => c.repeat(64)
 const SECRET = 'fixture-secret-token-7f3a', HEADER_SECRET = 'fixture-header-value-91c2', CLIENT_SECRET = 'fixture-client-secret-5d0e'
 const AUTHORIZATION_URL = 'https://auth.linear.example/oauth/authorize?client_id=harness&state=fixture-state&code_challenge=abc'
 const REDIRECT_URI = 'https://harness.example.com/api/mcp/oauth/callback'
-const checks = [], failures = []
+// The sections run concurrently (scripts/smoke-pool-fixture.mjs), each with its own context and fixture state.
+const checks = [], failures = [], sections = sectionPool()
 let server, browser
 
 const conversation = (id, title) => ({ id, ownerUserId: 'fixture-user', agentId: agentA, title, providerId: 'provider-a',
@@ -489,10 +491,9 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
   await page.addInitScript(pageSetup)
   await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  await page.route('**/*', async (handle) => {
+  await page.route(fixtureRoutes(origin), async (handle) => {
     const request = handle.request(), url = new URL(request.url())
     if (url.origin !== origin) { state.errors.push('external request: ' + url.origin); return handle.abort() }
-    if (!url.pathname.startsWith('/api/')) return handle.continue()
     state.requests.push({ method: request.method(), path: url.pathname, search: url.search })
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)
@@ -533,7 +534,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // 1. Settings → MCP servers: registry, status, tools, review and the server form.
-  {
+  sections.add(async () => {
     const { context, page, state, shot } = await open({ navigation: settingsNavigation })
     const rail = page.locator('[data-view="settings"] .workspace-rail')
     const content = page.locator('[data-view="settings"] .workspace-content')
@@ -739,10 +740,10 @@ try {
     })
     await check('settings: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 1b. A connection attempt in progress is polled until it settles.
-  {
+  sections.add(async () => {
     const { context, page, state } = await open({ navigation: settingsNavigation, setup: value => {
       Object.assign(value.servers[1], { status: 'connecting', lastError: null }); value.connectingReads = 2 } })
     const card = page.locator('[data-view="settings"] .workspace-rail').getByRole('button', { name: /docs/ })
@@ -755,10 +756,10 @@ try {
     })
     await check('connecting: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 2. The conversation header's MCP control and panel.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chatNavigation })
     await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
     await emitState(chat)
@@ -891,10 +892,10 @@ try {
     })
     await check('chat: no credential in any response, no unexpected requests or page errors', () => { secretFree(state); assert.deepEqual(state.errors, []) })
     await context.close()
-  }
+  })
 
   // 1c. OAuth sign-in in Settings: start, the new tab, waiting, completion, paste fallback, sign-out, client fields, unavailable.
-  {
+  sections.add(async () => {
     const { context, page, state, shot } = await open({ navigation: settingsNavigation, setup: withOAuthServers })
     const rail = page.locator('[data-view="settings"] .workspace-rail')
     const content = page.locator('[data-view="settings"] .workspace-content')
@@ -1019,10 +1020,10 @@ try {
     })
     await check('oauth settings: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 2b. The header's MCP control: a server that needs sign-in, and Sign in from the panel.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chatNavigation, setup: withOAuthServers })
     await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
     await emitState(chat)
@@ -1061,10 +1062,10 @@ try {
     })
     await check('header sign-in: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 2b'. A User consumes from the same panel: what an Administrator must do is named, and nothing administrative is requested.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState } = await open({ navigation: chatNavigation, role: 'User', setup: (fixture) => {
       withOAuthServers(fixture)
       Object.assign(fixture.servers.find(item => item.name === 'github'), { status: 'disabled', lastError: 'An Administrator disabled MCP server \'github\'.' })
@@ -1087,10 +1088,10 @@ try {
       assert.deepEqual(state.errors, [])
     })
     await context.close()
-  }
+  })
 
   // 2c. Elicitation cards and tool progress in the transcript of a running conversation.
-  {
+  sections.add(async () => {
     const { context, page, state, shot } = await open({ navigation: chatNavigation })
     await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
     const events = `/conversations/${chat}/events`
@@ -1229,10 +1230,10 @@ try {
     })
     await check('elicitations and progress: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3. Phones: one pane in Settings, a full-screen sheet for the panel, nothing wider than 320 px.
-  for (const width of [390, 320]) {
+  for (const width of [390, 320]) sections.add(async () => {
     const viewport = { width, height: 844 }
     {
       const { context, page, state, shot, overflow } = await open({ viewport, navigation: settingsNavigation, setup: withOAuthServers })
@@ -1314,10 +1315,10 @@ try {
       await check(`phone ${width} chat: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
       await context.close()
     }
-  }
+  })
 
   // 4. Forced colours: selection and status stay distinguishable with system colours.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: settingsNavigation, forcedColors: 'active' })
     const systemColor = (property, value) => page.evaluate(([name, color]) => {
       const probe = document.createElement('span'); probe.style[name] = color; probe.style.forcedColorAdjust = 'none'; document.body.append(probe)
@@ -1354,11 +1355,11 @@ try {
     })
     await check('forced colors chat: no unexpected requests or page errors', () => assert.deepEqual(chatPage.state.errors, []))
     await chatPage.context.close()
-  }
+  })
 
   // 5. M3 in Settings: what a server offers, its prompts as commands, resource counts, Harness's resource tools
   //    and the "Offer prompts as commands" switch.
-  {
+  sections.add(async () => {
     const { context, page, state, shot } = await open({ navigation: settingsNavigation, setup: withResourceTools })
     const rail = page.locator('[data-view="settings"] .workspace-rail')
     const content = page.locator('[data-view="settings"] .workspace-content')
@@ -1428,11 +1429,11 @@ try {
     })
     await check('M3 settings: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 6. M3 in the chat: MCP prompts in the slash menu with argument completion, the resource picker, and Attach
   //    on the resource links of an MCP tool receipt.
-  {
+  sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: chatNavigation, setup: value => {
       withResourceTools(value); value.receipts = true } })
     await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
@@ -1616,10 +1617,12 @@ try {
     })
     await check('M3 chat: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
+  await sections.settle()
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
 } finally {
+  await sections.settle().catch(() => {})
   await Promise.allSettled([browser?.close(), server?.close()])
 }
 console.log(JSON.stringify({ checks: checks.length, passed: checks, failures, node: process.version, chromium: browser?.version(),

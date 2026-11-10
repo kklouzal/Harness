@@ -9,82 +9,8 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[Collection(InstanceScope.Name)]
 public sealed partial class MemoryStorePostgreSqlTests
 {
-    [PostgreSqlFact]
-    public async Task DurableMessages_AreQueuedAndIndexedWithoutCallingProviderOnWrite()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var handler = new EmbeddingHandler(_ => [1, 0, 0]);
-            var store = fixture.Store(handler);
-
-            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember alpha");
-
-            Assert.Equal(0, handler.CallCount);
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            Assert.Equal(1, handler.CallCount);
-            Assert.False(await fixture.JobExistsAsync(sourceId));
-            Assert.True(await fixture.MemoryExistsAsync(sourceId));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    // Pause on provider outage: an embedding provider that is down defers index jobs to the outage's next attempt without
-    // spending their bounded retries (eight failures quarantine a job), and they are indexed once it answers.
-    [PostgreSqlFact]
-    public async Task IndexJobsWaitForADownEmbeddingProviderWithoutSpendingAttempts()
-    {
-        var fixture = await Fixture.CreateAsync();
-        var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
-        var probe = new ProviderOutageTests.ScriptedProbe();
-        await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, time);
-        try
-        {
-            var down = true;
-            var embeddings = new EmbeddingHandler(_ => [1, 0, 0]);
-            var handler = new DelegatingStub(async (request, token) => down
-                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") }
-                : await embeddings.SendForTestAsync(request, token));
-            var store = fixture.Store(handler, tracker);
-            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember beta");
-            for (var attempt = 0; attempt < 10; attempt++)
-            {
-                await fixture.PrioritizeJobsAsync(sourceId);
-                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            }
-            var job = await fixture.ReadJobAsync(sourceId);
-            Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
-            var outage = Assert.Single(tracker.Current());
-            Assert.Equal("HTTP 503", outage.Failure);
-            Assert.True(job.AvailableAt >= outage.NextAttemptAt.AddMilliseconds(-1));
-            // Only the call that found it down reached the provider: later jobs waited without calling it.
-            Assert.Equal(1, handler.CallCount);
-
-            down = false;
-            probe.Next(outage.ProviderId, ProviderProbeResult.Up(new ProviderConfig(outage.ProviderId, null, outage.ProviderName,
-                ProviderTypes.LlamaCpp, null, "m", TimeSpan.FromSeconds(1), true, 0)));
-            await ProviderOutageTests.Armed(time, tracker, outage.ProviderId);
-            time.Advance(TimeSpan.FromSeconds(30));
-            await ProviderOutageTests.Eventually(() => !tracker.IsDown(outage.ProviderId));
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            Assert.True(await fixture.MemoryExistsAsync(sourceId));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
     private sealed class DelegatingStub(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
     {
         internal int CallCount { get; private set; }
@@ -94,715 +20,6 @@ public sealed partial class MemoryStorePostgreSqlTests
             CallCount++;
             return respond(request, cancellationToken);
         }
-    }
-
-    // Owner decision 2026-11-10 (MultiUserMemoryLookups): a multi-user channel cannot look memory up, but what was said there
-    // is still indexed and the agent's memory_search recalls it in the owner's private conversations.
-    [PostgreSqlFact]
-    public async Task MultiUserChannelMessagesAreIndexedAndRecalledElsewhere()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            await fixture.BindMultiUserAsync(fixture.AgentA, fixture.ConversationA);
-            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "The team picnic moved to Saturday.");
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            Assert.Equal("The team picnic moved to Saturday.", Assert.Single(await store.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "picnic", 10, CancellationToken.None)).Content);
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task AttachedTextAndBinaryMetadataAreReindexedWithTheMessage()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var handler = new EmbeddingHandler(_ => [1, 0, 0]);
-            var store = fixture.Store(handler);
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "user", "Please remember these files.");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-
-            await fixture.InsertAttachedFileAsync(
-                sourceId, "profile.txt", "file", "text/plain",
-                Encoding.UTF8.GetBytes("My birthday is February 8th."), 0);
-            await fixture.InsertAttachedFileAsync(
-                sourceId, "portrait.png", "image", "image/png",
-                [0x89, 0x50, 0x4E, 0x47], 1);
-
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            Assert.Empty(await store.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "birthday", 10, CancellationToken.None));
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            var memory = await fixture.ReadMemoryMetadataAsync(sourceId);
-            Assert.Contains("My birthday is February 8th.", memory.Content, StringComparison.Ordinal);
-            Assert.Contains("name: portrait.png", memory.Content, StringComparison.Ordinal);
-            Assert.Contains("kind: image", memory.Content, StringComparison.Ordinal);
-            Assert.Equal("title: none | text: " + memory.Content, handler.Inputs[^1]);
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task StaleContentAndEmbeddingModel_AreRegenerated()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var firstHandler = new EmbeddingHandler(_ => [1, 0, 0]);
-            var firstStore = fixture.Store(firstHandler);
-            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "assistant", "first value");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await firstStore.ProcessNextIndexJobAsync(CancellationToken.None));
-            var original = await fixture.ReadMemoryMetadataAsync(sourceId);
-
-            await fixture.UpdateMessageAsync(sourceId, "changed value");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await firstStore.ProcessNextIndexJobAsync(CancellationToken.None));
-            var changed = await fixture.ReadMemoryMetadataAsync(sourceId);
-            Assert.NotEqual(Convert.ToHexString(original.Hash), Convert.ToHexString(changed.Hash));
-            Assert.Equal("changed value", changed.Content);
-
-            await fixture.UpdateDefaultEmbeddingProviderAsync("embedding-v2", 3);
-            var secondHandler = new EmbeddingHandler(_ => [0, 1, 0]);
-            var secondStore = fixture.Store(secondHandler);
-            await secondStore.EnqueueBackfillAsync(CancellationToken.None);
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await secondStore.ProcessNextIndexJobAsync(CancellationToken.None));
-            var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
-            Assert.Equal("embedding-v2", regenerated.Model);
-            Assert.Equal(1, secondHandler.CallCount);
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task DefaultProviderIdentityChange_QueuesEveryOwnersMemory_AndExcludesItUntilRegenerated()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var initialHandler = new EmbeddingHandler(_ => [1, 0, 0]);
-            var initialStore = fixture.Store(initialHandler);
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "user", "owner alpha");
-            var otherSourceId = await fixture.InsertMessageAsync(
-                fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "other alpha");
-            await fixture.PrioritizeFixtureJobsAsync();
-            while (await initialStore.ProcessNextIndexJobAsync(CancellationToken.None)) { }
-
-            var original = await fixture.ReadMemoryMetadataAsync(sourceId);
-            var replacementProviderId = await fixture.ReplaceDefaultEmbeddingProviderAsync();
-            var replacementHandler = new EmbeddingHandler(_ => [0, 1, 0]);
-            var replacementStore = fixture.Store(replacementHandler);
-
-            await replacementStore.EnqueueBackfillAsync(CancellationToken.None);
-
-            Assert.Equal(0, replacementHandler.CallCount);
-            // One shared embedding service: its change affects both owners, and each only ever sees its own memories.
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            Assert.True(await fixture.JobExistsAsync(otherSourceId));
-            Assert.Empty(await replacementStore.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
-            Assert.Equal(1, replacementHandler.CallCount);
-
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await replacementStore.ProcessNextIndexJobAsync(CancellationToken.None));
-            var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
-            Assert.NotEqual(original.Provider, regenerated.Provider);
-            Assert.Equal(replacementProviderId.ToString("D"), regenerated.Provider);
-            Assert.Equal("owner alpha", Assert.Single(await replacementStore.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None)).Content);
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task ModelAndDimensionChange_QueuesMemory_AndExcludesIncompatibleVectorUntilRegenerated()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var initialStore = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "assistant", "dimension alpha");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await initialStore.ProcessNextIndexJobAsync(CancellationToken.None));
-
-            await fixture.UpdateDefaultEmbeddingProviderAsync("embedding-v4", 4);
-            var changedHandler = new EmbeddingHandler(_ => [0, 1, 0, 0]);
-            var changedStore = fixture.Store(changedHandler);
-            await changedStore.EnqueueBackfillAsync(CancellationToken.None);
-
-            Assert.Equal(0, changedHandler.CallCount);
-            Assert.True(await fixture.JobExistsAsync(sourceId));
-            Assert.Empty(await changedStore.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
-            Assert.Equal(1, changedHandler.CallCount);
-
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await changedStore.ProcessNextIndexJobAsync(CancellationToken.None));
-            var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
-            Assert.Equal("embedding-v4", regenerated.Model);
-            Assert.Equal(4, regenerated.Dimensions);
-            Assert.Single(await changedStore.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task Search_RanksHybridEvidenceAndSuppressesDuplicatesAndConversationMonopoly()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var handler = new EmbeddingHandler(input => input == "alpha target" ? [1, 0, 0] : [0.9f, 0.1f, 0]);
-            var store = fixture.Store(handler);
-            var conversationB = await fixture.InsertConversationAsync(fixture.OwnerA, fixture.AgentA, "second");
-
-            foreach (var (conversation, content, createdAt) in new[]
-            {
-                (fixture.ConversationA, "alpha target exact", DateTime.UtcNow.AddDays(-5)),
-                (fixture.ConversationA, "alpha target exact", DateTime.UtcNow.AddDays(-4)),
-                (fixture.ConversationA, "alpha target detail one", DateTime.UtcNow.AddDays(-3)),
-                (fixture.ConversationA, "alpha target detail two", DateTime.UtcNow.AddDays(-2)),
-                (conversationB, "alpha target from another conversation", DateTime.UtcNow.AddDays(-1))
-            })
-            {
-                await fixture.InsertMessageAsync(fixture.AgentA, conversation, "user", content, createdAt);
-            }
-            await fixture.PrioritizeScopedJobsAsync();
-            while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
-
-            var results = await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha target", 5, CancellationToken.None);
-
-            Assert.Equal(3, results.Count);
-            Assert.Equal(results.Count, results.Select(result => result.Content).Distinct(StringComparer.Ordinal).Count());
-            Assert.Equal(2, results.Count(result => result.ConversationId == fixture.ConversationA));
-            Assert.Contains(results, result => result.ConversationId == conversationB);
-            Assert.All(results, result =>
-            {
-                Assert.True(double.IsFinite(result.Score));
-                Assert.True(double.IsFinite(result.SemanticScore));
-                Assert.InRange(result.LexicalScore, 0, 1);
-                Assert.InRange(result.RecencyScore, 0, 1);
-                Assert.Contains("alpha", result.MatchedTerms);
-                Assert.Contains("target", result.MatchedTerms);
-            });
-            Assert.True(results.Zip(results.Skip(1), (left, right) => left.Score >= right.Score).All(value => value));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task GetReadsAuthoritativeMessageAndSearchAndGetEnforceOwnerAgentScope()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var handler = new EmbeddingHandler(_ => [1, 0, 0]);
-            var store = fixture.Store(handler);
-            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "private alpha");
-            await fixture.InsertMessageAsync(fixture.AgentB, fixture.ConversationB, "user", "other-agent alpha");
-            await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "other-owner alpha");
-            await fixture.PrioritizeFixtureJobsAsync();
-            while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
-            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
-
-            var own = await store.GetAsync(fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
-            Assert.NotNull(own);
-            Assert.Equal(sourceId, own.SourceMessageId);
-            Assert.Equal("private alpha", own.Content);
-            Assert.Null(await store.GetAsync(fixture.OwnerA, fixture.AgentB, memoryId, CancellationToken.None));
-            Assert.Null(await store.GetAsync(fixture.OwnerB, fixture.AgentOtherOwner, memoryId, CancellationToken.None));
-
-            var ownResults = await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None);
-            Assert.Single(ownResults);
-            Assert.Equal("private alpha", ownResults[0].Content);
-            Assert.DoesNotContain(ownResults, result => result.Content.Contains("other-", StringComparison.Ordinal));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task RetiredVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "user", "archived reference");
-            await fixture.InsertAttachedFileAsync(sourceId, "facts.txt", "file", "text/plain",
-                Encoding.UTF8.GetBytes("The durable detail is forty-two."), 0);
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
-
-            await fixture.RetireMemoryAsync(sourceId, memoryId);
-
-            var recalled = await store.GetAsync(
-                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
-            Assert.NotNull(recalled);
-            Assert.Equal(memoryId, recalled.Id);
-            Assert.Equal(sourceId, recalled.SourceMessageId);
-            Assert.Contains("facts.txt", recalled.Content, StringComparison.Ordinal);
-            Assert.Contains("The durable detail is forty-two.", recalled.Content,
-                StringComparison.Ordinal);
-            Assert.False(await fixture.MemoryExistsAsync(sourceId));
-
-            await fixture.UpdateMessageAsync(sourceId, "corrected archived reference");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            Assert.Equal(memoryId, await fixture.ReadMemoryIdAsync(sourceId));
-            var reactivated = await store.GetAsync(
-                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
-            Assert.NotNull(reactivated);
-            Assert.Contains("corrected archived reference", reactivated.Content,
-                StringComparison.Ordinal);
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task ForgetSuppressionRemovesFallbackRecallWithoutDeletingConversationOrIndex()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "user", "obsolete Seattle residence");
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
-            var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
-            await queue.EnqueueAsync(
-                fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
-                "Forget that Seattle is the current residence.");
-            var claim = await queue.ClaimBatchAsync(10);
-
-            Assert.True(await queue.ApplyAndCompleteAsync(
-                claim, [], [], [sourceId], [new(sourceId, "obsolete Seattle residence")]));
-
-            Assert.Null(await store.GetAsync(
-                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
-            Assert.Empty(await store.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
-            Assert.Empty(await store.SearchLexicalAsync(
-                fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
-            Assert.True(await fixture.MemoryExistsAsync(sourceId));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task ForgetSuppressionCoversConversationMessagesBeforeAndAfterIndexing()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            var sourceId = await fixture.InsertMessageAsync(
-                fixture.AgentA, fixture.ConversationA, "user", "obsolete Tucson residence");
-            var source = Assert.Single(await store.SearchLexicalAsync(
-                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
-            Assert.Equal(sourceId, source.SuppressionId);
-            Assert.False(await fixture.MemoryExistsAsync(sourceId));
-
-            var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
-            await queue.EnqueueAsync(
-                fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
-                "Forget that Tucson is the current residence.");
-            var claim = await queue.ClaimBatchAsync(10);
-            Assert.True(await queue.ApplyAndCompleteAsync(
-                claim, [], [], [sourceId], [new(sourceId, source.Content)]));
-            Assert.Empty(await store.SearchLexicalAsync(
-                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
-
-            await fixture.PrioritizeJobsAsync(sourceId);
-            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
-            Assert.Null(await store.GetAsync(
-                fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
-            Assert.Empty(await store.SearchAsync(
-                fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
-            Assert.True(await fixture.MemoryExistsAsync(sourceId));
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task OnlyDurableUserAndAssistantMessagesEnterTheIndexRecordSet()
-    {
-        var fixture = await Fixture.CreateAsync();
-        try
-        {
-            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-            await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "durable user");
-            await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "assistant", "durable assistant");
-            await fixture.InsertCompactionAsync();
-            await fixture.PrioritizeScopedJobsAsync();
-            while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
-
-            Assert.Equal(2, await fixture.CountScopedMemoriesAsync());
-            Assert.Equal(2, await fixture.CountScopedJobsAndMemoriesAsync());
-        }
-        finally
-        {
-            await fixture.DisposeAsync();
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task AReplacedIndexLeaseCannotPublishFromAnOlderStatementSnapshot()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "Original fact.");
-        var initialStore = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
-        await fixture.PrioritizeJobsAsync(source);
-        Assert.True(await initialStore.ProcessNextIndexJobAsync(TestContext.Current.CancellationToken));
-        await fixture.UpdateMessageAsync(source, "Corrected fact requiring a new vector.");
-        await fixture.PrioritizeJobsAsync(source);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        deadline.CancelAfter(TimeSpan.FromSeconds(30));
-        var token = deadline.Token;
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var handler = new ControlledEmbeddingHandler(async cancellation =>
-        {
-            entered.TrySetResult();
-            await release.Task.WaitAsync(cancellation);
-            return [0, 1, 0];
-        });
-        var store = fixture.Store(handler);
-        var work = store.ProcessNextIndexJobAsync(token);
-        try
-        {
-            await entered.Task.WaitAsync(token);
-            await using var replacement = new NpgsqlConnection(InstanceScope.ConnectionString!);
-            await replacement.OpenAsync(token);
-            var newLease = Guid.NewGuid();
-            await using (var transaction = await replacement.BeginTransactionAsync(token))
-            {
-                await using (var change = new NpgsqlCommand("""
-                    UPDATE memory_index_jobs SET lease_id=@lease,locked_at=clock_timestamp()
-                    WHERE source_message_id=@source;
-                    """, replacement, transaction))
-                {
-                    change.Parameters.AddWithValue("lease", newLease);
-                    change.Parameters.AddWithValue("source", source);
-                    Assert.Equal(1, await change.ExecuteNonQueryAsync(token));
-                }
-                release.TrySetResult();
-                await using var monitor = new NpgsqlConnection(InstanceScope.ConnectionString!);
-                await monitor.OpenAsync(token);
-                await using var blocked = new NpgsqlCommand("""
-                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE @blocker=ANY(pg_blocking_pids(pid)));
-                    """, monitor);
-                blocked.Parameters.AddWithValue("blocker", replacement.ProcessID);
-                while (await blocked.ExecuteScalarAsync(token) is not true) await Task.Delay(10, token);
-                // Previously the upsert could commit while seeing the old lease,
-                // then block only while deleting the job. The lease fence must
-                // instead block publication itself before any stale output lands.
-                await using (var value = new NpgsqlCommand("SELECT content FROM agent_memories WHERE source_message_id=@source", monitor))
-                {
-                    value.Parameters.AddWithValue("source", source);
-                    Assert.Equal("Original fact.", await value.ExecuteScalarAsync(token));
-                }
-                await transaction.CommitAsync(token);
-            }
-            Assert.True(await work);
-            Assert.Equal("Original fact.", (await fixture.ReadMemoryMetadataAsync(source)).Content);
-            await using var job = new NpgsqlCommand("SELECT lease_id FROM memory_index_jobs WHERE source_message_id=@source", replacement);
-            job.Parameters.AddWithValue("source", source);
-            Assert.Equal(newLease, await job.ExecuteScalarAsync(token));
-        }
-        finally
-        {
-            release.TrySetResult();
-            await deadline.CancelAsync();
-            try { await work; }
-            catch (OperationCanceledException) { }
-        }
-    }
-
-    [PostgreSqlFact]
-    public async Task InvalidProviderDiagnosticDoesNotLeaveTheIndexJobLocked()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "Durable factual input.");
-        await fixture.PrioritizeJobsAsync(source);
-        var handler = new ControlledEmbeddingHandler(_ => Task.FromException<float[]>(
-            new HttpRequestException("provider failed\0" + new string((char)0xd800, 1))));
-        Assert.True(await fixture.Store(handler).ProcessNextIndexJobAsync(TestContext.Current.CancellationToken));
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
-        await connection.OpenAsync(TestContext.Current.CancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT last_error,locked_at,lease_id,attempts FROM memory_index_jobs WHERE source_message_id=@source;
-            """, connection);
-        command.Parameters.AddWithValue("source", source);
-        await using var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken);
-        Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
-        Assert.True(TextBounds.IsPersistable(reader.GetString(0)));
-        Assert.Equal("Embedding transport is unavailable.", reader.GetString(0));
-        Assert.DoesNotContain("provider failed", reader.GetString(0));
-        Assert.True(reader.IsDBNull(1));
-        Assert.True(reader.IsDBNull(2));
-        Assert.Equal(1, reader.GetInt64(3));
-    }
-
-    [PostgreSqlFact]
-    public async Task PermanentFailureRetainsHistoricalAttemptsAndScopedRecoveryIsAtomic()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source one");
-        var pending = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source two");
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
-        await using (var historical = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=7048 WHERE source_message_id=@source", connection))
-        { historical.Parameters.AddWithValue("source", source); await historical.ExecuteNonQueryAsync(); }
-        var store = fixture.Store(new ResponseHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
-        { Content = new StringContent("{\"error\":{\"message\":\"private content\"}}", Encoding.UTF8, "application/json") })));
-        await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-        var status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
-        Assert.Equal(1, status.Quarantined); var failure = Assert.Single(status.Failures);
-        Assert.Equal(1, failure.Attempts); Assert.Equal(7049, failure.HistoricalAttempts); Assert.Equal("permanent", failure.FailureKind);
-        Assert.Equal("http_400", failure.ErrorCode); Assert.DoesNotContain("private", failure.Error);
-        Assert.Equal(MemoryStore.IndexRetryResult.NotFound, await store.RetryQuarantinedAsync(fixture.OwnerB, fixture.AgentA, [source]));
-        Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source, pending]));
-        Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
-        Assert.Equal(MemoryStore.IndexRetryResult.Retried, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
-        status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
-        Assert.Equal(0, status.Quarantined); Assert.Empty(status.Failures); Assert.Equal(0, status.Retrying);
-        Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
-    }
-
-    // A rewound message is never recalled, so the index worker settles its job without embedding it
-    // and the pending count reported to a run does not count it.
-    [PostgreSqlFact]
-    public async Task HiddenMessagesAreNeitherEmbeddedNorCountedPending()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
-        var store = fixture.Store(handler);
-        var visible = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "visible pending");
-        var hidden = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "rewound pending");
-        await fixture.HideMessageAsync(hidden);
-        Assert.True(await fixture.JobExistsAsync(hidden));
-        Assert.Equal(1, await store.CountPendingIndexMessagesAsync(fixture.OwnerA, fixture.AgentA, Guid.Empty, CancellationToken.None));
-
-        await fixture.PrioritizeJobsAsync(hidden);
-        Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-        Assert.Equal(0, handler.CallCount);
-        Assert.False(await fixture.JobExistsAsync(hidden));
-        Assert.False(await fixture.MemoryExistsAsync(hidden));
-        Assert.True(await fixture.JobExistsAsync(visible));
-    }
-
-    [PostgreSqlFact]
-    public async Task TransientFailuresStopAtEightAndSourceChangesResetQuarantine()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source");
-        var store = fixture.Store(new ResponseHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-        { Content = new StringContent("private downstream failure") })));
-        // Snapshot invalidation must not continually erase this newly classified budget.
-        await store.EnqueueBackfillAsync(CancellationToken.None);
-        for (var index = 1; index <= MemoryIndexFailurePolicy.MaxAttempts; index++)
-        {
-            await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-            await store.EnqueueBackfillAsync(CancellationToken.None);
-            var status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
-            if (index < 8) { Assert.Equal(1, status.Retrying); Assert.Empty(status.Failures); }
-            else { var failure = Assert.Single(status.Failures); Assert.Equal(8, failure.Attempts); Assert.Equal("transient", failure.FailureKind); }
-        }
-        await fixture.PrioritizeJobsAsync(source); Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-        await fixture.UpdateMessageAsync(source, "corrected source");
-        var reset = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
-        Assert.Equal(0, reset.Quarantined); Assert.Equal(0, reset.Retrying); Assert.Empty(reset.Failures);
-    }
-
-    [PostgreSqlFact]
-    public async Task AdditionalWindowsRecallOnceAndReplacementRemovesOldChildren()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "chunk source");
-        var store = fixture.Store(new ResponseHandler(async (request, token) =>
-        {
-            if (request.RequestUri!.AbsolutePath.EndsWith("/props", StringComparison.Ordinal)) return JsonResponse("{\"default_generation_settings\":{\"n_ctx\":4}}");
-            using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(token));
-            if (request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal))
-                return JsonResponse(body.RootElement.GetProperty("content").GetString() == "title: none | text: chunk source" ? "{\"tokens\":[101,2,3,4,102]}" : "{\"tokens\":[101]}");
-            var input = body.RootElement.GetProperty("input");
-            if (input.ValueKind == JsonValueKind.String)
-            {
-                if (input.GetString() == "title: none | text: chunk source") return new(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"type\":\"exceed_context_size_error\",\"message\":\"request (5 tokens) exceeds the available context size (4 tokens)\"}}") };
-                return JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}");
-            }
-            return input.GetArrayLength() == 2 ? JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[-1,0,0]},{\"index\":1,\"embedding\":[1,0,0]}]}") :
-                JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}");
-        }));
-        await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-        var found = Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "probe", 10, CancellationToken.None));
-        Assert.Equal("chunk source", found.Content); Assert.Equal(1, found.SemanticScore);
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
-        await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
-        { children.Parameters.AddWithValue("source", source); Assert.Equal(1L, await children.ExecuteScalarAsync()); }
-        await fixture.UpdateMessageAsync(source, "tiny revised"); await fixture.PrioritizeJobsAsync(source);
-        Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
-        await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
-        { children.Parameters.AddWithValue("source", source); Assert.Equal(0L, await children.ExecuteScalarAsync()); }
-        var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
-        var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(fixture.OwnerA, CancellationToken.None));
-        await using (var identity = new NpgsqlCommand("SELECT harness_embedding_profile_fingerprint(p) FROM providers p WHERE p.id=@id", connection))
-        { identity.Parameters.AddWithValue("id", provider.Id); Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await identity.ExecuteScalarAsync())!); }
-        await using (var shadow = new NpgsqlCommand("""
-            SELECT harness_embedding_profile_fingerprint(embedding_provider.*)
-            FROM providers embedding_provider CROSS JOIN agent_memories indexed
-            WHERE embedding_provider.id=@id AND indexed.source_message_id=@source;
-            """, connection))
-        {
-            shadow.Parameters.AddWithValue("id", provider.Id); shadow.Parameters.AddWithValue("source", source);
-            Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await shadow.ExecuteScalarAsync())!);
-        }
-        await using (var config = new NpgsqlCommand("UPDATE providers SET base_url='http://changed.invalid/prefix/' WHERE id=@id", connection))
-        { config.Parameters.AddWithValue("id", provider.Id); await config.ExecuteNonQueryAsync(); }
-        await store.EnqueueBackfillAsync(CancellationToken.None);
-        Assert.True(await fixture.JobExistsAsync(source)); Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "probe", 10, CancellationToken.None));
-    }
-
-    [PostgreSqlFact]
-    public async Task LifetimeAccountingBoundaryFailsClosedWithoutInferenceOrRetry()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "counter boundary");
-        await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
-        await using (var boundary = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=@limit WHERE source_message_id=@source", connection))
-        { boundary.Parameters.AddWithValue("limit", ProviderTelemetryContract.MaxJsonSafeInteger); boundary.Parameters.AddWithValue("source", source); await boundary.ExecuteNonQueryAsync(); }
-        var handler = new EmbeddingHandler(_ => [1, 0, 0]); var store = fixture.Store(handler);
-        await fixture.PrioritizeJobsAsync(source); Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None)); Assert.Equal(0, handler.CallCount);
-        var failure = Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
-        Assert.Equal(ProviderTelemetryContract.MaxJsonSafeInteger, failure.HistoricalAttempts); Assert.Equal("attempts_exhausted", failure.ErrorCode);
-        Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
-        await fixture.UpdateMessageAsync(source, "changed boundary source"); await fixture.PrioritizeJobsAsync(source);
-        Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None)); Assert.Equal(0, handler.CallCount);
-        Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
-    }
-
-    [PostgreSqlFact]
-    public async Task ProviderChangeDuringEmbeddingPreventsOldSnapshotPublication()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "pending profile source");
-        await fixture.PrioritizeJobsAsync(source);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken); timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await release.Task.WaitAsync(token); return [1, 0, 0]; }));
-        var work = store.ProcessNextIndexJobAsync(timeout.Token);
-        try
-        {
-            await entered.Task.WaitAsync(timeout.Token);
-            await fixture.UpdateDefaultEmbeddingProviderAsync("changed while embedding", 3);
-            release.TrySetResult(); Assert.True(await work);
-            Assert.False(await fixture.MemoryExistsAsync(source));
-            await store.EnqueueBackfillAsync(timeout.Token); Assert.True(await fixture.JobExistsAsync(source));
-            await fixture.PrioritizeJobsAsync(source);
-            Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));
-            Assert.Equal("changed while embedding", (await fixture.ReadMemoryMetadataAsync(source)).Model);
-        }
-        finally { release.TrySetResult(); await timeout.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
-    }
-
-    [PostgreSqlFact]
-    public async Task AttachmentChangeDuringEmbeddingPreservesNewQueueAndRejectsStaleProjection()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "pending attachment source");
-        await fixture.PrioritizeJobsAsync(source);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken); timeout.CancelAfter(TimeSpan.FromSeconds(30));
-        var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await release.Task.WaitAsync(token); return [1, 0, 0]; }));
-        var work = store.ProcessNextIndexJobAsync(timeout.Token);
-        try
-        {
-            await entered.Task.WaitAsync(timeout.Token);
-            await fixture.InsertAttachedFileAsync(source, "new.txt", "file", "text/plain", Encoding.UTF8.GetBytes("new authoritative attachment"), 0);
-            release.TrySetResult(); Assert.True(await work);
-            Assert.False(await fixture.MemoryExistsAsync(source)); Assert.True(await fixture.JobExistsAsync(source));
-            await fixture.PrioritizeJobsAsync(source);
-            Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));
-            Assert.Contains("new authoritative attachment", (await fixture.ReadMemoryMetadataAsync(source)).Content);
-        }
-        finally { release.TrySetResult(); await timeout.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
-    }
-
-    [PostgreSqlFact]
-    public async Task CancelledEmbeddingCannotPublishOrConsumeReplacementLease()
-    {
-        await using var fixture = await Fixture.CreateAsync();
-        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "original before cancellation");
-        await fixture.PrioritizeJobsAsync(source);
-        Assert.True(await fixture.Store(new EmbeddingHandler(_ => [1, 0, 0])).ProcessNextIndexJobAsync(CancellationToken.None));
-        await fixture.UpdateMessageAsync(source, "replacement requiring embedding"); await fixture.PrioritizeJobsAsync(source);
-        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        cancel.CancelAfter(TimeSpan.FromSeconds(30));
-        var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); return [0, 1, 0]; }));
-        var work = store.ProcessNextIndexJobAsync(cancel.Token);
-        try
-        {
-            await entered.Task.WaitAsync(cancel.Token);
-            var nextLease = Guid.NewGuid();
-            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync(TestContext.Current.CancellationToken);
-            await using (var replace = new NpgsqlCommand("UPDATE memory_index_jobs SET locked_at=clock_timestamp(),lease_id=@lease WHERE source_message_id=@source", connection))
-            { replace.Parameters.AddWithValue("lease", nextLease); replace.Parameters.AddWithValue("source", source); Assert.Equal(1, await replace.ExecuteNonQueryAsync(TestContext.Current.CancellationToken)); }
-            await cancel.CancelAsync(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => work);
-            Assert.Equal("original before cancellation", (await fixture.ReadMemoryMetadataAsync(source)).Content);
-            await using var retained = new NpgsqlCommand("SELECT lease_id FROM memory_index_jobs WHERE source_message_id=@source", connection);
-            retained.Parameters.AddWithValue("source", source); Assert.Equal(nextLease, await retained.ExecuteScalarAsync(TestContext.Current.CancellationToken));
-        }
-        finally { await cancel.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
     }
 
     private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
@@ -1219,6 +436,796 @@ public sealed partial class MemoryStorePostgreSqlTests
                 "DELETE FROM conversation_compactions WHERE owner_user_id = ANY(@ids)",
                 command => command.Parameters.AddWithValue("ids", new[] { OwnerA, OwnerB }));
             await PostgresTestSupport.DeleteUsers(_connectionString, OwnerA, OwnerB);
+        }
+    }
+
+    /// <summary>One of MemoryStorePostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class MemoryStorePostgreSqlCases1
+    {
+        [PostgreSqlFact]
+        public async Task DurableMessages_AreQueuedAndIndexedWithoutCallingProviderOnWrite()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+                var store = fixture.Store(handler);
+
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember alpha");
+
+                Assert.Equal(0, handler.CallCount);
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.Equal(1, handler.CallCount);
+                Assert.False(await fixture.JobExistsAsync(sourceId));
+                Assert.True(await fixture.MemoryExistsAsync(sourceId));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        // Pause on provider outage: an embedding provider that is down defers index jobs to the outage's next attempt without
+        // spending their bounded retries (eight failures quarantine a job), and they are indexed once it answers.
+        [PostgreSqlFact]
+        public async Task IndexJobsWaitForADownEmbeddingProviderWithoutSpendingAttempts()
+        {
+            var fixture = await Fixture.CreateAsync();
+            var time = new ManualTimeProvider(DateTimeOffset.UtcNow);
+            var probe = new ProviderOutageTests.ScriptedProbe();
+            await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, time);
+            try
+            {
+                var down = true;
+                var embeddings = new EmbeddingHandler(_ => [1, 0, 0]);
+                var handler = new DelegatingStub(async (request, token) => down
+                    ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("{}") }
+                    : await embeddings.SendForTestAsync(request, token));
+                var store = fixture.Store(handler, tracker);
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "remember beta");
+                for (var attempt = 0; attempt < 10; attempt++)
+                {
+                    await fixture.PrioritizeJobsAsync(sourceId);
+                    Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                }
+                var job = await fixture.ReadJobAsync(sourceId);
+                Assert.Equal((0, false), (job.FailureAttempts, job.Quarantined));
+                var outage = Assert.Single(tracker.Current());
+                Assert.Equal("HTTP 503", outage.Failure);
+                Assert.True(job.AvailableAt >= outage.NextAttemptAt.AddMilliseconds(-1));
+                // Only the call that found it down reached the provider: later jobs waited without calling it.
+                Assert.Equal(1, handler.CallCount);
+
+                down = false;
+                probe.Next(outage.ProviderId, ProviderProbeResult.Up(new ProviderConfig(outage.ProviderId, null, outage.ProviderName,
+                    ProviderTypes.LlamaCpp, null, "m", TimeSpan.FromSeconds(1), true, 0)));
+                await ProviderOutageTests.Armed(time, tracker, outage.ProviderId);
+                time.Advance(TimeSpan.FromSeconds(30));
+                await ProviderOutageTests.Eventually(() => !tracker.IsDown(outage.ProviderId));
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.True(await fixture.MemoryExistsAsync(sourceId));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        // Owner decision 2026-11-10 (MultiUserMemoryLookups): a multi-user channel cannot look memory up, but what was said there
+        // is still indexed and the agent's memory_search recalls it in the owner's private conversations.
+        [PostgreSqlFact]
+        public async Task MultiUserChannelMessagesAreIndexedAndRecalledElsewhere()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                await fixture.BindMultiUserAsync(fixture.AgentA, fixture.ConversationA);
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "The team picnic moved to Saturday.");
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.Equal("The team picnic moved to Saturday.", Assert.Single(await store.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "picnic", 10, CancellationToken.None)).Content);
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task AttachedTextAndBinaryMetadataAreReindexedWithTheMessage()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+                var store = fixture.Store(handler);
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "user", "Please remember these files.");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+
+                await fixture.InsertAttachedFileAsync(
+                    sourceId, "profile.txt", "file", "text/plain",
+                    Encoding.UTF8.GetBytes("My birthday is February 8th."), 0);
+                await fixture.InsertAttachedFileAsync(
+                    sourceId, "portrait.png", "image", "image/png",
+                    [0x89, 0x50, 0x4E, 0x47], 1);
+
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                Assert.Empty(await store.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "birthday", 10, CancellationToken.None));
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                var memory = await fixture.ReadMemoryMetadataAsync(sourceId);
+                Assert.Contains("My birthday is February 8th.", memory.Content, StringComparison.Ordinal);
+                Assert.Contains("name: portrait.png", memory.Content, StringComparison.Ordinal);
+                Assert.Contains("kind: image", memory.Content, StringComparison.Ordinal);
+                Assert.Equal("title: none | text: " + memory.Content, handler.Inputs[^1]);
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task StaleContentAndEmbeddingModel_AreRegenerated()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var firstHandler = new EmbeddingHandler(_ => [1, 0, 0]);
+                var firstStore = fixture.Store(firstHandler);
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "assistant", "first value");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await firstStore.ProcessNextIndexJobAsync(CancellationToken.None));
+                var original = await fixture.ReadMemoryMetadataAsync(sourceId);
+
+                await fixture.UpdateMessageAsync(sourceId, "changed value");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await firstStore.ProcessNextIndexJobAsync(CancellationToken.None));
+                var changed = await fixture.ReadMemoryMetadataAsync(sourceId);
+                Assert.NotEqual(Convert.ToHexString(original.Hash), Convert.ToHexString(changed.Hash));
+                Assert.Equal("changed value", changed.Content);
+
+                await fixture.UpdateDefaultEmbeddingProviderAsync("embedding-v2", 3);
+                var secondHandler = new EmbeddingHandler(_ => [0, 1, 0]);
+                var secondStore = fixture.Store(secondHandler);
+                await secondStore.EnqueueBackfillAsync(CancellationToken.None);
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await secondStore.ProcessNextIndexJobAsync(CancellationToken.None));
+                var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
+                Assert.Equal("embedding-v2", regenerated.Model);
+                Assert.Equal(1, secondHandler.CallCount);
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task DefaultProviderIdentityChange_QueuesEveryOwnersMemory_AndExcludesItUntilRegenerated()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var initialHandler = new EmbeddingHandler(_ => [1, 0, 0]);
+                var initialStore = fixture.Store(initialHandler);
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "user", "owner alpha");
+                var otherSourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "other alpha");
+                await fixture.PrioritizeFixtureJobsAsync();
+                while (await initialStore.ProcessNextIndexJobAsync(CancellationToken.None)) { }
+
+                var original = await fixture.ReadMemoryMetadataAsync(sourceId);
+                var replacementProviderId = await fixture.ReplaceDefaultEmbeddingProviderAsync();
+                var replacementHandler = new EmbeddingHandler(_ => [0, 1, 0]);
+                var replacementStore = fixture.Store(replacementHandler);
+
+                await replacementStore.EnqueueBackfillAsync(CancellationToken.None);
+
+                Assert.Equal(0, replacementHandler.CallCount);
+                // One shared embedding service: its change affects both owners, and each only ever sees its own memories.
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                Assert.True(await fixture.JobExistsAsync(otherSourceId));
+                Assert.Empty(await replacementStore.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
+                Assert.Equal(1, replacementHandler.CallCount);
+
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await replacementStore.ProcessNextIndexJobAsync(CancellationToken.None));
+                var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
+                Assert.NotEqual(original.Provider, regenerated.Provider);
+                Assert.Equal(replacementProviderId.ToString("D"), regenerated.Provider);
+                Assert.Equal("owner alpha", Assert.Single(await replacementStore.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None)).Content);
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ModelAndDimensionChange_QueuesMemory_AndExcludesIncompatibleVectorUntilRegenerated()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var initialStore = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "assistant", "dimension alpha");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await initialStore.ProcessNextIndexJobAsync(CancellationToken.None));
+
+                await fixture.UpdateDefaultEmbeddingProviderAsync("embedding-v4", 4);
+                var changedHandler = new EmbeddingHandler(_ => [0, 1, 0, 0]);
+                var changedStore = fixture.Store(changedHandler);
+                await changedStore.EnqueueBackfillAsync(CancellationToken.None);
+
+                Assert.Equal(0, changedHandler.CallCount);
+                Assert.True(await fixture.JobExistsAsync(sourceId));
+                Assert.Empty(await changedStore.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
+                Assert.Equal(1, changedHandler.CallCount);
+
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await changedStore.ProcessNextIndexJobAsync(CancellationToken.None));
+                var regenerated = await fixture.ReadMemoryMetadataAsync(sourceId);
+                Assert.Equal("embedding-v4", regenerated.Model);
+                Assert.Equal(4, regenerated.Dimensions);
+                Assert.Single(await changedStore.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task Search_RanksHybridEvidenceAndSuppressesDuplicatesAndConversationMonopoly()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var handler = new EmbeddingHandler(input => input == "alpha target" ? [1, 0, 0] : [0.9f, 0.1f, 0]);
+                var store = fixture.Store(handler);
+                var conversationB = await fixture.InsertConversationAsync(fixture.OwnerA, fixture.AgentA, "second");
+
+                foreach (var (conversation, content, createdAt) in new[]
+                {
+                    (fixture.ConversationA, "alpha target exact", DateTime.UtcNow.AddDays(-5)),
+                    (fixture.ConversationA, "alpha target exact", DateTime.UtcNow.AddDays(-4)),
+                    (fixture.ConversationA, "alpha target detail one", DateTime.UtcNow.AddDays(-3)),
+                    (fixture.ConversationA, "alpha target detail two", DateTime.UtcNow.AddDays(-2)),
+                    (conversationB, "alpha target from another conversation", DateTime.UtcNow.AddDays(-1))
+                })
+                {
+                    await fixture.InsertMessageAsync(fixture.AgentA, conversation, "user", content, createdAt);
+                }
+                await fixture.PrioritizeScopedJobsAsync();
+                while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
+
+                var results = await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha target", 5, CancellationToken.None);
+
+                Assert.Equal(3, results.Count);
+                Assert.Equal(results.Count, results.Select(result => result.Content).Distinct(StringComparer.Ordinal).Count());
+                Assert.Equal(2, results.Count(result => result.ConversationId == fixture.ConversationA));
+                Assert.Contains(results, result => result.ConversationId == conversationB);
+                Assert.All(results, result =>
+                {
+                    Assert.True(double.IsFinite(result.Score));
+                    Assert.True(double.IsFinite(result.SemanticScore));
+                    Assert.InRange(result.LexicalScore, 0, 1);
+                    Assert.InRange(result.RecencyScore, 0, 1);
+                    Assert.Contains("alpha", result.MatchedTerms);
+                    Assert.Contains("target", result.MatchedTerms);
+                });
+                Assert.True(results.Zip(results.Skip(1), (left, right) => left.Score >= right.Score).All(value => value));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task GetReadsAuthoritativeMessageAndSearchAndGetEnforceOwnerAgentScope()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+                var store = fixture.Store(handler);
+                var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "private alpha");
+                await fixture.InsertMessageAsync(fixture.AgentB, fixture.ConversationB, "user", "other-agent alpha");
+                await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "other-owner alpha");
+                await fixture.PrioritizeFixtureJobsAsync();
+                while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
+                var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+
+                var own = await store.GetAsync(fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
+                Assert.NotNull(own);
+                Assert.Equal(sourceId, own.SourceMessageId);
+                Assert.Equal("private alpha", own.Content);
+                Assert.Null(await store.GetAsync(fixture.OwnerA, fixture.AgentB, memoryId, CancellationToken.None));
+                Assert.Null(await store.GetAsync(fixture.OwnerB, fixture.AgentOtherOwner, memoryId, CancellationToken.None));
+
+                var ownResults = await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None);
+                Assert.Single(ownResults);
+                Assert.Equal("private alpha", ownResults[0].Content);
+                Assert.DoesNotContain(ownResults, result => result.Content.Contains("other-", StringComparison.Ordinal));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task RetiredVectorKeepsItsNeutralIdAndRebuildsAttachmentProjectionForGet()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "user", "archived reference");
+                await fixture.InsertAttachedFileAsync(sourceId, "facts.txt", "file", "text/plain",
+                    Encoding.UTF8.GetBytes("The durable detail is forty-two."), 0);
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+
+                await fixture.RetireMemoryAsync(sourceId, memoryId);
+
+                var recalled = await store.GetAsync(
+                    fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
+                Assert.NotNull(recalled);
+                Assert.Equal(memoryId, recalled.Id);
+                Assert.Equal(sourceId, recalled.SourceMessageId);
+                Assert.Contains("facts.txt", recalled.Content, StringComparison.Ordinal);
+                Assert.Contains("The durable detail is forty-two.", recalled.Content,
+                    StringComparison.Ordinal);
+                Assert.False(await fixture.MemoryExistsAsync(sourceId));
+
+                await fixture.UpdateMessageAsync(sourceId, "corrected archived reference");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                Assert.Equal(memoryId, await fixture.ReadMemoryIdAsync(sourceId));
+                var reactivated = await store.GetAsync(
+                    fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None);
+                Assert.NotNull(reactivated);
+                Assert.Contains("corrected archived reference", reactivated.Content,
+                    StringComparison.Ordinal);
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ForgetSuppressionRemovesFallbackRecallWithoutDeletingConversationOrIndex()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "user", "obsolete Seattle residence");
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+                var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
+                await queue.EnqueueAsync(
+                    fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
+                    "Forget that Seattle is the current residence.");
+                var claim = await queue.ClaimBatchAsync(10);
+
+                Assert.True(await queue.ApplyAndCompleteAsync(
+                    claim, [], [], [sourceId], [new(sourceId, "obsolete Seattle residence")]));
+
+                Assert.Null(await store.GetAsync(
+                    fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
+                Assert.Empty(await store.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
+                Assert.Empty(await store.SearchLexicalAsync(
+                    fixture.OwnerA, fixture.AgentA, "Seattle residence", 10, CancellationToken.None));
+                Assert.True(await fixture.MemoryExistsAsync(sourceId));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task ForgetSuppressionCoversConversationMessagesBeforeAndAfterIndexing()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                var sourceId = await fixture.InsertMessageAsync(
+                    fixture.AgentA, fixture.ConversationA, "user", "obsolete Tucson residence");
+                var source = Assert.Single(await store.SearchLexicalAsync(
+                    fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+                Assert.Equal(sourceId, source.SuppressionId);
+                Assert.False(await fixture.MemoryExistsAsync(sourceId));
+
+                var queue = new MemoryEditQueue(InstanceScope.ConnectionString!);
+                await queue.EnqueueAsync(
+                    fixture.OwnerA, fixture.AgentA, MemoryEditAction.Forget,
+                    "Forget that Tucson is the current residence.");
+                var claim = await queue.ClaimBatchAsync(10);
+                Assert.True(await queue.ApplyAndCompleteAsync(
+                    claim, [], [], [sourceId], [new(sourceId, source.Content)]));
+                Assert.Empty(await store.SearchLexicalAsync(
+                    fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+
+                await fixture.PrioritizeJobsAsync(sourceId);
+                Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                var memoryId = await fixture.ReadMemoryIdAsync(sourceId);
+                Assert.Null(await store.GetAsync(
+                    fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
+                Assert.Empty(await store.SearchAsync(
+                    fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
+                Assert.True(await fixture.MemoryExistsAsync(sourceId));
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+    }
+
+    /// <summary>One of MemoryStorePostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class MemoryStorePostgreSqlCases2
+    {
+        [PostgreSqlFact]
+        public async Task OnlyDurableUserAndAssistantMessagesEnterTheIndexRecordSet()
+        {
+            var fixture = await Fixture.CreateAsync();
+            try
+            {
+                var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+                await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "durable user");
+                await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "assistant", "durable assistant");
+                await fixture.InsertCompactionAsync();
+                await fixture.PrioritizeScopedJobsAsync();
+                while (await store.ProcessNextIndexJobAsync(CancellationToken.None)) { }
+
+                Assert.Equal(2, await fixture.CountScopedMemoriesAsync());
+                Assert.Equal(2, await fixture.CountScopedJobsAndMemoriesAsync());
+            }
+            finally
+            {
+                await fixture.DisposeAsync();
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task AReplacedIndexLeaseCannotPublishFromAnOlderStatementSnapshot()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "Original fact.");
+            var initialStore = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            await fixture.PrioritizeJobsAsync(source);
+            Assert.True(await initialStore.ProcessNextIndexJobAsync(TestContext.Current.CancellationToken));
+            await fixture.UpdateMessageAsync(source, "Corrected fact requiring a new vector.");
+            await fixture.PrioritizeJobsAsync(source);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            deadline.CancelAfter(TimeSpan.FromSeconds(30));
+            var token = deadline.Token;
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var handler = new ControlledEmbeddingHandler(async cancellation =>
+            {
+                entered.TrySetResult();
+                await release.Task.WaitAsync(cancellation);
+                return [0, 1, 0];
+            });
+            var store = fixture.Store(handler);
+            var work = store.ProcessNextIndexJobAsync(token);
+            try
+            {
+                await entered.Task.WaitAsync(token);
+                await using var replacement = new NpgsqlConnection(InstanceScope.ConnectionString!);
+                await replacement.OpenAsync(token);
+                var newLease = Guid.NewGuid();
+                await using (var transaction = await replacement.BeginTransactionAsync(token))
+                {
+                    await using (var change = new NpgsqlCommand("""
+                        UPDATE memory_index_jobs SET lease_id=@lease,locked_at=clock_timestamp()
+                        WHERE source_message_id=@source;
+                        """, replacement, transaction))
+                    {
+                        change.Parameters.AddWithValue("lease", newLease);
+                        change.Parameters.AddWithValue("source", source);
+                        Assert.Equal(1, await change.ExecuteNonQueryAsync(token));
+                    }
+                    release.TrySetResult();
+                    await using var monitor = new NpgsqlConnection(InstanceScope.ConnectionString!);
+                    await monitor.OpenAsync(token);
+                    await using var blocked = new NpgsqlCommand("""
+                        SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE @blocker=ANY(pg_blocking_pids(pid)));
+                        """, monitor);
+                    blocked.Parameters.AddWithValue("blocker", replacement.ProcessID);
+                    while (await blocked.ExecuteScalarAsync(token) is not true) await Task.Delay(10, token);
+                    // Previously the upsert could commit while seeing the old lease,
+                    // then block only while deleting the job. The lease fence must
+                    // instead block publication itself before any stale output lands.
+                    await using (var value = new NpgsqlCommand("SELECT content FROM agent_memories WHERE source_message_id=@source", monitor))
+                    {
+                        value.Parameters.AddWithValue("source", source);
+                        Assert.Equal("Original fact.", await value.ExecuteScalarAsync(token));
+                    }
+                    await transaction.CommitAsync(token);
+                }
+                Assert.True(await work);
+                Assert.Equal("Original fact.", (await fixture.ReadMemoryMetadataAsync(source)).Content);
+                await using var job = new NpgsqlCommand("SELECT lease_id FROM memory_index_jobs WHERE source_message_id=@source", replacement);
+                job.Parameters.AddWithValue("source", source);
+                Assert.Equal(newLease, await job.ExecuteScalarAsync(token));
+            }
+            finally
+            {
+                release.TrySetResult();
+                await deadline.CancelAsync();
+                try { await work; }
+                catch (OperationCanceledException) { }
+            }
+        }
+
+        [PostgreSqlFact]
+        public async Task InvalidProviderDiagnosticDoesNotLeaveTheIndexJobLocked()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "Durable factual input.");
+            await fixture.PrioritizeJobsAsync(source);
+            var handler = new ControlledEmbeddingHandler(_ => Task.FromException<float[]>(
+                new HttpRequestException("provider failed\0" + new string((char)0xd800, 1))));
+            Assert.True(await fixture.Store(handler).ProcessNextIndexJobAsync(TestContext.Current.CancellationToken));
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT last_error,locked_at,lease_id,attempts FROM memory_index_jobs WHERE source_message_id=@source;
+                """, connection);
+            command.Parameters.AddWithValue("source", source);
+            await using var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.True(TextBounds.IsPersistable(reader.GetString(0)));
+            Assert.Equal("Embedding transport is unavailable.", reader.GetString(0));
+            Assert.DoesNotContain("provider failed", reader.GetString(0));
+            Assert.True(reader.IsDBNull(1));
+            Assert.True(reader.IsDBNull(2));
+            Assert.Equal(1, reader.GetInt64(3));
+        }
+
+        [PostgreSqlFact]
+        public async Task PermanentFailureRetainsHistoricalAttemptsAndScopedRecoveryIsAtomic()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source one");
+            var pending = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source two");
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
+            await using (var historical = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=7048 WHERE source_message_id=@source", connection))
+            { historical.Parameters.AddWithValue("source", source); await historical.ExecuteNonQueryAsync(); }
+            var store = fixture.Store(new ResponseHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+            { Content = new StringContent("{\"error\":{\"message\":\"private content\"}}", Encoding.UTF8, "application/json") })));
+            await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
+            Assert.Equal(1, status.Quarantined); var failure = Assert.Single(status.Failures);
+            Assert.Equal(1, failure.Attempts); Assert.Equal(7049, failure.HistoricalAttempts); Assert.Equal("permanent", failure.FailureKind);
+            Assert.Equal("http_400", failure.ErrorCode); Assert.DoesNotContain("private", failure.Error);
+            Assert.Equal(MemoryStore.IndexRetryResult.NotFound, await store.RetryQuarantinedAsync(fixture.OwnerB, fixture.AgentA, [source]));
+            Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source, pending]));
+            Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
+            Assert.Equal(MemoryStore.IndexRetryResult.Retried, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
+            status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
+            Assert.Equal(0, status.Quarantined); Assert.Empty(status.Failures); Assert.Equal(0, status.Retrying);
+            Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
+        }
+
+        // A rewound message is never recalled, so the index worker settles its job without embedding it
+        // and the pending count reported to a run does not count it.
+        [PostgreSqlFact]
+        public async Task HiddenMessagesAreNeitherEmbeddedNorCountedPending()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+            var store = fixture.Store(handler);
+            var visible = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "visible pending");
+            var hidden = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "rewound pending");
+            await fixture.HideMessageAsync(hidden);
+            Assert.True(await fixture.JobExistsAsync(hidden));
+            Assert.Equal(1, await store.CountPendingIndexMessagesAsync(fixture.OwnerA, fixture.AgentA, Guid.Empty, CancellationToken.None));
+
+            await fixture.PrioritizeJobsAsync(hidden);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            Assert.Equal(0, handler.CallCount);
+            Assert.False(await fixture.JobExistsAsync(hidden));
+            Assert.False(await fixture.MemoryExistsAsync(hidden));
+            Assert.True(await fixture.JobExistsAsync(visible));
+        }
+
+        [PostgreSqlFact]
+        public async Task TransientFailuresStopAtEightAndSourceChangesResetQuarantine()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "source");
+            var store = fixture.Store(new ResponseHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            { Content = new StringContent("private downstream failure") })));
+            // Snapshot invalidation must not continually erase this newly classified budget.
+            await store.EnqueueBackfillAsync(CancellationToken.None);
+            for (var index = 1; index <= MemoryIndexFailurePolicy.MaxAttempts; index++)
+            {
+                await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+                await store.EnqueueBackfillAsync(CancellationToken.None);
+                var status = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
+                if (index < 8) { Assert.Equal(1, status.Retrying); Assert.Empty(status.Failures); }
+                else { var failure = Assert.Single(status.Failures); Assert.Equal(8, failure.Attempts); Assert.Equal("transient", failure.FailureKind); }
+            }
+            await fixture.PrioritizeJobsAsync(source); Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            await fixture.UpdateMessageAsync(source, "corrected source");
+            var reset = Assert.IsType<MemoryStore.IndexStatus>(await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA));
+            Assert.Equal(0, reset.Quarantined); Assert.Equal(0, reset.Retrying); Assert.Empty(reset.Failures);
+        }
+
+        [PostgreSqlFact]
+        public async Task AdditionalWindowsRecallOnceAndReplacementRemovesOldChildren()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "chunk source");
+            var store = fixture.Store(new ResponseHandler(async (request, token) =>
+            {
+                if (request.RequestUri!.AbsolutePath.EndsWith("/props", StringComparison.Ordinal)) return JsonResponse("{\"default_generation_settings\":{\"n_ctx\":4}}");
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(token));
+                if (request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal))
+                    return JsonResponse(body.RootElement.GetProperty("content").GetString() == "title: none | text: chunk source" ? "{\"tokens\":[101,2,3,4,102]}" : "{\"tokens\":[101]}");
+                var input = body.RootElement.GetProperty("input");
+                if (input.ValueKind == JsonValueKind.String)
+                {
+                    if (input.GetString() == "title: none | text: chunk source") return new(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":{\"type\":\"exceed_context_size_error\",\"message\":\"request (5 tokens) exceeds the available context size (4 tokens)\"}}") };
+                    return JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}");
+                }
+                return input.GetArrayLength() == 2 ? JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[-1,0,0]},{\"index\":1,\"embedding\":[1,0,0]}]}") :
+                    JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}");
+            }));
+            await fixture.PrioritizeJobsAsync(source); Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            var found = Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "probe", 10, CancellationToken.None));
+            Assert.Equal("chunk source", found.Content); Assert.Equal(1, found.SemanticScore);
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
+            await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
+            { children.Parameters.AddWithValue("source", source); Assert.Equal(1L, await children.ExecuteScalarAsync()); }
+            await fixture.UpdateMessageAsync(source, "tiny revised"); await fixture.PrioritizeJobsAsync(source);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            await using (var children = new NpgsqlCommand("SELECT count(*) FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection))
+            { children.Parameters.AddWithValue("source", source); Assert.Equal(0L, await children.ExecuteScalarAsync()); }
+            var configuration = PostgresTestSupport.Configuration(InstanceScope.ConnectionString!, "ignored", "Ignored");
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(fixture.OwnerA, CancellationToken.None));
+            await using (var identity = new NpgsqlCommand("SELECT harness_embedding_profile_fingerprint(p) FROM providers p WHERE p.id=@id", connection))
+            { identity.Parameters.AddWithValue("id", provider.Id); Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await identity.ExecuteScalarAsync())!); }
+            await using (var shadow = new NpgsqlCommand("""
+                SELECT harness_embedding_profile_fingerprint(embedding_provider.*)
+                FROM providers embedding_provider CROSS JOIN agent_memories indexed
+                WHERE embedding_provider.id=@id AND indexed.source_message_id=@source;
+                """, connection))
+            {
+                shadow.Parameters.AddWithValue("id", provider.Id); shadow.Parameters.AddWithValue("source", source);
+                Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await shadow.ExecuteScalarAsync())!);
+            }
+            await using (var config = new NpgsqlCommand("UPDATE providers SET base_url='http://changed.invalid/prefix/' WHERE id=@id", connection))
+            { config.Parameters.AddWithValue("id", provider.Id); await config.ExecuteNonQueryAsync(); }
+            await store.EnqueueBackfillAsync(CancellationToken.None);
+            Assert.True(await fixture.JobExistsAsync(source)); Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "probe", 10, CancellationToken.None));
+        }
+
+        [PostgreSqlFact]
+        public async Task LifetimeAccountingBoundaryFailsClosedWithoutInferenceOrRetry()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "counter boundary");
+            await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync();
+            await using (var boundary = new NpgsqlCommand("UPDATE memory_index_jobs SET attempts=@limit WHERE source_message_id=@source", connection))
+            { boundary.Parameters.AddWithValue("limit", ProviderTelemetryContract.MaxJsonSafeInteger); boundary.Parameters.AddWithValue("source", source); await boundary.ExecuteNonQueryAsync(); }
+            var handler = new EmbeddingHandler(_ => [1, 0, 0]); var store = fixture.Store(handler);
+            await fixture.PrioritizeJobsAsync(source); Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None)); Assert.Equal(0, handler.CallCount);
+            var failure = Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
+            Assert.Equal(ProviderTelemetryContract.MaxJsonSafeInteger, failure.HistoricalAttempts); Assert.Equal("attempts_exhausted", failure.ErrorCode);
+            Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
+            await fixture.UpdateMessageAsync(source, "changed boundary source"); await fixture.PrioritizeJobsAsync(source);
+            Assert.False(await store.ProcessNextIndexJobAsync(CancellationToken.None)); Assert.Equal(0, handler.CallCount);
+            Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);
+        }
+
+        [PostgreSqlFact]
+        public async Task ProviderChangeDuringEmbeddingPreventsOldSnapshotPublication()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "pending profile source");
+            await fixture.PrioritizeJobsAsync(source);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken); timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await release.Task.WaitAsync(token); return [1, 0, 0]; }));
+            var work = store.ProcessNextIndexJobAsync(timeout.Token);
+            try
+            {
+                await entered.Task.WaitAsync(timeout.Token);
+                await fixture.UpdateDefaultEmbeddingProviderAsync("changed while embedding", 3);
+                release.TrySetResult(); Assert.True(await work);
+                Assert.False(await fixture.MemoryExistsAsync(source));
+                await store.EnqueueBackfillAsync(timeout.Token); Assert.True(await fixture.JobExistsAsync(source));
+                await fixture.PrioritizeJobsAsync(source);
+                Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));
+                Assert.Equal("changed while embedding", (await fixture.ReadMemoryMetadataAsync(source)).Model);
+            }
+            finally { release.TrySetResult(); await timeout.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
+        }
+
+        [PostgreSqlFact]
+        public async Task AttachmentChangeDuringEmbeddingPreservesNewQueueAndRejectsStaleProjection()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "pending attachment source");
+            await fixture.PrioritizeJobsAsync(source);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken); timeout.CancelAfter(TimeSpan.FromSeconds(30));
+            var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await release.Task.WaitAsync(token); return [1, 0, 0]; }));
+            var work = store.ProcessNextIndexJobAsync(timeout.Token);
+            try
+            {
+                await entered.Task.WaitAsync(timeout.Token);
+                await fixture.InsertAttachedFileAsync(source, "new.txt", "file", "text/plain", Encoding.UTF8.GetBytes("new authoritative attachment"), 0);
+                release.TrySetResult(); Assert.True(await work);
+                Assert.False(await fixture.MemoryExistsAsync(source)); Assert.True(await fixture.JobExistsAsync(source));
+                await fixture.PrioritizeJobsAsync(source);
+                Assert.True(await fixture.Store(new EmbeddingHandler(_ => [0, 1, 0])).ProcessNextIndexJobAsync(timeout.Token));
+                Assert.Contains("new authoritative attachment", (await fixture.ReadMemoryMetadataAsync(source)).Content);
+            }
+            finally { release.TrySetResult(); await timeout.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
+        }
+
+        [PostgreSqlFact]
+        public async Task CancelledEmbeddingCannotPublishOrConsumeReplacementLease()
+        {
+            await using var fixture = await Fixture.CreateAsync();
+            var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "original before cancellation");
+            await fixture.PrioritizeJobsAsync(source);
+            Assert.True(await fixture.Store(new EmbeddingHandler(_ => [1, 0, 0])).ProcessNextIndexJobAsync(CancellationToken.None));
+            await fixture.UpdateMessageAsync(source, "replacement requiring embedding"); await fixture.PrioritizeJobsAsync(source);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            cancel.CancelAfter(TimeSpan.FromSeconds(30));
+            var store = fixture.Store(new ControlledEmbeddingHandler(async token => { entered.TrySetResult(); await Task.Delay(Timeout.Infinite, token); return [0, 1, 0]; }));
+            var work = store.ProcessNextIndexJobAsync(cancel.Token);
+            try
+            {
+                await entered.Task.WaitAsync(cancel.Token);
+                var nextLease = Guid.NewGuid();
+                await using var connection = new NpgsqlConnection(InstanceScope.ConnectionString!); await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using (var replace = new NpgsqlCommand("UPDATE memory_index_jobs SET locked_at=clock_timestamp(),lease_id=@lease WHERE source_message_id=@source", connection))
+                { replace.Parameters.AddWithValue("lease", nextLease); replace.Parameters.AddWithValue("source", source); Assert.Equal(1, await replace.ExecuteNonQueryAsync(TestContext.Current.CancellationToken)); }
+                await cancel.CancelAsync(); await Assert.ThrowsAnyAsync<OperationCanceledException>(() => work);
+                Assert.Equal("original before cancellation", (await fixture.ReadMemoryMetadataAsync(source)).Content);
+                await using var retained = new NpgsqlCommand("SELECT lease_id FROM memory_index_jobs WHERE source_message_id=@source", connection);
+                retained.Parameters.AddWithValue("source", source); Assert.Equal(nextLease, await retained.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            }
+            finally { await cancel.CancelAsync(); try { await work; } catch (OperationCanceledException) { } }
         }
     }
 }

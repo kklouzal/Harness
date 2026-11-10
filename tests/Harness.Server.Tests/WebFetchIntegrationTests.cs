@@ -6,15 +6,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public Task DeferredWebFetchReturnsPairedPageContent() => ExerciseWebFetch(inline: false, blocked: false);
-    [PostgreSqlFact]
-    public Task DeferredWebFetchRefusalIsAToolResultNotANewUserMessage() => ExerciseWebFetch(inline: false, blocked: true);
-    [PostgreSqlFact]
-    public Task InlineWebFetchReturnsSuccessfulCallbackContent() => ExerciseWebFetch(inline: true, blocked: false);
-    [PostgreSqlFact]
-    public Task InlineWebFetchRefusalPreservesTheFailedCallbackFlag() => ExerciseWebFetch(inline: true, blocked: true);
-
     private static async Task ExerciseWebFetch(bool inline, bool blocked)
     {
         var fixture = await CreateFixture();
@@ -86,5 +77,21 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("blocked_destination", json.RootElement.GetProperty("code").GetString());
         }
         else Assert.Equal("# Fetched\n\nBody text.", json.RootElement.GetProperty("content").GetString());
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class WebFetchIntegrationCases
+    {
+        [PostgreSqlFact]
+        public Task DeferredWebFetchReturnsPairedPageContent() => ExerciseWebFetch(inline: false, blocked: false);
+
+        [PostgreSqlFact]
+        public Task DeferredWebFetchRefusalIsAToolResultNotANewUserMessage() => ExerciseWebFetch(inline: false, blocked: true);
+
+        [PostgreSqlFact]
+        public Task InlineWebFetchReturnsSuccessfulCallbackContent() => ExerciseWebFetch(inline: true, blocked: false);
+
+        [PostgreSqlFact]
+        public Task InlineWebFetchRefusalPreservesTheFailedCallbackFlag() => ExerciseWebFetch(inline: true, blocked: true);
     }
 }

@@ -43,12 +43,33 @@ internal static class StartedProcessSignals
         var (executable, arguments) = ExpectedCommandLine(started);
         using var handle = Open(processId);
         if (handle is null) return Outcome.Exited;
-        var actual = ReadCommandLine(processId, executable.Length + 1 + arguments.Length + 1);
-        if (!Send(handle, 0)) return Outcome.Exited;
-        // A zombie's command line is empty; a reused PID has another line.
-        if (actual is null || !Matches(actual, started.FileName, executable, arguments)) return Outcome.Exited;
-        return Send(handle, signal) ? Outcome.Delivered : Outcome.Exited;
+        var limit = Math.Max(executable.Length + 1 + arguments.Length + 1, OwnCommandLine.Length + 1);
+        var deadline = Stopwatch.GetTimestamp() + Stopwatch.Frequency * (long)ExecCompletionLimit.TotalSeconds;
+        while (true)
+        {
+            var actual = ReadCommandLine(processId, limit);
+            if (!Send(handle, 0)) return Outcome.Exited;
+            if (actual is null) return Outcome.Exited;
+            if (Matches(actual, started.FileName, executable, arguments))
+                return Send(handle, signal) ? Outcome.Delivered : Outcome.Exited;
+            // Process.Start returns once the child's exec has begun, not finished: until then the live child shows
+            // this runtime's own command line (not yet exec'd) or an empty one (new image, argv not yet mapped). Its
+            // identity is undecided, not disproved, so wait for the exec to finish or the child to die. A process
+            // with any other line (a reused PID) is not the started one. A zombie's line is empty too, and a signal
+            // to it still succeeds, so only its terminated handle tells it apart from a child still in exec.
+            if (actual.Length != 0 && !actual.AsSpan().SequenceEqual(OwnCommandLine)) return Outcome.Exited;
+            if (!Running(handle)) return Outcome.Exited;
+            if (Stopwatch.GetTimestamp() > deadline)
+                throw new IOException($"Process {processId} did not finish starting within {ExecCompletionLimit.TotalSeconds:0} s; its identity is unproved.");
+            Thread.Sleep(1);
+        }
     }
+
+    // A started child finishes its exec in microseconds; this bounds a stall, after which nothing is proved.
+    private static readonly TimeSpan ExecCompletionLimit = TimeSpan.FromSeconds(10);
+
+    // What a child shows between fork and exec: a copy of this process's command line.
+    private static readonly byte[] OwnCommandLine = ReadProcFile("/proc/self/cmdline", 1 << 20) ?? [];
 
     /// <summary>
     /// Stops the process group led by a process Harness did not start but has identified (a

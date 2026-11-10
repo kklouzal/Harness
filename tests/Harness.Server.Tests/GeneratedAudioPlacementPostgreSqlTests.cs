@@ -12,83 +12,6 @@ namespace Harness.Server.Tests;
 // after it (docs/channels.md#generated-audio). The clip is published on the next message, as every tool file is.
 public sealed partial class ChannelTransportPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public Task VoiceDeliveryPlaysEachClipAtItsCallBetweenTheSpeechBeforeAndAfterIt() => VerifyVoicePlacementAsync(
-        // Text before a tool that makes no clip is not part of the spoken reply (as before): speech starts at the lead-in.
-        [SpokenText("Let me think about that."), OtherTool(), SpokenText("The bard lifts her lute."), GeneratedClip("lute"), GeneratedClip("cheer"),
-            SpokenText("The room falls silent."), GeneratedClip("door"), SpokenText("Someone knocks.")],
-        ["speech:The bard lifts her lute.", "clip:lute", "clip:cheer", "speech:The room falls silent.", "clip:door",
-            "speech:Someone knocks."]);
-
-    [PostgreSqlFact]
-    public Task VoiceDeliveryOfAClipWithNothingBeforeItPlaysTheClipFirst() => VerifyVoicePlacementAsync(
-        [GeneratedClip("whale"), SpokenText("They sing for hours.")], ["clip:whale", "speech:They sing for hours."]);
-
-    [PostgreSqlFact]
-    public Task VoiceDeliveryWithoutClipsSpeaksOnlyTheFinalReply() => VerifyVoicePlacementAsync(
-        [SpokenText("Let me check."), OtherTool(), SpokenText("It is sunny.")], ["speech:It is sunny."]);
-
-    [PostgreSqlFact]
-    public Task TheStopWordDuringAClipEndsTheDeliveryBeforeTheSpeechAfterIt() => VerifyVoicePlacementAsync(
-        [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The room falls silent.")],
-        ["speech:The bard lifts her lute.", "clip:lute"], stopDuring: "clip:lute");
-
-    // The call's own provider turn wrote nothing: the last text before it leads up to the clip.
-    [PostgreSqlFact]
-    public Task VoiceDeliveryLeadsUpToAClipWithTheLastTextBeforeItsCall() => VerifyVoicePlacementAsync(
-        [SpokenText("Too early."), OtherTool(), SpokenText("Let me check the forecast."), OtherTool(), GeneratedClip("rain"),
-            SpokenText("Rain all afternoon.")],
-        ["speech:Let me check the forecast.", "clip:rain", "speech:Rain all afternoon."]);
-
-    // A run that failed after its clip was published: what it said and played comes first, its failure notice last.
-    [PostgreSqlFact]
-    public Task AFailedRunsNoticeComesAfterItsClipsAndText() => VerifyVoicePlacementAsync(
-        [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The song")],
-        ["speech:The bard lifts her lute.", "clip:lute", "speech:The song", "speech:Harness could not complete that request."],
-        runStatus: "failed");
-
-    // A text channel sends the clip as its own message ahead of the text it is published with; other files stay with the text.
-    [PostgreSqlFact]
-    public async Task ACloakTextClaimMarksOnlyGeneratedClipsToLeadTheirMessage()
-    {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"channel-clip-text-{Guid.NewGuid():N}", "Clip text placement"));
-        try
-        {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
-            using var client = factory.CreateClient();
-            var conversation = await PostgresTestSupport.CreateConversation(client);
-            var accountId = Guid.NewGuid();
-            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
-            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
-            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
-            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
-            await inbox.ReceiveAsync(account, Envelope("clip-text", "allowed", "play a fanfare"), CancellationToken.None);
-            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
-            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
-            var runId = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
-            var messages = await SeedRunAsync(connectionString, owner.Id, conversation.AgentId, conversation.Id, runId,
-                [SpokenText("Trumpets!"), GeneratedClip("fanfare"), OtherTool("notes.txt"), SpokenText("Long live the queen.")]);
-            await outbox.ProjectResponsesAsync(CancellationToken.None);
-            while (await outbox.PrepareNextPresentationAsync(owner.Id, CancellationToken.None)) { }
-
-            var first = Require(await outbox.ClaimAsync(CancellationToken.None));
-            Assert.Equal("Trumpets!", first.Delivery.Content);
-            Assert.Empty(first.Delivery.Attachments ?? []);
-            await outbox.CompleteAsync(first, new(ChannelSendOutcome.Sent, ExternalMessageId: "one"), CancellationToken.None);
-            var second = Require(await outbox.ClaimAsync(CancellationToken.None));
-            Assert.Equal(messages[^1], second.Delivery.Content);
-            Assert.Equal([("fanfare.ogg", true), ("notes.txt", false)],
-                second.Delivery.Attachments!.Select(file => (file.FileName, file.Leading)));
-            await outbox.CompleteAsync(second, new(ChannelSendOutcome.Sent, ExternalMessageId: "two"), CancellationToken.None);
-        }
-        finally
-        {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-        }
-    }
-
     private static async Task VerifyVoicePlacementAsync(ClipStep[] steps, string[] expected, string? stopDuring = null,
         string runStatus = "succeeded")
     {
@@ -285,5 +208,86 @@ public sealed partial class ChannelTransportPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultTextToSpeechAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(provider);
+    }
+
+    /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class GeneratedAudioPlacementPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public Task VoiceDeliveryPlaysEachClipAtItsCallBetweenTheSpeechBeforeAndAfterIt() => VerifyVoicePlacementAsync(
+            // Text before a tool that makes no clip is not part of the spoken reply (as before): speech starts at the lead-in.
+            [SpokenText("Let me think about that."), OtherTool(), SpokenText("The bard lifts her lute."), GeneratedClip("lute"), GeneratedClip("cheer"),
+                SpokenText("The room falls silent."), GeneratedClip("door"), SpokenText("Someone knocks.")],
+            ["speech:The bard lifts her lute.", "clip:lute", "clip:cheer", "speech:The room falls silent.", "clip:door",
+                "speech:Someone knocks."]);
+
+        [PostgreSqlFact]
+        public Task VoiceDeliveryOfAClipWithNothingBeforeItPlaysTheClipFirst() => VerifyVoicePlacementAsync(
+            [GeneratedClip("whale"), SpokenText("They sing for hours.")], ["clip:whale", "speech:They sing for hours."]);
+
+        [PostgreSqlFact]
+        public Task VoiceDeliveryWithoutClipsSpeaksOnlyTheFinalReply() => VerifyVoicePlacementAsync(
+            [SpokenText("Let me check."), OtherTool(), SpokenText("It is sunny.")], ["speech:It is sunny."]);
+
+        [PostgreSqlFact]
+        public Task TheStopWordDuringAClipEndsTheDeliveryBeforeTheSpeechAfterIt() => VerifyVoicePlacementAsync(
+            [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The room falls silent.")],
+            ["speech:The bard lifts her lute.", "clip:lute"], stopDuring: "clip:lute");
+
+        // The call's own provider turn wrote nothing: the last text before it leads up to the clip.
+        [PostgreSqlFact]
+        public Task VoiceDeliveryLeadsUpToAClipWithTheLastTextBeforeItsCall() => VerifyVoicePlacementAsync(
+            [SpokenText("Too early."), OtherTool(), SpokenText("Let me check the forecast."), OtherTool(), GeneratedClip("rain"),
+                SpokenText("Rain all afternoon.")],
+            ["speech:Let me check the forecast.", "clip:rain", "speech:Rain all afternoon."]);
+
+        // A run that failed after its clip was published: what it said and played comes first, its failure notice last.
+        [PostgreSqlFact]
+        public Task AFailedRunsNoticeComesAfterItsClipsAndText() => VerifyVoicePlacementAsync(
+            [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The song")],
+            ["speech:The bard lifts her lute.", "clip:lute", "speech:The song", "speech:Harness could not complete that request."],
+            runStatus: "failed");
+
+        // A text channel sends the clip as its own message ahead of the text it is published with; other files stay with the text.
+        [PostgreSqlFact]
+        public async Task ACloakTextClaimMarksOnlyGeneratedClipsToLeadTheirMessage()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-clip-text-{Guid.NewGuid():N}", "Clip text placement"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(), conversation.AgentId, conversation.Id);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                await inbox.ReceiveAsync(account, Envelope("clip-text", "allowed", "play a fanfare"), CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+                var runId = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id);
+                var messages = await SeedRunAsync(connectionString, owner.Id, conversation.AgentId, conversation.Id, runId,
+                    [SpokenText("Trumpets!"), GeneratedClip("fanfare"), OtherTool("notes.txt"), SpokenText("Long live the queen.")]);
+                await outbox.ProjectResponsesAsync(CancellationToken.None);
+                while (await outbox.PrepareNextPresentationAsync(owner.Id, CancellationToken.None)) { }
+
+                var first = Require(await outbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal("Trumpets!", first.Delivery.Content);
+                Assert.Empty(first.Delivery.Attachments ?? []);
+                await outbox.CompleteAsync(first, new(ChannelSendOutcome.Sent, ExternalMessageId: "one"), CancellationToken.None);
+                var second = Require(await outbox.ClaimAsync(CancellationToken.None));
+                Assert.Equal(messages[^1], second.Delivery.Content);
+                Assert.Equal([("fanfare.ogg", true), ("notes.txt", false)],
+                    second.Delivery.Attachments!.Select(file => (file.FileName, file.Leading)));
+                await outbox.CompleteAsync(second, new(ChannelSendOutcome.Sent, ExternalMessageId: "two"), CancellationToken.None);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            }
+        }
     }
 }

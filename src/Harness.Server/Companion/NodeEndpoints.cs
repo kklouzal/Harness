@@ -76,7 +76,7 @@ internal sealed class NodeDirectory(INodeBookSource books, CompanionDeviceStore 
 
 internal static class NodeEndpoints
 {
-    private sealed record NodeSelectionRequest([property: JsonRequired] NodeSelectionField NodeId);
+    internal sealed record NodeSelectionRequest([property: JsonRequired] NodeSelectionField NodeId);
 
     internal static void MapNodes(this WebApplication app)
     {

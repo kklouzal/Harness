@@ -5,6 +5,10 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- BashParser.cs calls the native shim through unmanaged function pointers. -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Minimal-API request delegates are generated at compile time instead of compiled from expression trees at
+         startup, which was most of each host's start (about 1.5 s of CPU per host in the test suite). Request types
+         of mapped endpoints must be at least internal for the generator; RDG warnings name any it had to skip. -->
+    <EnableRequestDelegateGenerator>true</EnableRequestDelegateGenerator>
     <HarnessRepositoryRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..'))</HarnessRepositoryRoot>
     <HarnessBashParserDirectory>$(HarnessRepositoryRoot)artifacts/native/</HarnessBashParserDirectory>
   </PropertyGroup>

@@ -14,7 +14,6 @@ namespace Harness.Server.Tests;
 // OAuth sign-in through the real application (docs/mcp.md#oauth): durable single-use flows, the
 // browser callback, the paste-the-address fallback, expiry, state and issuer refusals, sign-out,
 // write-only pre-registered clients, step-up, and responses checked against the wire contract.
-[Collection(InstanceScope.Name)]
 public sealed class McpOAuthPostgreSqlTests
 {
     private const string Redirect = "https://harness.test/api/mcp/oauth/callback";

@@ -7,6 +7,7 @@ import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
+import { fixtureRoutes } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -124,10 +125,9 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false }
   })
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = []
-  await page.route('**/*', async (route) => {
+  await page.route(fixtureRoutes(origin), async (route) => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { problems.push('external request: ' + url.origin); return route.abort() }
-    if (!url.pathname.startsWith('/api/')) return route.continue()
     const entry = { method: request.method(), path: url.pathname, search: url.search }
     requests.push(entry)
     const response = await routes(entry, request)

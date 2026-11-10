@@ -339,9 +339,21 @@ public sealed class NativeWorkerBridgeTests : IAsyncDisposable
             Assert.Contains("invalid_argument", text, StringComparison.Ordinal);
         }
         Assert.Equal(launches, worker.ClaudeLaunchCount());
-        // A body over its route's bound.
+        // A body over its route's bound. The worker refuses it from the declared length and closes the connection
+        // without reading the body, so a client still sending it may see its write fail before the 413 arrives. With
+        // Expect: 100-continue the body waits for the worker's answer, which makes the refusal the observed outcome.
         var oversized = new string('x', ProviderAuthenticationEndpoints.MaxAuthorizationCodeBodyBytes + 1);
-        Assert.Equal(HttpStatusCode.RequestEntityTooLarge, await PostAsync("v1/auth/submit-code", new NativeLoginCode("login", oversized)));
+        var waitForAnswer = UnixSocketHttp.Handler(worker.Options.SocketPath);
+        waitForAnswer.Expect100ContinueTimeout = TimeSpan.FromMinutes(1);
+        using (var expecting = new HttpClient(waitForAnswer))
+        using (var request = new HttpRequestMessage(HttpMethod.Post, "http://worker/v1/auth/submit-code") { Content = Json(new NativeLoginCode("login", oversized)) })
+        {
+            expecting.DefaultRequestHeaders.Authorization = raw.DefaultRequestHeaders.Authorization;
+            request.Headers.ExpectContinue = true;
+            request.Headers.TryAddWithoutValidation(NativeBridgeLimits.EnvelopeHeader, envelope.Encode());
+            using var response = await expecting.SendAsync(request, Token);
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, response.StatusCode);
+        }
 
         release.TrySetResult();
         await turn;

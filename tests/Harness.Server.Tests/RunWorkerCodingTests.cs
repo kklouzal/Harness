@@ -94,168 +94,172 @@ public sealed partial class RunWorkerPostgreSqlTests
         return run;
     }
 
-    [PostgreSqlFact]
-    public async Task ForkedCodingConversationsAreToldWhereTheyStartedOnTheirFirstTurnOnly()
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class RunWorkerCodingCases
     {
-        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
-        var fixture = await CreateFixture();
-        var token = TestContext.Current.CancellationToken;
-        try
+        [PostgreSqlFact]
+        public async Task ForkedCodingConversationsAreToldWhereTheyStartedOnTheirFirstTurnOnly()
         {
-            using var rig = await CodingRigAsync(fixture);
-            await RunCodingTurnAsync(fixture, rig, null,
-                FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
-            var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token),
-                checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
-            var project = (await rig.Store.GetProjectAsync(fixture.UserId, rig.ProjectId, token))!;
-            var fork = (await rig.Service.CreateConversationAsync(fixture.UserId, project, fixture.AgentId, "Forked work", source.Id,
-                token)).Branch.ConversationId;
-            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
-            await connection.OpenAsync(token);
-            async Task QueueForkRunAsync(string content)
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
             {
-                await using var command = new NpgsqlCommand("""
-                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
-                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @content);
-                    """, connection);
-                command.Parameters.AddWithValue("run", Guid.NewGuid());
-                command.Parameters.AddWithValue("owner", fixture.UserId);
-                command.Parameters.AddWithValue("conversation", fork);
-                command.Parameters.AddWithValue("content", content);
-                await command.ExecuteNonQueryAsync(token);
-            }
-            string Input(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
-                .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
-
-            await QueueForkRunAsync("Continue from the fork");
-            var first = Input(await RunCodingTurnAsync(fixture, rig, null,
-                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" })));
-            Assert.StartsWith("[Harness coding notice]\nThis conversation was forked from the conversation \"", first);
-            Assert.Contains($"at its checkpoint {source.Sequence} (turn: {source.Label}, commit {source.CommitSha[..12]})", first);
-            Assert.EndsWith("Continue from the fork", first);
-            await using (var noted = new NpgsqlCommand("SELECT fork_noted_at IS NOT NULL FROM coding_conversations WHERE conversation_id=@c",
-                             connection))
-            {
-                noted.Parameters.AddWithValue("c", fork);
-                Assert.Equal(true, await noted.ExecuteScalarAsync(token));
-            }
-
-            await QueueForkRunAsync("Next step");
-            Assert.Equal("Next step", Input(await RunCodingTurnAsync(fixture, rig, null,
-                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" }))));
-            // The source conversation itself never receives a fork note.
-            await using var sourceNoted = new NpgsqlCommand(
-                "SELECT count(*) FROM coding_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@c AND f.content LIKE '%forked from%'",
-                connection);
-            sourceNoted.Parameters.AddWithValue("c", fixture.ConversationId);
-            Assert.Equal(0L, await sourceNoted.ExecuteScalarAsync(token));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    [PostgreSqlFact]
-    public async Task CodingRunsAdvertiseGitToolsCheckpointMutatingGroupsCommitTheTurnAndRefuseWritesInPlanMode()
-    {
-        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
-        var fixture = await CreateFixture();
-        var token = TestContext.Current.CancellationToken;
-        try
-        {
-            using var rig = await CodingRigAsync(fixture);
-            var requests = await RunCodingTurnAsync(fixture, rig, null,
-                FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }),
-                FunctionCall(1, "status", GitTools.InspectName, new { action = "status" }));
-
-            // The overlay: lazily created worktree, git tools and the coding block reach the provider.
-            Assert.Equal("# Notes\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, "notes.md"), token));
-            var advertised = requests[0].GetProperty("tools").EnumerateArray()
-                .Select(tool => tool.GetProperty("function").GetProperty("name").GetString()).ToArray();
-            Assert.Equal(HarnessToolCatalog.ForConversation(false, false, coding: true).Select(tool => tool.Name), advertised);
-            var system = requests[0].GetProperty("messages")[0].GetProperty("content").GetString()!;
-            Assert.Contains(CodingOverlay.BlockOpen, system);
-            Assert.Contains("harness/conversation-", system);
-            var status = JsonDocument.Parse(ToolMessageContent(requests[1], "status")).RootElement;
-            Assert.Equal(CodingSchema.BranchName("Conversation", fixture.ConversationId), status.GetProperty("branch").GetString());
-            Assert.Contains(status.GetProperty("changed").EnumerateArray(), entry => entry.GetProperty("path").GetString() == "notes.md");
-
-            var checkpoints = await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token);
-            var snapshot = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Snapshot);
-            Assert.Equal(fixture.RunId, snapshot.RunId);
-            Assert.Equal(2, snapshot.RunSequence); // The group's last tool result.
-            var turn = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
-            Assert.Equal(snapshot.TreeSha, turn.TreeSha);
-            var branch = (await rig.Store.GetBranchAsync(fixture.UserId, fixture.ConversationId, token))!;
-            var subject = await rig.Service.Engine.RunAsync(branch.BuildRoot, ["log", "-1", "--format=%s"], token: token);
-            Assert.Equal("Worker: Second user", System.Text.Encoding.UTF8.GetString(subject.Stdout).Trim());
-
-            // Plan mode: one notice frame at the input, writes refused except in the plan directory.
-            await rig.Store.SetModeAsync(fixture.UserId, fixture.ConversationId, CodingMode.Plan, null, false, token);
-            var planRun = await QueueRunAsync(fixture, "Plan the parser");
-            var planPath = CodingOverlay.PlanPath(fixture.ConversationId);
-            var planRequests = await RunCodingTurnAsync(fixture, rig, new ToolCallPolicyChain([new PlanModeToolPolicy()]),
-                FunctionCall(0, "edit", FileTools.CreateName, new { path = "src/parser.c", content = "int x;\n" }),
-                FunctionCall(1, "plan", FileTools.CreateName, new { path = planPath, content = "1. Parse\n" }),
-                FunctionCall(2, "save", GitTools.CheckpointName, new { action = "save", message = "Milestone" }));
-            var input = planRequests[0].GetProperty("messages").EnumerateArray()
-                .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
-            Assert.StartsWith("[Harness coding notice: Plan mode]", input);
-            Assert.EndsWith("Plan the parser", input);
-            Assert.Contains("Plan mode", ToolMessageContent(planRequests[1], "edit"));
-            Assert.Contains("\"policy\":\"plan_mode\"", ToolMessageContent(planRequests[1], "save"));
-            Assert.False(File.Exists(Path.Combine(rig.Worktree, "src", "parser.c")));
-            Assert.Equal("1. Parse\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, planPath), token));
-            // The notice is recorded once and replayed unchanged; it does not alter the system prompt.
-            Assert.Equal(system, planRequests[0].GetProperty("messages")[0].GetProperty("content").GetString());
-            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
-            await connection.OpenAsync(token);
-            await using var frames = new NpgsqlCommand("SELECT count(*) FROM coding_frames WHERE run_id = @run AND mode = 'plan'", connection);
-            frames.Parameters.AddWithValue("run", planRun);
-            Assert.Equal(1L, await frames.ExecuteScalarAsync(token));
-        }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
-    }
-
-    // A turn in a merged conversation whose worktree reconciliation removed is refused as such
-    // before its root is prepared (nothing reaches the provider), not as a worktree to repair.
-    [PostgreSqlFact]
-    public async Task ATurnAfterTheWorktreeWasRemovedIsRefusedAsRemovedNotAsAWorktreeToRepair()
-    {
-        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
-        var fixture = await CreateFixture();
-        var token = TestContext.Current.CancellationToken;
-        try
-        {
-            using var rig = await CodingRigAsync(fixture);
-            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
-            {
+                using var rig = await CodingRigAsync(fixture);
+                await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
+                var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token),
+                    checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
+                var project = (await rig.Store.GetProjectAsync(fixture.UserId, rig.ProjectId, token))!;
+                var fork = (await rig.Service.CreateConversationAsync(fixture.UserId, project, fixture.AgentId, "Forked work", source.Id,
+                    token)).Branch.ConversationId;
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
                 await connection.OpenAsync(token);
-                await using var removed = new NpgsqlCommand(
-                    "UPDATE project_branches SET status = 'merged', worktree_state = 'removed' WHERE conversation_id = @conversation;",
-                    connection);
-                removed.Parameters.AddWithValue("conversation", fixture.ConversationId);
-                await removed.ExecuteNonQueryAsync(token);
-            }
-            var requests = 0;
-            using var client = new HttpClient(new StubHandler(_ =>
-            {
-                requests++;
-                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("Done.")));
-            }));
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
-            var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() => ExecuteClaimedRunAsync(
-                fixture.ConnectionString, null, rig.Workspaces, client, claim,
-                providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
-                executionRoots: rig.Roots, coding: rig.Hooks));
+                async Task QueueForkRunAsync(string content)
+                {
+                    await using var command = new NpgsqlCommand("""
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @content);
+                        """, connection);
+                    command.Parameters.AddWithValue("run", Guid.NewGuid());
+                    command.Parameters.AddWithValue("owner", fixture.UserId);
+                    command.Parameters.AddWithValue("conversation", fork);
+                    command.Parameters.AddWithValue("content", content);
+                    await command.ExecuteNonQueryAsync(token);
+                }
+                string Input(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
+                    .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
 
-            // The hosted worker records exactly this text as the failed run's error.
-            Assert.Equal(0, requests);
-            Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
-            var error = RunWorker.FailureText(refusal);
-            Assert.Contains("merged or abandoned", error, StringComparison.Ordinal);
-            Assert.DoesNotContain("repair", error, StringComparison.OrdinalIgnoreCase);
-            Assert.False(Directory.Exists(rig.Worktree));
+                await QueueForkRunAsync("Continue from the fork");
+                var first = Input(await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "status", GitTools.InspectName, new { action = "status" })));
+                Assert.StartsWith("[Harness coding notice]\nThis conversation was forked from the conversation \"", first);
+                Assert.Contains($"at its checkpoint {source.Sequence} (turn: {source.Label}, commit {source.CommitSha[..12]})", first);
+                Assert.EndsWith("Continue from the fork", first);
+                await using (var noted = new NpgsqlCommand("SELECT fork_noted_at IS NOT NULL FROM coding_conversations WHERE conversation_id=@c",
+                                 connection))
+                {
+                    noted.Parameters.AddWithValue("c", fork);
+                    Assert.Equal(true, await noted.ExecuteScalarAsync(token));
+                }
+
+                await QueueForkRunAsync("Next step");
+                Assert.Equal("Next step", Input(await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "status", GitTools.InspectName, new { action = "status" }))));
+                // The source conversation itself never receives a fork note.
+                await using var sourceNoted = new NpgsqlCommand(
+                    "SELECT count(*) FROM coding_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@c AND f.content LIKE '%forked from%'",
+                    connection);
+                sourceNoted.Parameters.AddWithValue("c", fixture.ConversationId);
+                Assert.Equal(0L, await sourceNoted.ExecuteScalarAsync(token));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
         }
-        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+
+        [PostgreSqlFact]
+        public async Task CodingRunsAdvertiseGitToolsCheckpointMutatingGroupsCommitTheTurnAndRefuseWritesInPlanMode()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                var requests = await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }),
+                    FunctionCall(1, "status", GitTools.InspectName, new { action = "status" }));
+
+                // The overlay: lazily created worktree, git tools and the coding block reach the provider.
+                Assert.Equal("# Notes\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, "notes.md"), token));
+                var advertised = requests[0].GetProperty("tools").EnumerateArray()
+                    .Select(tool => tool.GetProperty("function").GetProperty("name").GetString()).ToArray();
+                Assert.Equal(HarnessToolCatalog.ForConversation(false, false, coding: true).Select(tool => tool.Name), advertised);
+                var system = requests[0].GetProperty("messages")[0].GetProperty("content").GetString()!;
+                Assert.Contains(CodingOverlay.BlockOpen, system);
+                Assert.Contains("harness/conversation-", system);
+                var status = JsonDocument.Parse(ToolMessageContent(requests[1], "status")).RootElement;
+                Assert.Equal(CodingSchema.BranchName("Conversation", fixture.ConversationId), status.GetProperty("branch").GetString());
+                Assert.Contains(status.GetProperty("changed").EnumerateArray(), entry => entry.GetProperty("path").GetString() == "notes.md");
+
+                var checkpoints = await rig.Store.ListCheckpointsAsync(fixture.UserId, fixture.ConversationId, 10, null, token);
+                var snapshot = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Snapshot);
+                Assert.Equal(fixture.RunId, snapshot.RunId);
+                Assert.Equal(2, snapshot.RunSequence); // The group's last tool result.
+                var turn = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
+                Assert.Equal(snapshot.TreeSha, turn.TreeSha);
+                var branch = (await rig.Store.GetBranchAsync(fixture.UserId, fixture.ConversationId, token))!;
+                var subject = await rig.Service.Engine.RunAsync(branch.BuildRoot, ["log", "-1", "--format=%s"], token: token);
+                Assert.Equal("Worker: Second user", System.Text.Encoding.UTF8.GetString(subject.Stdout).Trim());
+
+                // Plan mode: one notice frame at the input, writes refused except in the plan directory.
+                await rig.Store.SetModeAsync(fixture.UserId, fixture.ConversationId, CodingMode.Plan, null, false, token);
+                var planRun = await QueueRunAsync(fixture, "Plan the parser");
+                var planPath = CodingOverlay.PlanPath(fixture.ConversationId);
+                var planRequests = await RunCodingTurnAsync(fixture, rig, new ToolCallPolicyChain([new PlanModeToolPolicy()]),
+                    FunctionCall(0, "edit", FileTools.CreateName, new { path = "src/parser.c", content = "int x;\n" }),
+                    FunctionCall(1, "plan", FileTools.CreateName, new { path = planPath, content = "1. Parse\n" }),
+                    FunctionCall(2, "save", GitTools.CheckpointName, new { action = "save", message = "Milestone" }));
+                var input = planRequests[0].GetProperty("messages").EnumerateArray()
+                    .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+                Assert.StartsWith("[Harness coding notice: Plan mode]", input);
+                Assert.EndsWith("Plan the parser", input);
+                Assert.Contains("Plan mode", ToolMessageContent(planRequests[1], "edit"));
+                Assert.Contains("\"policy\":\"plan_mode\"", ToolMessageContent(planRequests[1], "save"));
+                Assert.False(File.Exists(Path.Combine(rig.Worktree, "src", "parser.c")));
+                Assert.Equal("1. Parse\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, planPath), token));
+                // The notice is recorded once and replayed unchanged; it does not alter the system prompt.
+                Assert.Equal(system, planRequests[0].GetProperty("messages")[0].GetProperty("content").GetString());
+                await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                await connection.OpenAsync(token);
+                await using var frames = new NpgsqlCommand("SELECT count(*) FROM coding_frames WHERE run_id = @run AND mode = 'plan'", connection);
+                frames.Parameters.AddWithValue("run", planRun);
+                Assert.Equal(1L, await frames.ExecuteScalarAsync(token));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A turn in a merged conversation whose worktree reconciliation removed is refused as such
+        // before its root is prepared (nothing reaches the provider), not as a worktree to repair.
+        [PostgreSqlFact]
+        public async Task ATurnAfterTheWorktreeWasRemovedIsRefusedAsRemovedNotAsAWorktreeToRepair()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+                {
+                    await connection.OpenAsync(token);
+                    await using var removed = new NpgsqlCommand(
+                        "UPDATE project_branches SET status = 'merged', worktree_state = 'removed' WHERE conversation_id = @conversation;",
+                        connection);
+                    removed.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                    await removed.ExecuteNonQueryAsync(token);
+                }
+                var requests = 0;
+                using var client = new HttpClient(new StubHandler(_ =>
+                {
+                    requests++;
+                    return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("Done.")));
+                }));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() => ExecuteClaimedRunAsync(
+                    fixture.ConnectionString, null, rig.Workspaces, client, claim,
+                    providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
+                    executionRoots: rig.Roots, coding: rig.Hooks));
+
+                // The hosted worker records exactly this text as the failed run's error.
+                Assert.Equal(0, requests);
+                Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
+                var error = RunWorker.FailureText(refusal);
+                Assert.Contains("merged or abandoned", error, StringComparison.Ordinal);
+                Assert.DoesNotContain("repair", error, StringComparison.OrdinalIgnoreCase);
+                Assert.False(Directory.Exists(rig.Worktree));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
     }
 }

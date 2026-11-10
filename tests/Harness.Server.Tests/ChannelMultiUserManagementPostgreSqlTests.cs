@@ -8,318 +8,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    // Bindings stay bound to their node, and only this route changes it (companion specification 17.2).
-    [PostgreSqlFact]
-    public async Task ABindingsNodeDefaultsToHarnessPreservesWhenOmittedAndRefusesARemovedDevice()
-    {
-        await WithVoiceNameFixtureAsync(async fixture =>
-        {
-            var body = fixture.Binding("node-binding");
-            body["channelMode"] = "text";
-            using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
-            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-            var binding = await Json(create);
-            Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
-            Assert.Equal("harness", binding.GetProperty("node").GetProperty("kind").GetString());
-            Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
-
-            var device = Guid.NewGuid();
-            var revoked = Guid.NewGuid();
-            await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
-            {
-                await connection.OpenAsync(TestContext.Current.CancellationToken);
-                await using var insert = new NpgsqlCommand("""
-                    INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at, revoked_at)
-                    SELECT item.id, b.owner_user_id, item.state, item.hostname, '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(),
-                           CASE WHEN item.state='revoked' THEN clock_timestamp() END
-                    FROM channel_bindings b CROSS JOIN (VALUES (@device, 'active', 'dev-01'), (@revoked, 'revoked', 'old-pc')) AS item(id, state, hostname)
-                    WHERE b.id=@binding;
-                    """, connection);
-                insert.Parameters.AddWithValue("device", device);
-                insert.Parameters.AddWithValue("revoked", revoked);
-                insert.Parameters.AddWithValue("binding", binding.GetProperty("id").GetGuid());
-                await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
-            }
-
-            body["nodeId"] = device;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
-            Assert.Equal("dev-01", binding.GetProperty("node").GetProperty("label").GetString());
-
-            // Omitted keeps it, so an older page cannot silently move a binding to Harness.
-            body.Remove("nodeId");
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
-
-            // A device that is gone cannot be newly selected.
-            body["nodeId"] = revoked;
-            body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
-            using (var refused = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
-            {
-                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
-                Assert.Equal("node_removed", (await Json(refused)).GetProperty("code").GetString());
-            }
-            body["nodeId"] = Guid.NewGuid();
-            using (var unknown = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
-                Assert.Equal("node_unknown", (await Json(unknown)).GetProperty("code").GetString());
-
-            // Explicit null is Harness.
-            body["nodeId"] = null;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
-
-            // The restriction is the owner's to lift, kept when omitted, and independent of the node.
-            body["nodeRestricted"] = false;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
-            var conversation = binding.GetProperty("conversationId").GetGuid();
-            using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
-            {
-                var view = await Json(selection);
-                Assert.Equal("any_device", view.GetProperty("scope").GetString());
-                Assert.Equal("binding", view.GetProperty("source").GetString());
-                Assert.False(view.GetProperty("editable").GetBoolean());
-            }
-            body.Remove("nodeRestricted");
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
-            body["nodeRestricted"] = true;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
-            using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
-                Assert.Equal("fixed", (await Json(selection)).GetProperty("scope").GetString());
-
-            // Created unrestricted when asked; a new binding's default stays restricted above.
-            var open = fixture.Binding("open-binding");
-            open["channelMode"] = "text";
-            open["nodeRestricted"] = false;
-            using var openCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", open);
-            Assert.Equal(HttpStatusCode.Created, openCreate.StatusCode);
-            Assert.False((await Json(openCreate)).GetProperty("nodeRestricted").GetBoolean());
-        });
-    }
-
-    [PostgreSqlFact]
-    public async Task MultiUserOptionDefaultsPreservesClearsAndIsGroupOnly()
-    {
-        var plugin = new MultiUserDirectPlugin();
-        await WithVoiceNameFixtureAsync(async fixture =>
-        {
-            var body = fixture.Binding("multi-user-text");
-            body["channelMode"] = "text";
-            using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
-            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-            var binding = await Json(create);
-            Assert.False(binding.GetProperty("multiUser").GetBoolean());
-            var bindingId = binding.GetProperty("id").GetGuid();
-            Assert.False(await StoredMultiUserAsync(bindingId));
-
-            // Created explicitly, in text and voice modes alike.
-            foreach (var (mode, value) in new (string, bool?)[] { ("text", true), ("voice", true), ("text", false), ("voice", null) })
-            {
-                var other = fixture.Binding($"multi-user-create-{mode}-{value?.ToString() ?? "null"}");
-                other["channelMode"] = mode;
-                other["multiUser"] = value;
-                using var response = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", other);
-                Assert.Equal(HttpStatusCode.Created, response.StatusCode);
-                Assert.Equal(value ?? false, (await Json(response)).GetProperty("multiUser").GetBoolean());
-            }
-
-            body["multiUser"] = true;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("multiUser").GetBoolean());
-            Assert.True(await StoredMultiUserAsync(bindingId));
-
-            // Omitted and explicit-null values preserve it, also across a text/voice switch.
-            body.Remove("multiUser");
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("multiUser").GetBoolean());
-            body["multiUser"] = null;
-            body["channelMode"] = "voice";
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("multiUser").GetBoolean());
-            body["channelMode"] = "text";
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("multiUser").GetBoolean());
-            var listed = (await fixture.Client.GetFromJsonAsync<JsonElement[]>("/api/channel-bindings"))!
-                .Single(row => row.GetProperty("id").GetGuid() == bindingId);
-            Assert.True(listed.GetProperty("multiUser").GetBoolean());
-
-            // A stale revision changes nothing; an explicit false clears it.
-            var revision = binding.GetProperty("revision").GetInt64();
-            body["multiUser"] = false;
-            body["expectedRevision"] = revision - 1;
-            using (var stale = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
-                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
-            Assert.True(await StoredMultiUserAsync(bindingId));
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.False(binding.GetProperty("multiUser").GetBoolean());
-            body["multiUser"] = true;
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.True(binding.GetProperty("multiUser").GetBoolean());
-
-            // Changing to a direct binding clears it, and true is refused for direct bindings.
-            body["conversationKind"] = "direct";
-            body["nativeScopeId"] = null;
-            body.Remove("multiUser");
-            binding = await fixture.SaveAsync(binding, body);
-            Assert.Equal("direct", binding.GetProperty("conversationKind").GetString());
-            Assert.False(binding.GetProperty("multiUser").GetBoolean());
-            Assert.False(await StoredMultiUserAsync(bindingId));
-            var before = await fixture.Client.GetStringAsync("/api/channel-bindings");
-            body["multiUser"] = true;
-            body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
-            using (var directEnable = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
-            {
-                Assert.Equal(HttpStatusCode.BadRequest, directEnable.StatusCode);
-                Assert.Contains("only for group bindings", await directEnable.Content.ReadAsStringAsync(),
-                    StringComparison.Ordinal);
-            }
-            var direct = fixture.Binding("multi-user-direct-create");
-            direct["channelMode"] = "text";
-            direct["conversationKind"] = "direct";
-            direct["nativeScopeId"] = null;
-            direct["multiUser"] = true;
-            using (var directCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", direct))
-                Assert.Equal(HttpStatusCode.BadRequest, directCreate.StatusCode);
-            Assert.Equal(before, await fixture.Client.GetStringAsync("/api/channel-bindings"));
-            direct["multiUser"] = false;
-            using (var directCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", direct))
-            {
-                Assert.Equal(HttpStatusCode.Created, directCreate.StatusCode);
-                Assert.False((await Json(directCreate)).GetProperty("multiUser").GetBoolean());
-            }
-            body["multiUser"] = "true";
-            body["conversationKind"] = "group";
-            body["nativeScopeId"] = "voice-name-scope";
-            using (var malformed = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
-                Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
-            Assert.False(await StoredMultiUserAsync(bindingId));
-        }, plugin, plugin.Inner);
-    }
-
-    [PostgreSqlFact]
-    public async Task MultiUserSchemaKeepsFalseDefaultAndGroupOnlyInvariant()
-    {
-        var baseConnection = PostgreSqlFactAttribute.ConnectionString!;
-        var schema = $"multi_user_schema_{Guid.NewGuid():N}";
-        await using (var connection = new NpgsqlConnection(baseConnection))
-        {
-            await connection.OpenAsync();
-            await using var command = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", connection);
-            await command.ExecuteNonQueryAsync();
-        }
-        Exception? primary = null;
-        try
-        {
-            var scoped = new NpgsqlConnectionStringBuilder(baseConnection) { SearchPath = $"{schema},public" };
-            var configuration = PostgresTestSupport.Configuration(scoped.ConnectionString,
-                $"multi-user-schema-{Guid.NewGuid():N}", "Multi-user schema fixture");
-            var owner = await TestDatabase.InitializeAsync(configuration);
-            var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(
-                owner.Id, TestContext.Current.CancellationToken);
-            Assert.NotNull(provider);
-            var groupId = Guid.NewGuid();
-            var directId = Guid.NewGuid();
-            await using var connection = new NpgsqlConnection(scoped.ConnectionString);
-            await connection.OpenAsync();
-            await using (var seed = new NpgsqlCommand("""
-                INSERT INTO agents(id,owner_user_id,name,system_prompt)
-                    VALUES(@agent,@owner,'Multi-user schema agent','Answer carefully.');
-                INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,
-                    authentication_state,enabled)
-                    VALUES(@account,@owner,'Schema account','test-managed-channel','{}',
-                           'not_required',TRUE);
-                INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
-                    VALUES(@group_conversation,@owner,@agent,'Schema group',@provider,@model),
-                          (@direct_conversation,@owner,@agent,'Schema direct',@provider,@model);
-                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,
-                    display_name,conversation_kind,native_scope_id,native_conversation_id,channel_mode)
-                    VALUES(@group,@owner,@account,@agent,@group_conversation,'Schema group',
-                           'group','schema-scope','text','text'),
-                          (@direct,@owner,@account,@agent,@direct_conversation,'Schema direct',
-                           'direct',NULL,'dm','text');
-                """, connection))
-            {
-                seed.Parameters.AddWithValue("owner", owner.Id);
-                seed.Parameters.AddWithValue("agent", Guid.NewGuid());
-                seed.Parameters.AddWithValue("account", Guid.NewGuid());
-                seed.Parameters.AddWithValue("group_conversation", Guid.NewGuid());
-                seed.Parameters.AddWithValue("direct_conversation", Guid.NewGuid());
-                seed.Parameters.AddWithValue("group", groupId);
-                seed.Parameters.AddWithValue("direct", directId);
-                seed.Parameters.AddWithValue("provider", provider.Id);
-                seed.Parameters.AddWithValue("model", provider.Model);
-                await seed.ExecuteNonQueryAsync();
-            }
-            await AssertMultiUserColumnsAsync(connection);
-            Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
-            Assert.False(await ReadStoredMultiUserAsync(connection, directId));
-            await using (var definitions = new NpgsqlCommand("""
-                SELECT string_agg(pg_get_constraintdef(oid), ' | ' ORDER BY conname) FROM pg_constraint
-                WHERE conrelid='channel_inbound_events'::regclass
-                  AND conname IN ('channel_inbound_events_sender_label_check', 'channel_inbound_events_native_user_name_check')
-                """, connection))
-                Assert.Equal(
-                    "CHECK (((native_user_name IS NULL) OR ((char_length(native_user_name) >= 1) AND (char_length(native_user_name) <= 500))))"
-                    + " | CHECK (((sender_label IS NULL) OR (char_length(sender_label) <= 131)))",
-                    await definitions.ExecuteScalarAsync());
-            Assert.Equal(131, ChannelSenderLabel.MaximumLabelLength);
-            Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
-            Assert.False(await ReadStoredMultiUserAsync(connection, directId));
-            await using (var enable = new NpgsqlCommand(
-                "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@id", connection))
-            {
-                enable.Parameters.AddWithValue("id", groupId);
-                Assert.Equal(1, await enable.ExecuteNonQueryAsync());
-            }
-            await TestDatabase.InitializeAsync(configuration);
-            await TestDatabase.InitializeAsync(configuration);
-            Assert.True(await ReadStoredMultiUserAsync(connection, groupId));
-            await using (var invalid = new NpgsqlCommand(
-                "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@id", connection))
-            {
-                invalid.Parameters.AddWithValue("id", directId);
-                var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
-                Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
-                Assert.Equal("channel_bindings_multi_user_group_check", error.ConstraintName);
-            }
-            await using (var invalid = new NpgsqlCommand(
-                "UPDATE channel_bindings SET conversation_kind='direct', native_scope_id=NULL WHERE id=@id", connection))
-            {
-                invalid.Parameters.AddWithValue("id", groupId);
-                var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
-                Assert.Equal("channel_bindings_multi_user_group_check", error.ConstraintName);
-            }
-            await using (var invalid = new NpgsqlCommand(
-                "UPDATE channel_bindings SET multi_user=NULL WHERE id=@id", connection))
-            {
-                invalid.Parameters.AddWithValue("id", groupId);
-                var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
-                Assert.Equal(PostgresErrorCodes.NotNullViolation, error.SqlState);
-            }
-        }
-        catch (Exception exception)
-        {
-            primary = exception;
-            throw;
-        }
-        finally
-        {
-            try
-            {
-                await using var connection = new NpgsqlConnection(baseConnection);
-                await connection.OpenAsync();
-                await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);
-                await drop.ExecuteNonQueryAsync();
-            }
-            catch (Exception cleanup) when (primary is not null)
-            {
-                throw new AggregateException("Multi-user schema test and cleanup both failed.", primary, cleanup);
-            }
-        }
-    }
-
     private static async Task<bool> StoredMultiUserAsync(Guid binding)
     {
         await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
@@ -385,5 +73,321 @@ public sealed partial class ChannelManagementPostgreSqlTests
             CancellationToken cancellationToken) => Inner.JoinVoiceAsync(account, target, cancellationToken);
         public Task<ChannelVoiceLeave> LeaveVoiceAsync(ChannelAccountContext account, ChannelVoiceTarget room,
             CancellationToken cancellationToken) => Inner.LeaveVoiceAsync(account, room, cancellationToken);
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelMultiUserManagementPostgreSqlCases
+    {
+        // Bindings stay bound to their node, and only this route changes it (companion specification 17.2).
+        [PostgreSqlFact]
+        public async Task ABindingsNodeDefaultsToHarnessPreservesWhenOmittedAndRefusesARemovedDevice()
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                var body = fixture.Binding("node-binding");
+                body["channelMode"] = "text";
+                using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var binding = await Json(create);
+                Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
+                Assert.Equal("harness", binding.GetProperty("node").GetProperty("kind").GetString());
+                Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
+
+                var device = Guid.NewGuid();
+                var revoked = Guid.NewGuid();
+                await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+                {
+                    await connection.OpenAsync(TestContext.Current.CancellationToken);
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO companion_devices (id, owner_user_id, state, hostname, public_key_spki, spki_sha256, registered_at, revoked_at)
+                        SELECT item.id, b.owner_user_id, item.state, item.hostname, '\x00', decode(repeat('00', 32), 'hex'), clock_timestamp(),
+                               CASE WHEN item.state='revoked' THEN clock_timestamp() END
+                        FROM channel_bindings b CROSS JOIN (VALUES (@device, 'active', 'dev-01'), (@revoked, 'revoked', 'old-pc')) AS item(id, state, hostname)
+                        WHERE b.id=@binding;
+                        """, connection);
+                    insert.Parameters.AddWithValue("device", device);
+                    insert.Parameters.AddWithValue("revoked", revoked);
+                    insert.Parameters.AddWithValue("binding", binding.GetProperty("id").GetGuid());
+                    await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                }
+
+                body["nodeId"] = device;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
+                Assert.Equal("dev-01", binding.GetProperty("node").GetProperty("label").GetString());
+
+                // Omitted keeps it, so an older page cannot silently move a binding to Harness.
+                body.Remove("nodeId");
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal(device, binding.GetProperty("nodeId").GetGuid());
+
+                // A device that is gone cannot be newly selected.
+                body["nodeId"] = revoked;
+                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+                using (var refused = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
+                {
+                    Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+                    Assert.Equal("node_removed", (await Json(refused)).GetProperty("code").GetString());
+                }
+                body["nodeId"] = Guid.NewGuid();
+                using (var unknown = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
+                    Assert.Equal("node_unknown", (await Json(unknown)).GetProperty("code").GetString());
+
+                // Explicit null is Harness.
+                body["nodeId"] = null;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal(JsonValueKind.Null, binding.GetProperty("nodeId").ValueKind);
+
+                // The restriction is the owner's to lift, kept when omitted, and independent of the node.
+                body["nodeRestricted"] = false;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
+                var conversation = binding.GetProperty("conversationId").GetGuid();
+                using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
+                {
+                    var view = await Json(selection);
+                    Assert.Equal("any_device", view.GetProperty("scope").GetString());
+                    Assert.Equal("binding", view.GetProperty("source").GetString());
+                    Assert.False(view.GetProperty("editable").GetBoolean());
+                }
+                body.Remove("nodeRestricted");
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.False(binding.GetProperty("nodeRestricted").GetBoolean());
+                body["nodeRestricted"] = true;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("nodeRestricted").GetBoolean());
+                using (var selection = await fixture.Client.GetAsync($"/api/conversations/{conversation}/node-selection"))
+                    Assert.Equal("fixed", (await Json(selection)).GetProperty("scope").GetString());
+
+                // Created unrestricted when asked; a new binding's default stays restricted above.
+                var open = fixture.Binding("open-binding");
+                open["channelMode"] = "text";
+                open["nodeRestricted"] = false;
+                using var openCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", open);
+                Assert.Equal(HttpStatusCode.Created, openCreate.StatusCode);
+                Assert.False((await Json(openCreate)).GetProperty("nodeRestricted").GetBoolean());
+            });
+        }
+
+        [PostgreSqlFact]
+        public async Task MultiUserOptionDefaultsPreservesClearsAndIsGroupOnly()
+        {
+            var plugin = new MultiUserDirectPlugin();
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                var body = fixture.Binding("multi-user-text");
+                body["channelMode"] = "text";
+                using var create = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var binding = await Json(create);
+                Assert.False(binding.GetProperty("multiUser").GetBoolean());
+                var bindingId = binding.GetProperty("id").GetGuid();
+                Assert.False(await StoredMultiUserAsync(bindingId));
+
+                // Created explicitly, in text and voice modes alike.
+                foreach (var (mode, value) in new (string, bool?)[] { ("text", true), ("voice", true), ("text", false), ("voice", null) })
+                {
+                    var other = fixture.Binding($"multi-user-create-{mode}-{value?.ToString() ?? "null"}");
+                    other["channelMode"] = mode;
+                    other["multiUser"] = value;
+                    using var response = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", other);
+                    Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+                    Assert.Equal(value ?? false, (await Json(response)).GetProperty("multiUser").GetBoolean());
+                }
+
+                body["multiUser"] = true;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("multiUser").GetBoolean());
+                Assert.True(await StoredMultiUserAsync(bindingId));
+
+                // Omitted and explicit-null values preserve it, also across a text/voice switch.
+                body.Remove("multiUser");
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("multiUser").GetBoolean());
+                body["multiUser"] = null;
+                body["channelMode"] = "voice";
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("multiUser").GetBoolean());
+                body["channelMode"] = "text";
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("multiUser").GetBoolean());
+                var listed = (await fixture.Client.GetFromJsonAsync<JsonElement[]>("/api/channel-bindings"))!
+                    .Single(row => row.GetProperty("id").GetGuid() == bindingId);
+                Assert.True(listed.GetProperty("multiUser").GetBoolean());
+
+                // A stale revision changes nothing; an explicit false clears it.
+                var revision = binding.GetProperty("revision").GetInt64();
+                body["multiUser"] = false;
+                body["expectedRevision"] = revision - 1;
+                using (var stale = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
+                    Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+                Assert.True(await StoredMultiUserAsync(bindingId));
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.False(binding.GetProperty("multiUser").GetBoolean());
+                body["multiUser"] = true;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.True(binding.GetProperty("multiUser").GetBoolean());
+
+                // Changing to a direct binding clears it, and true is refused for direct bindings.
+                body["conversationKind"] = "direct";
+                body["nativeScopeId"] = null;
+                body.Remove("multiUser");
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.Equal("direct", binding.GetProperty("conversationKind").GetString());
+                Assert.False(binding.GetProperty("multiUser").GetBoolean());
+                Assert.False(await StoredMultiUserAsync(bindingId));
+                var before = await fixture.Client.GetStringAsync("/api/channel-bindings");
+                body["multiUser"] = true;
+                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+                using (var directEnable = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
+                {
+                    Assert.Equal(HttpStatusCode.BadRequest, directEnable.StatusCode);
+                    Assert.Contains("only for group bindings", await directEnable.Content.ReadAsStringAsync(),
+                        StringComparison.Ordinal);
+                }
+                var direct = fixture.Binding("multi-user-direct-create");
+                direct["channelMode"] = "text";
+                direct["conversationKind"] = "direct";
+                direct["nativeScopeId"] = null;
+                direct["multiUser"] = true;
+                using (var directCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", direct))
+                    Assert.Equal(HttpStatusCode.BadRequest, directCreate.StatusCode);
+                Assert.Equal(before, await fixture.Client.GetStringAsync("/api/channel-bindings"));
+                direct["multiUser"] = false;
+                using (var directCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", direct))
+                {
+                    Assert.Equal(HttpStatusCode.Created, directCreate.StatusCode);
+                    Assert.False((await Json(directCreate)).GetProperty("multiUser").GetBoolean());
+                }
+                body["multiUser"] = "true";
+                body["conversationKind"] = "group";
+                body["nativeScopeId"] = "voice-name-scope";
+                using (var malformed = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body))
+                    Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+                Assert.False(await StoredMultiUserAsync(bindingId));
+            }, plugin, plugin.Inner);
+        }
+
+        [PostgreSqlFact]
+        public async Task MultiUserSchemaKeepsFalseDefaultAndGroupOnlyInvariant()
+        {
+            var baseConnection = PostgreSqlFactAttribute.ConnectionString!;
+            var schema = $"multi_user_schema_{Guid.NewGuid():N}";
+            await using (var connection = new NpgsqlConnection(baseConnection))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", connection);
+                await command.ExecuteNonQueryAsync();
+            }
+            Exception? primary = null;
+            try
+            {
+                var scoped = new NpgsqlConnectionStringBuilder(baseConnection) { SearchPath = $"{schema},public" };
+                var configuration = PostgresTestSupport.Configuration(scoped.ConnectionString,
+                    $"multi-user-schema-{Guid.NewGuid():N}", "Multi-user schema fixture");
+                var owner = await TestDatabase.InitializeAsync(configuration);
+                var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(
+                    owner.Id, TestContext.Current.CancellationToken);
+                Assert.NotNull(provider);
+                var groupId = Guid.NewGuid();
+                var directId = Guid.NewGuid();
+                await using var connection = new NpgsqlConnection(scoped.ConnectionString);
+                await connection.OpenAsync();
+                await using (var seed = new NpgsqlCommand("""
+                    INSERT INTO agents(id,owner_user_id,name,system_prompt)
+                        VALUES(@agent,@owner,'Multi-user schema agent','Answer carefully.');
+                    INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,
+                        authentication_state,enabled)
+                        VALUES(@account,@owner,'Schema account','test-managed-channel','{}',
+                               'not_required',TRUE);
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
+                        VALUES(@group_conversation,@owner,@agent,'Schema group',@provider,@model),
+                              (@direct_conversation,@owner,@agent,'Schema direct',@provider,@model);
+                    INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,
+                        display_name,conversation_kind,native_scope_id,native_conversation_id,channel_mode)
+                        VALUES(@group,@owner,@account,@agent,@group_conversation,'Schema group',
+                               'group','schema-scope','text','text'),
+                              (@direct,@owner,@account,@agent,@direct_conversation,'Schema direct',
+                               'direct',NULL,'dm','text');
+                    """, connection))
+                {
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("agent", Guid.NewGuid());
+                    seed.Parameters.AddWithValue("account", Guid.NewGuid());
+                    seed.Parameters.AddWithValue("group_conversation", Guid.NewGuid());
+                    seed.Parameters.AddWithValue("direct_conversation", Guid.NewGuid());
+                    seed.Parameters.AddWithValue("group", groupId);
+                    seed.Parameters.AddWithValue("direct", directId);
+                    seed.Parameters.AddWithValue("provider", provider.Id);
+                    seed.Parameters.AddWithValue("model", provider.Model);
+                    await seed.ExecuteNonQueryAsync();
+                }
+                await AssertMultiUserColumnsAsync(connection);
+                Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
+                Assert.False(await ReadStoredMultiUserAsync(connection, directId));
+                await using (var definitions = new NpgsqlCommand("""
+                    SELECT string_agg(pg_get_constraintdef(oid), ' | ' ORDER BY conname) FROM pg_constraint
+                    WHERE conrelid='channel_inbound_events'::regclass
+                      AND conname IN ('channel_inbound_events_sender_label_check', 'channel_inbound_events_native_user_name_check')
+                    """, connection))
+                    Assert.Equal(
+                        "CHECK (((native_user_name IS NULL) OR ((char_length(native_user_name) >= 1) AND (char_length(native_user_name) <= 500))))"
+                        + " | CHECK (((sender_label IS NULL) OR (char_length(sender_label) <= 131)))",
+                        await definitions.ExecuteScalarAsync());
+                Assert.Equal(131, ChannelSenderLabel.MaximumLabelLength);
+                Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
+                Assert.False(await ReadStoredMultiUserAsync(connection, directId));
+                await using (var enable = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@id", connection))
+                {
+                    enable.Parameters.AddWithValue("id", groupId);
+                    Assert.Equal(1, await enable.ExecuteNonQueryAsync());
+                }
+                await TestDatabase.InitializeAsync(configuration);
+                await TestDatabase.InitializeAsync(configuration);
+                Assert.True(await ReadStoredMultiUserAsync(connection, groupId));
+                await using (var invalid = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@id", connection))
+                {
+                    invalid.Parameters.AddWithValue("id", directId);
+                    var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
+                    Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+                    Assert.Equal("channel_bindings_multi_user_group_check", error.ConstraintName);
+                }
+                await using (var invalid = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET conversation_kind='direct', native_scope_id=NULL WHERE id=@id", connection))
+                {
+                    invalid.Parameters.AddWithValue("id", groupId);
+                    var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
+                    Assert.Equal("channel_bindings_multi_user_group_check", error.ConstraintName);
+                }
+                await using (var invalid = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET multi_user=NULL WHERE id=@id", connection))
+                {
+                    invalid.Parameters.AddWithValue("id", groupId);
+                    var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
+                    Assert.Equal(PostgresErrorCodes.NotNullViolation, error.SqlState);
+                }
+            }
+            catch (Exception exception)
+            {
+                primary = exception;
+                throw;
+            }
+            finally
+            {
+                try
+                {
+                    await using var connection = new NpgsqlConnection(baseConnection);
+                    await connection.OpenAsync();
+                    await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);
+                    await drop.ExecuteNonQueryAsync();
+                }
+                catch (Exception cleanup) when (primary is not null)
+                {
+                    throw new AggregateException("Multi-user schema test and cleanup both failed.", primary, cleanup);
+                }
+            }
+        }
     }
 }

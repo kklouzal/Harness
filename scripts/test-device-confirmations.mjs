@@ -11,7 +11,8 @@ import { fileURLToPath } from 'node:url'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
-import { authState, fixtureStorageKey, fixtureUserId, installFetchEventStreams, installSessionRoutes } from './session-test-fixture.mjs'
+import { fixtureRoutes, authState, fixtureStorageKey, fixtureUserId, installFetchEventStreams, installSessionRoutes } from './session-test-fixture.mjs'
+import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -26,7 +27,8 @@ const stamp = (minutes) => new Date(Date.UTC(2026, 10, 7, 9, minutes)).toISOStri
 const agentA = uuid(1), chat = uuid(11), runBusy = uuid(41), toolRunning = uuid(301), linuxDevice = uuid(501), windowsDevice = uuid(502)
 const deleteCard = uuid(601), severeCard = uuid(602), protectedCard = uuid(603), goneCard = uuid(604), expiredCard = uuid(605),
   onceCard = uuid(606), conversationCard = uuid(607), denyCard = uuid(608)
-const checks = [], failures = []
+// The sections run concurrently (scripts/smoke-pool-fixture.mjs), each with its own context and fixture state.
+const checks = [], failures = [], sections = sectionPool()
 let server, browser
 
 /** Expires far enough ahead of the real clock for the countdown; the fixture's own timestamps are fixed. */
@@ -203,10 +205,9 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = chat
   await page.addInitScript(pageSetup)
   await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  await page.route('**/*', async (handle) => {
+  await page.route(fixtureRoutes(origin), async (handle) => {
     const request = handle.request(), url = new URL(request.url())
     if (url.origin !== origin) { state.errors.push('external request: ' + url.origin); return handle.abort() }
-    if (!url.pathname.startsWith('/api/')) return handle.continue()
     state.requests.push({ method: request.method(), path: url.pathname })
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)
@@ -248,7 +249,7 @@ try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
 
   // 1. Cards in the transcript: what, why, where, the scopes each allows, and each decision's body.
-  {
+  sections.add(async () => {
     const { context, page, state, shot, publish, card, answers } = await openChat()
     state.confirmations = [confirmation(deleteCard), severe(severeCard)]
     await publish()
@@ -360,10 +361,10 @@ try {
     })
     await check('cards: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 2. Phones: the cards and the picker fit.
-  for (const width of [390, 320]) {
+  for (const width of [390, 320]) sections.add(async () => {
     const { context, page, state, shot, overflow, publish, card } = await openChat({ viewport: { width, height: 800 } })
     await check(`phone ${width}: the cards, their actions and the folder picker fit without horizontal scrolling`, async () => {
       state.confirmations = [confirmation(deleteCard, { summary: `rm -rf /home/me/projects/site/build/${'deeply-nested-folder/'.repeat(8)}cache` }), severe(severeCard)]
@@ -379,10 +380,10 @@ try {
     })
     await check(`phone ${width}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 3. Forced colors: the card keeps a visible border.
-  {
+  sections.add(async () => {
     const { context, state, publish, card } = await openChat({ forcedColors: 'active' })
     await check('forced colors: a card keeps its border', async () => {
       state.confirmations = [confirmation(deleteCard)]
@@ -392,10 +393,10 @@ try {
       assert.notEqual(await deletion.evaluate((element) => getComputedStyle(element).borderTopStyle), 'none')
     })
     await context.close()
-  }
+  })
 
   // 3b. Attention: a waiting confirmation is counted in the badge and the tab title, listed in the rail, and toasted.
-  {
+  sections.add(async () => {
     const { context, page, state } = await openChat()
     const notifications = '/api/notifications/events/v2'
     await page.waitForFunction((value) => window.__sources.some((source) => source.readyState !== 2 && source.url.includes(value)), notifications)
@@ -431,10 +432,10 @@ try {
     })
     await check('attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
 
   // 4. Devices → device → Approved folders.
-  for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) {
+  for (const [label, viewport] of [['desktop', { width: 1440, height: 900 }], ['phone', { width: 390, height: 844 }]]) sections.add(async () => {
     const { context, page, state, shot, overflow } = await open({ viewport, navigation: devicesNavigation })
     const puts = () => state.bodies.filter((item) => item.method === 'PUT').map((item) => [item.path.split('/').at(-2), item.body])
     const openDevice = async (name) => {
@@ -542,10 +543,12 @@ try {
     })
     await check(`${label}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
-  }
+  })
+  await sections.settle()
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
 } finally {
+  await sections.settle().catch(() => {})
   await Promise.allSettled([browser?.close(), server?.close()])
 }
 console.log(JSON.stringify({ checks: checks.length, passed: checks, failures, node: process.version, chromium: browser?.version(),

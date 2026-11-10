@@ -356,6 +356,13 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             {
                 result = await completion.Task.WaitAsync(linked.Token);
             }
+            // The reader completes the answer before it reads the next line, but the wait observes that completion one
+            // thread-pool hop later, so a cancellation caused by a later line (turn/completed after an answered
+            // turn/steer) could win and report an answered request as never answered. An answer already read stands.
+            catch (OperationCanceledException) when (completion.Task.IsCompletedSuccessfully)
+            {
+                result = completion.Task.Result;
+            }
             catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
                                                      && !cancellationToken.IsCancellationRequested)
             {

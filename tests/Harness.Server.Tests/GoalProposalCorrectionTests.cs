@@ -7,7 +7,6 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-[Collection(InstanceScope.Name)]
 public sealed class GoalProposalCorrectionTests
 {
     private const string Rejected = "{\"decision\":\"apply\",\"operations\":{},\"secret_provider_field\":\"PRIVATE_SOURCE\"}";

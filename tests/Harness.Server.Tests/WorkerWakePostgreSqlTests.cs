@@ -307,7 +307,6 @@ public sealed partial class GoalLedgerDynamicWorkerTests
     }
 }
 
-[Collection(InstanceScope.Name)]
 public sealed class MemoryIndexWorkerWakeTests
 {
     private sealed class NoHttp : IHttpClientFactory
@@ -394,7 +393,6 @@ public sealed class MemoryIndexWorkerWakeTests
         });
 }
 
-[Collection(InstanceScope.Name)]
 public sealed class WorkerWakeEndpointTests
 {
     // The server's broadcaster raises both workers' signals on a conversation's durable change: here a run-less message.

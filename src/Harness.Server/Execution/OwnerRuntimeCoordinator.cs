@@ -175,6 +175,9 @@ internal sealed class OwnerRuntimeCoordinator(
 
     private sealed record UnclaimedPods(OwnerPodObservation[] Pods, DateTimeOffset Since);
     private readonly TaskCompletionSource _reconciled = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    /// <summary>Completes when startup reconciliation has finished and acquisitions are admitted.</summary>
+    internal Task StartupReconciled => _reconciled.Task;
     private readonly CancellationTokenSource _closing = new();
     private int _waiters;
     private int _signInPods;

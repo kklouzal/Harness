@@ -7,12 +7,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    [PostgreSqlFact]
-    public Task AudioGenerationAttachesTheClipOnceAndPlaysItAtItsCall() => VerifyAudioGenerationAsync(true);
-
-    [PostgreSqlFact]
-    public Task AudioGenerationWithoutAnAudioDefaultIsNotOffered() => VerifyAudioGenerationAsync(false);
-
     // The instance defaults are shared by the schema's tests: the default is set for this run and removed after it.
     private static async Task VerifyAudioGenerationAsync(bool configured)
     {
@@ -174,5 +168,15 @@ public sealed partial class RunWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultMusicGenerationAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(provider);
+    }
+
+    /// <summary>One of RunWorkerPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class AudioGenerationToolPostgreSqlCases
+    {
+        [PostgreSqlFact]
+        public Task AudioGenerationAttachesTheClipOnceAndPlaysItAtItsCall() => VerifyAudioGenerationAsync(true);
+
+        [PostgreSqlFact]
+        public Task AudioGenerationWithoutAnAudioDefaultIsNotOffered() => VerifyAudioGenerationAsync(false);
     }
 }

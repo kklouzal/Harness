@@ -27,6 +27,14 @@ export const clientBootstrap = (overrides = {}) => ({
   ...overrides,
 })
 
+/**
+ * The URL pattern for a script's catch-all route: the App's API (`origin`/api/...) and every request to another origin,
+ * which the script refuses. The App's other same-origin requests load without a round trip to the script: Playwright
+ * matches a RegExp before it hands a request over, unlike a function or a glob for every URL. Under the Vite dev server
+ * a page load is hundreds of module requests, so the dev-server smokes use it.
+ */
+export const fixtureRoutes = (origin) => new RegExp(`^(?!${origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/(?!api/))`)
+
 /** Register after a script's catch-all route: Playwright consults the newest match first. */
 export async function installSessionRoutes(page, { auth = authState, bootstrap = clientBootstrap } = {}) {
   await page.route('**/api/auth/state', (route) => route.fulfill({ json: auth() }))
@@ -68,6 +76,9 @@ export function installFetchEventStreams() {
     const closeOnAbort = () => end(new DOMException('Aborted', 'AbortError'))
     if (init.signal?.aborted) closeOnAbort()
     else init.signal?.addEventListener('abort', closeOnAbort, { once: true })
-    return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+    // A smoke that must see the state before a stream opens (a reconnect's "Reconnecting…") sets
+    // window.__holdEventStreams to a promise; streams requested meanwhile open once it settles.
+    const response = () => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+    return window.__holdEventStreams ? window.__holdEventStreams.then(response) : Promise.resolve(response())
   }
 }

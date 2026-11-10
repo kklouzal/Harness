@@ -10,200 +10,6 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ChannelManagementPostgreSqlTests
 {
-    [PostgreSqlTheory]
-    [InlineData("context_only")]
-    [InlineData("allowed")]
-    [InlineData("epoch_changed")]
-    [InlineData("binding_disabled")]
-    [InlineData("allowlist_revoked")]
-    [InlineData("history_rejected")]
-    [InlineData("departed_expired")]
-    [InlineData("departed_rejoined")]
-    [InlineData("empty")]
-    [InlineData("empty_context_only")]
-    [InlineData("empty_epoch_changed")]
-    [InlineData("empty_binding_disabled")]
-    [InlineData("stop_word")]
-    [InlineData("stop_word_context_only")]
-    public async Task VoiceIngressCollectsContextAndRechecksTurnAuthorityAfterTranscription(string scenario)
-    {
-        await WithVoiceNameFixtureAsync(async fixture =>
-        {
-            using var create = await fixture.Client.PostAsJsonAsync(
-                "/api/channel-bindings", fixture.Binding("voice-ingress-context"));
-            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
-            var bindingId = (await Json(create)).GetProperty("id").GetGuid();
-            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-            await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync();
-            var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
-            var root = Directory.CreateTempSubdirectory("harness-voice-context-ingress-").FullName;
-            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
-            {
-                ["ConnectionStrings:Postgres"] = connectionString,
-                ["Channels:Cloak:MediaRootPath"] = root,
-                ["Channels:VoiceContext:DepartedParticipantRetentionMinutes"] =
-                    scenario is "departed_expired" or "departed_rejoined" ? "0" : "10",
-                ["Channels:VoiceContext:MaxTranscriptCharactersPerChannel"] = scenario == "history_rejected" ? "1" : "1000000"
-            }).Build();
-            var settings = new CloakAdapterSettings(configuration);
-            var spools = new CloakSpoolOwnership(settings);
-            var queue = new ChannelVoiceIngressQueue(settings, spools);
-            using var contexts = new ChannelVoiceContextStore(configuration);
-            var speaker = scenario is "context_only" or "empty_context_only" or "stop_word_context_only" ? "context-only-speaker" : "allowed-speaker";
-            var now = DateTime.UtcNow;
-            var sessionId = Guid.NewGuid();
-            var session = new ChannelVoiceSession("connected", "voice-name-scope", "voice-ingress-context", now,
-                [new(speaker, false, false, false, false, false)],
-                MediaReady: true, MediaState: "duplexReady", CanListen: true, CanSpeak: true);
-            contexts.Observe(account, 1, sessionId, session);
-            var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
-            var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
-            var stopWord = scenario.StartsWith("stop_word", StringComparison.Ordinal);
-            var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : stopWord ? "Voice name agent, stop."
-                : "Nova, this came from the recorded speaker.");
-            var stopRequests = new List<Guid>();
-            var stops = new ChannelVoicePlaybackStops((id, _) => { lock (stopRequests) stopRequests.Add(id); return Task.CompletedTask; });
-            var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Voice context test STT",
-                adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
-            var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider),
-                new ProviderAdapterCatalog([adapter]));
-            var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
-            using var observation = noSpeech ? new VoiceIngressObservationRegistration(host, account) : null;
-            if (noSpeech)
-            {
-                await CloakRuntimeHost.WriteStatusAsync(connectionString, account, "ready", "test-bot", "Test Bot", null, default);
-                await host.ReportVoiceIngressAsync(account, succeeded: false);
-                Assert.Contains("could not complete transcription", (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
-            }
-            using var worker = new ChannelVoiceIngressWorker(queue, speech,
-                host,
-                fixture.Services.GetRequiredService<ChannelInboxStore>(), contexts,
-                new ChannelVoiceContextAuthorization(configuration), new DatabaseInitializationReadiness(),
-                NullLogger<ChannelVoiceIngressWorker>.Instance, stops: stops, configuration: configuration);
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-            Task? processing = null;
-            Exception? primary = null;
-            try
-            {
-                var directory = Directory.CreateDirectory(Path.Combine(root, account.Id.ToString("N"))).FullName;
-                var path = Path.Combine(directory, $"{Guid.NewGuid():D}.wav");
-                await File.WriteAllBytesAsync(path, WaveAudioValidationTests.Wave(), deadline.Token);
-                var eventKey = $"voice:{Guid.NewGuid():D}";
-                var utterance = new CloakVoiceUtterance(eventKey, eventKey, target.ScopeId,
-                    target.ConversationId, speaker, "Recorded Speaker", path, "audio/wav", now,
-                    sessionId, now.AddMilliseconds(-250), now);
-                Assert.True(contexts.TryCapture(account, utterance, out var token));
-                Assert.NotNull(token);
-                Assert.True(queue.TryEnqueue(account, utterance, token));
-                var item = await queue.ReadAsync(deadline.Token);
-                processing = worker.ProcessAsync(item, deadline.Token);
-                await adapter.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), deadline.Token);
-                Assert.True(File.Exists(path));
-                Assert.Equal(1, spools.OwnerCount);
-
-                if (scenario is "epoch_changed" or "empty_epoch_changed")
-                    contexts.Observe(account, 1, Guid.NewGuid(), session);
-                else if (scenario is "binding_disabled" or "empty_binding_disabled")
-                {
-                    await using var disable = new NpgsqlCommand(
-                        "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", connection);
-                    disable.Parameters.AddWithValue("id", bindingId);
-                    Assert.Equal(1, await disable.ExecuteNonQueryAsync(deadline.Token));
-                }
-                else if (scenario == "allowlist_revoked")
-                {
-                    await using var revoke = new NpgsqlCommand(
-                        "UPDATE channel_allowed_users SET enabled=FALSE WHERE binding_id=@id", connection);
-                    revoke.Parameters.AddWithValue("id", bindingId);
-                    Assert.Equal(1, await revoke.ExecuteNonQueryAsync(deadline.Token));
-                }
-                else if (scenario is "departed_expired" or "departed_rejoined")
-                {
-                    contexts.Observe(account, 1, sessionId, session with { Participants = [] });
-                    if (scenario == "departed_rejoined")
-                        contexts.Observe(account, 1, sessionId, session);
-                    Assert.True(contexts.IsSessionCurrent(account, token));
-                }
-
-                adapter.Release.TrySetResult();
-                await processing.WaitAsync(TimeSpan.FromSeconds(5), deadline.Token);
-                Assert.Equal(1, adapter.CallCount);
-                Assert.False(File.Exists(path));
-                Assert.Equal(0, spools.OwnerCount);
-                if (noSpeech)
-                {
-                    var warning = (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning;
-                    if (scenario is "empty" or "empty_context_only") Assert.Null(warning);
-                    else Assert.Contains("could not complete transcription", warning);
-                }
-                var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
-                // The stop word of an allowed speaker stops the bot's audio and is never recorded; anyone else's is room context.
-                Assert.Equal(scenario == "stop_word" ? [account.Id] : [], stopRequests);
-                var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked" or "stop_word_context_only";
-                if (retainsHistory)
-                {
-                    var transcript = Assert.Single(snapshot.Transcripts);
-                    Assert.Equal(speaker, transcript.NativeUserId);
-                    Assert.Equal(adapter.Text, transcript.Text);
-                    Assert.Equal(transcript, Assert.Single(Assert.Single(snapshot.Participants).Transcripts));
-                }
-                else Assert.Empty(snapshot.Transcripts);
-                if (scenario == "departed_expired") Assert.Empty(snapshot.Participants);
-                else if (scenario == "departed_rejoined")
-                {
-                    var rejoined = Assert.Single(snapshot.Participants);
-                    Assert.Equal(speaker, rejoined.NativeUserId);
-                    Assert.True(rejoined.Connected);
-                    Assert.Empty(rejoined.Transcripts);
-                }
-                Assert.Equal(scenario == "history_rejected" ? 1L : 0L, snapshot.RejectedTranscripts);
-
-                await using var inbox = new NpgsqlCommand("""
-                    SELECT native_user_id,content,channel_mode
-                    FROM channel_inbound_events
-                    WHERE account_id=@account AND event_key=@event;
-                    """, connection);
-                inbox.Parameters.AddWithValue("account", account.Id);
-                inbox.Parameters.AddWithValue("event", eventKey);
-                await using var reader = await inbox.ExecuteReaderAsync(deadline.Token);
-                var shouldTrigger = scenario is "allowed" or "history_rejected" or "departed_expired" or "departed_rejoined";
-                Assert.Equal(shouldTrigger, await reader.ReadAsync(deadline.Token));
-                if (shouldTrigger)
-                {
-                    Assert.Equal(speaker, reader.GetString(0));
-                    Assert.Equal(adapter.Text, reader.GetString(1));
-                    Assert.Equal("voice", reader.GetString(2));
-                    Assert.False(await reader.ReadAsync(deadline.Token));
-                }
-            }
-            catch (Exception exception)
-            {
-                primary = exception;
-                throw;
-            }
-            finally
-            {
-                adapter.Release.TrySetResult();
-                deadline.Cancel();
-                var failures = new List<Exception>();
-                if (processing is not null)
-                    try { await processing.WaitAsync(TimeSpan.FromSeconds(10)); }
-                    catch (Exception cleanup) { failures.Add(cleanup); }
-                try { queue.CloseAndDiscardPending(); }
-                catch (Exception cleanup) { failures.Add(cleanup); }
-                if ((processing is null || processing.IsCompleted) && spools.OwnerCount == 0)
-                    try { Directory.Delete(root, recursive: true); }
-                    catch (Exception cleanup) { failures.Add(cleanup); }
-                else failures.Add(new InvalidOperationException(
-                    $"Voice fixture still owns consumers; retained media root {root}."));
-                if (failures.Count > 0)
-                    throw new AggregateException("Voice context ingress fixture cleanup failed.",
-                        primary is null ? failures : new[] { primary }.Concat(failures));
-            }
-        });
-    }
-
     private sealed class HeldVoiceContextSpeechAdapter(string text) : IProviderPlugin, IProviderSpeechToTextCapability
     {
         internal string Text { get; } = text;
@@ -234,5 +40,203 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultSpeechToTextAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
             Task.FromResult<ProviderConfig?>(ownerUserId == provider.OwnerUserId ? provider : null);
+    }
+
+    /// <summary>One of ChannelManagementPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
+    public sealed class ChannelVoiceIngressContextPostgreSqlCases
+    {
+        [PostgreSqlTheory]
+        [InlineData("context_only")]
+        [InlineData("allowed")]
+        [InlineData("epoch_changed")]
+        [InlineData("binding_disabled")]
+        [InlineData("allowlist_revoked")]
+        [InlineData("history_rejected")]
+        [InlineData("departed_expired")]
+        [InlineData("departed_rejoined")]
+        [InlineData("empty")]
+        [InlineData("empty_context_only")]
+        [InlineData("empty_epoch_changed")]
+        [InlineData("empty_binding_disabled")]
+        [InlineData("stop_word")]
+        [InlineData("stop_word_context_only")]
+        public async Task VoiceIngressCollectsContextAndRechecksTurnAuthorityAfterTranscription(string scenario)
+        {
+            await WithVoiceNameFixtureAsync(async fixture =>
+            {
+                using var create = await fixture.Client.PostAsJsonAsync(
+                    "/api/channel-bindings", fixture.Binding("voice-ingress-context"));
+                Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+                var bindingId = (await Json(create)).GetProperty("id").GetGuid();
+                var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                var account = await UseCloakContextAccountAsync(connection, fixture.AccountId);
+                var root = Directory.CreateTempSubdirectory("harness-voice-context-ingress-").FullName;
+                var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = connectionString,
+                    ["Channels:Cloak:MediaRootPath"] = root,
+                    ["Channels:VoiceContext:DepartedParticipantRetentionMinutes"] =
+                        scenario is "departed_expired" or "departed_rejoined" ? "0" : "10",
+                    ["Channels:VoiceContext:MaxTranscriptCharactersPerChannel"] = scenario == "history_rejected" ? "1" : "1000000"
+                }).Build();
+                var settings = new CloakAdapterSettings(configuration);
+                var spools = new CloakSpoolOwnership(settings);
+                var queue = new ChannelVoiceIngressQueue(settings, spools);
+                using var contexts = new ChannelVoiceContextStore(configuration);
+                var speaker = scenario is "context_only" or "empty_context_only" or "stop_word_context_only" ? "context-only-speaker" : "allowed-speaker";
+                var now = DateTime.UtcNow;
+                var sessionId = Guid.NewGuid();
+                var session = new ChannelVoiceSession("connected", "voice-name-scope", "voice-ingress-context", now,
+                    [new(speaker, false, false, false, false, false)],
+                    MediaReady: true, MediaState: "duplexReady", CanListen: true, CanSpeak: true);
+                contexts.Observe(account, 1, sessionId, session);
+                var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
+                var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
+                var stopWord = scenario.StartsWith("stop_word", StringComparison.Ordinal);
+                var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : stopWord ? "Voice name agent, stop."
+                    : "Nova, this came from the recorded speaker.");
+                var stopRequests = new List<Guid>();
+                var stops = new ChannelVoicePlaybackStops((id, _) => { lock (stopRequests) stopRequests.Add(id); return Task.CompletedTask; });
+                var provider = new ProviderConfig(Guid.NewGuid(), account.StateNamespace, "Voice context test STT",
+                    adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
+                var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider),
+                    new ProviderAdapterCatalog([adapter]));
+                var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
+                using var observation = noSpeech ? new VoiceIngressObservationRegistration(host, account) : null;
+                if (noSpeech)
+                {
+                    await CloakRuntimeHost.WriteStatusAsync(connectionString, account, "ready", "test-bot", "Test Bot", null, default);
+                    await host.ReportVoiceIngressAsync(account, succeeded: false);
+                    Assert.Contains("could not complete transcription", (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+                }
+                using var worker = new ChannelVoiceIngressWorker(queue, speech,
+                    host,
+                    fixture.Services.GetRequiredService<ChannelInboxStore>(), contexts,
+                    new ChannelVoiceContextAuthorization(configuration), new DatabaseInitializationReadiness(),
+                    NullLogger<ChannelVoiceIngressWorker>.Instance, stops: stops, configuration: configuration);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                Task? processing = null;
+                Exception? primary = null;
+                try
+                {
+                    var directory = Directory.CreateDirectory(Path.Combine(root, account.Id.ToString("N"))).FullName;
+                    var path = Path.Combine(directory, $"{Guid.NewGuid():D}.wav");
+                    await File.WriteAllBytesAsync(path, WaveAudioValidationTests.Wave(), deadline.Token);
+                    var eventKey = $"voice:{Guid.NewGuid():D}";
+                    var utterance = new CloakVoiceUtterance(eventKey, eventKey, target.ScopeId,
+                        target.ConversationId, speaker, "Recorded Speaker", path, "audio/wav", now,
+                        sessionId, now.AddMilliseconds(-250), now);
+                    Assert.True(contexts.TryCapture(account, utterance, out var token));
+                    Assert.NotNull(token);
+                    Assert.True(queue.TryEnqueue(account, utterance, token));
+                    var item = await queue.ReadAsync(deadline.Token);
+                    processing = worker.ProcessAsync(item, deadline.Token);
+                    await adapter.Started.Task.WaitAsync(TimeSpan.FromSeconds(5), deadline.Token);
+                    Assert.True(File.Exists(path));
+                    Assert.Equal(1, spools.OwnerCount);
+
+                    if (scenario is "epoch_changed" or "empty_epoch_changed")
+                        contexts.Observe(account, 1, Guid.NewGuid(), session);
+                    else if (scenario is "binding_disabled" or "empty_binding_disabled")
+                    {
+                        await using var disable = new NpgsqlCommand(
+                            "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", connection);
+                        disable.Parameters.AddWithValue("id", bindingId);
+                        Assert.Equal(1, await disable.ExecuteNonQueryAsync(deadline.Token));
+                    }
+                    else if (scenario == "allowlist_revoked")
+                    {
+                        await using var revoke = new NpgsqlCommand(
+                            "UPDATE channel_allowed_users SET enabled=FALSE WHERE binding_id=@id", connection);
+                        revoke.Parameters.AddWithValue("id", bindingId);
+                        Assert.Equal(1, await revoke.ExecuteNonQueryAsync(deadline.Token));
+                    }
+                    else if (scenario is "departed_expired" or "departed_rejoined")
+                    {
+                        contexts.Observe(account, 1, sessionId, session with { Participants = [] });
+                        if (scenario == "departed_rejoined")
+                            contexts.Observe(account, 1, sessionId, session);
+                        Assert.True(contexts.IsSessionCurrent(account, token));
+                    }
+
+                    adapter.Release.TrySetResult();
+                    await processing.WaitAsync(TimeSpan.FromSeconds(5), deadline.Token);
+                    Assert.Equal(1, adapter.CallCount);
+                    Assert.False(File.Exists(path));
+                    Assert.Equal(0, spools.OwnerCount);
+                    if (noSpeech)
+                    {
+                        var warning = (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning;
+                        if (scenario is "empty" or "empty_context_only") Assert.Null(warning);
+                        else Assert.Contains("could not complete transcription", warning);
+                    }
+                    var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
+                    // The stop word of an allowed speaker stops the bot's audio and is never recorded; anyone else's is room context.
+                    Assert.Equal(scenario == "stop_word" ? [account.Id] : [], stopRequests);
+                    var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked" or "stop_word_context_only";
+                    if (retainsHistory)
+                    {
+                        var transcript = Assert.Single(snapshot.Transcripts);
+                        Assert.Equal(speaker, transcript.NativeUserId);
+                        Assert.Equal(adapter.Text, transcript.Text);
+                        Assert.Equal(transcript, Assert.Single(Assert.Single(snapshot.Participants).Transcripts));
+                    }
+                    else Assert.Empty(snapshot.Transcripts);
+                    if (scenario == "departed_expired") Assert.Empty(snapshot.Participants);
+                    else if (scenario == "departed_rejoined")
+                    {
+                        var rejoined = Assert.Single(snapshot.Participants);
+                        Assert.Equal(speaker, rejoined.NativeUserId);
+                        Assert.True(rejoined.Connected);
+                        Assert.Empty(rejoined.Transcripts);
+                    }
+                    Assert.Equal(scenario == "history_rejected" ? 1L : 0L, snapshot.RejectedTranscripts);
+
+                    await using var inbox = new NpgsqlCommand("""
+                        SELECT native_user_id,content,channel_mode
+                        FROM channel_inbound_events
+                        WHERE account_id=@account AND event_key=@event;
+                        """, connection);
+                    inbox.Parameters.AddWithValue("account", account.Id);
+                    inbox.Parameters.AddWithValue("event", eventKey);
+                    await using var reader = await inbox.ExecuteReaderAsync(deadline.Token);
+                    var shouldTrigger = scenario is "allowed" or "history_rejected" or "departed_expired" or "departed_rejoined";
+                    Assert.Equal(shouldTrigger, await reader.ReadAsync(deadline.Token));
+                    if (shouldTrigger)
+                    {
+                        Assert.Equal(speaker, reader.GetString(0));
+                        Assert.Equal(adapter.Text, reader.GetString(1));
+                        Assert.Equal("voice", reader.GetString(2));
+                        Assert.False(await reader.ReadAsync(deadline.Token));
+                    }
+                }
+                catch (Exception exception)
+                {
+                    primary = exception;
+                    throw;
+                }
+                finally
+                {
+                    adapter.Release.TrySetResult();
+                    deadline.Cancel();
+                    var failures = new List<Exception>();
+                    if (processing is not null)
+                        try { await processing.WaitAsync(TimeSpan.FromSeconds(10)); }
+                        catch (Exception cleanup) { failures.Add(cleanup); }
+                    try { queue.CloseAndDiscardPending(); }
+                    catch (Exception cleanup) { failures.Add(cleanup); }
+                    if ((processing is null || processing.IsCompleted) && spools.OwnerCount == 0)
+                        try { Directory.Delete(root, recursive: true); }
+                        catch (Exception cleanup) { failures.Add(cleanup); }
+                    else failures.Add(new InvalidOperationException(
+                        $"Voice fixture still owns consumers; retained media root {root}."));
+                    if (failures.Count > 0)
+                        throw new AggregateException("Voice context ingress fixture cleanup failed.",
+                            primary is null ? failures : new[] { primary }.Concat(failures));
+                }
+            });
+        }
     }
 }

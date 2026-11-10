@@ -248,10 +248,15 @@ public sealed class RowLevelSecurityPostgreSqlTests(PrivatePostgresSchema schema
                 AND proconfig IS NULL AND proparallel = 's' AND provolatile = 's' AND NOT prosecdef
             """));
 
-        // Nothing differs now, so nothing is replaced: the same policy rows survive another migration.
-        var before = await CountAsOwnerRoleAsync("SELECT sum(oid::bigint)::bigint FROM pg_policy");
+        // Nothing differs now, so nothing is replaced: the same policy rows survive another migration. Only this
+        // schema's: other test classes create policies in their own schemas meanwhile.
+        const string schemaPolicies = """
+            SELECT sum(p.oid::bigint)::bigint FROM pg_policy p JOIN pg_class c ON c.oid = p.polrelid
+            WHERE c.relnamespace = current_schema()::regnamespace
+            """;
+        var before = await CountAsOwnerRoleAsync(schemaPolicies);
         await MigrateAsync();
-        Assert.Equal(before, await CountAsOwnerRoleAsync("SELECT sum(oid::bigint)::bigint FROM pg_policy"));
+        Assert.Equal(before, await CountAsOwnerRoleAsync(schemaPolicies));
     }
 
     // The owner predicate is inlined into each policy: the plan evaluates current_setting itself, with no function call,
