@@ -731,5 +731,45 @@ public sealed partial class SubagentStoreTests
             Assert.Null(await rig.Service.WatchSourceAsync(await rig.Worktree(f.Parent.ConversationId), f.Token)); // Not a member.
         });
     }
+
+    // D13 (audit3): a user's redo of a rewind of the parent's branch moves it forward, outside any run, to a commit the member
+    // already holds (it synced it). That is Harness's move (ReturnToSafetyPointAsync, through GitEngine.MoveRefAsync), so the
+    // guard must not tell the member to undo it; the member's own raw move of the same kind is still reported.
+    [PostgreSqlFact]
+    public async Task AUsersRedoOfTheParentsBranchIsNotTheMembersMove()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("m.txt", "member\n"));
+            var parentBranch = (await rig.Branch(f.Parent.ConversationId)).BranchName;
+            var p0 = (await rig.Resolve($"refs/heads/{parentBranch}"))!;
+            await rig.CommitParent("Parent work", ("p.txt", "parent\n"));
+            var p1 = (await rig.Resolve($"refs/heads/{parentBranch}"))!;
+            var resumed = await rig.Resume(member, "Sync.");
+            await f.Running(resumed);
+            Assert.Equal("completed", (await rig.Sync(member.Conversation, "start")).Status); // The member now holds P1.
+            // A clean rebase's picks left CHERRY_PICK_HEAD behind too (git cannot delete it under the sandbox): removed.
+            Assert.False(File.Exists(Path.Combine((await rig.Worktree(member.Conversation)).ServerAdministration, "CHERRY_PICK_HEAD")));
+            await f.Complete(resumed, "Synced.");
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE conversation_id=@conversation");
+            var worktree = await rig.Worktree(member.Conversation);
+            var parentRoot = (await rig.Worktree(f.Parent.ConversationId)).Root;
+            var watch = (await rig.Service.WatchSourceAsync(worktree, f.Token))!;
+            Assert.Equal(p1, watch.Tip);
+            // The user restores the parent's branch (a rewind back to P0), then redoes it (forward to P1), both by Harness.
+            await rig.Service.Engine.MoveRefAsync(parentRoot, $"refs/heads/{parentBranch}", p0, p1, f.Token);
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            await rig.Service.Engine.MoveRefAsync(parentRoot, $"refs/heads/{parentBranch}", p1, p0, f.Token);
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            Assert.Equal(p1, watch.Tip);
+            // The same move by the member's raw git is reported.
+            await rig.Service.Engine.MoveRefAsync(parentRoot, $"refs/heads/{parentBranch}", p0, p1, f.Token);
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            Assert.Equal("succeeded", (await rig.Service.Engine.RunAsync(worktree.Root, ["update-ref", $"refs/heads/{parentBranch}", p1, p0],
+                token: f.Token)).Status);
+            Assert.Equal("source_branch_moved", Assert.Single(await rig.Service.GuardAsync(worktree, null, f.Token, watch)).Code);
+        });
+    }
 }
 
