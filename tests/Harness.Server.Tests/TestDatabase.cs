@@ -115,7 +115,8 @@ internal static class TestDatabase
             using (var connection = new NpgsqlConnection(baseConnection))
             {
                 connection.Open();
-                using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+                // A leftover of an interrupted run: its sessions ended with it.
+                using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" """, connection);
                 drop.ExecuteNonQuery();
                 using var create = new NpgsqlCommand($"""CREATE DATABASE "{name}" TEMPLATE "{template}" """, connection);
                 create.ExecuteNonQuery();
@@ -160,7 +161,8 @@ internal static class TestDatabase
         using (var connection = new NpgsqlConnection(baseConnection))
         {
             connection.Open();
-            using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+            // A leftover of an interrupted run: its sessions ended with it.
+            using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" """, connection);
             drop.ExecuteNonQuery();
             using var create = new NpgsqlCommand($"""CREATE DATABASE "{name}" TEMPLATE "{source}" """, connection);
             create.ExecuteNonQuery();
@@ -204,8 +206,18 @@ internal static class TestDatabase
             {
                 await using var connection = new NpgsqlConnection(baseConnection);
                 await connection.OpenAsync(token);
-                await using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
-                await drop.ExecuteNonQueryAsync(token);
+                // A plain drop also stops an autovacuum worker in the database, which FORCE may not terminate for a
+                // non-superuser; FORCE is for a session of this run still connected (a test's leaked connection).
+                try
+                {
+                    await using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" """, connection);
+                    await drop.ExecuteNonQueryAsync(token);
+                }
+                catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.ObjectInUse)
+                {
+                    await using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+                    await drop.ExecuteNonQueryAsync(token);
+                }
             });
             return;
         }
