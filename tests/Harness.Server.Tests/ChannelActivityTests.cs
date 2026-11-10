@@ -35,6 +35,42 @@ public sealed class ChannelActivityTests
         Assert.Equal(new(false, null, false, 0), tracker.Read(run));
     }
 
+    // Every wake is a full reconciliation pass of the activity worker, and progress arrives for every
+    // streamed delta and read: only progress that can change the shown activity may wake it.
+    [Fact]
+    public async Task SteadyProviderProgressDoesNotWakeTheWorkerForEveryDelta()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(
+            new DateTimeOffset(2026, 8, 31, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new RunActivityTracker(wake, time);
+        var run = Guid.NewGuid();
+        async Task<bool> Woken() => await wake.WaitAsync(TimeSpan.Zero, TestContext.Current.CancellationToken);
+
+        tracker.ProviderProgress(run);
+        Assert.True(await Woken()); // a turn the tracker did not know
+        tracker.EndProviderTurn(run);
+        Assert.True(await Woken());
+        tracker.ProviderProgress(run);
+        Assert.True(await Woken()); // awaiting again
+        for (var delta = 0; delta < 200; delta++)
+        {
+            time.Advance(TimeSpan.FromMilliseconds(20));
+            tracker.ProviderProgress(run);
+        }
+        Assert.False(await Woken());
+        tracker.ProviderProgress(run, responding: true);
+        Assert.True(await Woken()); // the first response
+        tracker.ProviderProgress(run, responding: true);
+        Assert.False(await Woken());
+
+        // Silence long enough to show as a provider delay: the next progress must clear it at once.
+        time.Advance(TimeSpan.FromSeconds(ChannelActivityWorker.MinimumProviderDelaySeconds));
+        tracker.ProviderProgress(run, responding: true);
+        Assert.True(await Woken());
+        Assert.Equal(new(true, time.GetTimestamp(), true, 0), tracker.Read(run));
+    }
+
     [Fact]
     public void ContextCheckpointClearsOnlyTheContinuingRunsNativeSubagentMembership()
     {
