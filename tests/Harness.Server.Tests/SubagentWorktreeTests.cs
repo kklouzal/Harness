@@ -561,4 +561,34 @@ public sealed partial class SubagentStoreTests
             await Assert.ThrowsAsync<KeyNotFoundException>(() => rig.Merge(handle));
         }, settings: "max_depth=2");
     }
+
+    // Member-side sync (release verification, live run): the member rebases its branch onto its parent's, resolves the
+    // conflict and continues. The conflict wrote CHERRY_PICK_HEAD, which git cannot delete under the worktree's sandbox
+    // (packed-refs is read-only there); the guard reported it as a git operation in progress and told the member to abort a
+    // rebase that had finished.
+    [PostgreSqlFact]
+    public async Task AMemberResolvesAConflictWithItsParentsBranchAndLeavesNoOperationInProgress()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            await rig.CommitParent("Base", ("numbers.py", "LIMIT = 10\n"));
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("numbers.py", "LIMIT = 15\n\n\ndef square(x):\n    return x * x\n"));
+            await rig.CommitParent("Parent work", ("numbers.py", "LIMIT = 20\n"));
+            var administration = (await rig.Worktree(member.Conversation)).ServerAdministration;
+            Assert.Equal("conflicts", (await rig.Sync(member.Conversation, "start")).Status);
+            Assert.True(File.Exists(Path.Combine(administration, "CHERRY_PICK_HEAD")));
+            await rig.Write(member.Conversation, ("numbers.py", "LIMIT = 20\n\n\ndef square(x):\n    return x * x\n"));
+            Assert.Equal("completed", (await rig.Sync(member.Conversation, "continue")).Status);
+            Assert.True(File.Exists(Path.Combine(administration, "CHERRY_PICK_HEAD")));
+            Assert.Empty(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token));
+            // A cherry-pick of its own (another commit) is still reported.
+            var cherryPick = Path.Combine(administration, "CHERRY_PICK_HEAD");
+            var leftover = await File.ReadAllTextAsync(cherryPick, f.Token);
+            await File.WriteAllTextAsync(cherryPick, (await rig.Resolve("HEAD"))! + "\n", f.Token);
+            Assert.Equal("operation_in_progress", Assert.Single(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token)).Code);
+            await File.WriteAllTextAsync(cherryPick, leftover, f.Token);
+            Assert.Empty(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token));
+        });
+    }
 }
