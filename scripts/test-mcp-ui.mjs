@@ -655,8 +655,12 @@ try {
       assert.equal(await form.getByRole('radio', { name: 'Keep it' }).isChecked(), true)
       assert.equal(await form.getByRole('button', { name: 'Save changes' }).isDisabled(), true, 'nothing to save yet')
       await form.getByLabel('Call timeout').fill('300')
-      await form.getByRole('button', { name: 'Save changes' }).click()
+      // Two submissions before the busy state renders: one is saved, the other says why it did nothing.
+      const puts = state.bodies.filter(item => item.method === 'PUT').length
+      await form.locator('form').evaluate(element => { element.requestSubmit(); element.requestSubmit() })
       await content.getByText('github: settings saved.').waitFor()
+      await content.getByRole('alert').getByText('Another change to MCP servers is still in progress; try again when it finishes.').waitFor()
+      assert.equal(state.bodies.filter(item => item.method === 'PUT').length, puts + 1)
       let put = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).at(-1).body
       assert.equal(put.callTimeoutSeconds, 300)
       assert.equal(put.expectedRevision, 4)
