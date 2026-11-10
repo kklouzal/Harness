@@ -249,7 +249,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitFailureIsDistinctFromMalformedProtocol()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn("partial answer", "partial reasoning"),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn("partial answer", "partial reasoning"),
             new OpenAiChatStreamParser.ProviderUsage(10, 4096, 4106));
 
         Assert.Equal(
@@ -261,7 +261,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitWithReasoningAndWhitespaceOnlyAnswerReportsSavedPartialOutput()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", "partial reasoning"),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", "partial reasoning"),
             null);
 
         Assert.Equal(
@@ -273,7 +273,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitWithOnlyWhitespaceAnswerReportsNoPartialOutput()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", null),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", null),
             null);
 
         Assert.Equal(
@@ -2826,7 +2826,6 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 using (var request = JsonDocument.Parse(requestBody!))
                     Assert.Equal(4096, request.RootElement.GetProperty("max_tokens").GetInt32());
-                Assert.Equal("length", exception.FinishReason);
                 Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
                 Assert.Equal("unfinished answer", exception.PartialTurn.Content);
 

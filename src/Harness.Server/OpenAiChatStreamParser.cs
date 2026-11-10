@@ -965,17 +965,13 @@ internal static class OpenAiChatStreamParser
         ProviderUsage? Usage,
         HarnessProviderMetrics? ProviderMetrics = null);
     internal sealed record PartialProviderTurn(string? Content, string? ReasoningContent);
-    internal interface IProviderStreamFailure
-    {
-        PartialProviderTurn PartialTurn { get; }
-    }
     internal sealed class ProviderStreamProtocolException(
         string message,
         PartialProviderTurn partialTurn,
         Exception innerException) : ProviderProtocolException(
             message,
             innerException),
-        IProviderStreamFailure, IHarnessProviderStreamFailure
+        IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
@@ -986,7 +982,7 @@ internal static class OpenAiChatStreamParser
             Exception innerException,
             CancellationToken cancellationToken) : OperationCanceledException(
             "The provider stream was cancelled before it completed.", innerException, cancellationToken),
-        IProviderStreamFailure, IHarnessProviderStreamFailure, IHarnessProviderStreamCancellation
+        IHarnessProviderStreamFailure, IHarnessProviderStreamCancellation
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
@@ -997,7 +993,7 @@ internal static class OpenAiChatStreamParser
     internal sealed class ProviderStreamErrorException(
         string message,
         PartialProviderTurn partialTurn) : ProviderUnavailableException(message),
-        IProviderStreamFailure, IHarnessProviderStreamFailure
+        IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
@@ -1007,18 +1003,15 @@ internal static class OpenAiChatStreamParser
         string message,
         PartialProviderTurn partialTurn,
         Exception innerException) : ProviderUnavailableException(message, innerException),
-        IProviderStreamFailure, IHarnessProviderStreamFailure
+        IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
             new(PartialTurn.Content, PartialTurn.ReasoningContent);
     }
     internal sealed class ProviderCompletionLimitException : InvalidOperationException,
-        IProviderStreamFailure, IHarnessCompletionLimitFailure
+        IHarnessCompletionLimitFailure
     {
-        internal ProviderCompletionLimitException(PartialProviderTurn partialTurn, ProviderUsage? usage)
-            : this("llama.cpp", partialTurn, usage) { }
-
         internal ProviderCompletionLimitException(
             string providerLabel,
             PartialProviderTurn partialTurn,
@@ -1035,7 +1028,6 @@ internal static class OpenAiChatStreamParser
             CutToolCallIdentityMissing = cutToolCallIdentityMissing;
         }
 
-        public string FinishReason => "length";
         public PartialProviderTurn PartialTurn { get; }
         public ProviderUsage? Usage { get; }
         public HarnessProviderMetrics? ProviderMetrics { get; }
