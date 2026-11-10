@@ -279,8 +279,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             var fixture = await CreateFixture();
             await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026);
             reference.Tools = [McpReferenceServer.Tool("ask")];
+            DateTimeOffset producingFrom = default, producedAt = default;
             reference.Call = async (request, context, token) =>
             {
+                producingFrom = DateTimeOffset.UtcNow;
                 for (var step = 1; step <= 40; step++)
                 {
                     await context.Server.NotifyProgressAsync(request.ProgressToken!.Value,
@@ -288,6 +290,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         cancellationToken: token);
                     await Task.Delay(10, token);
                 }
+                producedAt = DateTimeOffset.UtcNow;
                 // Past the rate limit's interval, so the latest report is delivered while the call runs.
                 await Task.Delay(400, token);
                 return new CallToolResult { Content = [new TextContentBlock { Text = "ok" }] };
@@ -311,8 +314,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.True(result.Success);
                 lock (reports)
                 {
-                    // About 400 ms of notifications at most four per second, and the trailing latest one: far fewer than 40.
-                    Assert.InRange(reports.Count, 2, 6);
+                    // 40 notifications over at least 400 ms (longer on a busy host), at most one report per interval while
+                    // they arrive plus the trailing latest one: far fewer than 40. The bound follows the actual span.
+                    var intervals = (int)Math.Ceiling((producedAt - producingFrom) / McpToolExecutor.ProgressInterval);
+                    Assert.InRange(reports.Count, 2, intervals + 2);
                     Assert.All(reports.Zip(reports.Skip(1)), pair => Assert.True(pair.Second.At - pair.First.At >= TimeSpan.FromMilliseconds(200)));
                     var last = reports[^1].Progress;
                     Assert.Equal((40d, 40d), (last.Progress, last.Total));
