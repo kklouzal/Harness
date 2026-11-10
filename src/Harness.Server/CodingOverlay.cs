@@ -42,7 +42,8 @@ internal static class CodingOverlay
     internal static string Block(CodingOverlayContext coding)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
-        builder.Append($"Project: {coding.ProjectName}. Your workspace root is this conversation's own git worktree on branch ")
+        builder.Append($"Project: {coding.ProjectName}. Your workspace root is ")
+            .Append(coding.Child ? "your parent's" : "this conversation's own").Append(" git worktree on branch ")
             .Append(coding.Branch).Append(", based on ").Append(coding.BaseBranch).Append(".\n");
         if (coding.Member)
         {
@@ -58,15 +59,17 @@ internal static class CodingOverlay
                 .Append("this branch; never merge into its branch yourself. Say in your report what is ready to merge.\n");
         }
         else if (coding.Child)
-            builder.Append("You share the parent conversation's worktree and branch. Use git_inspect to see status, diffs and history; ")
-                .Append("the parent conversation owns checkpoints and syncing.\n");
+            // A shared member: how changes reach the base branch (pull requests, the user's /pr) is the root's and the user's
+            // concern, as for an isolated member; the member keeps the rule.
+            builder.Append("Use git_inspect to see status, diffs and history; your parent owns checkpoints and syncing.\n")
+                .Append("Stay on this branch: do not switch branches, rewrite or merge into ").Append(coding.BaseBranch)
+                .Append(", or leave a rebase or merge in progress.\n");
         else
             builder.Append("Harness records a checkpoint after each tool group that changes files and commits your work to this branch ")
                 .Append("at the end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone ")
-                .Append("or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" into this branch.\n");
-        if (!coding.Member)
-            builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
-                .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
+                .Append("or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" into this branch.\n")
+                .Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
+                .Append(", or leave a rebase or merge in progress outside git_sync. Changes reach ")
                 .Append(coding.BaseBranch)
                 .Append(coding.HasUpstream
                     ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"

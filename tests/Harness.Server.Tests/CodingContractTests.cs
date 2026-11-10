@@ -155,6 +155,14 @@ public sealed class CodingContractTests
         var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });
         Assert.Contains(SubagentTools.SystemPrompt, child);
         Assert.DoesNotContain(GitTools.SyncName, child);
+        // A shared member works in its parent's worktree and keeps the branch rule; the pull-request route (the user's /pr) is
+        // not its concern, as for an isolated member, so its block is the same with and without an upstream.
+        var shared = CodingOverlay.Block(coding with { Child = true });
+        Assert.Contains("Your workspace root is your parent's git worktree on branch harness/fix-1234abcd, based on main.", shared);
+        Assert.Contains("do not switch branches, rewrite or merge into main, or leave a rebase or merge in progress.", shared);
+        Assert.DoesNotContain("pull request", shared);
+        Assert.DoesNotContain("this conversation's own", shared);
+        Assert.Equal(shared, CodingOverlay.Block(coding with { Child = true, HasUpstream = true }));
         // Installed packs' notes are part of the stable block, bounded, in the loader's order.
         var packs = coding with { LanguagePacks = [new("Python", "Use uv run."), new("C#", ""), new("Huge", new string('n', CodingOverlay.MaximumLanguageNotesCharacters))] };
         var withPacks = CodingOverlay.Block(packs);

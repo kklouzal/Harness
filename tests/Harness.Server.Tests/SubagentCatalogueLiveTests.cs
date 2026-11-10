@@ -19,24 +19,9 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
     [Fact]
     public async Task TeamToolsAddNoPromptTokensForAnAgentThatNeverDelegates()
     {
-        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
-        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
-        using var client = new HttpClient { BaseAddress = new Uri(baseUrl!.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
-        var token = TestContext.Current.CancellationToken;
-        async Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools)
-        {
-            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(model!, [HarnessMessage.User("Hello.")], stream: false,
-                maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
-            using var response = await client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
-            {
-                Headers = { ContentType = new("application/json") }
-            }, token);
-            response.EnsureSuccessStatusCode();
-            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-            return body.RootElement.GetProperty("count").GetInt32();
-        }
+        using var tokenizer = LiveTokenizer.Require();
+        var model = tokenizer.Model;
+        Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools) => tokenizer.CountAsync([HarnessMessage.User("Hello.")], tools);
         var withoutDelegation = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name)).ToArray();
         var (before, childBefore, _, _) = SubagentToolsTests.ScheduleTenCatalogues();
         var after = HarnessToolCatalog.All;
@@ -62,24 +47,9 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
     [Fact]
     public async Task IsolatedWorktreesChangeOnlyCodingCatalogues()
     {
-        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
-        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
-        using var client = new HttpClient { BaseAddress = new Uri(baseUrl!.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
-        var token = TestContext.Current.CancellationToken;
-        async Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools)
-        {
-            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(model!, [HarnessMessage.User("Hello.")], stream: false,
-                maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
-            using var response = await client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
-            {
-                Headers = { ContentType = new("application/json") }
-            }, token);
-            response.EnsureSuccessStatusCode();
-            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-            return body.RootElement.GetProperty("count").GetInt32();
-        }
+        using var tokenizer = LiveTokenizer.Require();
+        var model = tokenizer.Model;
+        Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools) => tokenizer.CountAsync([HarnessMessage.User("Hello.")], tools);
         var chat = await Count(HarnessToolCatalog.ForConversation(false, false));
         var chatChild = await Count(HarnessToolCatalog.ForConversation(true, false));
         var codingBefore = await Count([.. HarnessToolCatalog.All, .. GitTools.Definitions]);
@@ -98,24 +68,9 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
     [Fact]
     public async Task EveryCatalogueAgainstSchemaTen()
     {
-        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
-        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
-        using var client = new HttpClient { BaseAddress = new Uri(baseUrl!.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
-        var token = TestContext.Current.CancellationToken;
-        async Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools)
-        {
-            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(model!, [HarnessMessage.User("Hello.")], stream: false,
-                maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
-            using var response = await client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
-            {
-                Headers = { ContentType = new("application/json") }
-            }, token);
-            response.EnsureSuccessStatusCode();
-            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
-            return body.RootElement.GetProperty("count").GetInt32();
-        }
+        using var tokenizer = LiveTokenizer.Require();
+        var model = tokenizer.Model;
+        Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools) => tokenizer.CountAsync([HarnessMessage.User("Hello.")], tools);
         var (chatTen, chatLeafTen, codingTen, codingLeafTen) = SubagentToolsTests.ScheduleTenCatalogues();
         var counts = new (string Name, int Count, int? Ten)[]
         {
@@ -139,4 +94,82 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         Assert.True(coding.Count - coding.Ten <= CodingRootRecordedDelta,
             $"The coding root catalogue costs {coding.Count} tokens per call, {coding.Count - coding.Ten} more than schema 10's {coding.Ten}.");
     }
+    // The fixed parts of a coding agent's first provider call besides the transcript (review/subagents/member-prompt-cost.md):
+    // each system block alone, and each catalogue with the optional tool groups an owner's installation can add.
+    [Fact]
+    public async Task CodingFirstCallParts()
+    {
+        using var tokenizer = LiveTokenizer.Require();
+        var root = CodingSchema.BranchName("Lead", Guid.Parse("1c40031b-0000-4000-8000-000000000000"));
+        var member = SubagentWorktrees.MemberBranchName(root, "greeting-1");
+        CodingOverlayContext Context(string branch, string baseBranch, bool child, bool isolated, bool upstream = false) =>
+            new("Live team 5958fa", branch, baseBranch, Guid.Empty, child, HasUpstream: upstream, Member: isolated);
+        var minimum = await tokenizer.CountAsync([HarnessMessage.Instruction(".")], []);
+        async Task<int> Block(string text) => await tokenizer.CountAsync([HarnessMessage.Instruction(text)], []) - minimum;
+        var blocks = new (string Name, string Text)[]
+        {
+            ("member block", SubagentTools.MemberSystemPrompt(false)),
+            ("delegating member block", SubagentTools.MemberSystemPrompt(true)),
+            ("coding block root", CodingOverlay.Block(Context(root, "main", false, false))),
+            ("coding block root with upstream", CodingOverlay.Block(Context(root, "main", false, false, upstream: true))),
+            ("coding block shared member", CodingOverlay.Block(Context(root, "main", true, false))),
+            ("coding block shared member with upstream", CodingOverlay.Block(Context(root, "main", true, false, upstream: true))),
+            ("coding block isolated member", CodingOverlay.Block(Context(member, root, false, true))),
+            ("standing guidance", HarnessTranscript.CompactionAwarenessInstruction),
+        };
+        var counts = new List<string>();
+        foreach (var (name, text) in blocks) counts.Add($"{name} {await Block(text)}");
+        var none = await tokenizer.CountAsync([HarnessMessage.User("Hello.")], []);
+        async Task<int> Catalogue(IReadOnlyList<HarnessToolDefinition> tools) => await tokenizer.CountAsync([HarnessMessage.User("Hello.")], tools) - none;
+        var catalogues = new (string Name, bool Child, bool Isolated, bool Language, bool Nodes, bool Ssh, bool Audio)[]
+        {
+            ("root", false, false, false, false, false, false),
+            ("shared member", true, false, false, false, false, false),
+            ("isolated member", true, true, false, false, false, false),
+            ("isolated member + language tools", true, true, true, false, false, false),
+            ("isolated member + node tools", true, true, false, true, false, false),
+            ("isolated member + ssh", true, true, false, false, true, false),
+            ("isolated member + generate_audio", true, true, false, false, false, true),
+        };
+        foreach (var item in catalogues)
+            counts.Add($"catalogue {item.Name} {await Catalogue(HarnessToolCatalog.ForConversation(item.Child, false, coding: true,
+                languageTools: item.Language, nodeTools: item.Nodes, sshTools: item.Ssh, audioTools: item.Audio, ownWorktree: item.Isolated))}");
+        SubagentLiveScenarioTests.Record(output, $"model {tokenizer.Model}: " + string.Join("; ", counts));
+    }
+}
+
+/// <summary>A live TensorFold tokenizer (its exact /v1/tokenize over the chat request Harness sends), or a skip.</summary>
+internal sealed class LiveTokenizer : IDisposable
+{
+    private readonly HttpClient _client;
+
+    private LiveTokenizer(string baseUrl, string model) =>
+        (_client, Model) = (new HttpClient { BaseAddress = new Uri(baseUrl.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) }, model);
+
+    internal string Model { get; }
+
+    internal static LiveTokenizer Require()
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
+        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
+            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
+        return new(baseUrl!, model!);
+    }
+
+    internal async Task<int> CountAsync(IReadOnlyList<HarnessMessage> messages, IReadOnlyList<HarnessToolDefinition> tools)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(Model, messages, stream: false,
+            maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
+        using var response = await _client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
+        {
+            Headers = { ContentType = new("application/json") }
+        }, token);
+        response.EnsureSuccessStatusCode();
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        return body.RootElement.GetProperty("count").GetInt32();
+    }
+
+    public void Dispose() => _client.Dispose();
 }
