@@ -484,14 +484,23 @@ try {
   liveCompactions = [boundaries[0], boundaries[2]]
   await emit()
   assert.equal(await firstRow(), 'compaction:' + boundaries[2].id)
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  // Each step is the control's own action. A pointer click would first scroll the button into view, and in this short
+  // transcript (it overflows by a few pixels) that scroll reaches the top, which itself loads older history: the step
+  // would run twice or race the click. The button is pressed where it is, once it is enabled.
+  const loadOlderHistory = async () => {
+    const control = page.getByRole('button', { name: 'Load older history', exact: true })
+    await control.waitFor()
+    await page.waitForFunction(() => [...document.querySelectorAll('.history-loader button')].some(button => !button.disabled))
+    await control.dispatchEvent('click')
+  }
+  await loadOlderHistory()
   await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[1].id)
   assert.equal(compactionRequests.length, 3)
   assert.ok(compactionRequests[2].includes('succeededOnly=true') && compactionRequests[2].includes('beforeId=' + boundaries[2].id))
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await loadOlderHistory()
   await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[0].id)
   assert.equal(compactionRequests.length, 4)
-  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await loadOlderHistory()
   await page.waitForFunction(() => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'message:raw-before-boundary')
   assert.equal(compactionRequests.length, 5)
   assert.equal(compactionRequests.filter(query => query.includes('history=true')).length, 1)
