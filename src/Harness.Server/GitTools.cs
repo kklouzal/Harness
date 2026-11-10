@@ -93,35 +93,10 @@ internal static class GitTools
         }), RequiresStrictArguments: false);
 
     // An agent that delegates (docs/design/subagents.md#isolated-worktree-members): diff ref names an isolated subagent
-    // (its work not yet merged here). Fixed per conversation, like the plain definition.
-    internal static readonly HarnessToolDefinition DelegatorInspectDefinition = new(
-        InspectName,
-        InspectDescription,
-        JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            properties = new
-            {
-                action = new { type = "string", @enum = new[] { "status", "diff", "history", "show" }, description = "What to inspect." },
-                against = new
-                {
-                    type = "string",
-                    @enum = new[] { "base", "head", "checkpoint" },
-                    description = "diff only: base (default; everything this branch changed), head (uncommitted changes since the last commit) or checkpoint (needs checkpoint_id)."
-                },
-                checkpoint_id = CheckpointSchema("diff with against=checkpoint, or show: a checkpoint ID from history."),
-                commit = new { type = "string", minLength = 7, maxLength = 40, description = "show only: a commit hash (7-40 hex digits) instead of checkpoint_id." },
-                paths = PathsSchema("diff only: limit to these workspace-relative paths."),
-                stat_only = new { type = "boolean", description = "diff/show: only the stat summary, no patch." },
-                limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "history only: newest checkpoints to list; default 20." },
-                max_bytes = new { type = "integer", minimum = MinMaxBytes, maximum = MaxMaxBytes, description = "diff/show: patch text bound in bytes; default 32768." },
-                // Named by the subagent tool's description (an isolated subagent's handle): no property description, every
-                // token here is paid on every call of every coding agent that can delegate (implementation-r4.md).
-                @ref = new { type = "string" }
-            },
-            required = new[] { "action" },
-            additionalProperties = false
-        }), RequiresStrictArguments: false);
+    // (its work not yet merged here). Fixed per conversation, like the plain definition. Named by the subagent tool's
+    // description and its reports (an isolated subagent's handle): no property description, every token here is paid on
+    // every call of every coding agent that can delegate (implementation-r4.md).
+    internal static readonly HarnessToolDefinition DelegatorInspectDefinition = InspectDefinition.WithProperties(("ref", new { type = "string" }));
 
     internal static readonly HarnessToolDefinition CheckpointDefinition = new(
         CheckpointName,
@@ -165,21 +140,7 @@ internal static class GitTools
         }), RequiresStrictArguments: false);
 
     // An agent that delegates: start with source squash-merges an isolated subagent's branch into this one.
-    internal static readonly HarnessToolDefinition DelegatorSyncDefinition = new(
-        SyncName,
-        SyncDescription,
-        JsonSerializer.SerializeToElement(new
-        {
-            type = "object",
-            properties = new
-            {
-                action = new { type = "string", @enum = new[] { "start", "continue", "abort" }, description = "Drive the sync." },
-                strategy = new { type = "string", @enum = new[] { "rebase", "merge" }, description = "start only: rebase (default) or merge." },
-                source = new { type = "string" }
-            },
-            required = new[] { "action" },
-            additionalProperties = false
-        }), RequiresStrictArguments: false);
+    internal static readonly HarnessToolDefinition DelegatorSyncDefinition = SyncDefinition.WithProperties(("source", new { type = "string" }));
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> Definitions = [InspectDefinition, CheckpointDefinition, SyncDefinition];
 

@@ -131,7 +131,20 @@ internal sealed record HarnessToolDefinition(
     // honors this selection; other providers retain their existing strict policy.
     bool RequiresStrictArguments = true,
     // Set for a selected MCP tool (docs/mcp.md): the dynamic family outside the static catalogues.
-    McpToolBinding? Mcp = null);
+    McpToolBinding? Mcp = null)
+{
+    /// <summary>
+    /// This tool with <paramref name="added"/> appended to its input schema's properties, in order: a variant whose JSON is
+    /// the plain definition's with those properties added (the same bytes otherwise, so a cached prefix stays comparable).
+    /// </summary>
+    internal HarnessToolDefinition WithProperties(params (string Name, object Schema)[] added)
+    {
+        var schema = System.Text.Json.Nodes.JsonNode.Parse(InputSchema.GetRawText())!.AsObject();
+        var properties = (schema["properties"] ?? throw new InvalidOperationException($"{Name} has no properties.")).AsObject();
+        foreach (var (name, value) in added) properties.Add(name, JsonSerializer.SerializeToNode(value));
+        return this with { InputSchema = JsonSerializer.SerializeToElement(schema) };
+    }
+}
 
 internal static class HarnessToolCatalog
 {
