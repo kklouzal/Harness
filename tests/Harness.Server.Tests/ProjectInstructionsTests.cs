@@ -35,44 +35,87 @@ public sealed class ProjectInstructionsTests : IDisposable
     }
 
     // A subagent member reads a directory's SUBAGENTS.md in place of its AGENTS.md (or CLAUDE.md), with the same bound; without
-    // one it receives exactly what a root receives. Roots never read SUBAGENTS.md.
+    // one its frame is the root's byte for byte (cache sharing). Roots never read SUBAGENTS.md.
     [Fact]
     public async Task MembersReadSubagentsMdInPlaceOfAgentsMdAndOtherwiseWhatTheRootReads()
     {
+        const string authority = "These are the user's project instructions for this workspace; follow them for work here. The agent's " +
+            "system prompt and Harness rules take precedence where they conflict. Harness delivers this file once per context and sends an " +
+            "update when it changes.\n\n";
+        Task<ProjectInstructions.Source?> Member(string directory = ".") =>
+            ProjectInstructions.ReadAsync(_root, directory, CancellationToken.None, member: true);
         await File.WriteAllTextAsync(Path.Combine(_root, "CLAUDE.md"), "claude rules\n");
-        var claude = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
-        Assert.Equal("CLAUDE.md", claude!.Path);
-        Assert.Contains("Source: CLAUDE.md at the workspace root (no SUBAGENTS.md or AGENTS.md exists).",
-            ProjectInstructions.NextRootFrame(null, claude, member: true)!.Content, StringComparison.Ordinal);
+        Assert.Equal(await ReadRootAsync(), await Member());
+        Assert.Equal("[Harness project instructions]\nSource: CLAUDE.md at the workspace root (no AGENTS.md exists).\n" + authority +
+            "claude rules\n[/Harness project instructions]", ProjectInstructions.NextRootFrame(null, await Member())!.Content);
 
         await File.WriteAllTextAsync(Path.Combine(_root, "AGENTS.md"), "agents rules\n");
         var root = await ReadRootAsync();
-        var member = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
-        Assert.Equal(root, member);
-        Assert.Equal(ProjectInstructions.NextRootFrame(null, root), ProjectInstructions.NextRootFrame(null, member, member: true));
+        Assert.Equal(root, await Member());
+        Assert.Equal("[Harness project instructions]\nSource: AGENTS.md at the workspace root.\n" + authority +
+            "agents rules\n[/Harness project instructions]", ProjectInstructions.NextRootFrame(null, root)!.Content);
 
         await File.WriteAllTextAsync(Path.Combine(_root, "SUBAGENTS.md"), "member rules\n");
         Assert.Equal("AGENTS.md", (await ReadRootAsync())!.Path);
-        member = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        var member = await Member();
         Assert.Equal(("SUBAGENTS.md", "member rules\n"), (member!.Path, member.Content));
-        var frame = ProjectInstructions.NextRootFrame(null, member, member: true)!;
-        Assert.StartsWith("[Harness project instructions]\nSource: SUBAGENTS.md at the workspace root (the project's instructions for " +
-            "subagents, in place of AGENTS.md).\n", frame.Content, StringComparison.Ordinal);
-        Assert.Contains("\n\nmember rules\n[/Harness project instructions]", frame.Content, StringComparison.Ordinal);
-        Assert.DoesNotContain("agents rules", frame.Content, StringComparison.Ordinal);
+        var frame = ProjectInstructions.NextRootFrame(null, member)!;
+        Assert.Equal("[Harness project instructions]\nSource: SUBAGENTS.md at the workspace root (the project's instructions for " +
+            "subagents, in place of AGENTS.md).\n" + authority + "member rules\n[/Harness project instructions]", frame.Content);
         // Same bound as AGENTS.md.
         await File.WriteAllTextAsync(Path.Combine(_root, "SUBAGENTS.md"), new string('m', ProjectInstructions.MaximumContentBytes + 10));
-        var cut = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        var cut = await Member();
         Assert.Equal((ProjectInstructions.MaximumContentBytes, 10L), (cut!.Content!.Length, cut.OmittedBytes));
-        // Removing every file is announced with the member's file names.
-        Assert.Contains("No SUBAGENTS.md, AGENTS.md or CLAUDE.md exists at the workspace root any more",
-            ProjectInstructions.NextRootFrame(frame.SourceSha256, null, member: true)!.Content, StringComparison.Ordinal);
+        // Removing every file reads as for a root.
+        Assert.Equal("[Harness project instructions updated]\nNo AGENTS.md or CLAUDE.md exists at the workspace root any more; the " +
+            "project instructions delivered earlier in this context no longer apply.\n[/Harness project instructions]",
+            ProjectInstructions.NextRootFrame(frame.SourceSha256, null)!.Content);
+
+        // A SUBAGENTS.md that cannot be delivered is reported, never replaced by AGENTS.md: a symbolic link, or a directory.
+        var outside = Path.Combine(Path.GetTempPath(), "harness-subagents-outside-" + Guid.NewGuid().ToString("N"));
+        await File.WriteAllTextAsync(outside, "outside text\n");
+        try
+        {
+            File.Delete(Path.Combine(_root, "SUBAGENTS.md"));
+            File.CreateSymbolicLink(Path.Combine(_root, "SUBAGENTS.md"), outside);
+            var linked = await Member();
+            Assert.Equal(("SUBAGENTS.md", (string?)null), (linked!.Path, linked.Content));
+            Assert.StartsWith("it is a symbolic link", linked.Problem, StringComparison.Ordinal);
+            var unavailable = ProjectInstructions.NextRootFrame(null, linked)!.Content;
+            Assert.StartsWith("[Harness project instructions unavailable]\nSUBAGENTS.md at the workspace root was not delivered: it is a " +
+                "symbolic link", unavailable, StringComparison.Ordinal);
+            Assert.DoesNotContain("agents rules", unavailable, StringComparison.Ordinal);
+            Assert.DoesNotContain("outside text", unavailable, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(Path.Combine(_root, "SUBAGENTS.md"));
+            File.Delete(outside);
+        }
+        Directory.CreateDirectory(Path.Combine(_root, "SUBAGENTS.md"));
+        var directory = await Member();
+        Assert.Equal("SUBAGENTS.md", directory!.Path);
+        Assert.NotNull(directory.Problem);
+        Assert.Equal("AGENTS.md", (await ReadRootAsync())!.Path);
+
         // Nested directories follow the same order.
         Directory.CreateDirectory(Path.Combine(_root, "sub"));
         await File.WriteAllTextAsync(Path.Combine(_root, "sub", "AGENTS.md"), "nested agents\n");
         await File.WriteAllTextAsync(Path.Combine(_root, "sub", "SUBAGENTS.md"), "nested member\n");
-        Assert.Equal(Path.Join("sub", "SUBAGENTS.md"), (await ProjectInstructions.ReadAsync(_root, "sub", CancellationToken.None, member: true))!.Path);
+        Assert.Equal(Path.Join("sub", "SUBAGENTS.md"), (await Member("sub"))!.Path);
         Assert.Equal(Path.Join("sub", "AGENTS.md"), (await ProjectInstructions.ReadAsync(_root, "sub", CancellationToken.None))!.Path);
+    }
+
+    // The nested-result notes byte for byte: the member's names SUBAGENTS.md and is used only when one is delivered.
+    [Fact]
+    public void TheNestedNotesArePinned()
+    {
+        const string rest = " files in directories above this path, delivered once per context. Each applies to work under its applies_to " +
+            "directory and refines the workspace root's project instructions; the agent's system prompt and Harness rules take precedence " +
+            "where they conflict. omitted_bytes counts text beyond the delivered bound; file_read reads it.";
+        Assert.Equal("The user's project instructions from AGENTS.md (or CLAUDE.md)" + rest, ProjectInstructions.NestedNote);
+        Assert.Equal("The user's project instructions from SUBAGENTS.md (or else AGENTS.md or CLAUDE.md)" + rest,
+            ProjectInstructions.MemberNestedNote);
     }
 
     [Fact]

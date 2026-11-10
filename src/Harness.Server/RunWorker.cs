@@ -5956,7 +5956,7 @@ internal sealed class RunWorker(
                 && frame.AnchorMessageId == context.StatusAnchor)) return context;
         var delivered = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions);
         var next = ProjectInstructions.NextRootFrame(delivered?.SourceSha256,
-            await ProjectInstructions.ReadAsync(workspace, ".", cancellationToken, claim.IsSubagent), claim.IsSubagent);
+            await ProjectInstructions.ReadAsync(workspace, ".", cancellationToken, claim.IsSubagent));
         if (next is null) return context;
         if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
                 && message.SourceMessageId == context.StatusAnchor))
