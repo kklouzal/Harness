@@ -1563,7 +1563,10 @@ internal sealed partial class CodingService(
             await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
                 head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.BaseBranch}", 0, 0, 0, []),
                 cancellationToken);
-            outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.BaseBranch}." };
+            outcome = outcome with
+            {
+                Message = $"{branch.BranchName} now contains {branch.BaseBranch}." + (outcome.Message is null ? "" : " " + outcome.Message)
+            };
         }
         // An isolated member now contains its parent's branch: its next merge into it starts from there.
         if (outcome.Status is "completed" or "up_to_date") await RecordSyncedSourceAsync(worktree, branch, cancellationToken);
