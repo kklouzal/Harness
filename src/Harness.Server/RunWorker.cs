@@ -663,8 +663,9 @@ internal sealed class RunWorker(
                     THEN (SELECT node_id FROM harness_node_selection(r.owner_user_id, r.conversation_id))
                     ELSE r.default_node_id END,
                 node_scope = COALESCE(r.node_scope, (SELECT scope FROM harness_node_selection(r.owner_user_id, r.conversation_id))),
-                -- Its channel tool switches (ChannelToolSwitches), kept the same way.
-                disabled_tools = COALESCE(r.disabled_tools, harness_run_disabled_tools(r.owner_user_id, r.conversation_id))
+                -- Its channel tool switches (ChannelToolSwitches) and, in a multi-user conversation, the memory retrieval
+                -- tools (MultiUserMemoryLookups), kept the same way.
+                disabled_tools = COALESCE(r.disabled_tools, harness_run_tool_exclusions(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,

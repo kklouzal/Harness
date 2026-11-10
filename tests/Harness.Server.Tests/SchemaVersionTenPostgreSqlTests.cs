@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 public sealed class SchemaVersionTenPostgreSqlTests
 {
     // Everything schema 10 added, taken away again.
-    internal const string RestoreSchemaNineSql = """
+    internal const string RestoreSchemaNineSql = SchemaVersionTwelvePostgreSqlTests.RestoreSchemaTenSql + """
         UPDATE harness_schema_version SET version = 9;
         DROP TABLE IF EXISTS feedback_curation_jobs, feedback_embeddings, feedback_topic_members, feedback_topic_versions,
             feedback_review_messages, feedback_topics, feedback_screenshots, feedback;
@@ -60,7 +60,6 @@ public sealed class SchemaVersionTenPostgreSqlTests
         await TestDatabase.EnsureMigratedAsync(configuration, token);
         await TestDatabase.EnsureMigratedAsync(configuration, token);
 
-        Assert.Equal(10, DatabaseInitializer.SchemaVersion);
         Assert.Equal(DatabaseInitializer.SchemaVersion, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM feedback"));
         Assert.Equal("e", await ScalarAsync<string>(cs,

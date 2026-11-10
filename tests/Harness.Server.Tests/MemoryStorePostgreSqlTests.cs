@@ -96,6 +96,29 @@ public sealed partial class MemoryStorePostgreSqlTests
         }
     }
 
+    // Owner decision 2026-11-10 (MultiUserMemoryLookups): a multi-user channel cannot look memory up, but what was said there
+    // is still indexed and the agent's memory_search recalls it in the owner's private conversations.
+    [PostgreSqlFact]
+    public async Task MultiUserChannelMessagesAreIndexedAndRecalledElsewhere()
+    {
+        var fixture = await Fixture.CreateAsync();
+        try
+        {
+            var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+            await fixture.BindMultiUserAsync(fixture.AgentA, fixture.ConversationA);
+            var sourceId = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "The team picnic moved to Saturday.");
+            Assert.True(await fixture.JobExistsAsync(sourceId));
+            await fixture.PrioritizeJobsAsync(sourceId);
+            Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+            Assert.Equal("The team picnic moved to Saturday.", Assert.Single(await store.SearchAsync(
+                fixture.OwnerA, fixture.AgentA, "picnic", 10, CancellationToken.None)).Content);
+        }
+        finally
+        {
+            await fixture.DisposeAsync();
+        }
+    }
+
     [PostgreSqlFact]
     public async Task AttachedTextAndBinaryMetadataAreReindexedWithTheMessage()
     {
@@ -1155,6 +1178,21 @@ public sealed partial class MemoryStorePostgreSqlTests
                 command.Parameters.AddWithValue("owner_id", ownerId);
                 command.Parameters.AddWithValue("agent_id", agentId);
                 command.Parameters.AddWithValue("title", title);
+            });
+
+        // Makes the conversation a multi-user channel binding's conversation.
+        internal Task BindMultiUserAsync(Guid agentId, Guid conversationId) => ExecuteAsync("""
+            INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
+            VALUES(@account,@owner,'Multi-user account','cloak','{}','authenticated',TRUE);
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
+                conversation_kind,native_scope_id,native_conversation_id,multi_user)
+            VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Multi-user room','group','server','room',TRUE);
+            """, command =>
+            {
+                command.Parameters.AddWithValue("account", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", agentId == AgentOtherOwner ? OwnerB : OwnerA);
+                command.Parameters.AddWithValue("agent", agentId);
+                command.Parameters.AddWithValue("conversation", conversationId);
             });
 
         private async Task ExecuteAsync(string sql, Action<NpgsqlCommand> parameters)

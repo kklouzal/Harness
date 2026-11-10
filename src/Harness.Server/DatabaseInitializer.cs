@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 10;
+    internal const int SchemaVersion = 12;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3799,6 +3799,9 @@ internal sealed class DatabaseInitializer(
         // Schema 10: user feedback (FeedbackSchema), after schema 9's step for the same column-order reason.
         await using (var feedback = new NpgsqlCommand(FeedbackSchema.Sql, connection, transaction))
             await feedback.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 12: memory lookups in multi-user channels (MultiUserMemoryLookups), after schema 10's step likewise.
+        await using (var memoryLookups = new NpgsqlCommand(MultiUserMemoryLookups.SchemaSql, connection, transaction))
+            await memoryLookups.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

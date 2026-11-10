@@ -1068,6 +1068,9 @@ internal static partial class ChannelManagementEndpoints
                     ELSE COALESCE(@active_memory, active_memory) END,
                 active_memory_summarize = CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize
                     ELSE active_memory_summarize END,
+                -- Only a multi-user binding has it; one that stops being multi-user loses it.
+                allow_memory_lookups = (CASE WHEN @conversation_kind = 'group' THEN COALESCE(@multi_user, multi_user) ELSE FALSE END)
+                    AND COALESCE(@allow_memory_lookups, allow_memory_lookups),
                 -- Omitted: kept on a voice binding, on for a binding that becomes voice.
                 voice_coalescing = CASE WHEN @channel_mode = 'voice'
                     THEN COALESCE(@voice_coalescing,
@@ -1510,12 +1513,17 @@ internal static partial class ChannelManagementEndpoints
                 throw new ChannelManagementValidationException(request.MultiUser is true
                     ? "Active memory is unavailable on a multi-user binding."
                     : "Active memory is unavailable while the binding's memory_search tool is switched off.");
+            // Memory lookups are only ever off in a multi-user binding, so only one can allow them (MultiUserMemoryLookups).
+            if (request.AllowMemoryLookups is true && (kind != "group" || request.MultiUser is false))
+                throw new ChannelManagementValidationException(
+                    "Memory lookups can be allowed only on a multi-user binding.");
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
                 request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
                 request.VoiceCoalescing, request.NodeId, request.NodeRestricted, disabledTools,
-                request.ActiveMemory, request.ActiveMemorySummarize is null ? null : new(activeMemorySummarize));
+                request.ActiveMemory, request.ActiveMemorySummarize is null ? null : new(activeMemorySummarize),
+                request.AllowMemoryLookups);
             error = null;
             return true;
         }
@@ -2056,7 +2064,7 @@ internal static partial class ChannelManagementEndpoints
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
                 project_id, attach_diff, multi_user, voice_coalescing, enabled, node_id, node_restricted, disabled_tools,
-                active_memory, active_memory_summarize)
+                active_memory, active_memory_summarize, allow_memory_lookups)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -2069,7 +2077,8 @@ internal static partial class ChannelManagementEndpoints
                 CASE WHEN @node_set THEN @node_id END, COALESCE(@node_restricted, TRUE), COALESCE(@disabled_tools, '{}'),
                 COALESCE(@active_memory, FALSE) AND NOT COALESCE(@multi_user, FALSE)
                     AND NOT ('memory_search' = ANY (COALESCE(@disabled_tools, '{}'))),
-                CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize END);
+                CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize END,
+                COALESCE(@allow_memory_lookups, FALSE) AND COALESCE(@multi_user, FALSE));
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -2121,6 +2130,7 @@ internal static partial class ChannelManagementEndpoints
         command.Parameters.Add("active_memory", NpgsqlDbType.Boolean).Value = (object?)input.ActiveMemory ?? DBNull.Value;
         command.Parameters.AddWithValue("active_memory_summarize_set", input.ActiveMemorySummarize is not null);
         command.Parameters.Add("active_memory_summarize", NpgsqlDbType.Text).Value = (object?)input.ActiveMemorySummarize?.Stored ?? DBNull.Value;
+        command.Parameters.Add("allow_memory_lookups", NpgsqlDbType.Boolean).Value = (object?)input.AllowMemoryLookups ?? DBNull.Value;
     }
 
     private static async Task ReplaceAllowedUsersAsync(
@@ -2178,7 +2188,8 @@ internal static partial class ChannelManagementEndpoints
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
                    b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing, b.node_id, b.node_restricted,
-                   b.suspended_reason, b.disabled_tools, b.active_memory, b.active_memory_summarize
+                   b.suspended_reason, b.disabled_tools, b.active_memory, b.active_memory_summarize,
+                   b.allow_memory_lookups
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id
@@ -2231,7 +2242,8 @@ internal static partial class ChannelManagementEndpoints
                 reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32),
                 reader.IsDBNull(33) ? null : reader.GetGuid(33), reader.GetBoolean(34),
                 reader.IsDBNull(35) ? null : reader.GetString(35), reader.GetFieldValue<string[]>(36),
-                reader.GetBoolean(37), ActiveMemorySettings.ApiSummarize(reader.IsDBNull(38) ? null : reader.GetString(38))));
+                reader.GetBoolean(37), ActiveMemorySettings.ApiSummarize(reader.IsDBNull(38) ? null : reader.GetString(38)),
+                reader.GetBoolean(39)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2258,7 +2270,8 @@ internal static partial class ChannelManagementEndpoints
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>(), row.NodeId, NodeRestricted: row.NodeRestricted, SuspendedReason: row.SuspendedReason,
-            DisabledTools: row.DisabledTools, ActiveMemory: row.ActiveMemory, ActiveMemorySummarize: row.ActiveMemorySummarize)).ToArray();
+            DisabledTools: row.DisabledTools, ActiveMemory: row.ActiveMemory, ActiveMemorySummarize: row.ActiveMemorySummarize,
+            AllowMemoryLookups: row.AllowMemoryLookups)).ToArray();
     }
 
     private static ChannelAccountResponse ReadAccount(NpgsqlDataReader reader)
@@ -2507,7 +2520,9 @@ internal static partial class ChannelManagementEndpoints
         IReadOnlyList<string>? DisabledTools = null,
         // Active memory for this binding (ActiveMemorySettings); omitted keeps the current values.
         bool? ActiveMemory = null,
-        string? ActiveMemorySummarize = null);
+        string? ActiveMemorySummarize = null,
+        // Memory lookups in a multi-user binding (MultiUserMemoryLookups); omitted keeps the current value.
+        bool? AllowMemoryLookups = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2534,7 +2549,8 @@ internal static partial class ChannelManagementEndpoints
         string[]? DisabledTools,
         bool? ActiveMemory,
         // Null: keep; otherwise the stored value (null is the agent's setting).
-        StoredSummarize? ActiveMemorySummarize);
+        StoredSummarize? ActiveMemorySummarize,
+        bool? AllowMemoryLookups);
 
     private sealed record StoredSummarize(string? Stored);
 
@@ -2612,7 +2628,8 @@ internal static partial class ChannelManagementEndpoints
         string? SuspendedReason = null,
         IReadOnlyList<string>? DisabledTools = null,
         bool ActiveMemory = false,
-        string ActiveMemorySummarize = ActiveMemorySettings.SummarizeAgent);
+        string ActiveMemorySummarize = ActiveMemorySettings.SummarizeAgent,
+        bool AllowMemoryLookups = false);
 
     private static object RotationResponse(
         ChannelConversationRotation rotation,
@@ -2674,7 +2691,8 @@ internal static partial class ChannelManagementEndpoints
         string? SuspendedReason,
         string[] DisabledTools,
         bool ActiveMemory,
-        string ActiveMemorySummarize);
+        string ActiveMemorySummarize,
+        bool AllowMemoryLookups);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,
