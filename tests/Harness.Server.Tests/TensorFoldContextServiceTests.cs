@@ -71,6 +71,22 @@ public sealed class TensorFoldContextServiceTests
         Assert.Equal(["/prefix/health", "/prefix/v1/models"], factory.Requests.Select(request => request.Path).Order());
     }
 
+    // The reads overlap, but the catalog's verdict keeps precedence: a missing model is reported as such even
+    // when the health read fails too, as when the catalog was read first.
+    [Fact]
+    public async Task OrchestrationReportsTheAbsentModelEvenWhenHealthAlsoFails()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/prefix/health"
+                ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                : TensorFoldTestHttpClientFactory.Json("{\"data\":[{\"id\":\"another-model\"}]}")));
+
+        var error = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken));
+
+        Assert.Equal("TensorFold configured model was absent from model metadata.", error.Message);
+    }
+
     // Both metadata reads precede every exact count, so one waits for the other's round trip only if they overlap.
     [Fact]
     public async Task OrchestrationReadsTheCatalogAndHealthInOneRoundTrip()

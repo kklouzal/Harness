@@ -62,24 +62,29 @@ internal sealed class TensorFoldContextService(
     internal async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider, CancellationToken cancellationToken)
     {
-        // Both reads precede every exact count of a provider step, so they share one round trip.
+        // Both reads precede every exact count of a provider step, so they share one round trip. The catalog's
+        // outcome (its failure, or the configured model's absence) keeps precedence over the health read's, as
+        // when the reads were sequential.
         var modelsRead = SendAsync(provider, "v1/models", null, cancellationToken);
         var healthRead = SendAsync(provider, "health", null, cancellationToken);
         try { await Task.WhenAll(modelsRead, healthRead); }
         catch
         {
-            // A models failure keeps precedence, as when the reads were sequential; a read that succeeded is released.
-            if (modelsRead.IsCompletedSuccessfully) modelsRead.Result.Dispose();
             if (healthRead.IsCompletedSuccessfully) healthRead.Result.Dispose();
-            await modelsRead;
+            using (var catalog = await modelsRead) RequireConfiguredModel(catalog, provider);
             throw;
         }
         using var models = modelsRead.Result;
         using var health = healthRead.Result;
-        if (!ReadModels(models.RootElement).Any(model => model.Id == provider.Model))
-            throw new ProviderContextDiagnosticException("TensorFold configured model was absent from model metadata.");
+        RequireConfiguredModel(models, provider);
         return new(new(ProviderContextState.Available, ReadContext(health.RootElement)),
             new(ProviderCompatibilityState.Compatible, null));
+    }
+
+    private static void RequireConfiguredModel(JsonDocument models, ProviderConfig provider)
+    {
+        if (!ReadModels(models.RootElement).Any(model => model.Id == provider.Model))
+            throw new ProviderContextDiagnosticException("TensorFold configured model was absent from model metadata.");
     }
 
     internal async Task<int> CountPromptTokensAsync(
