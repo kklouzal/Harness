@@ -31,6 +31,31 @@ public sealed class StartedProcessSignalsTests
         Assert.Equal(StartedProcessSignals.Outcome.Exited, StartedProcessSignals.Signal(process, StartedProcessSignals.SigKill));
     }
 
+    // Process.Start returns once the child's exec has begun: for a moment the live child shows this runtime's command
+    // line, then an empty one. A signal sent then must still reach it (about one immediate read in ten caught it so).
+    [Fact]
+    public async Task ASignalSentAsSoonAsStartReturnsReachesTheChildStillFinishingItsExec()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Process handles are a Linux contract.");
+        var outcomes = await Task.WhenAll(Enumerable.Range(0, 4).Select(_ => Task.Run(async () =>
+        {
+            var undelivered = 0;
+            for (var attempt = 0; attempt < 50; attempt++)
+            {
+                using var process = StartShell("read line");
+                if (StartedProcessSignals.Signal(process, StartedProcessSignals.SigKill) != StartedProcessSignals.Outcome.Delivered)
+                {
+                    undelivered++;
+                    process.Kill();
+                }
+                await process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken);
+            }
+            return undelivered;
+        })));
+        Assert.Equal(0, outcomes.Sum());
+    }
+
     [Fact]
     public async Task APidThatNowNamesAnotherProcessIsReportedExitedAndNeverSignaled()
     {
