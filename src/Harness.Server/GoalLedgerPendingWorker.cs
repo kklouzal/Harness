@@ -159,7 +159,7 @@ internal sealed class GoalLedgerPendingWorker(
     // (harness_owners_with_goal_evidence, SystemProjections).
     internal static readonly string ObservableEvidenceSql = $"""
         scope.kind<>'legacy_unknown'
-            AND NOT EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=scope.conversation_id)
+            AND NOT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=scope.conversation_id)
             AND ledger.dirty_generation>ledger.observed_generation
             AND ledger.failed_generation<ledger.dirty_generation
             AND NOT EXISTS (SELECT 1 FROM cron_jobs j

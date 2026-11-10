@@ -35,7 +35,7 @@ internal sealed class ConversationTurnEditService(
         bool codingConversation;
         await using (var lockRow = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id = c.id),
-                   EXISTS(SELECT 1 FROM subagent_tasks task WHERE task.child_conversation_id = c.id)
+                   EXISTS(SELECT 1 FROM team_members task WHERE task.conversation_id = c.id)
             FROM conversations c WHERE c.id = @conversation AND c.owner_user_id = @owner
             FOR UPDATE OF c;
             """, connection, transaction))

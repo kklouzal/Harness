@@ -54,11 +54,10 @@ public sealed class AskUserToolTests
         Assert.True(AskUserTool.TryParseArguments("{\"prompt\":\"Which?\",\"choices\":[\"A\",\"B\"]}", out var plain, out _));
         Assert.Null(plain!.Intent);
 
-        Assert.Null(AskUserTool.IntentRefusal(arguments, subagent: false, coding: true, CodingMode.Plan));
-        Assert.Null(AskUserTool.IntentRefusal(plain, subagent: true, coding: false, CodingMode.Build));
-        Assert.Contains("not a coding conversation", AskUserTool.IntentRefusal(arguments, false, false, CodingMode.Build));
-        Assert.Contains("already in Build mode", AskUserTool.IntentRefusal(arguments, false, true, CodingMode.Build));
-        Assert.Contains("subagent", AskUserTool.IntentRefusal(arguments, true, true, CodingMode.Plan));
+        Assert.Null(AskUserTool.IntentRefusal(arguments, coding: true, CodingMode.Plan));
+        Assert.Null(AskUserTool.IntentRefusal(plain, coding: false, CodingMode.Build));
+        Assert.Contains("not a coding conversation", AskUserTool.IntentRefusal(arguments, false, CodingMode.Build));
+        Assert.Contains("already in Build mode", AskUserTool.IntentRefusal(arguments, true, CodingMode.Build));
         // The intent is not part of the projected question: every surface renders it unchanged.
         var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", asked)!;
         Assert.Equal(["Yes", "Not yet"], question.Choices.Select(choice => choice.Label));

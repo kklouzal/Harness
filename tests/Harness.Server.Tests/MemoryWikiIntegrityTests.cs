@@ -247,9 +247,10 @@ public sealed class MemoryWikiIntegrityTests
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                         provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status)
                     VALUES(@tool,@owner,@agent,@conversation,@parent,1,1,'delegate',gen_random_uuid(),'subagent_create','{}','subagent_create','pending');
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@r,@owner,@conversation,@conversation,@c,'task-1','Child task',@tool);
                     INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,
-                        parent_execution_scope_id,child_conversation_id,creation_tool_id,title)
-                    SELECT @r,@owner,@conversation,@parent,execution_scope_id,@c,@tool,'Child task' FROM runs WHERE id=@parent;
+                        parent_execution_scope_id,child_conversation_id,member_id)
+                    SELECT @r,@owner,@conversation,@parent,execution_scope_id,@c,@r FROM runs WHERE id=@parent;
                     UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@parent;
                     """, ("parent", parent), ("tool", tool), ("c", conversation), ("r", run));
             }

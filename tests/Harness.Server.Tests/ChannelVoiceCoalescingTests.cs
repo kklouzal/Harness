@@ -131,7 +131,7 @@ public sealed class ChannelVoiceCoalescingTests
                      AskUserTool.Name, YieldUntilTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
                      SkillLookupTool.Name, CloakTools.CaptureName, ImageGenerateTool.Name, TextToSpeechTool.Name,
                      AttachFileTool.Name, MediaViewTool.Name, PlaywrightPageTool.Name, ContextTools.CompactName,
-                     SubagentTools.CreateName
+                     SubagentTools.SubagentName, SubagentTools.TeamName
                  })
             Assert.DoesNotContain(effect, ChannelVoiceCoalescing.ReadOnlyBuiltInTools);
     }

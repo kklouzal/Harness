@@ -13,6 +13,7 @@ public sealed partial class SubagentStoreTests
         {
             await f.Execute("INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content) VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Private parent history');");
             var child = await f.Create();
+            Assert.Equal("boundary-audit-1", child.Handle);
             await using var connection = await f.Open();
             await using var command = new NpgsqlCommand("""
                 SELECT c.agent_id,r.provider_id,r.provider_model,r.provider_configuration::text,
@@ -29,42 +30,79 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal(f.Parent.AgentId, reader.GetGuid(0)); // Workspace authority is the same agent identity.
                 Assert.Equal(f.Parent.ProviderId, reader.GetGuid(1));
                 Assert.Equal(f.Parent.ProviderModel, reader.GetString(2));
-                Assert.Equal("{}", reader.GetString(3));
                 Assert.Equal(1L, reader.GetInt64(4));
+                // The task prompt is the first message exactly: no scheduler preamble.
                 Assert.Equal("Inspect the assigned boundary and report evidence.", reader.GetString(5));
                 Assert.True(reader.GetBoolean(6)); // Provider continuation and goal state stay isolated.
             }
-            await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
-            var nestedParent = f.Parent with { Id = child.Id, ConversationId = child.Conversation };
-            var tool = await f.Tool(nestedParent);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.CreateAsync(nestedParent, tool,
-                new("Nested", "Not allowed"), f.Token));
-            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+            var nested = await f.Running(child);
+            var tool = await f.Tool(nested);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.CreateAsync(nested, tool,
+                SubagentTestSupport.CreateArguments("Nested", "Not allowed"), null, f.Token));
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE owner_user_id=@owner"));
         });
     }
 
     [PostgreSqlFact]
-    public async Task FailedToolPersistenceRollsBackCreationAndConcurrentAdmissionStaysBounded()
+    public async Task ReasoningEffortIsValidatedAgainstTheProviderAndFixedForTheMember()
+    {
+        await WithStore(async f =>
+        {
+            string[] efforts = ["low", "high"];
+            var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => SubagentTestSupport.CreateAsync(f.Store, f.ConnectionString,
+                f.Parent, Guid.NewGuid(), "Effort", "Work.", f.Token, efforts, "medium"));
+            Assert.Contains("low, high", refused.Message, StringComparison.Ordinal);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => SubagentTestSupport.CreateAsync(f.Store, f.ConnectionString,
+                f.Parent, Guid.NewGuid(), "Effort", "Work.", f.Token, null, "high"));
+            var (conversation, _) = await SubagentTestSupport.CreateAsync(f.Store, f.ConnectionString, f.Parent, await f.Tool(f.Parent),
+                "Effort", "Work.", f.Token, efforts, "HIGH");
+            Assert.Equal("high", await f.Scalar("SELECT reasoning_effort FROM conversations WHERE id=@c", ("c", conversation)));
+            var run = (await f.Activate(conversation))!;
+            Assert.Equal("high", await f.Scalar("SELECT provider_reasoning_effort FROM runs WHERE id=@r", ("r", run.Id)));
+            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE owner_user_id=@owner"));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task FailedToolPersistenceRollsBackCreationAndCreationsBeyondTheActiveLimitQueue()
     {
         await WithStore(async f =>
         {
             await Assert.ThrowsAsync<PostgresException>(() => f.Store.CreateAsync(f.Parent, Guid.NewGuid(),
-                new("Invalid tool", "Must roll back"), f.Token));
+                SubagentTestSupport.CreateArguments("Invalid tool", "Must roll back"), null, f.Token));
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversations WHERE owner_user_id=@owner"));
-            var tools = new List<Guid>();
-            for (var i = 0; i < SubagentStore.MaximumActive + 2; i++) tools.Add(await f.Tool(f.Parent));
-            var results = await Task.WhenAll(tools.Select(async tool =>
+            var limit = SubagentSettings.Defaults.ActiveChildrenPerAgent;
+            var members = new List<Guid>();
+            for (var i = 0; i < limit + 2; i++) members.Add((await f.CreateQueued($"Part {i}")).Conversation);
+            var started = new List<Child>();
+            foreach (var conversation in members)
+                if (await f.Activate(conversation) is { } child) started.Add(child);
+            Assert.Equal(limit, started.Count);
+            Assert.Equal((long)limit, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+            Assert.Equal(0L, await f.AutonomousWakes(members[^1])); // Held, not polled, until a slot frees.
+            await f.Complete(started[0], "First part done.");
+            Assert.Equal(1L, await f.AutonomousWakes(members[limit]));
+            Assert.NotNull(await f.Activate(members[limit]));
+            Assert.Null(await f.Activate(members[limit + 1]));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task CreationsPerRunAreBounded()
+    {
+        await WithStore(async f =>
+        {
+            await f.Execute("UPDATE subagent_settings SET creations_per_run=2");
+            try
             {
-                try
-                {
-                    await f.Store.CreateAsync(f.Parent, tool, new("Bounded", "Independent work"), f.Token);
-                    return true;
-                }
-                catch (InvalidOperationException) { return false; }
-            }));
-            Assert.Equal(SubagentStore.MaximumActive, results.Count(success => success));
-            Assert.Equal((long)SubagentStore.MaximumActive,
-                await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+                await f.CreateQueued("One");
+                await f.CreateQueued("Two");
+                var refused = await Assert.ThrowsAsync<InvalidOperationException>(() => f.CreateQueued("Three"));
+                Assert.Contains("at most 2", refused.Message, StringComparison.Ordinal);
+                await f.NextParentRun();
+                await f.CreateQueued("Three"); // A new parent run delegates again.
+            }
+            finally { await f.Execute("UPDATE subagent_settings SET creations_per_run=32"); }
         });
     }
 
@@ -77,33 +115,27 @@ public sealed partial class SubagentStoreTests
             await f.Finish(child, "succeeded", "Changed parser.cs; 12 tests passed. No open items.");
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(0L, await f.WakeCount(child.Id));
-            Assert.True(await f.HasOutstanding(f.Parent));
             await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(1L, await f.WakeCount(child.Id));
+            Assert.Contains($"Subagent: {child.Handle}\nStatus: finished", (string)(await f.Scalar(
+                "SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child.Id)))!);
             await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.StatusAsync(f.Parent, Guid.NewGuid(), null, f.Token));
-            Assert.True(await f.HasOutstanding(f.Parent));
-            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE owner_user_id=@owner AND delivered_at IS NOT NULL"));
-            using (var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
-            {
-                var item = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-                Assert.Equal("succeeded", item.GetProperty("status").GetString());
-                Assert.Contains("12 tests passed", item.GetProperty("summary").GetString());
-            }
-            Assert.False(await f.HasOutstanding(f.Parent));
-            using (var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
-                Assert.Equal(JsonValueKind.Null, Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").ValueKind);
-            using (var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token)))
-                Assert.Contains("12 tests passed", Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").GetString());
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE owner_user_id=@owner AND kind='subagent' AND delivered_at IS NOT NULL"));
+            var listed = Assert.Single((await f.Status()).EnumerateArray());
+            Assert.Equal("finished", listed.GetProperty("state").GetString());
+            Assert.Contains("12 tests passed", listed.GetProperty("report").GetString());
+            Assert.False(Assert.Single((await f.Status()).EnumerateArray()).TryGetProperty("report", out _));
+            Assert.Contains("12 tests passed", Assert.Single((await f.Status(child.Handle)).EnumerateArray()).GetProperty("report").GetString());
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE owner_user_id=@owner AND kind='subagent' AND delivery_kind='observed' AND delivered_at IS NOT NULL"));
+            Assert.Equal("unknown", Assert.Single((await f.Status("nobody-9")).EnumerateArray()).GetProperty("state").GetString());
         });
     }
 
     // Status observation locks the reports it marks observed in the wake lock order (ConversationWakeStore
     // .LockConversationRunsAndWakesAsync, review/whole-audit-20261106/ch28.md) before marking any. The reports are made due in the
     // order opposite to their ids and rewritten in id order, so neither a scan nor id order meets them in delivery order.
-    // Before, the update locked them in its plan's order: it held the last while waiting on the middle one.
     [PostgreSqlFact]
     public async Task StatusObservationLocksReportsInTheWakeLockOrder()
     {
@@ -111,7 +143,7 @@ public sealed partial class SubagentStoreTests
         {
             for (var index = 0; index < 3; index++)
             {
-                var child = await f.Create();
+                var child = await f.Create($"Report {index}");
                 await f.Finish(child, "succeeded", $"Report {index}.");
                 await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             }
@@ -129,35 +161,52 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
-    public async Task CancellationSignalsWorkerButWaitsForCleanupBeforePublishingFailure()
+    public async Task ParentCancellationIsSilentSignalsTheWorkerAndWaitsForCleanup()
     {
         await WithStore(async f =>
         {
             var child = await f.Create();
-            await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
+            await f.Running(child);
             using var registration = f.Cancellation.Register(child.Id, f.Token);
-            await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token);
+            using (var result = JsonDocument.Parse(await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [child.Handle, "nobody-9"], f.Token)))
+            {
+                Assert.Equal("cancelled", result.RootElement.GetProperty(child.Handle).GetString());
+                Assert.Equal("unknown", result.RootElement.GetProperty("nobody-9").GetString());
+            }
             Assert.True(registration.Token.IsCancellationRequested);
             await f.Store.ReconcileAsync(f.Token);
-            Assert.Equal(0L, await f.WakeCount(child.Id));
             await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
-            Assert.Equal(1L, await f.WakeCount(child.Id));
-            using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
-            var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-            Assert.Equal("cancelled", report.GetProperty("status").GetString());
-            Assert.Contains("No final summary was produced.", report.GetProperty("summary").GetString(), StringComparison.Ordinal);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Store.CancelAsync(f.Parent, Guid.NewGuid(), Guid.NewGuid(), f.Token));
+            // The parent cancelled it, so no report wakes the parent; the activation is still reported (settled).
+            Assert.Equal(0L, await f.WakeCount(child.Id));
+            Assert.NotEqual(DBNull.Value, await f.Scalar("SELECT reported_at FROM subagent_tasks WHERE id=@child", ("child", child.Id)));
+            Assert.Equal("cancelled", await f.State(child.Handle));
+            using var again = JsonDocument.Parse(await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [child.Handle], f.Token));
+            Assert.Equal("not_active", again.RootElement.GetProperty(child.Handle).GetString());
         });
     }
 
     [PostgreSqlFact]
-    public async Task ParentCancellationCancelsQueuedChildrenAndRecoveryPreservesBoundedFailureEvidence()
+    public async Task CancellingAQueuedMemberRemovesItsPendingStart()
     {
         await WithStore(async f =>
         {
-            var queued = await f.Create();
-            var failed = await f.Create();
+            var (conversation, handle) = await f.CreateQueued();
+            Assert.Equal("queued", await f.State(handle));
+            using var result = JsonDocument.Parse(await f.Store.CancelAsync(f.Parent, await f.Tool(f.Parent), [handle], f.Token));
+            Assert.Equal("cancelled", result.RootElement.GetProperty(handle).GetString());
+            Assert.Null(await f.Activate(conversation));
+            Assert.Equal("cancelled", await f.State(handle));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task ParentRunCancellationCancelsQueuedChildrenAndRecoveryPreservesBoundedFailureEvidence()
+    {
+        await WithStore(async f =>
+        {
+            var queued = await f.Create("Queued work");
+            var failed = await f.Create("Failed work");
             await f.Finish(failed, "failed", new string('x', 9_000));
             await f.Execute("UPDATE runs SET error='Provider connection failed' WHERE id=@child", ("child", failed.Id));
             await f.Execute("UPDATE runs SET status='cancelled',completed_at=clock_timestamp() WHERE id=@run");
@@ -182,8 +231,10 @@ public sealed partial class SubagentStoreTests
             await f.Create();
             await f.Execute("DELETE FROM conversations WHERE id=@conversation AND owner_user_id=@owner");
             Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversations WHERE owner_user_id=@owner"));
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM team_members WHERE owner_user_id=@owner"));
             Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
             Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM runs WHERE owner_user_id=@owner"));
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM team_messages WHERE owner_user_id=@owner"));
         });
     }
 
@@ -197,23 +248,19 @@ public sealed partial class SubagentStoreTests
             await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal(DBNull.Value, await f.Scalar("SELECT settled_at FROM subagent_tasks WHERE id=@child", ("child", child.Id)));
-            using (var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token)))
-            {
-                var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-                Assert.Equal("cleanup_failed", report.GetProperty("status").GetString());
-                Assert.Contains("quarantined", report.GetProperty("summary").GetString());
-                Assert.Contains("do not assume its processes stopped", report.GetProperty("summary").GetString());
-            }
-            Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE kind='subagent' AND source_id=@child AND delivered_at IS NOT NULL", ("child", child.Id)));
-            for (var index = 1; index < SubagentStore.MaximumActive; index++) await f.Create();
-            await Assert.ThrowsAsync<InvalidOperationException>(() => f.Create());
-            Assert.Equal((long)SubagentStore.MaximumActive, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+            var report = (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child.Id)))!;
+            Assert.Contains("Status: cleanup_failed", report);
+            Assert.Contains("quarantined", report);
+            Assert.Contains("do not assume its processes stopped", report);
+            var limit = SubagentSettings.Defaults.ActiveChildrenPerAgent;
+            for (var index = 1; index < limit; index++) await f.Create($"Fill {index}");
+            var (waiting, _) = await f.CreateQueued("Over the limit");
+            Assert.Null(await f.Activate(waiting)); // The quarantined child still holds its slot.
             await f.Store.RecoverAsync(f.Token);
             await f.Store.ReconcileAsync(f.Token);
             Assert.NotEqual(DBNull.Value, await f.Scalar("SELECT settled_at FROM subagent_tasks WHERE id=@child", ("child", child.Id)));
             Assert.Equal(1L, await f.WakeCount(child.Id));
-            await f.Create(); // Successful runtime recovery releases the quarantined capacity.
-            Assert.Equal((long)SubagentStore.MaximumActive + 1, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE owner_user_id=@owner"));
+            Assert.NotNull(await f.Activate(waiting)); // Successful runtime recovery releases the quarantined capacity.
         });
     }
 
@@ -228,12 +275,10 @@ public sealed partial class SubagentStoreTests
             await f.Finish(child, "succeeded", "Done before its settlement failed.");
             await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token, stopped: true);
             await f.Store.ReconcileAsync(f.Token);
-            using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
-            var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-            Assert.Equal("cleanup_failed", report.GetProperty("status").GetString());
-            var summary = report.GetProperty("summary").GetString();
-            Assert.Contains("nothing of this task is still running", summary, StringComparison.Ordinal);
-            Assert.DoesNotContain("do not assume its processes stopped", summary, StringComparison.Ordinal);
+            var report = (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child.Id)))!;
+            Assert.Contains("Status: cleanup_failed", report);
+            Assert.Contains("nothing of this task is still running", report, StringComparison.Ordinal);
+            Assert.DoesNotContain("do not assume its processes stopped", report, StringComparison.Ordinal);
         });
     }
 
@@ -250,13 +295,11 @@ public sealed partial class SubagentStoreTests
             await f.Store.RecordCleanupFailureAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.RecoverAsync(f.Token);
             await f.Store.ReconcileAsync(f.Token);
-            using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
-            var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-            Assert.True(report.GetProperty("execution_settled").GetBoolean());
-            Assert.Equal("failed", report.GetProperty("status").GetString());
-            Assert.Contains("Original execution failure", report.GetProperty("summary").GetString());
-            Assert.Contains("Foreground execution recovery completed", report.GetProperty("summary").GetString());
-            Assert.DoesNotContain("quarantined", report.GetProperty("summary").GetString());
+            var report = (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child.Id)))!;
+            Assert.Contains("Status: failed", report);
+            Assert.Contains("Original execution failure", report);
+            Assert.Contains("Foreground execution recovery completed", report);
+            Assert.DoesNotContain("quarantined", report);
         });
     }
 
@@ -270,7 +313,7 @@ public sealed partial class SubagentStoreTests
     {
         await WithStore(async f =>
         {
-            for (var i = 0; i < 3; i++) await f.Create();
+            for (var i = 0; i < 3; i++) await f.Create($"Child {i}");
             await using (var owner = await OwnerDb.BeginAsync(f.ConnectionString, f.Parent.OwnerUserId, f.Token))
             {
                 await using (var plan = new NpgsqlCommand("SET LOCAL enable_indexscan=off; SET LOCAL enable_indexonlyscan=off; SET LOCAL enable_bitmapscan=off;", owner.Connection, owner.Transaction))
@@ -294,7 +337,6 @@ public sealed partial class SubagentStoreTests
         var configuration = PostgresTestSupport.Configuration(cs, $"subagent-{Guid.NewGuid():N}", "Subagent test");
         var owner = await TestDatabase.InitializeAsync(configuration);
         using var cancellation = new RunCancellationCoordinator();
-        using var runWake = new RunWorkerWakeSignal();
         using var conversationWake = new ConversationWakeSignal();
         using var broadcaster = new AssistantDeltaBroadcaster();
         var token = TestContext.Current.CancellationToken;
@@ -303,8 +345,8 @@ public sealed partial class SubagentStoreTests
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
             var parent = new RunWorker.RunClaim(Guid.NewGuid(), owner.Id, Guid.NewGuid(), provider.Id,
                 provider.Name, provider.Type, provider.BaseUrl, provider.Model, null, provider.RequestTimeout, AgentId: Guid.NewGuid());
-            var fixture = new Fixture(cs, parent, new SubagentStore(configuration, cancellation, runWake, conversationWake, broadcaster, wake),
-                cancellation, broadcaster, token);
+            var fixture = new Fixture(cs, configuration, parent, new SubagentStore(configuration, cancellation, conversationWake, broadcaster, wake),
+                cancellation, broadcaster, token, wake);
             await fixture.Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Delegator','Original instructions');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
@@ -320,13 +362,16 @@ public sealed partial class SubagentStoreTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
-    private sealed record Child(Guid Id, Guid Conversation);
+    // A member's activation: Id is its run (and activation) id.
+    private sealed record Child(Guid Id, Guid Conversation, string Handle = "");
 
-    private sealed partial class Fixture(string cs, RunWorker.RunClaim parent, SubagentStore store,
-        RunCancellationCoordinator cancellation, AssistantDeltaBroadcaster broadcaster, CancellationToken token)
+    private sealed partial class Fixture(string cs, Microsoft.Extensions.Configuration.IConfiguration configuration,
+        RunWorker.RunClaim parent, SubagentStore store, RunCancellationCoordinator cancellation, AssistantDeltaBroadcaster broadcaster,
+        CancellationToken token, SubagentWakeSignal? wake = null)
     {
         internal string ConnectionString => cs;
-        internal RunWorker.RunClaim Parent => parent;
+        internal Microsoft.Extensions.Configuration.IConfiguration Configuration => configuration;
+        internal RunWorker.RunClaim Parent { get; set; } = parent;
         internal SubagentStore Store => store;
         internal RunCancellationCoordinator Cancellation => cancellation;
         internal AssistantDeltaBroadcaster Broadcaster => broadcaster;
@@ -357,31 +402,41 @@ public sealed partial class SubagentStoreTests
         private NpgsqlCommand Command(NpgsqlConnection connection, string sql, (string Name, object Value)[] values)
         {
             var command = new NpgsqlCommand(sql, connection);
-            command.Parameters.AddWithValue("owner", parent.OwnerUserId);
-            command.Parameters.AddWithValue("run", parent.Id);
-            command.Parameters.AddWithValue("conversation", parent.ConversationId);
-            command.Parameters.AddWithValue("agent", parent.AgentId);
+            command.Parameters.AddWithValue("owner", Parent.OwnerUserId);
+            command.Parameters.AddWithValue("run", Parent.Id);
+            command.Parameters.AddWithValue("conversation", Parent.ConversationId);
+            command.Parameters.AddWithValue("agent", Parent.AgentId);
             foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
             return command;
         }
 
-        internal async Task<Guid> Tool(RunWorker.RunClaim claim)
+        internal async Task<Guid> Tool(RunWorker.RunClaim claim, string name = "subagent")
         {
             var id = Guid.NewGuid();
             await Execute("""
                 INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
                     provider_call_id,command,status,requested_at,started_at)
-                VALUES(@tool,@owner,@agent,@target_conversation,@target_run,@sequence,@sequence,@call,'subagent_create','running',clock_timestamp(),clock_timestamp());
+                VALUES(@tool,@owner,@agent,@target_conversation,@target_run,@sequence,@sequence,@call,@name,'running',clock_timestamp(),clock_timestamp());
                 """, ("tool", id), ("target_conversation", claim.ConversationId), ("target_run", claim.Id),
-                ("sequence", ++toolSequence), ("call", id.ToString()));
+                ("sequence", ++toolSequence), ("call", id.ToString()), ("name", name));
             return id;
         }
 
-        internal async Task<Child> Create()
+        // A member and its first activation (admitted as the wake scheduler admits it).
+        internal async Task<Child> Create(string title = "Boundary audit", string prompt = "Inspect the assigned boundary and report evidence.")
         {
-            using var result = JsonDocument.Parse(await store.CreateAsync(parent, await Tool(parent),
-                new("Boundary audit", "Inspect the assigned boundary and report evidence."), token));
-            return new(result.RootElement.GetProperty("subagent_id").GetGuid(), result.RootElement.GetProperty("conversation_id").GetGuid());
+            var started = await SubagentTestSupport.CreateAndStartAsync(store, configuration, cs, Parent, await Tool(Parent), title, prompt, token, wake);
+            return new(started.RunId, started.ConversationId, started.Handle);
+        }
+
+        // A member whose start has not been admitted yet.
+        internal async Task<(Guid Conversation, string Handle)> CreateQueued(string title = "Queued audit") =>
+            await SubagentTestSupport.CreateAsync(store, cs, Parent, await Tool(Parent), title, "Wait for a free slot, then report.", token);
+
+        internal async Task<Child?> Activate(Guid conversation)
+        {
+            var run = await SubagentTestSupport.ActivateAsync(configuration, Parent.OwnerUserId, conversation, Parent.ProviderType, token, wake);
+            return run is { } id ? new(id, conversation) : null;
         }
 
         internal async Task Finish(Child child, string status, string summary)
@@ -393,17 +448,57 @@ public sealed partial class SubagentStoreTests
                 """, ("status", status), ("child", child.Id), ("child_conversation", child.Conversation), ("summary", summary));
         }
 
-        internal async Task<bool> HasOutstanding(RunWorker.RunClaim claim) => await Scalar("""
-            SELECT EXISTS(SELECT 1 FROM subagent_tasks task JOIN runs parent ON parent.id=@observed_run
-                AND parent.execution_scope_id=task.parent_execution_scope_id
-                LEFT JOIN conversation_wakes wake ON wake.kind='subagent' AND wake.source_id=task.id
-                WHERE task.owner_user_id=@owner AND task.parent_conversation_id=@conversation
-                    AND EXISTS(SELECT 1 FROM runs origin WHERE origin.id=task.parent_run_id
-                        AND origin.autonomous_epoch=parent.autonomous_epoch)
-                    AND (task.reported_at IS NULL OR wake.delivered_at IS NULL));
-            """, ("observed_run", claim.Id)) is true;
+        // Finish, settle and report an activation.
+        internal async Task Complete(Child child, string summary, string status = "succeeded")
+        {
+            await Finish(child, status, summary);
+            await store.SettleAsync(Parent.OwnerUserId, child.Id, token);
+            await store.ReconcileAsync(token);
+        }
+
+        // The claim of a running member activation, as RunWorker claims it.
+        internal async Task<RunWorker.RunClaim> Running(Child child)
+        {
+            await Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
+            return Parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = Parent.ConversationId };
+        }
+
+        // Ends the parent's current run and starts the next one, as a wake or the user would.
+        internal async Task NextParentRun()
+        {
+            var next = Guid.NewGuid();
+            await Execute("""
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,provider_id,provider_name,provider_type,
+                    provider_base_url,provider_model,provider_request_timeout_seconds,provider_configuration)
+                    SELECT @next,owner_user_id,conversation_id,'running',clock_timestamp(),provider_id,provider_name,provider_type,
+                        provider_base_url,provider_model,provider_request_timeout_seconds,provider_configuration FROM runs WHERE id=@run;
+                """, ("next", next));
+            Parent = Parent with { Id = next };
+        }
+
+        internal async Task<string> Send(RunWorker.RunClaim sender, string to, string message, bool wake = true) =>
+            await store.SendAsync(sender, await Tool(sender, "team"), new(SubagentTools.Send, Handles: to.Split(','), Message: message, Wake: wake), token);
+
+        internal async Task<string> Wait(RunWorker.RunClaim waiter, bool all = false, int? timeout = null) =>
+            await store.WaitAsync(waiter, await Tool(waiter, "team"), new(SubagentTools.Wait, WaitForAll: all, TimeoutMinutes: timeout), token);
+
+        internal async Task<JsonElement> Status(params string[] handles)
+        {
+            using var document = JsonDocument.Parse(await store.StatusAsync(Parent, await Tool(Parent), handles.Length == 0 ? null : handles, token));
+            return document.RootElement.GetProperty("members").Clone();
+        }
+
+        internal async Task<string> State(string handle) =>
+            (await Status(handle)).EnumerateArray().Single().GetProperty("state").GetString()!;
 
         internal async Task<long> WakeCount(Guid child) => (long)(await Scalar(
             "SELECT count(*) FROM conversation_wakes WHERE kind='subagent' AND source_id=@child", ("child", child)))!;
+
+        // The wakes due for a conversation that may start or steer its run (ConversationWakeStore.AutonomousWakeSql).
+        internal async Task<long> AutonomousWakes(Guid conversation) => (long)(await Scalar($"""
+            SELECT count(*) FROM conversation_wakes wake WHERE wake.conversation_id=@target AND wake.delivered_at IS NULL
+                AND wake.wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql};
+            """, ("target", conversation)))!;
     }
 }

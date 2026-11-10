@@ -275,9 +275,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, '[Subagent] Child');
             INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
                 VALUES (@child_run, @owner, @child, 'succeeded', clock_timestamp());
+            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@child_run,@owner,@parent,@parent,@child,'task-1','Child',@tool);
             INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id,
-                    child_conversation_id, creation_tool_id, title, settled_at, summary, reported_at)
-                SELECT @child_run, @owner, @parent, @parent_run, execution_scope_id, @child, @tool, 'Child',
+                    child_conversation_id, member_id, settled_at, summary, reported_at)
+                SELECT @child_run, @owner, @parent, @parent_run, execution_scope_id, @child, @child_run,
                     clock_timestamp(), 'Done.', clock_timestamp()
                 FROM runs WHERE id = @parent_run;
             """, ("parent_run", parentRun), ("owner", owner), ("parent", parent), ("tool", tool), ("agent", agent),

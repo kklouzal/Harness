@@ -41,8 +41,8 @@ public sealed partial class ConversationEventsTests
                         SELECT @run,@owner,@conversation,'running',clock_timestamp(),id,name,type,base_url,model,request_timeout_seconds,'{}'::jsonb
                         FROM providers WHERE id=(SELECT provider_id FROM conversations WHERE id=@conversation);
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
-                        provider_call_id,command,status,requested_at,started_at)
-                        VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'create','subagent_create','running',clock_timestamp(),clock_timestamp());
+                        provider_call_id,command,provider_tool_name,status,requested_at,started_at)
+                        VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'create','subagent','subagent','running',clock_timestamp(),clock_timestamp());
                     SELECT provider_name,provider_type,provider_base_url,provider_model,provider_id FROM runs WHERE id=@run;
                     """, connection);
                 command.Parameters.AddWithValue("run", parentRun);
@@ -56,10 +56,12 @@ public sealed partial class ConversationEventsTests
                     row.GetString(1), row.IsDBNull(2) ? null : new Uri(row.GetString(2)), row.GetString(3), null,
                     TimeSpan.FromSeconds(60), AgentId: conversation.AgentId);
             }
-            using var created = JsonDocument.Parse(await factory.Services.GetRequiredService<SubagentStore>().CreateAsync(
-                parent, creationTool, new SubagentTools.Arguments("Parser audit", "Inspect the parser and report evidence."), token));
-            var childId = created.RootElement.GetProperty("subagent_id").GetGuid();
-            var childConversation = created.RootElement.GetProperty("conversation_id").GetGuid();
+            var started = await SubagentTestSupport.CreateAndStartAsync(factory.Services.GetRequiredService<SubagentStore>(),
+                factory.Services.GetRequiredService<Microsoft.Extensions.Configuration.IConfiguration>(), connectionString, parent, creationTool,
+                "Parser audit", "Inspect the parser and report evidence.", token);
+            var childId = started.RunId;
+            var childConversation = started.ConversationId;
+            var handle = started.Handle;
 
             using var requestCancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?includeOutput=false&liveWindow=true",
@@ -70,7 +72,7 @@ public sealed partial class ConversationEventsTests
             var initial = (await ReadNamedFrame(reader, "conversation-state", requestCancellation.Token)).Data.GetProperty("subagents");
             Assert.False(initial.GetProperty("truncated").GetBoolean());
             var item = Assert.Single(initial.GetProperty("items").EnumerateArray());
-            Assert.Equal(childId, item.GetProperty("id").GetGuid());
+            Assert.Equal(handle, item.GetProperty("handle").GetString());
             Assert.Equal(childConversation, item.GetProperty("conversationId").GetGuid());
             Assert.Equal("Parser audit", item.GetProperty("title").GetString());
             Assert.Equal("queued", item.GetProperty("status").GetString());
@@ -138,10 +140,11 @@ public sealed partial class ConversationEventsTests
                 Assert.Equal(childConversation, child.GetProperty("conversationId").GetGuid());
                 Assert.Equal("running", child.GetProperty("status").GetString());
             }
-            using (var linked = await client.GetAsync($"/api/conversations/{conversation.Id}/subagents?subagentId={childId}", token))
-                Assert.Equal(childId, Assert.Single(JsonDocument.Parse(await linked.Content.ReadAsStringAsync(token)).RootElement
-                    .GetProperty("items").EnumerateArray()).GetProperty("id").GetGuid());
-            foreach (var query in new[] { "", $"?subagentId={childId}&toolExecutionId={creationTool}", "?subagentId=nope", $"?subagentId={childId}&extra=1" })
+            using (var linked = await client.GetAsync($"/api/conversations/{conversation.Id}/subagents?subagent={handle}", token))
+                Assert.Equal(childConversation, Assert.Single(JsonDocument.Parse(await linked.Content.ReadAsStringAsync(token)).RootElement
+                    .GetProperty("items").EnumerateArray()).GetProperty("conversationId").GetGuid());
+            foreach (var query in new[] { "", $"?subagent={handle}&toolExecutionId={creationTool}", "?subagent=Not%20A%20Handle",
+                $"?subagent={handle}&extra=1", $"?subagentId={childId}" })
             {
                 using var invalid = await client.GetAsync($"/api/conversations/{conversation.Id}/subagents{query}", token);
                 Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
@@ -149,7 +152,7 @@ public sealed partial class ConversationEventsTests
             // Another owner can read neither the parent's list nor the child.
             foreach (var path in new[] { $"/api/conversations/{conversation.Id}/events", $"/api/conversations/{childConversation}/events",
                 $"/api/conversations/{childConversation}/messages", $"/api/conversations/{childConversation}/tool-executions",
-                $"/api/conversations/{conversation.Id}/subagents?subagentId={childId}", $"/api/agents/{conversation.AgentId}/conversations" })
+                $"/api/conversations/{conversation.Id}/subagents?subagent={handle}", $"/api/agents/{conversation.AgentId}/conversations" })
             {
                 using var refused = await strangerClient.GetAsync(path, token);
                 Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);

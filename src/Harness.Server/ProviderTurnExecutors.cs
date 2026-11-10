@@ -80,7 +80,7 @@ internal sealed class CodexProviderAdapter(
         // Missing metadata retains transport support without claiming model proof.
         // Native continuation owns reasoning replay; video is not a native input.
         return new(matches.Length == 0 || matches[0].InputModalities!.Contains("image", StringComparer.Ordinal),
-            false, ProviderReasoningReplayPolicy.Unknown);
+            false, ProviderReasoningReplayPolicy.Unknown, ReasoningEfforts: matches.Length == 1 ? matches[0].SupportedReasoningEfforts : null);
     }
 
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(

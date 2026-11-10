@@ -176,7 +176,7 @@ internal sealed class ConversationDeletionSettlement(
                         SELECT candidate,candidate FROM unnest(@candidates::uuid[]) candidate
                         UNION
                         SELECT prior.origin,task.parent_conversation_id FROM ancestors prior
-                        JOIN subagent_tasks task ON task.child_conversation_id=prior.id
+                        JOIN team_members task ON task.conversation_id=prior.id
                         WHERE task.owner_user_id=@owner
                     )
                     SELECT DISTINCT prior.origin FROM ancestors prior JOIN conversations c ON c.id=prior.origin

@@ -434,7 +434,7 @@ internal sealed partial class ActiveMemoryService(
                    COALESCE(r.request_id LIKE 'wake:%', FALSE) OR EXISTS (SELECT 1 FROM conversation_wakes wake
                        WHERE wake.delivered_run_id = r.id AND wake.delivery_kind = 'turn'),
                    EXISTS (SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id = r.id),
-                   EXISTS (SELECT 1 FROM subagent_tasks task WHERE task.child_conversation_id = r.conversation_id
+                   EXISTS (SELECT 1 FROM team_members task WHERE task.conversation_id = r.conversation_id
                        AND task.owner_user_id = r.owner_user_id),
                    EXISTS (SELECT 1 FROM active_memory_notes note WHERE note.anchor_message_id = @anchor AND note.input_offset = @offset),
                    (SELECT note.source_keys FROM active_memory_notes note

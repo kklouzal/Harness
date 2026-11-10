@@ -406,7 +406,8 @@ internal sealed class ExecJobStore(
                     AND child.parent_conversation_id=@conversation
                     AND child.child_conversation_id=job.conversation_id
                     -- A subagent created in a rewound turn is not this transcript's (as subagent_status).
-                    AND EXISTS (SELECT 1 FROM tool_executions creation WHERE creation.id=child.creation_tool_id
+                    AND EXISTS (SELECT 1 FROM team_members member JOIN tool_executions creation ON creation.id=member.creation_tool_id
+                        WHERE member.id=child.member_id
                         AND {{TranscriptVisibility.ToolSql("creation")}})))
               AND {{TranscriptVisibility.ExecJobSql("job")}}
               AND (@since IS NULL OR created_at >= @since)

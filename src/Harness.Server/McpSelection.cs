@@ -243,7 +243,7 @@ internal sealed class McpSelectionStore(McpStore store)
         await using var busy = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs WHERE owner_user_id=@owner AND status IN ('queued','running')
                 AND (conversation_id=@effective OR conversation_id IN (
-                    SELECT child_conversation_id FROM subagent_tasks WHERE parent_conversation_id=@effective)))
+                    SELECT conversation_id FROM team_members WHERE parent_conversation_id=@effective)))
             """, connection, transaction);
         busy.Parameters.AddWithValue("owner", owner);
         busy.Parameters.AddWithValue("effective", effective);

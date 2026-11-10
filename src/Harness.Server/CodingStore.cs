@@ -477,7 +477,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand(
-            "SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation AND owner_user_id = @owner;", connection);
+            "SELECT parent_conversation_id FROM team_members WHERE conversation_id = @conversation AND owner_user_id = @owner;", connection);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is Guid parent ? parent : null;
@@ -489,9 +489,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// </summary>
     internal static string IsCodingConversationSql(string conversation) => $"""
         EXISTS(SELECT 1 FROM coding_conversations coding_self WHERE coding_self.conversation_id = {conversation})
-        OR EXISTS(SELECT 1 FROM subagent_tasks coding_child
+        OR EXISTS(SELECT 1 FROM team_members coding_child
             JOIN coding_conversations coding_parent ON coding_parent.conversation_id = coding_child.parent_conversation_id
-            WHERE coding_child.child_conversation_id = {conversation})
+            WHERE coding_child.conversation_id = {conversation})
         """;
 
     internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid ownerUserId, Guid conversationId,

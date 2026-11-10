@@ -59,7 +59,7 @@ internal sealed class RunSteeringService(
                     FROM pending_user_questions question
                     WHERE question.owner_user_id=r.owner_user_id
                       AND question.conversation_id=r.conversation_id),
-                   EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+                   EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
                    OR EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
                    OR EXISTS (SELECT 1 FROM execution_scopes scope
                        WHERE scope.id=r.execution_scope_id AND scope.kind<>'ordinary')

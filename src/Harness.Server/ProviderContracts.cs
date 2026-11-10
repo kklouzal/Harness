@@ -11,9 +11,10 @@ internal enum ProviderReasoningReplayPolicy
 
 // MediaLimits are the limits the adapter or model reports next to its modalities (companion
 // specification 16.3); unset means the provider publishes none.
+// ReasoningEfforts are the selectable efforts the model advertises (null: none known); subagent create accepts these.
 internal sealed record HarnessProviderModelSupport(bool Images, bool Videos,
     ProviderReasoningReplayPolicy ReplayPolicy = ProviderReasoningReplayPolicy.Unknown, bool Audio = false,
-    ProviderMediaLimits? MediaLimits = null)
+    ProviderMediaLimits? MediaLimits = null, IReadOnlyList<string>? ReasoningEfforts = null)
 {
     internal static HarnessProviderModelSupport Validate(HarnessProviderModelSupport? support) =>
         support is not null && Enum.IsDefined(support.ReplayPolicy) ? support

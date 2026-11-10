@@ -32,7 +32,7 @@ internal static class ToolArgumentAliases
             [FileTools.EditName] = FileTools.EditArgumentAliases,
             [FileTools.ReadName] = FileTools.ReadArgumentAliases,
             [MediaViewTool.Name] = MediaViewTool.ArgumentAliases,
-            [SubagentTools.CreateName] = SubagentTools.ArgumentAliases,
+            [SubagentTools.SubagentName] = SubagentTools.ArgumentAliases,
         };
 
     internal static IReadOnlyDictionary<string, string> For(string toolName) =>

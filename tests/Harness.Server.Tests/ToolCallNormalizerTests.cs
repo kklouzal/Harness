@@ -197,7 +197,7 @@ public sealed class ToolCallNormalizerTests
             ["options"] = "choices",
             ["multiSelect"] = "allow_multiple"
         },
-        [SubagentTools.CreateName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" }
+        [SubagentTools.SubagentName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" }
     };
 
     private static ToolCallNormalizer.ArgumentsResult NormalizeWithRequestedAliases(string tool, string arguments) =>
@@ -227,11 +227,11 @@ public sealed class ToolCallNormalizerTests
         Assert.Equal("{\"action\":\"remove\",\"job_id\":\"" + JobId + "\",\"expected_revision\":4}", cron.ArgumentsJson);
         Assert.True(CronTools.TryParseEditArguments(cron.ArgumentsJson, out _, out var cronError), cronError);
 
-        var subagent = NormalizeWithRequestedAliases(SubagentTools.CreateName, "{\"description\":\"Review\",\"prompt\":\"Report.\"}");
-        Assert.True(SubagentTools.TryParseArguments(SubagentTools.CreateName, subagent.ArgumentsJson, out _, out var subagentError), subagentError);
+        var subagent = NormalizeWithRequestedAliases(SubagentTools.SubagentName, "{\"action\":\"create\",\"description\":\"Review\",\"prompt\":\"Report.\"}");
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, subagent.ArgumentsJson, out _, out var subagentError), subagentError);
         // Alias and canonical together are refused, never silently resolved.
-        Assert.Contains("both 'description' and 'title'", NormalizeWithRequestedAliases(SubagentTools.CreateName,
-            "{\"title\":\"A\",\"description\":\"B\",\"prompt\":\"p\"}").Error, StringComparison.Ordinal);
+        Assert.Contains("both 'description' and 'title'", NormalizeWithRequestedAliases(SubagentTools.SubagentName,
+            "{\"action\":\"create\",\"title\":\"A\",\"description\":\"B\",\"prompt\":\"p\"}").Error, StringComparison.Ordinal);
     }
 
     [Fact]

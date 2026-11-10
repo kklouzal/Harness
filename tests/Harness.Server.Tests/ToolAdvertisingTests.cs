@@ -41,10 +41,8 @@ public sealed class ToolAdvertisingTests
             ("cron_edit", "recurring work", "{\"action\":\"create\",\"prompt\":\"Perform the requested daily report.\",\"interval_seconds\":86400}"),
             ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
             ("ask_user", "blocking choice", "{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}],\"allow_custom_response\":true}"),
-            ("subagent_create", "verification", "{\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
-            ("subagent_status", "progress/results", "{}"),
-            ("subagent_cancel", "conflicting", "{\"subagent_id\":\"" + id + "\"}"),
-            ("subagent_wait", "independent work", "{}")
+            ("subagent", "scoped work", "{\"action\":\"create\",\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
+            ("team", "only team work remains", "{\"action\":\"wait\",\"for\":\"all\"}")
         ];
         return examples.Select(row => new object[] { row.Name, row.Trigger, row.Json });
     }
@@ -62,29 +60,22 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(34, HarnessToolCatalog.All.Count);
+        Assert.Equal(32, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
-    public void ChildCatalogOmitsUnsupportedContinuationsAndDescribesItsActualQuestionRecipient()
+    public void ChildCatalogKeepsTeamAndOmitsDelegationContinuationsAndUserQuestions()
     {
         Assert.Equal(29, HarnessToolCatalog.ChildTools.Count);
-        var expected = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name) && tool.Name != YieldUntilTool.Name);
+        var expected = HarnessToolCatalog.All.Where(tool =>
+            tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name));
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
         foreach (var child in HarnessToolCatalog.ChildTools)
         {
             var parent = Assert.Single(HarnessToolCatalog.All, tool => tool.Name == child.Name);
-            Assert.True(JsonElement.DeepEquals(parent.InputSchema, child.InputSchema));
-            if (child.Name == AskUserTool.Name)
-            {
-                Assert.Equal(AskUserTool.ChildDescription, child.Description);
-                Assert.Contains("parent", child.Description);
-                Assert.Contains("Final tool", child.Description);
-                Assert.Contains("do not assume direct user interaction", child.Description);
-                Assert.NotEqual(parent.Description, child.Description);
-            }
-            else Assert.Same(parent, child);
+            Assert.Same(parent, child);
         }
+        Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SubagentTools.TeamName);
         // The parent still has normal timer/clarification capability.
         Assert.Contains(HarnessToolCatalog.All, tool => tool.Name == YieldUntilTool.Name);
         Assert.Contains("blocking choice", AskUserTool.ToolDefinition.Description);

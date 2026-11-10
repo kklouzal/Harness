@@ -363,15 +363,13 @@ public sealed class ConversationWakePostgreSqlTests
         string connectionString, Guid parentRun, Guid creationTool)
     {
         using var cancellation = new RunCancellationCoordinator();
-        using var runSignal = new RunWorkerWakeSignal();
         using var wakeSignal = new ConversationWakeSignal();
         using var broadcaster = new AssistantDeltaBroadcaster();
-        var children = new SubagentStore(config, cancellation, runSignal, wakeSignal, broadcaster);
-        var result = await children.CreateAsync(await ClaimAsync(connectionString, parentRun), creationTool,
-            new SubagentTools.Arguments("Review bounded work", "Inspect the assigned code and report evidence."),
-            TestContext.Current.CancellationToken);
-        using var document = System.Text.Json.JsonDocument.Parse(result);
-        return document.RootElement.GetProperty("subagent_id").GetGuid();
+        var children = new SubagentStore(config, cancellation, wakeSignal, broadcaster);
+        var parent = await ClaimAsync(connectionString, parentRun);
+        var started = await SubagentTestSupport.CreateAndStartAsync(children, config, connectionString, parent, creationTool,
+            "Review bounded work", "Inspect the assigned code and report evidence.", TestContext.Current.CancellationToken);
+        return started.RunId;
     }
 
     private static ServerRecoveryReadiness RecoveredRuntime()

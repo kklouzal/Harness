@@ -388,7 +388,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         $"{m}.role IN ('user','assistant') AND {TranscriptVisibility.MessageSql(m)}";
     private static string ToolSourceSql(string t) =>
         $"{t}.completed_at IS NOT NULL AND {t}.raw_payload_retired_at IS NULL AND {TranscriptVisibility.ToolSql(t)} "
-        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
+        + $"AND COALESCE({t}.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')";
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
 
@@ -696,7 +696,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
               COALESCE((SELECT jsonb_agg(jsonb_build_object('start',a.start_offset,'end',a.end_offset,'origin',a.origin))
                 FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends WHERE message_id=m.id ORDER BY start_offset LIMIT 1025) a),'[]'::jsonb)::text,
               CASE
-                WHEN child.id=m.run_id AND m.role='user' THEN 'delegated_instruction'
+                WHEN m.role='user' AND EXISTS(SELECT 1 FROM subagent_tasks activation WHERE activation.id=m.run_id) THEN 'delegated_instruction'
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM conversation_wakes wake
                     WHERE wake.delivered_run_id=m.run_id AND wake.delivery_kind='turn') THEN 'internal_continuation'
                 WHEN m.role='user' AND EXISTS(SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=m.run_id) THEN 'scheduled_request'
@@ -704,7 +704,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 WHEN child.id IS NOT NULL THEN 'delegated_assistant_report'
                 ELSE 'assistant_report' END,
               char_length(m.content)
-            FROM messages m LEFT JOIN subagent_tasks child ON child.child_conversation_id=m.conversation_id
+            FROM messages m LEFT JOIN team_members child ON child.conversation_id=m.conversation_id
                 AND child.owner_user_id=m.owner_user_id
             WHERE m.id=@id AND m.execution_scope_id=@scope AND {TranscriptVisibility.MessageSql("m")}
             """ : source.Kind == "job" ? $"""
@@ -717,7 +717,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             """ : $$"""
             SELECT substring(({{SkillStore.ToolEvidenceSql}}) FROM @offset+1 FOR 8192),encode(sha256(convert_to(({{SkillStore.ToolEvidenceSql}}),'UTF8')),'hex'),
               char_length(({{SkillStore.ToolEvidenceSql}}))>8192,'[]',
-              CASE WHEN t.provider_tool_name IN ('subagent_create','subagent_status','subagent_cancel','subagent_wait')
+              CASE WHEN t.provider_tool_name IN ('subagent','team','subagent_create','subagent_status','subagent_cancel','subagent_wait')
                 THEN 'delegation_control' ELSE 'tool_result' END,char_length(({{SkillStore.ToolEvidenceSql}}))
             FROM tool_executions t WHERE t.id=@id AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
               AND {{TranscriptVisibility.ToolSql("t")}}

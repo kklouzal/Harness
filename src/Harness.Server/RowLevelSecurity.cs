@@ -29,7 +29,8 @@ internal static class RowLevelSecurity
         "managed_attachment_retirements", "channel_inbound_events", "channel_message_mutations",
         "native_provider_metadata", "memory_index_jobs", "ssh_keys", "ssh_hosts",
         "memory_wiki_passages", "memory_wiki_passage_jobs", "active_memory_notes", "active_memory_thresholds",
-        "active_memory_calibrations",
+        "active_memory_calibrations", "team_members", "team_messages", "team_message_deliveries",
+        "team_waits",
     ];
 
     // Table, its foreign key column, parent table, parent key column.
@@ -79,7 +80,7 @@ internal static class RowLevelSecurity
         "users", "user_credentials", "user_sessions", "account_invitations", "password_reset_consumptions",
         "account_email_verifications", "account_audit_events", "account_lifecycle_settlements", "data_protection_keys", "account_mail_settings", "harness_instance",
         "account_remote_roots",
-        "harness_schema_version", "harness_schema_migrations", "runtime_settings", "channel_account_runtime", "channel_accounts",
+        "harness_schema_version", "harness_schema_migrations", "runtime_settings", "subagent_settings", "channel_account_runtime", "channel_accounts",
         "channel_native_scope_permissions", "command_templates", "companion_instances", "language_pack_installations",
         "mcp_credentials", "mcp_oauth_flows", "mcp_server_prompts", "mcp_server_tools", "mcp_servers", "mcp_tool_definitions",
         "provider_registry_imports", "provider_maintenance_requests", "provider_retirements", "provider_outages", "channel_projection_checkpoints", "user_execution_runtimes", "web_push_endpoint_claims",

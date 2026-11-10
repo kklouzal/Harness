@@ -29,24 +29,94 @@ public sealed class SubagentToolsTests
     }
 
     [Fact]
-    public void DefinitionsMatchTheBoundedLifecycle()
+    public void DefinitionsAreTheTwoTeamTools()
     {
-        Assert.Equal(new[] { "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait" },
-            SubagentTools.ToolDefinitions.Select(tool => tool.Name));
+        Assert.Equal(new[] { "subagent", "team" }, SubagentTools.ToolDefinitions.Select(tool => tool.Name));
         Assert.All(SubagentTools.ToolDefinitions, tool => Assert.True(SubagentTools.IsKnown(tool.Name)));
-        Assert.False(SubagentTools.IsKnown("subagent_spawn"));
+        Assert.False(SubagentTools.IsKnown("subagent_create"));
         Assert.Contains("8000", SubagentTools.SystemPrompt);
-        Assert.Contains("cannot delegate", SubagentTools.SystemPrompt);
+        Assert.Contains("Do not delegate", SubagentTools.SystemPrompt);
+        Assert.Contains("team send (to: parent)", SubagentTools.SystemPrompt);
+    }
+
+    // The schema-10 catalogue's four delegation tools, frozen: the per-call budget the team tools must not exceed
+    // (review/subagents/plan.md section 4). Measured on the serialized chat request, which is what a provider tokenizes.
+    // The schema-10 child's ask_user description (its schema was the parent's).
+    internal const string ScheduleTenChildAskUserDescription =
+        "Report a blocking choice or missing authorization to the parent as one structured question (2..12 " +
+        "choices; free-form optional). Final tool: end this child. The parent receives the blocker; do not " +
+        "assume direct user interaction or new authority.";
+
+    internal static readonly HarnessToolDefinition[] ScheduleTenDelegationTools =
+    [
+        new("subagent_create",
+            "Start a subagent (helper agent) when asked to delegate, or for scoped research, implementation " +
+            "or verification while you keep working or talking. Shares workspace/provider, not parent " +
+            "history; avoid overlapping edits. Reports arrive automatically; verify/integrate them. Limits: " +
+            "4 active/scope, 32 creations/turn, 1h/child.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new
+                {
+                    title = new { type = "string", minLength = 1, maxLength = 100, description = "Short descriptive task title." },
+                    prompt = new { type = "string", minLength = 1, maxLength = 16000, description = "Task, permitted scope, necessary facts, constraints and expected result; do not delegate new authorization." }
+                },
+                required = new[] { "title", "prompt" },
+                additionalProperties = false
+            }), RequiresStrictArguments: false),
+        new("subagent_status",
+            "Inspect subagent progress/results, e.g. when asked how a child task is going: up to 8, " +
+            "active/pending first; consumes reports. subagent_id reads one retained report. Automatic " +
+            "reports avoid polling.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new { subagent_id = new { type = "string", format = "uuid", description = "From subagent_create; omit to list children." } },
+                additionalProperties = false
+            })),
+        new("subagent_cancel",
+            "Cancel obsolete/conflicting child work. No undo; check its report and execution_settled before assuming " +
+            "cleanup.",
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "object",
+                properties = new { subagent_id = new { type = "string", format = "uuid" } },
+                required = new[] { "subagent_id" },
+                additionalProperties = false
+            })),
+        new("subagent_wait",
+            "Yield when unfinished children block progress and no independent work remains. Final tool; reports resume " +
+            "eligible work. Process an arrived report, not another wait.",
+            JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }))
+    ];
+
+    internal static int ToolBytes(IReadOnlyList<HarnessToolDefinition> tools)
+    {
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("m", [], false, 1, tools: tools));
+        return System.Text.Encoding.UTF8.GetByteCount(request.RootElement.GetProperty("tools").GetRawText());
     }
 
     [Fact]
-    public void CreateTrimsInputsAndDoesNotRequireParentHistory()
+    public void DelegationToolsCostNoMoreThanTheFourTheyReplaced()
     {
-        Assert.True(SubagentTools.TryParseArguments(SubagentTools.CreateName,
-            "{\"title\":\"  Tests  \",\"prompt\":\" Verify cancellation. \\n\"}", out var args, out var error), error);
-        Assert.Equal("Tests", args!.Title);
-        Assert.Equal("Verify cancellation.", args.Prompt);
-        Assert.Null(args.SubagentId);
+        var before = ToolBytes(ScheduleTenDelegationTools);
+        var after = ToolBytes(SubagentTools.ToolDefinitions);
+        Assert.True(after <= before, $"subagent+team serialize to {after} bytes; the four subagent_* tools took {before}.");
+        // The whole root catalogue therefore does not grow either; a child's has team and no longer ask_user.
+        Assert.True(ToolBytes(HarnessToolCatalog.ChildTools) < ToolBytes(HarnessToolCatalog.All));
+    }
+
+    [Fact]
+    public void CreateTrimsInputsAndAcceptsAnEffort()
+    {
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"create\",\"title\":\"  Tests  \",\"prompt\":\" Verify cancellation. \\n\",\"reasoning_effort\":\" high \"}",
+            out var args, out var error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Create, "Tests", "Verify cancellation.", ReasoningEffort: "high"), args);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
+            "{\"action\":\"create\",\"title\":\"T\",\"prompt\":\"P\",\"reasoning_effort\":\"\"}", out args, out error), error);
+        Assert.Null(args!.ReasoningEffort);
     }
 
     [Theory]
@@ -58,43 +128,105 @@ public sealed class SubagentToolsTests
     [InlineData("")]
     [InlineData("{]")]
     [InlineData("{/* comment */}")]
-    [InlineData("{\"title\":\"x\",}")]
+    [InlineData("{\"action\":\"status\",}")]
     [InlineData("{\"\\uD800\":\"x\"}")]
-    public void AllToolsRejectMalformedOrNonObjectArguments(string json)
+    [InlineData("{}")]
+    [InlineData("{\"action\":\"spawn\"}")]
+    public void AllToolsRejectMalformedOrActionlessArguments(string json)
     {
         foreach (var tool in SubagentTools.ToolDefinitions)
             Reject(tool.Name, json);
     }
 
     [Theory]
-    [InlineData("{}")]
-    [InlineData("{\"title\":\"x\"}")]
-    [InlineData("{\"title\":null,\"prompt\":\"x\"}")]
-    [InlineData("{\"title\":1,\"prompt\":\"x\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":false}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":[]}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":{}}")]
-    [InlineData("{\"title\":\" \",\"prompt\":\"x\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":\"\\t\\n\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":\"\\uD800\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":\"x\",\"Title\":\"x\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":\"x\",\"title\":\"y\"}")]
-    [InlineData("{\"title\":\"x\",\"prompt\":\"x\",\"pr\\u006fmpt\":\"y\"}")]
-    public void CreateRejectsInvalidAndDuplicateProperties(string json) => Reject(SubagentTools.CreateName, json);
+    [InlineData("{\"action\":\"create\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":null,\"prompt\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":1,\"prompt\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":false}")]
+    [InlineData("{\"action\":\"create\",\"title\":\" \",\"prompt\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"\\t\\n\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"\\uD800\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"x\",\"Title\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"x\",\"title\":\"y\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"x\",\"reasoning_effort\":3}")]
+    [InlineData("{\"action\":\"cancel\"}")]
+    [InlineData("{\"action\":\"retire\",\"handles\":\"\"}")]
+    [InlineData("{\"action\":\"status\",\"handles\":\"Not A Handle\"}")]
+    [InlineData("{\"action\":\"status\",\"handles\":[\"a-1\"]}")]
+    [InlineData("{\"action\":\"cancel\",\"handles\":\"parent\"}")]
+    public void SubagentRejectsInvalidArguments(string json) => Reject(SubagentTools.SubagentName, json);
+
+    [Theory]
+    [InlineData("{\"action\":\"send\",\"message\":\"x\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"parent\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"parent,a-1\",\"message\":\"x\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"Parent Agent\",\"message\":\"x\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\",\"wake\":\"no\"}")]
+    [InlineData("{\"action\":\"wait\",\"for\":\"some\"}")]
+    [InlineData("{\"action\":\"wait\",\"timeout\":0}")]
+    [InlineData("{\"action\":\"wait\",\"timeout\":1.5}")]
+    [InlineData("{\"action\":\"wait\",\"timeout\":\"5\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\",\"handles\":\"a-1\"}")]
+    public void TeamRejectsInvalidArguments(string json) => Reject(SubagentTools.TeamName, json);
+
+    [Fact]
+    public void HandlesAreParsedOnceLowercasedAndBounded()
+    {
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"action\":\"retire\",\"handles\":\"A-1, @b-2 a-1\"}",
+            out var args, out var error), error);
+        Assert.Equal(["a-1", "b-2"], args!.Handles!);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName, "{\"action\":\"status\"}", out args, out error), error);
+        Assert.Null(args!.Handles);
+        var many = string.Join(',', Enumerable.Range(1, SubagentTools.MaxHandles + 1).Select(index => $"a-{index}"));
+        Reject(SubagentTools.SubagentName, "{\"action\":\"status\",\"handles\":\"" + many + "\"}");
+        Reject("subagent_unknown", "{}");
+        Reject(SubagentTools.SubagentName, new string(' ', 300_000));
+    }
+
+    [Fact]
+    public void SendAndWaitParseTheirOptions()
+    {
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName,
+            "{\"action\":\"send\",\"to\":\"children\",\"message\":\" Stop editing parser.cs \",\"wake\":false}", out var args, out var error), error);
+        Assert.Equal((SubagentTools.Send, "Stop editing parser.cs", false), (args!.Action, args.Message, args.Wake));
+        Assert.Equal(["children"], args.Handles!);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"for\":\"all\",\"timeout\":30}",
+            out args, out error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Wait, WaitForAll: true, TimeoutMinutes: 30), args);
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\"}", out args, out error), error);
+        Assert.Equal(new SubagentTools.Arguments(SubagentTools.Wait), args);
+        var tooLong = new string('x', SubagentSchema.MaximumMessageCharacters + 1);
+        Reject(SubagentTools.TeamName, "{\"action\":\"send\",\"to\":\"parent\",\"message\":\"" + tooLong + "\"}");
+    }
+
+    [Theory]
+    [InlineData("Survey the TensorFold scheduler", 1, "survey-the-1")]
+    [InlineData("  ", 3, "agent-3")]
+    [InlineData("123 numbers first", 2, "agent-2")]
+    [InlineData("Überprüfung des Codes", 4, "berpr-fung-4")]
+    [InlineData("Supercalifragilisticexpialidocious work", 12, "supercalifragilistice-12")]
+    public void HandlesAreShortSlugsWithTheTeamNumber(string title, int number, string expected)
+    {
+        var handle = SubagentTools.HandleFor(title, number);
+        Assert.Equal(expected, handle);
+        Assert.True(SubagentTools.IsHandle(handle));
+        Assert.True(handle.Length <= SubagentSchema.MaximumHandleCharacters);
+    }
 
     [Theory]
     [InlineData("title", 100)]
     [InlineData("prompt", 16000)]
     public void TextLimitsUseDecodedUnicodeScalarsAfterTrimming(string property, int limit)
     {
-        var fields = new Dictionary<string, string> { ["title"] = "t", ["prompt"] = "p" };
+        var fields = new Dictionary<string, string> { ["action"] = "create", ["title"] = "t", ["prompt"] = "p" };
         var text = string.Concat(Enumerable.Repeat("😀", limit));
         fields[property] = " " + text + " ";
-        Assert.True(SubagentTools.TryParseArguments(SubagentTools.CreateName,
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.SubagentName,
             JsonSerializer.Serialize(fields), out var args, out var error), error);
         Assert.Equal(text, property == "title" ? args!.Title : args!.Prompt);
         fields[property] = text + "x";
-        Reject(SubagentTools.CreateName, JsonSerializer.Serialize(fields));
+        Reject(SubagentTools.SubagentName, JsonSerializer.Serialize(fields));
     }
 
     [Fact]
@@ -104,54 +236,9 @@ public sealed class SubagentToolsTests
         Assert.Equal(("description", "title"), (alias.Key, alias.Value));
         var declaring = SubagentTools.ToolDefinitions.Where(tool =>
             tool.InputSchema.GetProperty("properties").TryGetProperty(alias.Value, out _)).ToArray();
-        Assert.Equal(SubagentTools.CreateName, Assert.Single(declaring).Name);
+        Assert.Equal(SubagentTools.SubagentName, Assert.Single(declaring).Name);
         Assert.All(SubagentTools.ToolDefinitions, tool =>
             Assert.False(tool.InputSchema.GetProperty("properties").TryGetProperty(alias.Key, out _)));
-    }
-
-    [Fact]
-    public void StatusCanListOrSelectAndCancelRequiresIdentity()
-    {
-        var id = Guid.NewGuid();
-        Assert.True(SubagentTools.TryParseArguments(SubagentTools.StatusName, "{}", out var list, out var error), error);
-        Assert.Null(list!.SubagentId);
-        foreach (var name in new[] { SubagentTools.StatusName, SubagentTools.CancelName })
-        {
-            Assert.True(SubagentTools.TryParseArguments(name, JsonSerializer.Serialize(new { subagent_id = id }), out var args, out error), error);
-            Assert.Equal(id, args!.SubagentId);
-        }
-        Reject(SubagentTools.CancelName, "{}");
-        Assert.True(SubagentTools.TryParseArguments(SubagentTools.WaitName, " {} ", out var wait, out error), error);
-        Assert.Equal(new SubagentTools.Arguments(), wait);
-        Reject(SubagentTools.WaitName, "{\"subagent_id\":null}");
-    }
-
-    [Theory]
-    [InlineData("null")]
-    [InlineData("1")]
-    [InlineData("[]")]
-    [InlineData("\"\"")]
-    [InlineData("\"not-a-uuid\"")]
-    [InlineData("\"00000000-0000-0000-0000-000000000000\"")]
-    [InlineData("\"cfef891f91a84bff9dce28ce4d018d88\"")]
-    [InlineData("\"\\uD800\"")]
-    public void IdentityRejectsInvalidValues(string value)
-    {
-        foreach (var name in new[] { SubagentTools.StatusName, SubagentTools.CancelName })
-            Reject(name, "{\"subagent_id\":" + value + "}");
-    }
-
-    [Fact]
-    public void IdentityRejectsDuplicatesAndUnknownProperties()
-    {
-        var id = Guid.NewGuid().ToString();
-        foreach (var name in new[] { SubagentTools.StatusName, SubagentTools.CancelName })
-        {
-            Reject(name, "{\"subagent_id\":\"" + id + "\",\"subagent_\\u0069d\":\"" + id + "\"}");
-            Reject(name, "{\"parent_id\":\"" + id + "\"}");
-        }
-        Reject("subagent_unknown", "{}");
-        Reject(SubagentTools.CreateName, new string(' ', 200_000));
     }
 
     [Theory]
@@ -192,9 +279,9 @@ public sealed class SubagentToolsTests
     [InlineData("prompt")]
     public void CreateRejectsDecodedNul(string field)
     {
-        var arguments = new Dictionary<string, string> { ["title"] = "Title", ["prompt"] = "Work" };
+        var arguments = new Dictionary<string, string> { ["action"] = "create", ["title"] = "Title", ["prompt"] = "Work" };
         arguments[field] = "before\0after";
-        Reject(SubagentTools.CreateName, JsonSerializer.Serialize(arguments));
+        Reject(SubagentTools.SubagentName, JsonSerializer.Serialize(arguments));
     }
 
     [Theory]

@@ -75,7 +75,7 @@ public sealed partial class SubagentStoreTests
                 // its jobs leave the parent's history while the parent's own visible job stays.
                 await f.Execute("""
                     UPDATE tool_executions SET run_sequence=1000
-                    WHERE id=(SELECT creation_tool_id FROM subagent_tasks WHERE id=@child);
+                    WHERE id=(SELECT m.creation_tool_id FROM team_members m JOIN subagent_tasks t ON t.member_id=m.id WHERE t.id=@child);
                     UPDATE runs SET visible_through_sequence=999 WHERE id=@run;
                     """, ("child", child.Id));
                 using (var rewound = JsonDocument.Parse(JsonSerializer.Serialize(await store.ListProviderPayloadAsync(
@@ -113,19 +113,14 @@ public sealed partial class SubagentStoreTests
             await f.Finish(child, "succeeded", "Launched the requested detached verification process.");
             await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);
-            using (var result = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
-            {
-                var report = Assert.Single(result.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").GetString();
-                Assert.Contains("Launched the requested detached verification process.", report);
-                Assert.Contains(job.ToString(), report);
-                Assert.Contains("exec_status/exec_cancel", report);
-                Assert.Contains("exec_history", report);
-            }
+            var report = Assert.Single((await f.Status()).EnumerateArray()).GetProperty("report").GetString();
+            Assert.Contains("Launched the requested detached verification process.", report);
+            Assert.Contains(job.ToString(), report);
+            Assert.Contains("exec_status/exec_cancel", report);
+            Assert.Contains("exec_history", report);
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE kind='subagent' AND owner_user_id=@owner AND delivered_at IS NOT NULL AND delivery_kind='observed'"));
-            using (var repeated = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), null, f.Token)))
-                Assert.Equal(JsonValueKind.Null, Assert.Single(repeated.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").ValueKind);
-            using (var explicitRead = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token)))
-                Assert.Contains(job.ToString(), Assert.Single(explicitRead.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").GetString());
+            Assert.False(Assert.Single((await f.Status()).EnumerateArray()).TryGetProperty("report", out _));
+            Assert.Contains(job.ToString(), Assert.Single((await f.Status(child.Handle)).EnumerateArray()).GetProperty("report").GetString());
         });
     }
 

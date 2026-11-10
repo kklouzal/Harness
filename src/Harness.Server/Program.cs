@@ -715,6 +715,7 @@ app.MapPut("/api/settings", async (
         : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
 }).RequireAdministrator();
 
+SubagentSettings.Map(app);
 app.MapAccounts();
 app.MapClientBootstrap();
 app.MapAccountProviders();

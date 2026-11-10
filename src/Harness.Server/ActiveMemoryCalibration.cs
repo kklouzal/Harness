@@ -259,7 +259,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
                   AND m.created_at > clock_timestamp() - interval '30 days'
                   AND NOT COALESCE(r.multi_user_channel, FALSE) AND NOT COALESCE(r.request_id LIKE 'wake:%', FALSE)
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=r.id)
-                  AND NOT EXISTS (SELECT 1 FROM subagent_tasks task WHERE task.child_conversation_id=m.conversation_id)
+                  AND NOT EXISTS (SELECT 1 FROM team_members task WHERE task.conversation_id=m.conversation_id)
                 ORDER BY m.created_at DESC, m.id LIMIT 400;
                 """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);

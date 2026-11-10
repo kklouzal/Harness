@@ -331,9 +331,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         'subagent_create','{}','subagent_create','pending');
                     INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
                     VALUES(@task,@owner,@child,'running',clock_timestamp());
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@task,@owner,@conversation,@conversation,@child,'task-1','Child task',@tool);
                     INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,
-                        parent_execution_scope_id,child_conversation_id,creation_tool_id,title)
-                    SELECT @task,@owner,@conversation,@parent,execution_scope_id,@child,@tool,'Child task'
+                        parent_execution_scope_id,child_conversation_id,member_id)
+                    SELECT @task,@owner,@conversation,@parent,execution_scope_id,@child,@task
                     FROM runs WHERE id=@parent;
                     UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id IN (@parent,@task);
                     """, connection);

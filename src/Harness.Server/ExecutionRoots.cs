@@ -35,7 +35,7 @@ internal sealed record CodingRootBinding(Guid ProjectId, Guid CodingConversation
 /// <see cref="FindCodingConversationAsync"/> returns the binding of exactly that conversation, and
 /// must keep returning it for as long as its worktree exists (job-log readers and attachment
 /// retirement resolve roots of deleted or finished conversations through it);
-/// <see cref="FindSubagentParentAsync"/> returns <c>subagent_tasks.parent_conversation_id</c> for a
+/// <see cref="FindSubagentParentAsync"/> returns <c>team_members.parent_conversation_id</c> for a
 /// child conversation. Both return null when absent; failures propagate.
 /// </summary>
 internal interface ICodingRootSource

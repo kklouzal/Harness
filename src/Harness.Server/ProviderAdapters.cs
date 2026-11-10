@@ -60,7 +60,7 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         return new(supportsImageToolResults && profile.SupportsImages != false,
             supportsVideoToolResults && profile.SupportsVideos != false,
             profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
-            Audio: supportsAudioToolResults && profile.SupportsAudio != false);
+            Audio: supportsAudioToolResults && profile.SupportsAudio != false, ReasoningEfforts: profile.ToolChatSelections);
     }
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
@@ -188,7 +188,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         return new(SupportsImages && profile.SupportsImages != false,
             SupportsVideos && profile.SupportsVideos != false,
             profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
-            Audio: SupportsAudio && profile.SupportsAudio != false);
+            Audio: SupportsAudio && profile.SupportsAudio != false, ReasoningEfforts: profile.ToolChatSelections);
     }
 
     public async Task<ProviderHealthStatus> GetHealthAsync(

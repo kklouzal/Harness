@@ -239,7 +239,7 @@ internal static class McpSchema
         -- The conversation whose selection applies: a subagent child uses its parent's.
         CREATE OR REPLACE FUNCTION harness_mcp_selection_conversation(p_conversation uuid) RETURNS uuid
             LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE((SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=p_conversation),
+            SELECT COALESCE((SELECT parent_conversation_id FROM team_members WHERE conversation_id=p_conversation),
                 p_conversation)
         $body$;
 
@@ -270,13 +270,13 @@ internal static class McpSchema
               AND s.id IN (SELECT (tool->>'server_id')::uuid FROM jsonb_array_elements(harness_mcp_run_tools(p_owner, p_conversation)) tool)
         $body$;
 
-        -- Deferred to commit, when a subagent child's subagent_tasks row exists, so every creation
+        -- Deferred to commit, when a subagent child's team_members row exists, so every creation
         -- path (web, project, channel routing and rotation, /new, cron) materializes the defaults and
         -- children never do. Defaults changed later never touch existing conversations.
         CREATE OR REPLACE FUNCTION harness_mcp_materialize_selection() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
             IF NOT EXISTS(SELECT 1 FROM conversations WHERE id=NEW.id)
-               OR EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=NEW.id) THEN
+               OR EXISTS(SELECT 1 FROM team_members WHERE conversation_id=NEW.id) THEN
                 RETURN NULL;
             END IF;
             INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)

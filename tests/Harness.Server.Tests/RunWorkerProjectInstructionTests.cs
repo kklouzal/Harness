@@ -333,7 +333,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
             HarnessPromptMeasurementOptions options, CancellationToken cancellationToken)
         {
-            Assert.DoesNotContain(tools, tool => tool.Name == SubagentTools.CreateName);
+            Assert.DoesNotContain(tools, tool => tool.Name == SubagentTools.SubagentName);
             return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
         }
 

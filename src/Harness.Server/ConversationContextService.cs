@@ -153,8 +153,8 @@ internal sealed class ConversationContextService(
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at,
-                   EXISTS (SELECT 1 FROM subagent_tasks task
-                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
+                   EXISTS (SELECT 1 FROM team_members task
+                       WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id=@scope_id AND scope.kind<>'legacy_unknown'

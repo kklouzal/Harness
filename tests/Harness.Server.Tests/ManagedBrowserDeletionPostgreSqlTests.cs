@@ -172,9 +172,10 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
                         requested_at,started_at,completed_at,exit_code)
                     VALUES(@tool,@owner,@agent,@parent,@parent_run,1,1,'delegate',gen_random_uuid(),
                         'subagent_create','{}','subagent_create','succeeded',@lifecycle,@lifecycle,@lifecycle,0);
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@child_run,@owner,@parent,@parent,@child,'task-1','Delegated browser',@tool);
                     INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,
-                        parent_execution_scope_id,child_conversation_id,creation_tool_id,title,created_at,settled_at,reported_at)
-                    SELECT @child_run,@owner,@parent,@parent_run,execution_scope_id,@child,@tool,'Delegated browser',
+                        parent_execution_scope_id,child_conversation_id,member_id,created_at,settled_at,reported_at)
+                    SELECT @child_run,@owner,@parent,@parent_run,execution_scope_id,@child,@child_run,
                         @lifecycle,@lifecycle,@lifecycle FROM runs WHERE id=@parent_run;
                     """, connection);
                 command.Parameters.AddWithValue("lifecycle", lifecycle);

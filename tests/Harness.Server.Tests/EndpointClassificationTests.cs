@@ -305,6 +305,7 @@ public sealed class EndpointClassificationTests
         "GET /api/rules",
         "GET /api/runtime",
         "GET /api/settings",
+        "GET /api/settings/subagents",
         "GET /api/web-search/settings",
         "POST /api/admin/feedback/jobs/{jobId}/retry",
         "POST /api/admin/feedback/overview/refresh",
@@ -337,6 +338,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/providers/default-text-to-speech/{providerId}",
         "PUT /api/rules/{ruleId}",
         "PUT /api/settings",
+        "PUT /api/settings/subagents",
         "PUT /api/web-search/settings",
     ];
 

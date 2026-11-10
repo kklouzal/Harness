@@ -77,18 +77,56 @@ internal sealed class ConversationWakeStore(
                             WHERE task.id=wake.source_id AND task.owner_user_id=wake.owner_user_id
                               AND task.parent_conversation_id=wake.conversation_id
                               AND task.parent_execution_scope_id=wake.execution_scope_id)
+                        WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                     END)
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
-                      AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))))
+                      AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))
+                  -- An agent message stands while the parent-side run that authorized it is in its scope's current
+                  -- epoch: a Stop of that scope revokes undelivered messages in both directions.
+                  OR (wake.kind='agent_message' AND EXISTS (
+                      SELECT 1 FROM team_message_deliveries wake_delivery
+                      JOIN runs wake_authority ON wake_authority.id=wake_delivery.authority_run_id
+                      JOIN execution_scopes wake_authority_scope ON wake_authority_scope.id=wake_authority.execution_scope_id
+                      WHERE wake_delivery.id=wake.source_id
+                        AND wake_authority.autonomous_epoch=wake_authority_scope.autonomous_epoch))))
         """;
+    // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it or
+    // by its own wait's timeout, and only while its parent has a free active-children slot (SubagentStore
+    // .AdmitActivationAsync rechecks under the team lock). A pending team.wait(for: all) holds its agent's subagent
+    // reports while any child is outstanding, so N children cost the parent one activation. A superseded wait's
+    // timeout never wakes (team_waits row gone).
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
-        (NOT EXISTS (SELECT 1 FROM subagent_tasks child
-            WHERE child.child_conversation_id=wake.conversation_id
-              AND child.owner_user_id=wake.owner_user_id)
+        (NOT EXISTS (SELECT 1 FROM team_members wake_member
+            WHERE wake_member.conversation_id=wake.conversation_id
+              AND wake_member.owner_user_id=wake.owner_user_id)
          OR EXISTS (SELECT 1 FROM runs active_child
             WHERE active_child.conversation_id=wake.conversation_id
-              AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running'))
-        AND (wake.kind IN ('timer', 'subagent')
+              AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running')
+         OR (wake.kind IN ('agent_message','team_wait') AND (
+            SELECT count(*) FROM team_members slot_self JOIN team_members slot_member
+                ON slot_member.parent_conversation_id=slot_self.parent_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
+            WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.retired_at IS NULL
+              AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
+                  WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
+            < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
+            AND EXISTS (SELECT 1 FROM team_members live_member
+                WHERE live_member.conversation_id=wake.conversation_id AND live_member.retired_at IS NULL)))
+        AND (wake.kind = 'timer'
+         OR (wake.kind = 'subagent' AND NOT EXISTS (
+             SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id AND held_wait.mode='all'
+               AND EXISTS (SELECT 1 FROM team_members held_child
+                   WHERE held_child.parent_conversation_id=wake.conversation_id AND held_child.retired_at IS NULL
+                     AND (EXISTS (SELECT 1 FROM subagent_tasks held_task
+                              WHERE held_task.member_id=held_child.id AND held_task.reported_at IS NULL)
+                          OR EXISTS (SELECT 1 FROM conversation_wakes held_message
+                              JOIN team_message_deliveries held_delivery ON held_delivery.id=held_message.source_id
+                              WHERE held_message.conversation_id=held_child.conversation_id
+                                AND held_message.kind='agent_message' AND held_message.delivered_at IS NULL
+                                AND held_delivery.wake)))))
+         OR (wake.kind = 'agent_message' AND EXISTS (
+             SELECT 1 FROM team_message_deliveries waking WHERE waking.id=wake.source_id AND waking.wake))
+         OR (wake.kind = 'team_wait' AND EXISTS (
+             SELECT 1 FROM team_waits live_wait WHERE live_wait.tool_execution_id=wake.source_id))
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
                AND wake_job.status = 'interrupted'))
@@ -301,8 +339,8 @@ internal sealed class ConversationWakeStore(
                 channel_origin_event_id=EXCLUDED.channel_origin_event_id
             WHERE conversation_wakes.delivered_at IS NULL
               AND conversation_wakes.steering_run_id IS NULL
-            RETURNING conversation_wakes.conversation_id=@conversation_id AND EXISTS(SELECT 1 FROM subagent_tasks child
-                WHERE child.child_conversation_id=@conversation_id AND child.owner_user_id=@owner_user_id);
+            RETURNING conversation_wakes.conversation_id=@conversation_id AND EXISTS(SELECT 1 FROM team_members child
+                WHERE child.conversation_id=@conversation_id AND child.owner_user_id=@owner_user_id);
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", Guid.NewGuid());
         insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -392,7 +430,7 @@ internal sealed class ConversationWakeStore(
     // may be the deleted conversation's.
     private const string DeletedConversationsSql = """
         (conversation_id=ANY(@conversations) OR conversation_id IN (
-            SELECT child_conversation_id FROM subagent_tasks
+            SELECT conversation_id FROM team_members
             WHERE owner_user_id=@owner AND parent_conversation_id=ANY(@conversations)))
         """;
     private const string LockConversationRunsAndWakesSql = $"""
@@ -582,9 +620,7 @@ internal sealed class ConversationWakeStore(
         await using (var wake = new NpgsqlCommand($$"""
             SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL
               AND {{UnsuppressedWakeSql}}
-              AND NOT EXISTS (SELECT 1 FROM tool_executions terminal_wait
-                  WHERE terminal_wait.run_id=@run AND terminal_wait.provider_tool_name='subagent_wait'
-                    AND terminal_wait.status='succeeded')
+              AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run)
             FOR UPDATE;
             """, connection, transaction))
         {
@@ -753,6 +789,10 @@ internal sealed class ConversationWakeStore(
         if (await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
             return null;
 
+        // A subagent member starts only within its parent's active-children limit (under the team lock).
+        if (!await SubagentStore.AdmitActivationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken))
+            return null;
+
         if (executionScopeId is null)
         {
             await using var scope = new NpgsqlCommand($$"""
@@ -817,7 +857,8 @@ internal sealed class ConversationWakeStore(
         if (wakes.Count == 0) return null;
 
         var runId = Guid.NewGuid();
-        var content = BatchContent(wakes);
+        var member = await IsMemberAsync(connection, transaction, conversationId, cancellationToken);
+        var content = BatchContent(wakes, member);
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
@@ -878,7 +919,19 @@ internal sealed class ConversationWakeStore(
                 && affected != 3 + wakes.Count)
                 return null;
         }
+        if (member)
+        {
+            // The member's activation: its run's delegation authority, report and settlement (SubagentStore).
+            await using var activation = new NpgsqlCommand(SubagentStore.InsertActivationSql, connection, transaction);
+            activation.Parameters.AddWithValue("run_id", runId);
+            activation.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            activation.Parameters.AddWithValue("conversation_id", conversationId);
+            activation.Parameters.AddWithValue("wake_ids", wakes.Select(wake => wake.Id).ToArray());
+            if (await activation.ExecuteNonQueryAsync(cancellationToken) != 1) return null;
+        }
         await transaction.CommitAsync(cancellationToken);
+        // An outstanding activation keeps SubagentWorker on its active interval.
+        if (member) subagentWake?.Signal();
         return new(runId, ownerUserId, conversationId);
     }
 
@@ -911,9 +964,7 @@ internal sealed class ConversationWakeStore(
             WHERE wake.owner_user_id=@owner_user_id
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
-              AND NOT EXISTS (SELECT 1 FROM tool_executions terminal_wait
-                  WHERE terminal_wait.run_id=@run_id AND terminal_wait.provider_tool_name='subagent_wait'
-                    AND terminal_wait.status='succeeded')
+              AND NOT EXISTS (SELECT 1 FROM team_waits terminal_wait WHERE terminal_wait.run_id=@run_id)
               AND wake.steering_run_id IS NULL
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND {{UnsuppressedWakeSql}}
@@ -946,7 +997,7 @@ internal sealed class ConversationWakeStore(
             return null;
         }
 
-        var content = BatchContent(wakes);
+        var content = BatchContent(wakes, claim.IsSubagent);
         var addition = BoundaryAddition(content);
         await ConversationInputMutation.MarkAppendAsync(
             connection, transaction, "internal_wake", string.Join(',', wakes.Select(wake => wake.Id)), cancellationToken);
@@ -1034,8 +1085,21 @@ internal sealed class ConversationWakeStore(
         return await command.ExecuteScalarAsync(cancellationToken) is DateTime next ? next : null;
     }
 
-    private string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes)
+    private static async Task<bool> IsMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid conversation,
+        CancellationToken token)
     {
+        await using var command = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation)",
+            connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    // A subagent member's events are its team's messages (its task prompt first) and its wait's timeout: delivered as
+    // they are, without the scheduler preamble (about 100 tokens per activation) that an agent's other events carry.
+    private string BatchContent(IReadOnlyList<ConversationWakeRecord> wakes, bool member)
+    {
+        if (member && wakes.All(wake => wake.Kind is "agent_message" or "team_wait"))
+            return string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content));
         return $"[Harness events: {wakes.Count} ready; oldest ready {wakes.Min(w => w.WakeAt):O}; assembled {DateTime.UtcNow:O}]\n" +
                $"Flush: due event, max {MaximumBatchSize}/batch; scheduler poll 5s, then steering/provider boundary or idle run admission. " +
                $"Workers: {RunWorker.ReadMaxConcurrency(configuration)} runs / {_execScheduling.TotalConcurrency} background jobs " +

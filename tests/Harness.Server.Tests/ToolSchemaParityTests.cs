@@ -121,10 +121,17 @@ public sealed class ToolSchemaParityTests
             """{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}""",
             """{"prompt":"The plan is ready. Switch to Build mode?","choices":[{"label":"Switch to Build"},{"label":"Keep planning"}],"intent":"request_build_mode"}"""
         ],
-        ["subagent_create"] = ["""{"title":"Review parser","prompt":"Report edge cases."}"""],
-        ["subagent_status"] = ["{}", $$"""{"subagent_id":"{{Id}}"}"""],
-        ["subagent_cancel"] = [$$"""{"subagent_id":"{{Id}}"}"""],
-        ["subagent_wait"] = ["{}"]
+        ["subagent"] =
+        [
+            """{"action":"create","title":"Review parser","prompt":"Report edge cases.","reasoning_effort":"high"}""",
+            """{"action":"status","handles":"review-parser-1"}""",
+            """{"action":"retire","handles":"review-parser-1"}"""
+        ],
+        ["team"] =
+        [
+            """{"action":"send","to":"children","message":"Stop.","wake":false}""",
+            """{"action":"wait","for":"all","timeout":5}"""
+        ]
     };
 
     public static IEnumerable<object[]> Tools() => HarnessToolCatalog.All.Select(tool => new object[] { tool.Name });

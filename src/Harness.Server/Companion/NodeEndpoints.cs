@@ -108,7 +108,7 @@ internal static class NodeEndpoints
     {
         await using var command = new NpgsqlCommand($"""
             SELECT CASE
-                     WHEN EXISTS (SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=c.id) THEN 'subagent'
+                     WHEN EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id) THEN 'subagent'
                      WHEN EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id) THEN 'coding'
                      WHEN EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=c.owner_user_id)
                        OR EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=c.owner_user_id) THEN 'binding'

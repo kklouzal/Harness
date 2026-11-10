@@ -121,8 +121,8 @@ public sealed class TextualToolCallTests
     [Fact]
     public void OnlyToolsAdvertisedToTheRunCount()
     {
-        const string create = "<tool_call>\n<function=subagent_create>\n<parameter=task>\nx\n</parameter>\n</function>\n</tool_call>";
-        Assert.Equal([SubagentTools.CreateName],
+        const string create = "<tool_call>\n<function=subagent>\n<parameter=action>\ncreate\n</parameter>\n</function>\n</tool_call>";
+        Assert.Equal([SubagentTools.SubagentName],
             Assert.IsType<TextualToolCall.Detection>(TextualToolCall.Detect(create, HarnessToolCatalog.All)).ToolNames);
         Assert.Null(TextualToolCall.Detect(create, HarnessToolCatalog.ChildTools));
     }

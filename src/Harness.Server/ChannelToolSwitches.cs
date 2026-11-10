@@ -28,7 +28,8 @@ internal static class ChannelToolSwitches
         BEGIN
             SELECT parent.disabled_tools INTO result
             FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
-            WHERE task.child_conversation_id = p_conversation AND task.owner_user_id = p_owner;
+            WHERE task.child_conversation_id = p_conversation AND task.owner_user_id = p_owner
+            ORDER BY task.created_at DESC, task.id DESC LIMIT 1;
             IF FOUND THEN RETURN COALESCE(result, '{}'); END IF;
             SELECT b.disabled_tools INTO result FROM channel_bindings b
             WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;

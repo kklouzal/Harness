@@ -796,8 +796,9 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
                     provider_request_timeout_seconds, execution_scope_id, started_at, completed_at)
                 SELECT @child_run, @owner, @child, 'succeeded', @native, 'My Codex', 'codex', 'm', 60, id, clock_timestamp(), clock_timestamp()
                 FROM execution_scopes WHERE conversation_id=@child;
-            INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id, child_conversation_id, creation_tool_id, title, settled_at, reported_at)
-                VALUES (@child_run, @owner, @conversation, @running, @scope, @child, @tool, 'Child', clock_timestamp(), clock_timestamp());
+            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@child_run,@owner,@conversation,@conversation,@child,'task-1','Child',@tool);
+            INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id, child_conversation_id, member_id, settled_at, reported_at)
+                VALUES (@child_run, @owner, @conversation, @running, @scope, @child, @child_run, clock_timestamp(), clock_timestamp());
             INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, is_context_reset, cutoff_kind, cutoff_source_id, cutoff_created_at,
                     source_unit_count, source_rendered_tokens, source_digest, output_rendered_tokens, context_tokens_before, context_tokens_after, context_maximum_tokens,
                     context_usage_unit, model, content, recent_content, completed_at, provider_id, provider_name, provider_type, provider_model, provider_request_timeout_seconds, trigger_run_id)

@@ -88,9 +88,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                     provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
                     SELECT @tool,@owner,@agent,@conversation,@parent,10,10,'delegate',gen_random_uuid(),
                         'subagent_create','{}','subagent_create','succeeded',at,at,0 FROM (SELECT clock_timestamp() AS at) now;
+                INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@child_run,@owner,@conversation,@conversation,@child,'task-1','Multi-user child',@tool);
                 INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
-                    child_conversation_id,creation_tool_id,title)
-                    SELECT @child_run,@owner,@conversation,@parent,execution_scope_id,@child,@tool,'Multi-user child'
+                    child_conversation_id,member_id)
+                    SELECT @child_run,@owner,@conversation,@parent,execution_scope_id,@child,@child_run
                     FROM runs WHERE id=@parent;
                 """, ("child", child), ("child_run", childRun), ("tool", Guid.NewGuid()), ("parent", claim.Id));
             var childClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString, token))!;

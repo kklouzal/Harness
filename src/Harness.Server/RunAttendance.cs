@@ -11,7 +11,7 @@ internal static class RunAttendance
     {
         await using var command = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM cron_job_runs WHERE run_id=@run)
-                OR EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=@conversation)
+                OR EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation)
             """, connection);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("conversation", conversationId);

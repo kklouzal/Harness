@@ -1,23 +1,34 @@
+using System.Globalization;
 using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-// One child run per delegation. Runs remain authoritative for execution state;
-// this relation owns delegation authority, report delivery, and cleanup settlement.
+/// <summary>
+/// Subagent teams (review/subagents/plan.md, release 1; docs/execution.md#subagents). A member (team_members) is one child
+/// agent; each of its runs is an activation (subagent_tasks, keyed by the child run's id), which owns that run's
+/// delegation authority, report and cleanup settlement as one delegation always did. Members are started, resumed and
+/// asked through agent messages (team_message_deliveries + conversation_wakes kind agent_message), which the wake
+/// scheduler turns into activations within the parent's active-children limit (ConversationWakeStore.TryQueueDueRunAsync,
+/// InsertActivationSql). Runs remain authoritative for execution state.
+/// </summary>
 internal sealed class SubagentStore(
     IConfiguration configuration,
     RunCancellationCoordinator cancellation,
-    RunWorkerWakeSignal runWake,
     ConversationWakeSignal conversationWake,
     AssistantDeltaBroadcaster broadcaster,
     SubagentWakeSignal? wake = null)
 {
-    internal const int MaximumActive = 4;
-    internal const int MaximumPerRun = 32;
     internal const int MaximumSummaryCharacters = 8_000;
-    // The parent conversation's live list (ReadListAsync): newest first, active children kept.
+    // The parent conversation's live list (ReadListAsync) and a status listing.
     internal const int MaximumListed = 32;
+    internal const int MaximumStatusItems = 16;
     internal const int MaximumListedErrorCharacters = 500;
+    // An activation its parent cancelled ends without a report: the parent already knows, and a report would wake it.
+    internal const string ParentCancelledReason = "Cancelled by its parent.";
+    // Likewise an activation of a member whose creation a rewind hid: that turn no longer exists for the parent.
+    internal const string RewoundReason = "Its creation was rewound.";
+    internal static readonly TimeSpan ActiveInterval = TimeSpan.FromSeconds(2);
+    // The legacy (schema 10) shape; SubagentSchema (schema 11) turns it into the activation table.
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS subagent_tasks (
             id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
@@ -48,295 +59,719 @@ internal sealed class SubagentStore(
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_run_idx ON subagent_tasks(parent_run_id);
         -- ReadListAsync tells a parent's continuation runs (wake deliveries) from the runs that start a turn.
         CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
-        -- A subagent's conversation does not outlive its task. This fires after the deleting statement, because a
-        -- statement deleting a parent and its child together (an agent's or account's whole history) cannot have
-        -- a BEFORE trigger of its own remove a row it has yet to reach: PostgreSQL refuses with 27000.
-        CREATE OR REPLACE FUNCTION harness_delete_subagent_conversation() RETURNS trigger LANGUAGE plpgsql AS $body$
-        BEGIN
-            DELETE FROM conversations WHERE id=OLD.child_conversation_id AND owner_user_id=OLD.owner_user_id;
-            RETURN NULL;
-        END $body$;
-        DROP TRIGGER IF EXISTS subagent_tasks_delete_conversation ON subagent_tasks;
-        CREATE TRIGGER subagent_tasks_delete_conversation AFTER DELETE ON subagent_tasks
-            FOR EACH ROW EXECUTE FUNCTION harness_delete_subagent_conversation();
         """;
 
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Postgres configuration is required.");
 
-    internal async Task<string> CreateAsync(RunWorker.RunClaim parent, Guid toolId,
-        SubagentTools.Arguments arguments, CancellationToken token)
+    // ---- Shared SQL: one definition for every reader, keyed by a team_members alias. ----
+
+    // The member holds one of its parent's active-children slots: an activation queued, running or not yet settled.
+    internal static string OccupiesSlotSql(string member) => $"""
+        EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
+            WHERE slot_task.member_id={member}.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL))
+        """;
+
+    // An undelivered addressed message that will wake (start or resume) the member.
+    internal static string PendingWakeMessageSql(string member) => $"""
+        EXISTS (SELECT 1 FROM conversation_wakes pending_message
+            JOIN team_message_deliveries pending_delivery ON pending_delivery.id=pending_message.source_id
+            WHERE pending_message.conversation_id={member}.conversation_id AND pending_message.kind='agent_message'
+              AND pending_message.delivered_at IS NULL AND pending_delivery.wake)
+        """;
+
+    // Work its parent still expects from the member: an activation not yet reported, or a message about to start one.
+    // team.wait(for: all) holds the parent's report wakes while any child is outstanding (ConversationWakeStore).
+    internal static string OutstandingSql(string member) => $"""
+        (EXISTS (SELECT 1 FROM subagent_tasks outstanding_task WHERE outstanding_task.member_id={member}.id
+            AND outstanding_task.reported_at IS NULL) OR {PendingWakeMessageSql(member)})
+        """;
+
+    // The member's latest activation, as alias `latest` (LEFT JOIN LATERAL ... ON TRUE).
+    private static string LatestActivationSql(string member) => $"""
+        LEFT JOIN LATERAL (SELECT t.id,t.settled_at,t.reported_at,t.cleanup_error,t.cancellation_reason,t.summary,
+                r.status,r.error,r.started_at,r.completed_at,r.provider_metrics::text AS metrics
+            FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id={member}.id
+            ORDER BY t.created_at DESC,t.id DESC LIMIT 1) latest ON TRUE
+        """;
+
+    // queued, running, waiting, finished, failed, cancelled or retired (docs/execution.md#subagents).
+    private static string StateSql(string member) => $"""
+        CASE WHEN {member}.retired_at IS NOT NULL THEN 'retired'
+            WHEN latest.status='queued' THEN 'queued'
+            WHEN latest.status='running' OR (latest.id IS NOT NULL AND latest.settled_at IS NULL AND latest.cleanup_error IS NULL) THEN 'running'
+            WHEN latest.cleanup_error IS NOT NULL AND latest.settled_at IS NULL THEN 'failed'
+            WHEN {PendingWakeMessageSql(member)} THEN 'queued'
+            WHEN EXISTS (SELECT 1 FROM team_waits state_wait WHERE state_wait.conversation_id={member}.conversation_id) THEN 'waiting'
+            WHEN latest.id IS NULL OR latest.status='cancelled' THEN 'cancelled'
+            WHEN latest.status='succeeded' THEN 'finished'
+            ELSE 'failed' END
+        """;
+
+    // Provider tokens of all its activations (runs keep their own totals), and when it last did anything.
+    private static string UsageSql(string member) => $"""
+        (SELECT COALESCE(sum(usage_run.prompt_tokens),0)::bigint FROM subagent_tasks usage_task JOIN runs usage_run ON usage_run.id=usage_task.id
+            WHERE usage_task.member_id={member}.id),
+        (SELECT COALESCE(sum(usage_run.completion_tokens),0)::bigint FROM subagent_tasks usage_task JOIN runs usage_run ON usage_run.id=usage_task.id
+            WHERE usage_task.member_id={member}.id)
+        """;
+
+    internal static string LastActivitySql(string member) => $"""
+        GREATEST({member}.created_at, (SELECT max(GREATEST(activity_task.reported_at, activity_run.completed_at, activity_task.created_at))
+            FROM subagent_tasks activity_task JOIN runs activity_run ON activity_run.id=activity_task.id
+            WHERE activity_task.member_id={member}.id))
+        """;
+
+    // A member that may retire now: alive, nothing outstanding or running, no pending wait or message.
+    private static string RetirableSql(string member) => $"""
+        {member}.retired_at IS NULL AND NOT {OccupiesSlotSql(member)} AND NOT {OutstandingSql(member)}
+            AND NOT EXISTS (SELECT 1 FROM team_waits retire_wait WHERE retire_wait.conversation_id={member}.conversation_id)
+        """;
+
+    private static string JobsUnsettledSql(string member) => $"""
+        EXISTS (SELECT 1 FROM exec_jobs member_job WHERE member_job.conversation_id={member}.conversation_id
+            AND member_job.owner_user_id={member}.owner_user_id
+            AND (member_job.status IN ('queued','running') OR (member_job.started_at IS NOT NULL AND member_job.process_settled_at IS NULL)))
+        """;
+
+    /// <summary>
+    /// Inserted with each run the wake scheduler queues in a member's conversation (ConversationWakeStore
+    /// .TryQueueDueRunAsync): the activation, under the parent-side run that authorized it. That is the sender of the
+    /// newest addressed message in the batch, else (a wait timeout) the run that authorized the member's previous
+    /// activation. Parameters: @run_id, @owner_user_id, @conversation_id, @wake_ids.
+    /// </summary>
+    internal const string InsertActivationSql = """
+        INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
+            child_conversation_id,member_id)
+        SELECT @run_id,m.owner_user_id,m.parent_conversation_id,authority.id,authority.execution_scope_id,m.conversation_id,m.id
+        FROM team_members m
+        CROSS JOIN LATERAL (
+            SELECT r.id,r.execution_scope_id FROM (
+                SELECT d.authority_run_id AS id,1 AS rank,w.created_at FROM conversation_wakes w
+                JOIN team_message_deliveries d ON d.id=w.source_id
+                WHERE w.id=ANY(@wake_ids) AND w.kind='agent_message'
+                UNION ALL
+                SELECT t.parent_run_id,2,t.created_at FROM subagent_tasks t WHERE t.member_id=m.id
+            ) candidate JOIN runs r ON r.id=candidate.id AND r.conversation_id=m.parent_conversation_id
+            ORDER BY candidate.rank,candidate.created_at DESC LIMIT 1) authority
+        WHERE m.conversation_id=@conversation_id AND m.owner_user_id=@owner_user_id AND m.retired_at IS NULL;
+        """;
+
+    // The team lock: limits, handles and activation admission of one team are decided one at a time. Taken last.
+    internal static async Task LockTeamAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid team,
+        CancellationToken token)
     {
+        await using var command = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended('harness-team:' || @team::text, 0))",
+            connection, transaction);
+        command.Parameters.AddWithValue("team", team);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    /// <summary>
+    /// For a run about to be queued in <paramref name="conversation"/>: false when it is a member's conversation whose
+    /// parent has no free active-children slot (the start waits; a settling activation signals the scheduler). Takes the
+    /// team lock, so concurrent admissions cannot exceed the limit. True for any other conversation.
+    /// </summary>
+    internal static async Task<bool> AdmitActivationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, CancellationToken token)
+    {
+        Guid team;
+        await using (var member = new NpgsqlCommand(
+            "SELECT team_conversation_id FROM team_members WHERE conversation_id=@conversation AND owner_user_id=@owner AND retired_at IS NULL",
+            connection, transaction))
+        {
+            member.Parameters.AddWithValue("conversation", conversation);
+            member.Parameters.AddWithValue("owner", owner);
+            var found = await member.ExecuteScalarAsync(token);
+            if (found is not Guid value)
+            {
+                await using var retired = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation)",
+                    connection, transaction);
+                retired.Parameters.AddWithValue("conversation", conversation);
+                return await retired.ExecuteScalarAsync(token) is not true; // A retired member never runs again.
+            }
+            team = value;
+        }
+        await LockTeamAsync(connection, transaction, team, token);
+        await using var slots = new NpgsqlCommand($"""
+            SELECT count(*) < {SubagentSettings.ActiveChildrenSql} FROM team_members sibling
+            JOIN team_members self ON self.conversation_id=@conversation AND self.owner_user_id=@owner
+            WHERE sibling.parent_conversation_id=self.parent_conversation_id AND sibling.owner_user_id=@owner
+              AND {OccupiesSlotSql("sibling")};
+            """, connection, transaction);
+        slots.Parameters.AddWithValue("conversation", conversation);
+        slots.Parameters.AddWithValue("owner", owner);
+        return await slots.ExecuteScalarAsync(token) is true;
+    }
+
+    // ---- subagent create ----
+
+    internal async Task<string> CreateAsync(RunWorker.RunClaim parent, Guid toolId, SubagentTools.Arguments arguments,
+        IReadOnlyList<string>? reasoningEfforts, CancellationToken token)
+    {
+        string? effort = null;
+        if (arguments.ReasoningEffort is { } requested)
+        {
+            effort = reasoningEfforts?.FirstOrDefault(value => string.Equals(value, requested, StringComparison.OrdinalIgnoreCase))
+                ?? throw new InvalidOperationException(reasoningEfforts is null or { Count: 0 }
+                    ? "This provider advertises no reasoning efforts; omit reasoning_effort."
+                    : $"reasoning_effort must be one of: {string.Join(", ", reasoningEfforts)}. Nothing was created.");
+        }
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        await LockParentAsync(connection, transaction, parent, token);
-        Guid scope;
-        await using (var command = new NpgsqlCommand("""
-            SELECT r.execution_scope_id FROM runs r JOIN execution_scopes s ON s.id=r.execution_scope_id
-            WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation AND r.status='running'
-                AND r.autonomous_epoch=s.autonomous_epoch
-                AND NOT EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
-            FOR UPDATE OF s;
+        await LockParentAsync(connection, transaction, parent, token, delegating: true);
+        // Release 1: only a team's root delegates, so the parent's conversation is the team.
+        var team = parent.ConversationId;
+        await LockTeamAsync(connection, transaction, team, token);
+        var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
+        long created, members, occupied;
+        await using (var counts = new NpgsqlCommand($"""
+            SELECT (SELECT count(*) FROM team_members m JOIN tool_executions creation ON creation.id=m.creation_tool_id
+                    WHERE m.parent_conversation_id=@conversation AND creation.run_id=@run),
+                (SELECT count(*) FROM team_members WHERE team_conversation_id=@team),
+                (SELECT count(*) FROM team_members m WHERE m.parent_conversation_id=@conversation AND {OccupiesSlotSql("m")});
             """, connection, transaction))
         {
-            AddParent(command, parent);
-            scope = await command.ExecuteScalarAsync(token) is Guid id ? id
-                : throw new InvalidOperationException("Delegation requires an active parent run; subagents cannot delegate.");
-        }
-        await using (var count = new NpgsqlCommand("""
-            SELECT count(*) FILTER(WHERE r.status IN ('queued','running') OR t.settled_at IS NULL),
-                count(*) FILTER(WHERE t.parent_run_id=@run)
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.parent_execution_scope_id=@scope;
-            """, connection, transaction))
-        {
-            count.Parameters.AddWithValue("scope", scope);
-            count.Parameters.AddWithValue("run", parent.Id);
-            await using var reader = await count.ExecuteReaderAsync(token);
+            AddParent(counts, parent);
+            counts.Parameters.AddWithValue("team", team);
+            await using var reader = await counts.ExecuteReaderAsync(token);
             await reader.ReadAsync(token);
-            if (reader.GetInt64(0) >= MaximumActive || reader.GetInt64(1) >= MaximumPerRun)
-                throw new InvalidOperationException($"Delegation limit reached: at most {MaximumActive} active children per scope and {MaximumPerRun} creations per parent run. Finish existing work before delegating more.");
+            (created, members, occupied) = (reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2));
         }
-        var child = Guid.NewGuid();
-        var childConversation = Guid.NewGuid();
+        if (created >= settings.CreationsPerRun)
+            throw new InvalidOperationException($"Delegation limit reached: at most {settings.CreationsPerRun} subagents per parent run. " +
+                "Continue existing members with team send instead.");
+        var handle = await UnusedHandleAsync(connection, transaction, team, arguments.Title!, members + 1, token);
+        var member = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
         await using (var command = new NpgsqlCommand("""
             INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model,reasoning_effort)
-                SELECT @conversation,@owner,c.agent_id,@title,@provider,@model,@reasoning FROM conversations c
+                SELECT @conversation,@owner,c.agent_id,@conversation_title,r.provider_id,r.provider_model,COALESCE(@effort,r.provider_reasoning_effort)
+                FROM conversations c JOIN runs r ON r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=c.id
                 WHERE c.id=@parent_conversation AND c.owner_user_id=@owner;
-            INSERT INTO runs(id,owner_user_id,conversation_id,status,provider_id,provider_name,provider_type,
-                provider_base_url,provider_model,provider_reasoning_effort,provider_request_timeout_seconds,provider_configuration)
-                SELECT @child,@owner,@conversation,'queued',provider_id,provider_name,provider_type,
-                    provider_base_url,provider_model,provider_reasoning_effort,provider_request_timeout_seconds,provider_configuration
-                FROM runs WHERE id=@parent AND owner_user_id=@owner AND status='running';
-            INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                VALUES(gen_random_uuid(),@owner,@conversation,@child,0,'user',@prompt);
-            INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
-                child_conversation_id,creation_tool_id,title)
-                VALUES(@child,@owner,@parent_conversation,@parent,@scope,@conversation,@tool,@task_title);
+            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,depth,conversation_id,handle,title,
+                reasoning_effort,creation_tool_id)
+                VALUES(@member,@owner,@team,@parent_conversation,1,@conversation,@handle,@title,@effort,@tool);
+            INSERT INTO team_messages(id,owner_user_id,team_conversation_id,sender_conversation_id,body)
+                VALUES(@message,@owner,@team,@parent_conversation,@prompt);
+            INSERT INTO team_message_deliveries(id,owner_user_id,message_id,recipient_conversation_id,authority_run_id,wake)
+                VALUES(@delivery,@owner,@message,@conversation,@run,TRUE);
+            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at)
+                SELECT gen_random_uuid(),@owner,@conversation,s.id,'agent_message',@delivery,@prompt,clock_timestamp()
+                FROM execution_scopes s WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner AND s.kind='ordinary';
             """, connection, transaction))
         {
-            command.Parameters.AddWithValue("conversation", childConversation);
+            command.Parameters.AddWithValue("conversation", conversation);
             command.Parameters.AddWithValue("owner", parent.OwnerUserId);
+            command.Parameters.AddWithValue("run", parent.Id);
             command.Parameters.AddWithValue("parent_conversation", parent.ConversationId);
-            command.Parameters.AddWithValue("parent", parent.Id);
-            command.Parameters.AddWithValue("scope", scope);
-            command.Parameters.AddWithValue("child", child);
+            command.Parameters.AddWithValue("team", team);
+            command.Parameters.AddWithValue("member", member);
+            command.Parameters.AddWithValue("handle", handle);
+            command.Parameters.AddWithValue("title", arguments.Title!);
+            command.Parameters.AddWithValue("conversation_title", "[Subagent] " + arguments.Title);
+            command.Parameters.AddWithValue("effort", NpgsqlDbType.Text, (object?)effort ?? DBNull.Value);
             command.Parameters.AddWithValue("tool", toolId);
-            command.Parameters.AddWithValue("title", "[Subagent] " + arguments.Title);
-            command.Parameters.AddWithValue("task_title", arguments.Title!);
+            command.Parameters.AddWithValue("message", Guid.NewGuid());
+            command.Parameters.AddWithValue("delivery", Guid.NewGuid());
             command.Parameters.AddWithValue("prompt", arguments.Prompt!);
-            command.Parameters.AddWithValue("provider", parent.ProviderId);
-            command.Parameters.AddWithValue("model", parent.ProviderModel);
-            command.Parameters.AddWithValue("reasoning", NpgsqlDbType.Text, (object?)parent.ProviderReasoningEffort ?? DBNull.Value);
             await command.ExecuteNonQueryAsync(token);
         }
-        var content = JsonSerializer.Serialize(new
-        {
-            subagent_id = child,
-            conversation_id = childConversation,
-            status = "queued",
-            instruction = "Continue independent work. Reports arrive automatically; use subagent_wait when only delegated work remains."
-        });
+        var content = JsonSerializer.Serialize(new { handle, state = occupied < settings.ActiveChildrenPerAgent ? "starting" : "queued" });
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
-        runWake.Signal();
+        conversationWake.Signal();
         wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
 
-    internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, Guid? taskId, CancellationToken token)
+    private static async Task<string> UnusedHandleAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid team,
+        string title, long number, CancellationToken token)
+    {
+        for (; ; number++)
+        {
+            var handle = SubagentTools.HandleFor(title, (int)number);
+            await using var taken = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM team_members WHERE team_conversation_id=@team AND handle=@handle)",
+                connection, transaction);
+            taken.Parameters.AddWithValue("team", team);
+            taken.Parameters.AddWithValue("handle", handle);
+            if (await taken.ExecuteScalarAsync(token) is not true) return handle;
+        }
+    }
+
+    // ---- subagent status ----
+
+    internal sealed record MemberStatus(Guid Id, string Handle, string Title, string State, long PromptTokens,
+        long CompletionTokens, DateTime LastActivity, string? Summary, string? Error, Guid[] PendingReports);
+
+    internal async Task<string> StatusAsync(RunWorker.RunClaim parent, Guid toolId, IReadOnlyList<string>? handles,
+        CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
-        var items = new List<object>();
-        var observed = new List<Guid>();
+        var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
+        var items = new List<MemberStatus>();
         await using (var command = new NpgsqlCommand($"""
-            SELECT t.id,t.title,CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'cleanup_failed' WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
-                WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'blocked' ELSE r.status END,COALESCE(w.content,t.summary),CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
-                ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END,t.child_conversation_id,t.settled_at,
-                w.id,w.delivered_at,w.steering_run_id,
-                EXISTS(SELECT 1 FROM runs origin WHERE origin.id=t.parent_run_id AND origin.autonomous_epoch=parent.autonomous_epoch)
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id
-            JOIN runs parent ON parent.id=@run AND parent.execution_scope_id=t.parent_execution_scope_id
-            LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
-            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND (@task IS NULL OR t.id=@task)
-              AND EXISTS (SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id
-                  AND {TranscriptVisibility.ToolSql("creation")})
-            ORDER BY (r.status IN ('queued','running') OR t.settled_at IS NULL) DESC,
-                (w.id IS NOT NULL AND w.delivered_at IS NULL) DESC,t.created_at DESC,t.id DESC LIMIT 8;
+            SELECT m.id,m.handle,m.title,{StateSql("m")},{UsageSql("m")},{LastActivitySql("m")},
+                -- The latest report as delivered (with its job hand-off), else its retained summary.
+                (SELECT COALESCE(w.content,t.summary) FROM subagent_tasks t
+                    LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
+                    WHERE t.member_id=m.id AND t.reported_at IS NOT NULL AND (w.id IS NOT NULL OR t.summary IS NOT NULL)
+                    ORDER BY t.created_at DESC,t.id DESC LIMIT 1),
+                CASE WHEN latest.settled_at IS NOT NULL THEN COALESCE(latest.cancellation_reason,latest.error)
+                    ELSE COALESCE(latest.cleanup_error,latest.cancellation_reason,latest.error) END,
+                ARRAY(SELECT w.id FROM conversation_wakes w JOIN subagent_tasks report ON report.id=w.source_id
+                    WHERE w.kind='subagent' AND report.member_id=m.id AND w.conversation_id=@conversation
+                      AND w.delivered_at IS NULL AND w.steering_run_id IS NULL)
+            FROM team_members m {LatestActivationSql("m")}
+            WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation
+              AND (CASE WHEN @handles::text[] IS NULL THEN m.retired_at IS NULL ELSE m.handle=ANY(@handles) END)
+            ORDER BY (m.retired_at IS NULL) DESC,{OccupiesSlotSql("m")} DESC,m.created_at DESC,m.id DESC LIMIT {MaximumStatusItems};
             """, connection, transaction))
         {
             AddParent(command, parent);
-            command.Parameters.AddWithValue("task", NpgsqlDbType.Uuid, (object?)taskId ?? DBNull.Value);
+            command.Parameters.AddWithValue("handles", NpgsqlDbType.Array | NpgsqlDbType.Text, (object?)handles?.ToArray() ?? DBNull.Value);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
-            {
-                var pending = !reader.IsDBNull(7) && reader.IsDBNull(8) && reader.IsDBNull(9) && reader.GetBoolean(10);
-                // Explicit ID retrieves an already-delivered report; list polls do not repeat it.
-                var summary = (pending || taskId is not null) && !reader.IsDBNull(3) ? reader.GetString(3) : null;
-                items.Add(new
-                {
-                    subagent_id = reader.GetGuid(0),
-                    title = reader.GetString(1),
-                    status = reader.IsDBNull(6) && reader.GetString(2) is not ("queued" or "running" or "cleanup_failed") ? "settling" : reader.GetString(2),
-                    execution_settled = !reader.IsDBNull(6),
-                    summary,
-                    error = reader.IsDBNull(4) ? null : TextBounds.Truncate(reader.GetString(4), 1000),
-                    conversation_id = reader.GetGuid(5)
-                });
-                if (pending) observed.Add(reader.GetGuid(7));
-            }
+                items.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetInt64(4),
+                    reader.GetInt64(5), reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetString(7),
+                    reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetFieldValue<Guid[]>(9)));
         }
-        // Wake operations lock the active run before reserving/delivering. Holding
-        // that same lock makes report observation and tool persistence indivisible.
-        if (observed.Count > 0)
+        // A listing delivers a report not yet delivered (and that wake then wakes nobody); a named member's latest report is
+        // always included. Wake operations lock the run before its wakes; the parent run is locked above, so observation and
+        // tool persistence are indivisible.
+        var observed = items.SelectMany(item => item.PendingReports).ToArray();
+        if (observed.Length > 0)
         {
-            // Locked first, in the wake lock order (ConversationWakeStore.LockConversationRunsAndWakesAsync).
             await using var command = new NpgsqlCommand("""
                 WITH locked AS MATERIALIZED (
                     SELECT id FROM conversation_wakes WHERE id=ANY(@ids) ORDER BY wake_at, created_at, id FOR UPDATE)
                 UPDATE conversation_wakes SET delivered_at=clock_timestamp(),delivery_kind='observed',delivered_run_id=@run
                 WHERE id=ANY(ARRAY(SELECT id FROM locked)) AND delivered_at IS NULL AND steering_run_id IS NULL;
                 """, connection, transaction);
-            command.Parameters.AddWithValue("ids", observed.ToArray());
+            command.Parameters.AddWithValue("ids", observed);
             command.Parameters.AddWithValue("run", parent.Id);
-            if (await command.ExecuteNonQueryAsync(token) != observed.Count)
+            if (await command.ExecuteNonQueryAsync(token) != observed.Length)
                 throw new InvalidOperationException("Subagent report delivery changed while recording status.");
         }
-        var content = JsonSerializer.Serialize(new { subagents = items, limit = 8 });
+        var now = DateTime.UtcNow;
+        var listed = items.Select(item => new Dictionary<string, object?>
+        {
+            ["handle"] = item.Handle,
+            ["state"] = item.State,
+            ["title"] = item.Title,
+            ["tokens"] = TokenPair(item.PromptTokens, item.CompletionTokens),
+            ["retires_in_min"] = item.State is "finished" or "failed" or "cancelled"
+                ? Math.Max(0, (int)Math.Ceiling((item.LastActivity.AddMinutes(settings.RetirementMinutes) - now).TotalMinutes)) : null,
+            ["error"] = item.Error is null ? null : TextBounds.Truncate(item.Error, 500),
+            ["report"] = item.PendingReports.Length > 0 || handles is not null ? item.Summary : null,
+        }.Where(entry => entry.Value is not null).ToDictionary());
+        var missing = handles?.Where(handle => items.All(item => item.Handle != handle))
+            .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
+        var content = JsonSerializer.Serialize(new { members = listed.Concat(missing) });
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         return content;
     }
 
-    internal async Task<string> CancelAsync(RunWorker.RunClaim parent, Guid toolId, Guid taskId, CancellationToken token)
+    internal static string TokenPair(long input, long output) => $"{Compact(input)} in/{Compact(output)} out";
+
+    private static string Compact(long value) => value < 1_000 ? value.ToString(CultureInfo.InvariantCulture)
+        : value < 1_000_000 ? (value / 1_000d).ToString("0.#", CultureInfo.InvariantCulture) + "k"
+        : (value / 1_000_000d).ToString("0.##", CultureInfo.InvariantCulture) + "M";
+
+    // ---- subagent cancel and retire ----
+
+    internal async Task<string> CancelAsync(RunWorker.RunClaim parent, Guid toolId, IReadOnlyList<string> handles,
+        CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
-        await using var command = new NpgsqlCommand("""
-            SELECT t.id FROM subagent_tasks t JOIN runs p ON p.id=@run AND p.execution_scope_id=t.parent_execution_scope_id
-            WHERE t.id=@task AND t.owner_user_id=@owner AND t.parent_conversation_id=@conversation;
-            """, connection, transaction);
-        AddParent(command, parent);
-        command.Parameters.AddWithValue("task", taskId);
-        if (await command.ExecuteScalarAsync(token) is not Guid)
-            throw new InvalidOperationException("Subagent was not found in this parent execution scope.");
-        var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
-            parent.OwnerUserId, taskId, token, suppressAutonomousWakes: true);
-        var content = JsonSerializer.Serialize(new
+        var results = new Dictionary<string, string>();
+        var cancelledRuns = new List<Guid>();
+        foreach (var (handle, member) in await LockMembersAsync(connection, transaction, parent, handles, token))
         {
-            subagent_id = taskId,
-            status = mutation is null ? "already_terminal" : "cancellation_requested"
-        });
+            if (member is not { } found) { results[handle] = "unknown"; continue; }
+            if (found.Retired) { results[handle] = "retired"; continue; }
+            var stopped = await StopMemberAsync(connection, transaction, parent.OwnerUserId, found, token);
+            if (stopped.Run is { } run) cancelledRuns.Add(run);
+            results[handle] = stopped.Changed ? "cancelled" : "not_active";
+        }
+        var content = JsonSerializer.Serialize(results);
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
-        cancellation.Cancel(taskId);
+        foreach (var run in cancelledRuns) cancellation.Cancel(run);
         wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
 
-    internal async Task<string> WaitAsync(RunWorker.RunClaim parent, Guid toolId, CancellationToken token)
+    internal async Task<string> RetireAsync(RunWorker.RunClaim parent, Guid toolId, IReadOnlyList<string> handles,
+        CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, parent.OwnerUserId, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
         await LockParentAsync(connection, transaction, parent, token);
-        await using (var check = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM conversation_wakes WHERE steering_run_id=@run),
-                EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs p ON p.id=@run
-                    AND p.execution_scope_id=t.parent_execution_scope_id
-                    LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
-                    WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation
-                    AND EXISTS(SELECT 1 FROM runs origin WHERE origin.id=t.parent_run_id AND origin.autonomous_epoch=p.autonomous_epoch)
-                    AND (t.reported_at IS NULL OR w.delivered_at IS NULL));
-            """, connection, transaction))
+        var results = new Dictionary<string, string>();
+        foreach (var (handle, member) in await LockMembersAsync(connection, transaction, parent, handles, token))
         {
-            AddParent(check, parent);
-            await using var reader = await check.ExecuteReaderAsync(token);
-            await reader.ReadAsync(token);
-            if (reader.GetBoolean(0))
-                throw new InvalidOperationException("Events were steered into this run. Process their results and finish normally; outstanding children will still resume you automatically. Do not call subagent_wait again in this run.");
-            if (!reader.GetBoolean(1))
-                throw new InvalidOperationException("No outstanding subagents or undelivered reports remain. Continue or provide the final answer.");
+            if (member is not { } found) { results[handle] = "unknown"; continue; }
+            if (found.Retired) { results[handle] = "retired"; continue; }
+            if (found.Running)
+            {
+                results[handle] = "running: cancel it first, or wait for its report";
+                continue;
+            }
+            // A waiting member's wait and a queued member's pending messages end with it.
+            await StopMemberAsync(connection, transaction, parent.OwnerUserId, found, token);
+            results[handle] = await RetireMemberAsync(connection, transaction, found.Id, requested: true, token)
+                ? "retired" : "retiring once its background jobs settle";
         }
-        const string content = "{\"status\":\"waiting\",\"instruction\":\"Stop now; a subagent completion will resume the parent.\"}";
-        // ReserveSteering takes the same run lock and rejects this terminal receipt.
+        var content = JsonSerializer.Serialize(results);
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
+        wake?.Signal();
+        broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
 
-    internal sealed record ListedSubagent(Guid Id, Guid ConversationId, string Title, string Status, DateTime CreatedAt,
-        DateTime? StartedAt, DateTime? CompletedAt, double? OutputTokensPerSecond, string? Error);
+    private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
+
+    // The parent's own members named by handle, locked in id order (member rows are only ever locked after the parent run).
+    private static async Task<List<(string Handle, LockedMember? Member)>> LockMembersAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, RunWorker.RunClaim parent, IReadOnlyList<string> handles, CancellationToken token)
+    {
+        var found = new Dictionary<string, LockedMember>();
+        await using (var command = new NpgsqlCommand($"""
+            SELECT m.handle,m.id,m.conversation_id,m.retired_at IS NOT NULL,
+                {OccupiesSlotSql("m")} OR EXISTS(SELECT 1 FROM subagent_tasks unreported WHERE unreported.member_id=m.id AND unreported.reported_at IS NULL),
+                (SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.member_id=m.id AND r.status IN ('queued','running')
+                    ORDER BY t.created_at DESC LIMIT 1)
+            FROM team_members m WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation AND m.handle=ANY(@handles)
+            ORDER BY m.id FOR UPDATE OF m;
+            """, connection, transaction))
+        {
+            AddParent(command, parent);
+            command.Parameters.AddWithValue("handles", handles.ToArray());
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+                found[reader.GetString(0)] = new(reader.GetGuid(1), reader.GetGuid(2), reader.GetBoolean(3), reader.GetBoolean(4),
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5));
+        }
+        return handles.Select(handle => (handle, found.GetValueOrDefault(handle))).ToList();
+    }
+
+    // Cancels the member's active run (its activation then ends without a report), its pending messages and its wait.
+    private static async Task<(bool Changed, Guid? Run)> StopMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, LockedMember member, CancellationToken token)
+    {
+        Guid? cancelled = null;
+        if (member.ActiveRun is { } run && await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
+                owner, run, token, suppressAutonomousWakes: true) is not null)
+        {
+            await using var reason = new NpgsqlCommand(
+                "UPDATE subagent_tasks SET cancellation_reason=COALESCE(cancellation_reason,@reason) WHERE id=@run AND owner_user_id=@owner",
+                connection, transaction);
+            reason.Parameters.AddWithValue("reason", ParentCancelledReason);
+            reason.Parameters.AddWithValue("run", run);
+            reason.Parameters.AddWithValue("owner", owner);
+            await reason.ExecuteNonQueryAsync(token);
+            cancelled = run;
+        }
+        var removed = await DeleteLiveWakesAsync(connection, transaction, owner, member.ConversationId, token);
+        return (cancelled is not null || removed > 0, cancelled);
+    }
+
+    // The member's pending messages, its wait and the wait's timeout (wakes locked in the wake lock order). Returns how
+    // many were removed.
+    private static async Task<int> DeleteLiveWakesAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid conversation, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH locked AS MATERIALIZED (
+                SELECT id FROM conversation_wakes WHERE conversation_id=@conversation AND owner_user_id=@owner
+                    AND kind IN ('agent_message','team_wait') AND delivered_at IS NULL
+                ORDER BY wake_at, created_at, id FOR UPDATE),
+            wakes AS (DELETE FROM conversation_wakes WHERE id IN (SELECT id FROM locked) RETURNING 1),
+            waits AS (DELETE FROM team_waits WHERE conversation_id=@conversation AND owner_user_id=@owner RETURNING 1)
+            SELECT (SELECT count(*) FROM wakes)+(SELECT count(*) FROM waits);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("owner", owner);
+        return (int)(long)(await command.ExecuteScalarAsync(token))!;
+    }
+
+    /// <summary>
+    /// Retires a member (docs/execution.md#subagents): it is no longer resumable, addressable or listed; its pending wakes
+    /// go; its conversation stays as the parent's archived history. Deferred (marked requested) while one of its background
+    /// jobs is unsettled. Returns whether it retired now. The caller holds the member row or the sweep's lock.
+    /// </summary>
+    private static async Task<bool> RetireMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid member,
+        bool requested, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            WITH target AS (
+                SELECT m.id,m.owner_user_id,m.conversation_id,{JobsUnsettledSql("m")} AS deferred FROM team_members m
+                WHERE m.id=@member AND m.retired_at IS NULL),
+            marked AS (
+                UPDATE team_members m SET retired_at=CASE WHEN target.deferred THEN NULL ELSE clock_timestamp() END,
+                    retire_requested_at=CASE WHEN @requested THEN COALESCE(m.retire_requested_at,clock_timestamp()) ELSE m.retire_requested_at END
+                FROM target WHERE m.id=target.id
+                RETURNING m.retired_at IS NOT NULL AS retired)
+            SELECT retired FROM marked;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("member", member);
+        command.Parameters.AddWithValue("requested", requested);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    // ---- team send ----
+
+    private sealed record Recipient(string Label, Guid Conversation, Guid AuthorityRun, Guid Scope, Guid? ChannelOrigin, bool Idle);
+
+    internal async Task<string> SendAsync(RunWorker.RunClaim sender, Guid toolId, SubagentTools.Arguments arguments,
+        CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, sender.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        await LockParentAsync(connection, transaction, sender, token);
+        var to = arguments.Handles!;
+        var recipients = new List<Recipient>();
+        var skipped = new Dictionary<string, string>();
+        string from;
+        Guid team;
+        if (sender.ParentConversationId is { } parentConversation)
+        {
+            // A member messages its parent (siblings: release 2). The parent's run that authorized this activation is the
+            // delivery's authority, as for its report.
+            if (to is not [SubagentTools.ParentAddress])
+                throw new InvalidOperationException("A subagent can message only its parent (to: parent).");
+            await using var command = new NpgsqlCommand("""
+                SELECT m.handle,m.team_conversation_id,t.parent_run_id,t.parent_execution_scope_id,p.channel_origin_event_id,
+                    NOT EXISTS(SELECT 1 FROM runs active WHERE active.conversation_id=m.parent_conversation_id AND active.status IN ('queued','running'))
+                FROM subagent_tasks t JOIN team_members m ON m.id=t.member_id JOIN runs p ON p.id=t.parent_run_id
+                WHERE t.id=@run AND t.owner_user_id=@owner;
+                """, connection, transaction);
+            AddParent(command, sender);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) throw new InvalidOperationException("This run is not a team activation.");
+            from = reader.GetString(0) + " (your child)";
+            team = reader.GetGuid(1);
+            recipients.Add(new(SubagentTools.ParentAddress, parentConversation, reader.GetGuid(2), reader.GetGuid(3),
+                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetBoolean(5)));
+        }
+        else
+        {
+            if (to is [SubagentTools.ParentAddress])
+                throw new InvalidOperationException("You have no parent agent; address your children by handle or as children.");
+            from = "parent";
+            team = sender.ConversationId;
+            var broadcast = to is [SubagentTools.ChildrenAddress];
+            await using var command = new NpgsqlCommand($"""
+                SELECT m.handle,m.conversation_id,s.id,m.retired_at IS NOT NULL,{StateSql("m")} IN ('queued','running','waiting'),
+                    NOT EXISTS(SELECT 1 FROM runs active WHERE active.conversation_id=m.conversation_id AND active.status IN ('queued','running'))
+                FROM team_members m {LatestActivationSql("m")}
+                JOIN execution_scopes s ON s.conversation_id=m.conversation_id AND s.kind='ordinary'
+                WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation
+                  AND (CASE WHEN @broadcast THEN m.retired_at IS NULL ELSE m.handle=ANY(@handles) END)
+                ORDER BY m.created_at,m.id
+                -- A retirement holds the member row: a send either precedes it (its wake then goes with the member) or sees it.
+                FOR SHARE OF m;
+                """, connection, transaction);
+            AddParent(command, sender);
+            command.Parameters.AddWithValue("broadcast", broadcast);
+            command.Parameters.AddWithValue("handles", to.ToArray());
+            var found = new HashSet<string>();
+            await using (var reader = await command.ExecuteReaderAsync(token))
+                while (await reader.ReadAsync(token))
+                {
+                    var handle = reader.GetString(0);
+                    found.Add(handle);
+                    // A broadcast reaches active children only, so it never silently resumes (and bills) finished ones.
+                    if (broadcast && !reader.GetBoolean(4)) continue;
+                    if (reader.GetBoolean(3)) { skipped[handle] = "retired"; continue; }
+                    recipients.Add(new(handle, reader.GetGuid(1), sender.Id, reader.GetGuid(2), null, reader.GetBoolean(5)));
+                }
+            if (!broadcast)
+                foreach (var handle in to.Where(handle => !found.Contains(handle))) skipped[handle] = "unknown";
+            if (broadcast && recipients.Count == 0)
+                throw new InvalidOperationException("No child is active; name finished children by handle to resume them.");
+        }
+        if (recipients.Count > 0)
+        {
+            var message = Guid.NewGuid();
+            var content = $"[Harness agent message] From: {from}\n{arguments.Message}";
+            await using var batch = new NpgsqlBatch(connection, transaction);
+            var insert = new NpgsqlBatchCommand("""
+                INSERT INTO team_messages(id,owner_user_id,team_conversation_id,sender_conversation_id,body)
+                VALUES(@message,@owner,@team,@sender,@body)
+                """);
+            insert.Parameters.AddWithValue("message", message);
+            insert.Parameters.AddWithValue("owner", sender.OwnerUserId);
+            insert.Parameters.AddWithValue("team", team);
+            insert.Parameters.AddWithValue("sender", sender.ConversationId);
+            insert.Parameters.AddWithValue("body", arguments.Message!);
+            batch.BatchCommands.Add(insert);
+            foreach (var recipient in recipients)
+            {
+                var delivery = Guid.NewGuid();
+                var deliver = new NpgsqlBatchCommand("""
+                    WITH delivery AS (
+                        INSERT INTO team_message_deliveries(id,owner_user_id,message_id,recipient_conversation_id,authority_run_id,wake)
+                        VALUES(@delivery,@owner,@message,@recipient,@authority,@wake) RETURNING id)
+                    INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,
+                        channel_origin_event_id)
+                    SELECT gen_random_uuid(),@owner,@recipient,@scope,'agent_message',id,@content,clock_timestamp(),@origin FROM delivery
+                    """);
+                deliver.Parameters.AddWithValue("delivery", delivery);
+                deliver.Parameters.AddWithValue("owner", sender.OwnerUserId);
+                deliver.Parameters.AddWithValue("message", message);
+                deliver.Parameters.AddWithValue("recipient", recipient.Conversation);
+                deliver.Parameters.AddWithValue("authority", recipient.AuthorityRun);
+                deliver.Parameters.AddWithValue("wake", arguments.Wake);
+                deliver.Parameters.AddWithValue("scope", recipient.Scope);
+                deliver.Parameters.AddWithValue("content", content);
+                deliver.Parameters.AddWithValue("origin", NpgsqlDbType.Uuid, (object?)recipient.ChannelOrigin ?? DBNull.Value);
+                batch.BatchCommands.Add(deliver);
+            }
+            await batch.ExecuteNonQueryAsync(token);
+        }
+        var result = new Dictionary<string, object?>
+        {
+            ["sent"] = recipients.Select(recipient => recipient.Label).ToArray(),
+            ["held"] = arguments.Wake ? null : recipients.Where(recipient => recipient.Idle).Select(recipient => recipient.Label).ToArray() is { Length: > 0 } held
+                ? held : null,
+            ["not_sent"] = skipped.Count == 0 ? null : skipped,
+        }.Where(entry => entry.Value is not null).ToDictionary();
+        var receipt = JsonSerializer.Serialize(result);
+        await CompleteToolAsync(connection, transaction, sender, toolId, receipt, token);
+        await transaction.CommitAsync(token);
+        if (recipients.Count > 0) conversationWake.Signal();
+        broadcaster.NotifyDurableStateChanged(sender.OwnerUserId, sender.ParentConversationId ?? sender.ConversationId);
+        return receipt;
+    }
+
+    // ---- team wait ----
+
+    internal async Task<string> WaitAsync(RunWorker.RunClaim waiter, Guid toolId, SubagentTools.Arguments arguments,
+        CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, waiter.OwnerUserId, token);
+        var connection = ownerDb.Connection;
+        var transaction = ownerDb.Transaction;
+        await LockParentAsync(connection, transaction, waiter, token);
+        var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
+        bool steered, outstanding;
+        string[] waitingOnMe;
+        await using (var check = new NpgsqlCommand($"""
+            SELECT EXISTS(SELECT 1 FROM conversation_wakes WHERE steering_run_id=@run),
+                EXISTS(SELECT 1 FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {OutstandingSql("m")})
+                    OR EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.conversation_id=@conversation AND w.kind IN ('subagent','agent_message')
+                        AND w.delivered_at IS NULL),
+                ARRAY(SELECT m.handle FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL
+                    AND EXISTS(SELECT 1 FROM team_waits w WHERE w.conversation_id=m.conversation_id));
+            """, connection, transaction))
+        {
+            AddParent(check, waiter);
+            await using var reader = await check.ExecuteReaderAsync(token);
+            await reader.ReadAsync(token);
+            (steered, outstanding, waitingOnMe) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetFieldValue<string[]>(2));
+        }
+        if (steered)
+            throw new InvalidOperationException("Events were steered into this run. Process them and finish normally; " +
+                "reports and messages will still resume you. Do not call team wait again in this run.");
+        var member = waiter.ParentConversationId is not null;
+        if (!member && !outstanding)
+            throw new InvalidOperationException(waitingOnMe.Length > 0
+                ? $"Nothing to wait for: {string.Join(", ", waitingOnMe)} wait for your reply. Answer with team send."
+                : "Nothing to wait for: no child is active and no report or message is pending. Continue or give your final answer.");
+        // A member always waits with a timeout (its parent may never answer); a root may wait for reports alone.
+        int? minutes = arguments.TimeoutMinutes is { } requested ? Math.Min(requested, settings.WaitTimeoutMinutes)
+            : member ? settings.WaitTimeoutMinutes : null;
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO team_waits(conversation_id,owner_user_id,run_id,tool_execution_id,mode,timeout_at)
+            VALUES(@conversation,@owner,@run,@tool,@mode,clock_timestamp()+make_interval(mins => @minutes))
+            ON CONFLICT (conversation_id) DO UPDATE SET run_id=EXCLUDED.run_id,tool_execution_id=EXCLUDED.tool_execution_id,
+                mode=EXCLUDED.mode,timeout_at=EXCLUDED.timeout_at,created_at=clock_timestamp();
+            INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at,channel_origin_event_id)
+            SELECT gen_random_uuid(),@owner,@conversation,r.execution_scope_id,'team_wait',@tool,@content,
+                clock_timestamp()+make_interval(mins => @minutes),r.channel_origin_event_id
+            FROM runs r WHERE r.id=@run AND @minutes IS NOT NULL;
+            -- A member's activation that ends waiting reports nothing: its parent already has its message.
+            UPDATE subagent_tasks SET ended_waiting=TRUE WHERE id=@run AND owner_user_id=@owner;
+            """, connection, transaction))
+        {
+            AddParent(insert, waiter);
+            insert.Parameters.AddWithValue("tool", toolId);
+            insert.Parameters.AddWithValue("mode", arguments.WaitForAll ? "all" : "any");
+            insert.Parameters.AddWithValue("minutes", NpgsqlDbType.Integer, (object?)minutes ?? DBNull.Value);
+            insert.Parameters.AddWithValue("content", member
+                ? $"[Harness team wait] Timed out after {minutes} min without a message. Proceed on a stated assumption, or report what blocks you."
+                : $"[Harness team wait] Timed out after {minutes} min. Check subagent status or continue.");
+            await insert.ExecuteNonQueryAsync(token);
+        }
+        var content = JsonSerializer.Serialize(new { status = "waiting", @for = arguments.WaitForAll ? "all" : "any", timeout_min = minutes });
+        // ReserveSteeringAsync and boundary delivery see this run's wait and deliver nothing more into it.
+        await CompleteToolAsync(connection, transaction, waiter, toolId, content, token);
+        await transaction.CommitAsync(token);
+        conversationWake.Signal();
+        return content;
+    }
+
+    // ---- Lists for the web client ----
+
+    internal sealed record ListedSubagent(Guid Id, Guid ConversationId, string Handle, string Title, string Status,
+        DateTime CreatedAt, DateTime? StartedAt, DateTime? CompletedAt, DateTime? RetiresAt, long PromptTokens,
+        long CompletionTokens, double? OutputTokensPerSecond, string? Error);
     internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated);
 
-    // One listed child of `t` (subagent_tasks) and `r` (its run): the columns ReadItem reads, in order.
-    private static readonly string ItemColumnsSql = """
-        t.id,t.child_conversation_id,t.title,
-            CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'failed'
-                WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
-                    WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'waiting'
-                WHEN r.status='succeeded' THEN 'completed' ELSE r.status END AS status,
-            t.created_at,r.started_at,r.completed_at,r.provider_metrics::text AS metrics,
-            CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
-                ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END AS error
+    private static string ItemColumnsSql(string member) => $"""
+        {member}.id,{member}.conversation_id,{member}.handle,{member}.title,{StateSql(member)},{member}.created_at,
+            (SELECT min(first_run.started_at) FROM subagent_tasks first_task JOIN runs first_run ON first_run.id=first_task.id
+                WHERE first_task.member_id={member}.id),
+            latest.completed_at,
+            CASE WHEN {member}.retired_at IS NULL AND {StateSql(member)} IN ('finished','failed','cancelled')
+                THEN {LastActivitySql(member)} + {SubagentSettings.RetirementIntervalSql} END,
+            {UsageSql(member)},latest.metrics,
+            CASE WHEN latest.settled_at IS NOT NULL THEN COALESCE(latest.cancellation_reason,latest.error)
+                ELSE COALESCE(latest.cleanup_error,latest.cancellation_reason,latest.error) END
         """;
-    // A child whose subagent_create receipt a rewind hid is never shown.
-    private static readonly string VisibleSql = $"""
-        EXISTS(SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id AND {TranscriptVisibility.ToolSql("creation")})
+
+    // A member whose creation receipt a rewind hid is never shown.
+    private static string VisibleSql(string member) => $"""
+        EXISTS(SELECT 1 FROM tool_executions creation WHERE creation.id={member}.creation_tool_id AND {TranscriptVisibility.ToolSql("creation")})
         """;
 
     private static ListedSubagent ReadItem(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1),
-        reader.GetString(2), reader.GetString(3), reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-        reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-        ProviderTelemetryContract.DeserializeMetrics(reader.IsDBNull(7) ? null : reader.GetString(7))?.DerivedOutputTokensPerSecond,
-        reader.IsDBNull(8) ? null : TextBounds.Truncate(reader.GetString(8), MaximumListedErrorCharacters));
+        reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
+        reader.IsDBNull(6) ? null : reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetDateTime(7),
+        reader.IsDBNull(8) ? null : reader.GetDateTime(8), reader.GetInt64(9), reader.GetInt64(10),
+        ProviderTelemetryContract.DeserializeMetrics(reader.IsDBNull(11) ? null : reader.GetString(11))?.DerivedOutputTokensPerSecond,
+        reader.IsDBNull(12) ? null : TextBounds.Truncate(reader.GetString(12), MaximumListedErrorCharacters));
 
     /// <summary>
-    /// The parent conversation's subagents for its live snapshot (docs/execution.md "Subagents"), or null when none
-    /// is listed. Listed: every queued or running child, and the finished children delegated during the current
-    /// turn: by the newest started, visible parent run that starts a turn (one not admitted by a wake delivery) or
-    /// by a later continuation run. A child whose creation receipt a rewind hid is never listed. Newest first,
-    /// at most <see cref="MaximumListed"/> (active children are kept when more exist; <c>Truncated</c> says so).
-    /// Status: queued, running, waiting (ended asking the parent a question), completed, failed (also
-    /// unconfirmed cleanup) or cancelled. The output rate is the derived output phase average of the child's
-    /// latest provider call (runs.provider_metrics), the same value the composer's telemetry line shows.
+    /// The parent conversation's team for its live snapshot (docs/execution.md#subagents), or null when it has no live
+    /// member: every member not retired, newest first, at most <see cref="MaximumListed"/> (active members kept when more
+    /// exist; <c>Truncated</c> says so). Retired members leave the list; their transcripts stay reachable from the
+    /// parent's transcript links.
     /// </summary>
     internal static async Task<SubagentList?> ReadListAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid conversationId, CancellationToken token)
     {
         await using var command = new NpgsqlCommand($"""
-            WITH turn AS (
-                SELECT start.created_at,start.id FROM runs start
-                WHERE start.owner_user_id=@owner AND start.conversation_id=@conversation
-                    AND start.started_at IS NOT NULL AND start.transcript_hidden_by IS NULL
-                    AND NOT EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.delivered_run_id=start.id AND w.delivery_kind='turn')
-                ORDER BY start.created_at DESC,start.id DESC LIMIT 1
-            ),
-            -- Bounded probes instead of a scan of the conversation's whole delegation history: an active child is
-            -- never reported yet, and the current turn's children belong to its runs (all of them without a turn).
-            listed AS (
-                SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id
-                WHERE t.parent_conversation_id=@conversation AND t.reported_at IS NULL AND r.status IN ('queued','running')
-                UNION
-                SELECT t.id FROM runs origin JOIN subagent_tasks t ON t.parent_run_id=origin.id
-                WHERE origin.owner_user_id=@owner AND origin.conversation_id=@conversation
-                    AND (origin.created_at,origin.id) >= (COALESCE((SELECT created_at FROM turn),'-infinity'),
-                        COALESCE((SELECT id FROM turn),'00000000-0000-0000-0000-000000000000'))
-            )
-            SELECT id,child_conversation_id,title,status,created_at,started_at,completed_at,metrics,error,
-                row_number() OVER (ORDER BY active DESC,created_at DESC,id DESC) FROM (
-            SELECT {ItemColumnsSql},r.status IN ('queued','running') AS active
-            FROM listed JOIN subagent_tasks t ON t.id=listed.id JOIN runs r ON r.id=t.id
-            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
-            ORDER BY active DESC,t.created_at DESC,t.id DESC
-            LIMIT {MaximumListed + 1}) candidate
+            SELECT * FROM (
+                SELECT {ItemColumnsSql("m")},row_number() OVER (ORDER BY {OccupiesSlotSql("m")} DESC,m.created_at DESC,m.id DESC) AS position
+                FROM team_members m {LatestActivationSql("m")}
+                WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation AND m.retired_at IS NULL AND {VisibleSql("m")}
+            ) listed WHERE position <= {MaximumListed + 1}
             ORDER BY created_at DESC,id DESC;
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -345,25 +780,24 @@ internal sealed class SubagentStore(
         var truncated = false;
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                if (reader.GetInt64(9) > MaximumListed) truncated = true;
+                if (reader.GetInt64(13) > MaximumListed) truncated = true;
                 else items.Add(ReadItem(reader));
         return items.Count == 0 ? null : new(items, truncated);
     }
 
     /// <summary>
-    /// The children one parent transcript row refers to, for its "Open subagent" control (any status, also those no
-    /// longer listed), newest first and at most <see cref="MaximumListed"/>: the delegation <paramref name="subagentId"/>
-    /// (a subagent report names it), or those of the succeeded tool row <paramref name="toolExecutionId"/>:
-    /// subagent_create its child, subagent_status the children its receipt returned, subagent_cancel the child its receipt
-    /// names, subagent_wait the children of its execution scope still unfinished when it was recorded. Receipts are the
-    /// Harness-written JSON of StatusAsync and CancelAsync.
-    /// Owner-scoped; null when the parent conversation is not the owner's. Rewound children are never returned.
+    /// The members one parent transcript row refers to, for its "Open subagent" control (any state, retired included),
+    /// newest first and at most <see cref="MaximumListed"/>: the member <paramref name="subagent"/> names (a report names
+    /// its handle; older reports a UUID), or those of the succeeded tool row <paramref name="toolExecutionId"/>: a
+    /// subagent create its member, any other subagent or team receipt the handles it names, and the four tools of
+    /// schema 10 the ids their receipts name. Owner-scoped; null when the parent conversation is not the owner's.
+    /// Members whose creation a rewind hid are never returned.
     /// </summary>
     internal async Task<IReadOnlyList<ListedSubagent>?> ReadLinkedAsync(Guid ownerUserId, Guid conversationId,
-        Guid? subagentId, Guid? toolExecutionId, CancellationToken token)
+        string? subagent, Guid? toolExecutionId, CancellationToken token)
     {
-        if (subagentId is null == toolExecutionId is null)
-            throw new ArgumentException("Exactly one of the subagent and the tool execution selects the children.");
+        if (subagent is null == toolExecutionId is null)
+            throw new ArgumentException("Exactly one of the subagent and the tool execution selects the members.");
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token, System.Data.IsolationLevel.RepeatableRead);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -374,45 +808,38 @@ internal sealed class SubagentStore(
             owned.Parameters.AddWithValue("owner", ownerUserId);
             if (await owned.ExecuteScalarAsync(token) is not true) return null;
         }
-        var ids = subagentId is { } single ? new[] { single } : [];
-        DateTime? waitedAt = null;
-        Guid? waitScope = null;
+        var ids = new List<Guid>();
+        var handles = new List<string>();
+        if (subagent is { } named)
+        {
+            if (Guid.TryParse(named, out var id)) ids.Add(id);
+            else handles.Add(named);
+        }
         if (toolExecutionId is { } toolId)
         {
             await using var tool = new NpgsqlCommand("""
-                SELECT te.provider_tool_name,te.provider_result_content,te.completed_at,r.execution_scope_id
-                FROM tool_executions te JOIN runs r ON r.id=te.run_id
-                WHERE te.id=@tool AND te.owner_user_id=@owner AND te.conversation_id=@conversation AND te.status='succeeded';
+                SELECT provider_tool_name,provider_result_content FROM tool_executions
+                WHERE id=@tool AND owner_user_id=@owner AND conversation_id=@conversation AND status='succeeded';
                 """, connection, transaction);
             tool.Parameters.AddWithValue("tool", toolId);
             tool.Parameters.AddWithValue("owner", ownerUserId);
             tool.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await tool.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return [];
-            var name = reader.IsDBNull(0) ? null : reader.GetString(0);
-            var result = reader.IsDBNull(1) ? null : reader.GetString(1);
-            switch (name)
-            {
-                case SubagentTools.CancelName: ids = CancelledSubagent(result) is { } cancelled ? [cancelled] : []; break;
-                case SubagentTools.StatusName: ids = ReportedSubagents(result); break;
-                case SubagentTools.WaitName: waitedAt = reader.IsDBNull(2) ? null : reader.GetDateTime(2); waitScope = reader.GetGuid(3); break;
-            }
+            if (!reader.IsDBNull(1)) ReceiptReferences(reader.GetString(1), ids, handles);
         }
         await using var command = new NpgsqlCommand($"""
-            SELECT {ItemColumnsSql}
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id
-            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
-                AND (t.id=ANY(@ids) OR t.creation_tool_id=@creation
-                    OR (t.parent_execution_scope_id=@scope AND t.created_at<=@waited AND (r.completed_at IS NULL OR r.completed_at>@waited)))
-            ORDER BY t.created_at DESC,t.id DESC LIMIT {MaximumListed};
+            SELECT {ItemColumnsSql("m")}
+            FROM team_members m {LatestActivationSql("m")}
+            WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation AND {VisibleSql("m")}
+                AND (m.id=ANY(@ids) OR m.handle=ANY(@handles) OR m.creation_tool_id=@creation)
+            ORDER BY m.created_at DESC,m.id DESC LIMIT {MaximumListed};
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("ids", ids);
-        // The creation receipt is known by the delegation itself (creation_tool_id), whatever the row names.
+        command.Parameters.AddWithValue("ids", ids.ToArray());
+        command.Parameters.AddWithValue("handles", handles.ToArray());
         command.Parameters.AddWithValue("creation", NpgsqlDbType.Uuid, (object?)toolExecutionId ?? DBNull.Value);
-        command.Parameters.AddWithValue("scope", NpgsqlDbType.Uuid, (object?)waitScope ?? DBNull.Value);
-        command.Parameters.AddWithValue("waited", NpgsqlDbType.TimestampTz, (object?)waitedAt ?? DBNull.Value);
         var items = new List<ListedSubagent>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token)) items.Add(ReadItem(reader));
@@ -420,24 +847,51 @@ internal sealed class SubagentStore(
         return items;
     }
 
-    // A cancellation receipt (CancelAsync): { subagent_id, status }.
-    private static Guid? CancelledSubagent(string? result)
+    // The members a Harness-written receipt names: handles (create's handle, status's members, cancel/retire's keys, send's
+    // sent) or, in a schema-10 receipt, subagent ids.
+    private static void ReceiptReferences(string receipt, List<Guid> ids, List<string> handles)
     {
-        if (result is null) return null;
-        using var document = JsonDocument.Parse(result);
-        return document.RootElement.TryGetProperty("subagent_id", out var value) && value.TryGetGuid(out var id) ? id : null;
+        JsonDocument document;
+        try { document = JsonDocument.Parse(receipt); }
+        catch (JsonException) { return; }
+        using (document)
+        {
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return;
+            void Handle(JsonElement value)
+            {
+                if (value.ValueKind == JsonValueKind.String && value.GetString() is { } text && SubagentTools.IsHandle(text)
+                    && handles.Count < MaximumListed) handles.Add(text);
+            }
+            void Id(JsonElement value)
+            {
+                if (value.ValueKind == JsonValueKind.String && value.TryGetGuid(out var id) && ids.Count < MaximumListed) ids.Add(id);
+            }
+            foreach (var property in root.EnumerateObject())
+            {
+                switch (property.Name)
+                {
+                    case "handle": Handle(property.Value); break;
+                    case "subagent_id": Id(property.Value); break;
+                    case "sent" when property.Value.ValueKind == JsonValueKind.Array:
+                        foreach (var item in property.Value.EnumerateArray()) Handle(item);
+                        break;
+                    case "members" or "subagents" when property.Value.ValueKind == JsonValueKind.Array:
+                        foreach (var item in property.Value.EnumerateArray().Where(item => item.ValueKind == JsonValueKind.Object))
+                        {
+                            if (item.TryGetProperty("handle", out var handle)) Handle(handle);
+                            if (item.TryGetProperty("subagent_id", out var id)) Id(id);
+                        }
+                        break;
+                    default:
+                        if (SubagentTools.IsHandle(property.Name)) handles.Add(property.Name);
+                        break;
+                }
+            }
+        }
     }
 
-    // A status listing's receipt (StatusAsync): { subagents: [{ subagent_id, ... }], limit }.
-    private static Guid[] ReportedSubagents(string? result)
-    {
-        if (result is null) return [];
-        using var document = JsonDocument.Parse(result);
-        return document.RootElement.TryGetProperty("subagents", out var items) && items.ValueKind == JsonValueKind.Array
-            ? items.EnumerateArray().Select(item => item.TryGetProperty("subagent_id", out var value) && value.TryGetGuid(out var id) ? id : Guid.Empty)
-                .Where(id => id != Guid.Empty).Take(MaximumListed).ToArray()
-            : [];
-    }
+    // ---- Settlement, reports and retirement (SubagentWorker) ----
 
     // stopped: nothing of the task can still be running (it used no execution environment, or that was proved stopped);
     // only its settlement is unrecorded, which startup recovery (RecoverAsync) completes.
@@ -470,6 +924,7 @@ internal sealed class SubagentStore(
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         await NotifyChangedParentAsync(ownerDb, command, token);
+        // A settled activation frees a slot: a queued member's start may now be admitted.
         conversationWake.Signal();
         wake?.Signal();
     }
@@ -502,17 +957,23 @@ internal sealed class SubagentStore(
         }
     }
 
-    // Settlement of children, so every account: a disabled owner's expired child still ends. No new work starts here.
-    // Returns whether any owner still has an outstanding child or an unrouted job notice (SubagentWorker's active state).
-    internal async Task<bool> ReconcileAsync(CancellationToken token)
+    /// <summary>
+    /// Settles, cancels, reports and retires, for every account: a disabled owner's expired activation still ends. No new
+    /// work starts here. Returns how long the worker may sleep before something becomes due without a signal: the active
+    /// interval while an activation is outstanding or a job notice unrouted, else until the earliest retirement.
+    /// </summary>
+    internal async Task<TimeSpan?> ReconcileAsync(CancellationToken token)
     {
-        var active = false;
+        TimeSpan? next = null;
         foreach (var ownerUserId in await AccountDirectory.OwnersWithSubagentWorkAsync(connectionString, token))
-            active |= await ReconcileOwnerAsync(ownerUserId, token);
-        return active;
+        {
+            var owner = await ReconcileOwnerAsync(ownerUserId, token);
+            if (owner is { } delay && (next is null || delay < next)) next = delay;
+        }
+        return next;
     }
 
-    private async Task<bool> ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
+    private async Task<TimeSpan?> ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
     {
         // One batch: a listed owner whose work finished since the list was read costs this one round trip.
         int routed;
@@ -538,7 +999,13 @@ internal sealed class SubagentStore(
             routed = route.RecordsAffected;
         }
         if (routed > 0) conversationWake.Signal();
-        if (!outstanding) return unrouted;
+        if (outstanding) await ReportOwnerAsync(ownerUserId, token);
+        var retireIn = await RetireDueAsync(ownerUserId, token);
+        return outstanding || unrouted ? ActiveInterval : retireIn;
+    }
+
+    private async Task ReportOwnerAsync(Guid ownerUserId, CancellationToken token)
+    {
         // Bound the batch. No provider calls and no transcript materialization.
         var cancelled = new List<Guid>();
         // Parents whose listed children changed status here (ReadListAsync).
@@ -546,17 +1013,20 @@ internal sealed class SubagentStore(
         var targets = new List<(Guid Id, string Reason, Guid Parent)>();
         await using (var read = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
-            await using var command = new NpgsqlCommand("""
-                SELECT t.id,CASE WHEN t.created_at < clock_timestamp()-interval '1 hour'
-                    THEN 'Subagent exceeded its one-hour lifetime.' ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END,
+            await using var command = new NpgsqlCommand($"""
+                SELECT t.id,CASE WHEN t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                    THEN 'Subagent activation exceeded its time limit.'
+                    WHEN NOT {VisibleSql("m")} THEN @rewound
+                    ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END,
                     t.parent_conversation_id
-                FROM subagent_tasks t JOIN runs r ON r.id=t.id
+                FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN team_members m ON m.id=t.member_id
                 JOIN runs parent ON parent.id=t.parent_run_id JOIN execution_scopes s ON s.id=t.parent_execution_scope_id
                 WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND r.status IN ('queued','running')
                     AND (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>s.autonomous_epoch
-                        OR t.created_at < clock_timestamp()-interval '1 hour') LIMIT 64;
+                        OR t.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql} OR NOT {VisibleSql("m")}) LIMIT 64;
                 """, read.Connection);
             command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("rewound", RewoundReason);
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2)));
         }
@@ -595,7 +1065,7 @@ internal sealed class SubagentStore(
         await using var report = await OwnerDb.BeginAsync(connectionString, ownerUserId, token);
         var reportConnection = report.Connection;
         var tx = report.Transaction;
-        // A child cancelled before it started (by the user or the parent) has no run worker to notify its parent.
+        // An activation cancelled before it started (by the user or the parent) has no run worker to notify its parent.
         var unstartedParents = new HashSet<Guid>();
         await using (var command = new NpgsqlCommand("""
             UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
@@ -607,12 +1077,13 @@ internal sealed class SubagentStore(
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token)) unstartedParents.Add(reader.GetGuid(0));
         }
-        var completed = new List<(Guid Id, string Status, string? Error, string? Summary, Guid[] Jobs, bool Recovered)>();
-        await using (var command = new NpgsqlCommand("""
-            SELECT t.id,CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'cleanup_failed' WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
-                WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'blocked' ELSE r.status END,CASE WHEN t.settled_at IS NULL THEN COALESCE(t.cleanup_error,t.cancellation_reason,r.error)
-                ELSE COALESCE(t.cancellation_reason,r.error) END,(SELECT content FROM messages m WHERE m.run_id=t.id AND m.role='assistant'
-                ORDER BY m.run_sequence DESC,m.id DESC LIMIT 1),
+        var completed = new List<(Guid Id, string Handle, string Status, string? Error, string? Summary, Guid[] Jobs, bool Recovered, bool Silent)>();
+        await using (var command = new NpgsqlCommand($"""
+            SELECT t.id,m.handle,CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'cleanup_failed'
+                    WHEN r.status='succeeded' THEN 'finished' ELSE r.status END,
+                CASE WHEN t.settled_at IS NULL THEN COALESCE(t.cleanup_error,t.cancellation_reason,r.error)
+                    ELSE COALESCE(t.cancellation_reason,r.error) END,
+                (SELECT content FROM messages msg WHERE msg.run_id=t.id AND msg.role='assistant' ORDER BY msg.run_sequence DESC,msg.id DESC LIMIT 1),
                 ARRAY(SELECT j.id FROM exec_jobs j WHERE j.conversation_id=t.child_conversation_id
                     AND (j.status IN ('queued','running')
                         OR (j.started_at IS NOT NULL AND j.process_settled_at IS NULL)
@@ -620,26 +1091,35 @@ internal sealed class SubagentStore(
                         WHERE w.kind='exec_job' AND w.source_id=j.id AND w.conversation_id=t.child_conversation_id
                             AND w.delivered_at IS NULL AND w.steering_run_id IS NOT NULL))
                     ORDER BY j.created_at,j.id LIMIT 16),
-                t.cleanup_error IS NOT NULL AND t.settled_at IS NOT NULL
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id
+                t.cleanup_error IS NOT NULL AND t.settled_at IS NOT NULL,
+                -- Silent: it ended waiting (team wait; the parent has its message), or its parent cancelled it or rewound
+                -- its creation.
+                t.ended_waiting OR (r.status='cancelled' AND COALESCE(t.cancellation_reason IN (@parent_cancelled,@rewound),FALSE))
+            FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN team_members m ON m.id=t.member_id
             WHERE t.owner_user_id=@owner AND t.reported_at IS NULL AND (t.settled_at IS NOT NULL OR t.cleanup_error IS NOT NULL) AND r.status NOT IN ('queued','running')
             ORDER BY t.created_at,t.id LIMIT 32 FOR UPDATE OF t SKIP LOCKED;
             """, reportConnection, tx))
         {
             command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("parent_cancelled", ParentCancelledReason);
+            command.Parameters.AddWithValue("rewound", RewoundReason);
             await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token)) completed.Add((reader.GetGuid(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetFieldValue<Guid[]>(4), reader.GetBoolean(5)));
+            while (await reader.ReadAsync(token)) completed.Add((reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                reader.GetFieldValue<Guid[]>(5), reader.GetBoolean(6), reader.GetBoolean(7)));
         }
         foreach (var item in completed)
         {
             var summary = ReportSummary(item.Summary);
-            var jobNotice = item.Jobs.Length == 0 ? "" : "\nDetached jobs to inspect: " + string.Join(", ", item.Jobs)
-                + ". Manage these with exec_status/exec_cancel; exec_history lists delegated jobs.\n";
-            var content = $"[Harness subagent result]\nSubagent: {item.Id:D}\nStatus: {item.Status}\n"
-                + (item.Recovered ? "Foreground execution recovery completed. Earlier cleanup warnings in the run diagnostic are historical.\n" : "")
-                + (item.Error is null ? "" : $"Error: {TextBounds.Truncate(item.Error, 1000)}\n") + jobNotice + "\n" + summary;
-            await ConversationWakeStore.EnqueueSubagentCompletionAsync(reportConnection, tx, item.Id, content, token);
+            if (!item.Silent)
+            {
+                var jobNotice = item.Jobs.Length == 0 ? "" : "\nDetached jobs to inspect: " + string.Join(", ", item.Jobs)
+                    + ". Manage these with exec_status/exec_cancel; exec_history lists delegated jobs.\n";
+                var content = $"[Harness subagent result]\nSubagent: {item.Handle}\nStatus: {item.Status}\n"
+                    + (item.Recovered ? "Foreground execution recovery completed. Earlier cleanup warnings in the run diagnostic are historical.\n" : "")
+                    + (item.Error is null ? "" : $"Error: {TextBounds.Truncate(item.Error, 1000)}\n") + jobNotice + "\n" + summary;
+                await ConversationWakeStore.EnqueueSubagentCompletionAsync(reportConnection, tx, item.Id, content, token);
+            }
             await using var command = new NpgsqlCommand("UPDATE subagent_tasks SET summary=@summary,reported_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner", reportConnection, tx);
             command.Parameters.AddWithValue("id", item.Id);
             command.Parameters.AddWithValue("owner", ownerUserId);
@@ -648,8 +1128,58 @@ internal sealed class SubagentStore(
         }
         await report.CommitAsync(token);
         foreach (var parent in unstartedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
+        // A silent end can also complete a team.wait(for: all), so the scheduler looks again either way.
         if (completed.Count > 0) conversationWake.Signal();
-        return true;
+    }
+
+    // Retires this owner's members that are due (inactive past the setting, retirement requested, or created in a rewound
+    // turn) and returns the time until the next one is due (null: none).
+    private async Task<TimeSpan?> RetireDueAsync(Guid ownerUserId, CancellationToken token)
+    {
+        var changedParents = new HashSet<Guid>();
+        TimeSpan? next = null;
+        await using (var ownerDb = await OwnerDb.BeginAsync(connectionString, ownerUserId, token))
+        {
+            var due = new List<(Guid Id, Guid Conversation, Guid Parent)>();
+            await using (var command = new NpgsqlCommand($"""
+                SELECT m.id,m.conversation_id,m.parent_conversation_id FROM team_members m
+                WHERE m.owner_user_id=@owner AND {RetirableSql("m")}
+                  AND (m.retire_requested_at IS NOT NULL OR NOT {VisibleSql("m")}
+                       OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql})
+                ORDER BY m.id LIMIT 32 FOR UPDATE OF m SKIP LOCKED;
+                """, ownerDb.Connection, ownerDb.Transaction))
+            {
+                command.Parameters.AddWithValue("owner", ownerUserId);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) due.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+            }
+            foreach (var member in due)
+            {
+                await DeleteLiveWakesAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, member.Conversation, token);
+                if (await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, member.Id, requested: false, token))
+                    changedParents.Add(member.Parent);
+            }
+            await using (var soonest = new NpgsqlCommand($"""
+                SELECT min({LastActivitySql("m")}+{SubagentSettings.RetirementIntervalSql})-clock_timestamp()
+                FROM team_members m WHERE m.owner_user_id=@owner AND {RetirableSql("m")} AND m.retire_requested_at IS NULL;
+                """, ownerDb.Connection, ownerDb.Transaction))
+            {
+                soonest.Parameters.AddWithValue("owner", ownerUserId);
+                if (await soonest.ExecuteScalarAsync(token) is TimeSpan remaining)
+                    next = remaining < ActiveInterval ? ActiveInterval : remaining;
+            }
+            // A retirement waiting for background jobs is looked at again on the active interval.
+            await using (var requested = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM team_members WHERE owner_user_id=@owner AND retired_at IS NULL AND retire_requested_at IS NOT NULL)",
+                ownerDb.Connection, ownerDb.Transaction))
+            {
+                requested.Parameters.AddWithValue("owner", ownerUserId);
+                if (await requested.ExecuteScalarAsync(token) is true) next = ActiveInterval;
+            }
+            await ownerDb.CommitAsync(token);
+        }
+        foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
+        return next;
     }
 
     internal static string ReportSummary(string? value)
@@ -663,17 +1193,21 @@ internal sealed class SubagentStore(
                 + "\n[Report truncated; full output remains in the child conversation.]";
     }
 
+    // The calling run, running under a current execution scope. delegating: it must also be allowed to create members,
+    // which in release 1 is a team's root (members cannot delegate).
     private static async Task LockParentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        RunWorker.RunClaim parent, CancellationToken token)
+        RunWorker.RunClaim parent, CancellationToken token, bool delegating = false)
     {
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT id FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation AND status='running'
                 AND autonomous_epoch=(SELECT autonomous_epoch FROM execution_scopes WHERE id=runs.execution_scope_id)
-                AND NOT EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=@conversation) FOR UPDATE;
+                {(delegating ? "AND NOT EXISTS(SELECT 1 FROM team_members WHERE conversation_id=@conversation)" : "")} FOR UPDATE;
             """, connection, transaction);
         AddParent(command, parent);
         if (await command.ExecuteScalarAsync(token) is not Guid)
-            throw new InvalidOperationException("Subagent controls require an active parent run.");
+            throw new InvalidOperationException(delegating
+                ? "Delegation requires an active parent run; subagents cannot delegate."
+                : "Team controls require an active run.");
     }
 
     private static void AddParent(NpgsqlCommand command, RunWorker.RunClaim parent)

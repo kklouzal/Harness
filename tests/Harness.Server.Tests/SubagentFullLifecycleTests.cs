@@ -31,14 +31,14 @@ public sealed partial class SubagentStoreTests
                 }).Build();
                 var wakes = new ConversationWakeStore(configuration, wakeSignal);
                 var parentClaim = inlineParent ? f.Parent with { ProviderType = ProviderTypes.Codex, ProviderBaseUrl = null } : f.Parent;
-                var create = new HarnessToolCall("delegate-once", SubagentTools.CreateName,
-                    "{\"title\":\"Bounded review\",\"prompt\":\"Inspect the assigned contract and report verified findings.\"}");
-                var wait = new HarnessToolCall("wait-for-child", SubagentTools.WaitName, "{}");
+                var create = new HarnessToolCall("delegate-once", SubagentTools.SubagentName,
+                    "{\"action\":\"create\",\"title\":\"Bounded review\",\"prompt\":\"Inspect the assigned contract and report verified findings.\"}");
+                var wait = new HarnessToolCall("wait-for-child", SubagentTools.TeamName, "{\"action\":\"wait\",\"for\":\"all\"}");
                 var parentTurns = 0;
                 var parentExecutor = new ChildExecutor(parentClaim.ProviderType, async request =>
                 {
                     parentTurns++;
-                    Assert.Contains(request.Tools!, tool => tool.Name == SubagentTools.CreateName);
+                    Assert.Contains(request.Tools!, tool => tool.Name == SubagentTools.SubagentName);
                     if (!inlineParent) return new(null, null, null, null, [create, wait], new(null, null, null), HarnessFinishReason.ToolCalls);
                     var created = await request.OrderedToolCallback!(new(create, []), f.Token);
                     Assert.True(created.Success);
@@ -51,6 +51,9 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal(1, parentTurns); // Wait returns the worker; it does not poll or consume inference.
                 Assert.Equal("succeeded", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
                 Assert.Equal(2L, await f.Scalar("SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='succeeded'"));
+                // The wake scheduler starts the member's first activation from its task message.
+                var member = (Guid)(await f.Scalar("SELECT conversation_id FROM team_members WHERE parent_conversation_id=@conversation"))!;
+                Assert.NotNull(await f.Activate(member));
                 var childClaim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(f.ConnectionString));
                 Assert.True(childClaim.IsSubagent);
                 Assert.NotEqual(f.Parent.ConversationId, childClaim.ConversationId);
@@ -87,17 +90,17 @@ public sealed partial class SubagentStoreTests
                 await f.Store.ReconcileAsync(f.Token);
                 Assert.Null(await wakes.PeekDueAsync(DateTime.UtcNow, f.Token));
                 Assert.Equal(1L, await f.WakeCount(childClaim.Id));
-                Assert.False(await f.HasOutstanding(resumedClaim));
+                Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE owner_user_id=@owner AND delivered_at IS NULL"));
             }
             finally { Directory.Delete(root, recursive: true); }
         });
     }
 
     [PostgreSqlFact]
-    public Task ChildQuestionBecomesParentBlockedReportWithoutInteractiveQuestionState() => VerifyChildQuestion(false);
+    public Task ChildAsksItsParentAndWaitsWithoutAReportOrUserQuestion() => VerifyChildQuestion(false);
 
     [PostgreSqlFact]
-    public Task InlineChildQuestionBecomesParentBlockedReportWithoutInteractiveQuestionState() => VerifyChildQuestion(true);
+    public Task InlineChildAsksItsParentAndWaitsWithoutAReportOrUserQuestion() => VerifyChildQuestion(true);
 
     private static async Task VerifyChildQuestion(bool inline)
     {
@@ -114,21 +117,28 @@ public sealed partial class SubagentStoreTests
                 var executor = new ChildExecutor(claim.ProviderType, async request =>
                 {
                     turns++;
-                    var question = new HarnessToolCall("clarify", AskUserTool.Name,
-                        "{\"prompt\":\"Which contract applies?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}");
-                    if (!inline) return new(null, null, null, null, [question], new(null, null, null), HarnessFinishReason.ToolCalls);
-                    Assert.True((await request.OrderedToolCallback!(new(question, []), f.Token)).Success);
+                    // A child has no ask_user (its parent is the user's liaison): it asks with team send, then waits.
+                    Assert.DoesNotContain(request.Tools!, tool => tool.Name == AskUserTool.Name);
+                    Assert.DoesNotContain(request.Tools!, tool => tool.Name == SubagentTools.SubagentName);
+                    var ask = new HarnessToolCall("ask", SubagentTools.TeamName,
+                        "{\"action\":\"send\",\"to\":\"parent\",\"message\":\"Which contract applies, A or B?\"}");
+                    var wait = new HarnessToolCall("wait", SubagentTools.TeamName, "{\"action\":\"wait\",\"timeout\":10}");
+                    if (!inline) return new(null, null, null, null, [ask, wait], new(null, null, null), HarnessFinishReason.ToolCalls);
+                    Assert.True((await request.OrderedToolCallback!(new(ask, []), f.Token)).Success);
+                    Assert.True((await request.OrderedToolCallback!(new(wait, []), f.Token)).Success);
                     return new("question-thread", "question-turn", null, null, [], new(null, null, null), HarnessFinishReason.Completed);
                 });
                 await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), claim, executor, inline, null);
-                Assert.Equal(1, turns);
+                Assert.Equal(1, turns); // The wait ends the activation: no further provider call.
                 Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM pending_user_questions WHERE owner_user_id=@owner"));
                 await f.Store.SettleAsync(f.Parent.OwnerUserId, claim.Id, f.Token);
                 await f.Store.ReconcileAsync(f.Token);
-                using var result = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
-                var summary = Assert.Single(result.RootElement.GetProperty("subagents").EnumerateArray()).GetProperty("summary").GetString();
-                Assert.Contains("Subagent blocked", summary);
-                Assert.Contains("Which contract applies?", summary);
+                Assert.Equal(0L, await f.WakeCount(child.Id));
+                Assert.Equal("waiting", await f.State(child.Handle));
+                Assert.Contains("Which contract applies, A or B?", (string)(await f.Scalar(
+                    "SELECT content FROM conversation_wakes WHERE conversation_id=@conversation AND kind='agent_message'"))!);
+                Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM conversation_wakes WHERE conversation_id=@c AND kind='team_wait'",
+                    ("c", child.Conversation)));
             }
             finally { Directory.Delete(root, recursive: true); }
         });
@@ -148,8 +158,8 @@ public sealed partial class SubagentStoreTests
                 {
                     turns++;
                     if (turns == 1) return Task.FromResult(new HarnessTurnResult(null, null, null, null,
-                        [new("misordered-wait", SubagentTools.WaitName, "{}"),
-                         new("valid-create", SubagentTools.CreateName, "{\"title\":\"Review\",\"prompt\":\"Inspect one boundary.\"}")],
+                        [new("misordered-wait", SubagentTools.TeamName, "{\"action\":\"wait\"}"),
+                         new("valid-create", SubagentTools.SubagentName, "{\"action\":\"create\",\"title\":\"Review\",\"prompt\":\"Inspect one boundary.\"}")],
                         new(null, null, null), HarnessFinishReason.ToolCalls));
                     Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
                         && message.Content!.Contains("must be the final tool", StringComparison.Ordinal));
@@ -157,7 +167,7 @@ public sealed partial class SubagentStoreTests
                 });
                 await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), f.Parent, executor, false, null);
                 Assert.Equal(2, turns);
-                Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM subagent_tasks WHERE parent_run_id=@run"));
+                Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM team_members WHERE parent_conversation_id=@conversation"));
                 Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='malformed_arguments'"));
                 Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='succeeded'"));
             }
@@ -179,9 +189,9 @@ public sealed partial class SubagentStoreTests
                 {
                     turns++;
                     if (turns == 1) return Task.FromResult(new HarnessTurnResult(null, null, null, null,
-                        [new("empty-wait", SubagentTools.WaitName, "{}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                        [new("empty-wait", SubagentTools.TeamName, "{\"action\":\"wait\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
                     Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
-                        && message.Content!.Contains("No outstanding subagents", StringComparison.Ordinal));
+                        && message.Content!.Contains("Nothing to wait for", StringComparison.Ordinal));
                     return Task.FromResult(new HarnessTurnResult(null, null, "Completed independent work.", null, [], new(null, null, null), HarnessFinishReason.Completed));
                 });
                 await ExecuteLifecycleRun(f, TestWorkspaces.Create(root), f.Parent, executor, false, null);
@@ -204,12 +214,11 @@ public sealed partial class SubagentStoreTests
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@child", ("child", child.Id)));
             Assert.Equal(DBNull.Value, await f.Scalar("SELECT started_at FROM runs WHERE id=@child", ("child", child.Id)));
-            Assert.Contains("one-hour", (string)(await f.Scalar("SELECT cancellation_reason FROM subagent_tasks WHERE id=@child", ("child", child.Id)))!);
+            Assert.Contains("time limit", (string)(await f.Scalar("SELECT cancellation_reason FROM subagent_tasks WHERE id=@child", ("child", child.Id)))!);
             Assert.Equal(1L, await f.WakeCount(child.Id));
-            using var status = JsonDocument.Parse(await f.Store.StatusAsync(f.Parent, await f.Tool(f.Parent), child.Id, f.Token));
-            var report = Assert.Single(status.RootElement.GetProperty("subagents").EnumerateArray());
-            Assert.Equal("cancelled", report.GetProperty("status").GetString());
-            Assert.Contains("one-hour", report.GetProperty("summary").GetString());
+            var report = Assert.Single((await f.Status(child.Handle)).EnumerateArray());
+            Assert.Equal("cancelled", report.GetProperty("state").GetString());
+            Assert.Contains("time limit", report.GetProperty("error").GetString());
             Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM messages WHERE run_id=@child", ("child", child.Id)));
         });
     }

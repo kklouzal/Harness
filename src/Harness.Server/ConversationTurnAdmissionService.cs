@@ -165,7 +165,7 @@ internal sealed class ConversationTurnAdmissionService(
             || attachments.Distinct().Count() != attachments.Length)
             return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
-            SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=c.id),
+            SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM team_members WHERE conversation_id=c.id),
                 p.configuration->>'useFor'
             FROM conversations c
             INNER JOIN providers p

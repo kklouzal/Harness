@@ -91,7 +91,7 @@ internal static class CodingOverlay
             JOIN projects p ON p.id = b.project_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
             WHERE b.conversation_id = @conversation
-               OR b.conversation_id = (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation)
+               OR b.conversation_id = (SELECT parent_conversation_id FROM team_members WHERE conversation_id = @conversation)
             ORDER BY (b.conversation_id = @conversation) DESC
             LIMIT 1;
             """, connection, transaction))

@@ -272,8 +272,8 @@ internal sealed class RunExecutionSettlement
                         SELECT seed,seed FROM unnest(@seeds::uuid[]) seed
                         UNION
                         SELECT ancestor.origin,task.parent_conversation_id
-                        FROM ancestors ancestor JOIN subagent_tasks task
-                          ON task.child_conversation_id=ancestor.id AND task.owner_user_id=@owner
+                        FROM ancestors ancestor JOIN team_members task
+                          ON task.conversation_id=ancestor.id AND task.owner_user_id=@owner
                     )
                     SELECT CASE
                         WHEN EXISTS(SELECT 1 FROM ancestors

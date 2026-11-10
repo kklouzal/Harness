@@ -32,14 +32,14 @@ public sealed partial class SubagentStoreTests
                     turns++;
                     Assert.NotNull(request.Tools);
                     Assert.Equal(HarnessToolCatalog.ChildTools.Select(tool => tool.Name), request.Tools.Select(tool => tool.Name));
-                    Assert.DoesNotContain(request.Tools, tool => SubagentTools.IsKnown(tool.Name));
+                    Assert.DoesNotContain(request.Tools, tool => tool.Name == SubagentTools.SubagentName);
                     Assert.Contains("Original instructions", request.Messages[0].Content);
                     Assert.Contains(SubagentTools.SystemPrompt, request.Messages[0].Content);
                     // No workspace path crosses to the native worker, which has none (spec 9.2.2): its managed directory stands in.
                     if (inline) Assert.Null(request.WorkingDirectory);
                     var read = new HarnessToolCall("shared-read", FileTools.ReadName, "{\"path\":\"shared-evidence.txt\"}");
-                    var forbidden = new HarnessToolCall("nested-attempt", SubagentTools.CreateName,
-                        "{\"title\":\"Nested\",\"prompt\":\"Must never be created\"}");
+                    var forbidden = new HarnessToolCall("nested-attempt", SubagentTools.SubagentName,
+                        "{\"action\":\"create\",\"title\":\"Nested\",\"prompt\":\"Must never be created\"}");
                     if (inline)
                     {
                         var readResult = await request.OrderedToolCallback!(new(read, []), f.Token);

@@ -1124,7 +1124,7 @@ internal static class FeatureEndpoints
             RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                       (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
-                      (SELECT t.parent_conversation_id FROM subagent_tasks t WHERE t.child_conversation_id = c.id)
+                      (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = c.id)
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -1335,7 +1335,7 @@ internal static class FeatureEndpoints
                    c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
-            LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
+            LEFT JOIN team_members t ON t.conversation_id = c.id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
               AND NOT EXISTS (
                   SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
@@ -2316,7 +2316,7 @@ internal static class FeatureEndpoints
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
                 selected_model, reasoning_effort,
                 (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id),
-                (SELECT t.parent_conversation_id FROM subagent_tasks t WHERE t.child_conversation_id = conversations.id);
+                (SELECT t.parent_conversation_id FROM team_members t WHERE t.conversation_id = conversations.id);
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -2944,12 +2944,16 @@ internal static class FeatureEndpoints
             valid = Guid.TryParse(values.ToString(), out var id);
             return valid ? id : null;
         }
-        var subagentId = Selector(query["subagentId"], out var subagentValid);
         var toolExecutionId = Selector(query["toolExecutionId"], out var toolValid);
-        if (!subagentValid || !toolValid || subagentId is null == toolExecutionId is null
-            || query.Keys.Any(key => key is not ("subagentId" or "toolExecutionId")))
-            return Invalid("Give exactly one of subagentId or toolExecutionId as a UUID.");
-        var items = await subagents.ReadLinkedAsync(currentIdentity.User.Id, conversationId, subagentId, toolExecutionId, cancellationToken);
+        // A member by UUID, or by handle as a report names it.
+        var subagentValues = query["subagent"];
+        var subagent = subagentValues.Count == 1 ? subagentValues.ToString() : null;
+        var subagentValid = subagentValues.Count == 0
+            || (subagent is not null && (Guid.TryParse(subagent, out _) || SubagentTools.IsHandle(subagent)));
+        if (!subagentValid || !toolValid || subagent is null == toolExecutionId is null
+            || query.Keys.Any(key => key is not ("subagent" or "toolExecutionId")))
+            return Invalid("Give exactly one of subagent (a UUID or handle) or toolExecutionId (a UUID).");
+        var items = await subagents.ReadLinkedAsync(currentIdentity.User.Id, conversationId, subagent, toolExecutionId, cancellationToken);
         return items is null ? Results.NotFound() : Results.Ok(new { items });
     }
 
@@ -3372,7 +3376,7 @@ internal static class FeatureEndpoints
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, fixed at creation)
     /// and is null for an ordinary conversation; the web's Chat and Coding modes are split by it.
-    /// <c>ParentConversationId</c> is the delegating conversation of a subagent child (its <c>subagent_tasks</c>
+    /// <c>ParentConversationId</c> is the delegating conversation of a subagent child (its <c>team_members</c>
     /// row, fixed at creation) and null otherwise; the web shows a child only inside its parent.
     /// </summary>
     internal sealed record ConversationResponse(

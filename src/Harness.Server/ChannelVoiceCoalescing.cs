@@ -281,7 +281,7 @@ internal static class ChannelVoiceCoalescing
                    AND origin.native_conversation_id=@native_conversation
                    AND origin.native_thread_id IS NOT DISTINCT FROM @thread_id
                    AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
-                   AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+                   AND NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending')
                    -- An explicit context reset recorded after this turn was its cutoff or came later:

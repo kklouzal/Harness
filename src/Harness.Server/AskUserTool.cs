@@ -8,11 +8,6 @@ internal static class AskUserTool
     /// <summary>The one <c>intent</c>: a coding conversation in Plan mode asks the user to switch to Build mode.</summary>
     internal const string RequestBuildModeIntent = "request_build_mode";
 
-    internal const string ChildDescription =
-        "Report a blocking choice or missing authorization to the parent as one structured question (2..12 " +
-        "choices; free-form optional). Final tool: end this child. The parent receives the blocker; do not " +
-        "assume direct user interaction or new authority.";
-
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Call this to give someone choices to pick from (2..12, rendered as controls or numbered replies): " +
@@ -239,11 +234,10 @@ internal static class AskUserTool
     /// in a coding conversation's own run (not a subagent child) while it is in Plan mode. A refused
     /// call asks nothing, so the model can ask again without the intent.
     /// </summary>
-    internal static string? IntentRefusal(Arguments arguments, bool subagent, bool coding, CodingMode mode)
+    internal static string? IntentRefusal(Arguments arguments, bool coding, CodingMode mode)
     {
         if (arguments.Intent != RequestBuildModeIntent) return null;
-        var reason = subagent ? "a subagent cannot change its parent's mode; report the finished plan to the parent instead"
-            : !coding ? "this is not a coding conversation"
+        var reason = !coding ? "this is not a coding conversation"
             : mode != CodingMode.Plan ? "this conversation is already in Build mode, so you may change files now"
             : null;
         return reason is null ? null

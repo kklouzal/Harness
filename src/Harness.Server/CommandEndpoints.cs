@@ -274,7 +274,7 @@ internal static class CommandEndpoints
             FROM conversations c
             INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
-            LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
+            LEFT JOIN team_members t ON t.conversation_id = c.id
             WHERE c.id=@id AND c.owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);
@@ -429,7 +429,7 @@ internal sealed class WebRouteAuthority(Guid ownerUserId, Guid conversationId) :
                    p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
                    p.request_timeout_seconds, p.enabled, p.display_order,
                    p.embedding_dimensions, p.configuration::text,
-                   EXISTS(SELECT 1 FROM subagent_tasks t WHERE t.child_conversation_id=c.id)
+                   EXISTS(SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
             FROM conversations c
             INNER JOIN agents ag ON ag.id=c.agent_id AND ag.owner_user_id=c.owner_user_id
             INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)

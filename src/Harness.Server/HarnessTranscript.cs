@@ -170,13 +170,12 @@ internal static class HarnessToolCatalog
         AskUserTool.ToolDefinition
     }.Concat(SubagentTools.ToolDefinitions).ToArray());
 
+    // A subagent member (release 1: depth 1, so it cannot delegate) keeps team for its parent and loses subagent,
+    // yield_until (team wait is its timed wait) and ask_user (it asks its parent, who is the user's liaison).
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
         Array.AsReadOnly(All
-            .Where(tool => !tool.Name.StartsWith("subagent_", StringComparison.Ordinal)
-                && tool.Name != YieldUntilTool.Name)
-            .Select(tool => tool.Name == AskUserTool.Name
-                ? tool with { Description = AskUserTool.ChildDescription }
-                : tool).ToArray());
+            .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name))
+            .ToArray());
 
     // Known definitions support schema admission without advertising channel, coding or
     // language capabilities to conversations that do not currently have them.

@@ -600,8 +600,8 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text, cc.completed_at,
-                   EXISTS (SELECT 1 FROM subagent_tasks task
-                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
+                   EXISTS (SELECT 1 FROM team_members task
+                       WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
                    scope.id, {effortExpression}, c.agent_id, scope.evidence_epoch
             FROM conversations c
             INNER JOIN execution_scopes scope

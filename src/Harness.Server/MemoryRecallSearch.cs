@@ -120,7 +120,7 @@ internal sealed class MemoryRecallSearch(string connectionString)
             UNION SELECT sc.conversation_id FROM channel_binding_subconversations sc
                 JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
                 WHERE sc.owner_user_id = @owner AND b.multi_user
-            UNION SELECT task.child_conversation_id FROM subagent_tasks task WHERE task.owner_user_id = @owner
+            UNION SELECT task.conversation_id FROM team_members task WHERE task.owner_user_id = @owner
         ), eligible AS NOT MATERIALIZED (
             -- Inlined where it is used: each list checks only its nearest rows, in order, until it is full.
             SELECT am.memory_id, am.source_message_id, am.conversation_id, am.content, am.embedding,

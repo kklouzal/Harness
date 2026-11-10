@@ -373,8 +373,8 @@ internal sealed class ToolPairCompactionMaintenance(
                        WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
                          AND selected_run.conversation_id=c.id AND selected_run.execution_scope_id=scope.id
                    ) END, c.agent_id,
-                   EXISTS (SELECT 1 FROM subagent_tasks task
-                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
+                   EXISTS (SELECT 1 FROM team_members task
+                       WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'

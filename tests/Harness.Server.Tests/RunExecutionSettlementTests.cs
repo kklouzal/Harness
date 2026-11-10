@@ -677,9 +677,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
                 SELECT @tool,@owner,@agent,@conversation,@parent,1,1,'delegate',gen_random_uuid(),
                     'subagent_create','{}','subagent_create','succeeded',at,at,0 FROM (SELECT clock_timestamp() AS at) now;
+            INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id) VALUES(@run,@owner,@conversation,@conversation,@child,'task-1','Deletion lease child',@tool);
             INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
-                child_conversation_id,creation_tool_id,title)
-                SELECT @run,@owner,@conversation,@parent,execution_scope_id,@child,@tool,'Deletion lease child'
+                child_conversation_id,member_id)
+                SELECT @run,@owner,@conversation,@parent,execution_scope_id,@child,@run
                 FROM runs WHERE id=@parent;
             """, connection);
         command.Parameters.AddWithValue("parent", fixture.RunId);

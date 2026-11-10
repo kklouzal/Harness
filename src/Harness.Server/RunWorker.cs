@@ -598,10 +598,10 @@ internal sealed class RunWorker(
                       WITH RECURSIVE ancestors(id) AS (
                           SELECT r.conversation_id
                           UNION
-                          SELECT task.parent_conversation_id
-                          FROM subagent_tasks task JOIN ancestors ancestor
-                            ON task.child_conversation_id=ancestor.id
-                          WHERE task.owner_user_id=r.owner_user_id
+                          SELECT member.parent_conversation_id
+                          FROM team_members member JOIN ancestors ancestor
+                            ON member.conversation_id=ancestor.id
+                          WHERE member.owner_user_id=r.owner_user_id
                       )
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'running' AND r.provider_wait_since IS NOT NULL
@@ -624,10 +624,10 @@ internal sealed class RunWorker(
                       WITH RECURSIVE ancestors(id) AS (
                           SELECT r.conversation_id
                           UNION
-                          SELECT task.parent_conversation_id
-                          FROM subagent_tasks task JOIN ancestors ancestor
-                            ON task.child_conversation_id=ancestor.id
-                          WHERE task.owner_user_id=r.owner_user_id
+                          SELECT member.parent_conversation_id
+                          FROM team_members member JOIN ancestors ancestor
+                            ON member.conversation_id=ancestor.id
+                          WHERE member.owner_user_id=r.owner_user_id
                       )
                       SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND r.status = 'queued' AND NOT EXISTS (SELECT 1 FROM resumed)
@@ -638,9 +638,9 @@ internal sealed class RunWorker(
                         AND harness_channel_lineage_current(origin.binding_id, origin.route_generation, origin.connection_generation)))
                   AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
                       JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
-                      WHERE child.child_conversation_id=r.conversation_id AND
+                      WHERE child.id=r.id AND
                         (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                         OR child.created_at < clock_timestamp()-interval '1 hour'))
+                         OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
                 ORDER BY r.created_at, r.id
                 -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
                 -- (FOR KEY SHARE, for example a message inserted for it) does not make the claim skip it.
@@ -671,7 +671,7 @@ internal sealed class RunWorker(
                       r.provider_type, r.provider_base_url, r.provider_model,
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
                       r.provider_configuration::text, candidate.agent_id,
-                      candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
+                      candidate.isolated, (SELECT parent_conversation_id FROM team_members WHERE conversation_id=r.conversation_id),
                       r.step_limit,
                       {CompactedHistoryPayload.OmitSql("r.execution_scope_id")},
                       r.default_node_id, r.node_scope, r.disabled_tools,
@@ -712,14 +712,15 @@ internal sealed class RunWorker(
     // may have yielded while children finish. Each check is an admission
     // boundary, not a claim to undo admitted effects.
     // The owner's account is read live at every boundary this guards (spec 16.2): a provider request, a tool start, a frame.
-    internal const string ExecutionAuthoritySql = """
+    // A subagent activation (subagent_tasks, keyed by its run) is bounded by its own parent run and the activation limit.
+    internal const string ExecutionAuthoritySql = $"""
         run.status='running'
         AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
             JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
-            WHERE child.child_conversation_id=run.conversation_id AND
+            WHERE child.id=run.id AND
                 (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                 OR child.created_at < clock_timestamp()-interval '1 hour'))
+                 OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
         AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
             WHERE scheduled.run_id=run.id AND scheduled.cancellation_requested_at IS NOT NULL)
         """;
@@ -1696,7 +1697,7 @@ internal sealed class RunWorker(
                 contextTools, modelSupport.Images, new MediaViewBudget(MediaLimits.Resolve(provider, modelSupport).EncodedBudget), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
                 Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: nodeTools?.Media, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-                Ssh: ssh);
+                Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -2015,7 +2016,7 @@ internal sealed class RunWorker(
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
             ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools, Nodes: nodeSession, Media: mediaAdmission, ModelMediaLimits: modelSupport.MediaLimits, MediaLeases: mediaLeases,
-            Ssh: ssh);
+            Ssh: ssh, ReasoningEfforts: modelSupport.ReasoningEfforts);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -3315,7 +3316,7 @@ internal sealed class RunWorker(
         for (var index = 0; index < calls.Length - 1; index++)
         {
             if (calls[index].AskUser is null && calls[index].YieldUntil is null
-                && calls[index].ContextCompact is null && calls[index].Call.Name != SubagentTools.WaitName) continue;
+                && calls[index].ContextCompact is null && calls[index].Subagent?.Action != SubagentTools.Wait) continue;
             calls[index] = RejectAfterParsing(calls[index],
                 $"{calls[index].Call.Name} ends the provider segment, so it must be the final tool call in a turn; " +
                 "it was not run. Call it again as the last (or only) tool call after the other results arrive.");
@@ -3569,8 +3570,10 @@ internal sealed class RunWorker(
                 return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio);
             }
 
-            if (context.Claim.IsSubagent && call.Call.Name.StartsWith("subagent_", StringComparison.Ordinal))
-                throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
+            if (context.Claim.IsSubagent && call.Call.Name == SubagentTools.SubagentName)
+                throw new InvalidOperationException("Subagents cannot create or manage subagents; ask your parent with team send.");
+            if (context.Claim.IsSubagent && call.AskUser is not null)
+                throw new InvalidOperationException("A subagent has no user access: ask your parent with team send (to: parent), then team wait.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
                 throw new InvalidOperationException("A subagent cannot schedule its own continuation. Finish the assigned work or return a final summary explaining what is blocked.");
             if (call.Mcp is { } binding)
@@ -3656,21 +3659,23 @@ internal sealed class RunWorker(
                 NotifyChanged();
                 return new(content, Success: true);
             }
-            if (call.Subagent is not null)
+            if (call.Subagent is { } team)
             {
                 var store = context.Subagents ?? throw new InvalidOperationException("Subagents are unavailable for this run.");
-                if (call.Call.Name == SubagentTools.WaitName)
+                if (team.Action == SubagentTools.Wait)
                 {
-                    content = await store.WaitAsync(context.Claim, call.ExecutionId, cancellationToken);
+                    content = await store.WaitAsync(context.Claim, call.ExecutionId, team, cancellationToken);
                     NotifyChanged();
-                    return new(content, true, TerminalContent: "Waiting for delegated work to finish.");
+                    return new(content, true, TerminalContent: "Waiting for the team.");
                 }
-                content = call.Call.Name switch
+                content = team.Action switch
                 {
-                    SubagentTools.CreateName => await store.CreateAsync(context.Claim, call.ExecutionId, call.Subagent, cancellationToken),
-                    SubagentTools.StatusName => await store.StatusAsync(context.Claim, call.ExecutionId, call.Subagent.SubagentId, cancellationToken),
-                    SubagentTools.CancelName => await store.CancelAsync(context.Claim, call.ExecutionId, call.Subagent.SubagentId!.Value, cancellationToken),
-                    _ => throw new InvalidOperationException("Unknown subagent operation.")
+                    SubagentTools.Create => await store.CreateAsync(context.Claim, call.ExecutionId, team, context.ReasoningEfforts, cancellationToken),
+                    SubagentTools.Status => await store.StatusAsync(context.Claim, call.ExecutionId, team.Handles, cancellationToken),
+                    SubagentTools.Cancel => await store.CancelAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
+                    SubagentTools.Retire => await store.RetireAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
+                    SubagentTools.Send => await store.SendAsync(context.Claim, call.ExecutionId, team, cancellationToken),
+                    _ => throw new InvalidOperationException("Unknown team operation.")
                 };
                 NotifyChanged();
                 return new(content, true);
@@ -4324,7 +4329,7 @@ internal sealed class RunWorker(
                 error = result.Error;
             }
             else if (call.AskUser is not null
-                     && AskUserTool.IntentRefusal(call.AskUser, context.Claim.IsSubagent, context.Coding is not null,
+                     && AskUserTool.IntentRefusal(call.AskUser, context.Coding is not null,
                          context.Root.Mode) is { } refusal)
             {
                 content = ModelInputJson.Serialize(new { status = "refused", error = refusal });
@@ -4364,9 +4369,6 @@ internal sealed class RunWorker(
                 cancellationToken,
                 observedExecJobId);
             NotifyChanged();
-            if (context.Claim.IsSubagent && status == "succeeded" && call.AskUser is not null)
-                return new(content, true, TerminalContent: "[Subagent blocked: parent clarification required]\n"
-                    + AskUserTool.AssistantContent(AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)));
             var question = status == "succeeded" && call.AskUser is not null
                 ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
                 : null;
@@ -7258,7 +7260,9 @@ internal sealed class RunWorker(
         MediaAdmission? Media = null,
         ProviderMediaLimits? ModelMediaLimits = null,
         MediaMemoryLeases? MediaLeases = null,
-        SshService? Ssh = null)
+        SshService? Ssh = null,
+        // The provider model's reasoning efforts, which subagent create accepts (HarnessProviderModelSupport).
+        IReadOnlyList<string>? ReasoningEfforts = null)
     {
         internal string Workspace => Root.ServerPath;
         // What this run's provider and model may be sent (companion specification 16.3).
