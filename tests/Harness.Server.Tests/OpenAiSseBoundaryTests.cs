@@ -136,6 +136,34 @@ public sealed class OpenAiSseBoundaryTests
         }
     }
 
+    // Every SSE line must be strict UTF-8, comments included, whichever way reads split
+    // it; nothing of the bad line or after it reaches the run.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8192)]
+    public async Task InvalidUtf8AnywhereInTheStreamIsAProtocolViolation(int chunk)
+    {
+        var accepted = Encoding.UTF8.GetBytes(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"kept🌄\"},\"finish_reason\":null}]}\n\n");
+        byte[][] invalid =
+        [
+            [.. "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"bad"u8, 0xFF, .. "\"},\"finish_reason\":\"stop\"}]}\n\n"u8],
+            [.. ":comment "u8, 0xC3, 0x28, .. "\n"u8],
+            // A sequence cut off by the line's end (a truncated four-byte emoji).
+            [.. "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x"u8, 0xF0, 0x9F, 0x8C, .. "\n\n"u8]
+        ];
+        foreach (var bad in invalid)
+        {
+            var output = new List<string>();
+            var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+                OpenAiChatStreamParser.ParseAsync(new ShortReadStream([.. accepted, .. bad, .. Encoding.UTF8.GetBytes(Done)], chunk),
+                    (delta, _) => { output.Add(delta); return ValueTask.CompletedTask; }));
+            Assert.Equal("llama.cpp returned invalid UTF-8 in its SSE stream.", failure.Message);
+            Assert.Equal("kept🌄", failure.PartialTurn.Content);
+            Assert.Equal(["kept🌄"], output);
+        }
+    }
+
     // The line limit counts every byte before the newline, a trailing CR included,
     // wherever the reads split the line.
     [Theory]

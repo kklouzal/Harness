@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Unicode;
 
 internal enum OpenAiChatTelemetryDialect
 {
@@ -17,7 +19,13 @@ internal static class OpenAiChatStreamParser
     internal const int MaxFrameBytes = 262_144;
     internal const int MaxToolCallFieldLength = HarnessProviderLimits.MaxToolCallIdLength;
     internal const int MaxToolArgumentsBytes = HarnessProviderLimits.MaxToolArgumentsBytes;
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly JsonDocumentOptions ChunkJsonOptions = new()
+    {
+        AllowTrailingCommas = false,
+        AllowDuplicateProperties = false,
+        CommentHandling = JsonCommentHandling.Disallow,
+        MaxDepth = 32
+    };
 
     internal static async Task<ProviderTurn> ParseAsync(
         Stream stream,
@@ -39,7 +47,9 @@ internal static class OpenAiChatStreamParser
             () => Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit."),
             serverOwnsMarkup: telemetryDialect == OpenAiChatTelemetryDialect.TensorFold);
         var calls = new List<ToolCallBuilder>();
-        var frame = new StringBuilder();
+        // The pending event's data as UTF-8, parsed in place: SSE lines are never
+        // decoded to strings, so a chunk costs one copy into this buffer.
+        var frame = new ArrayBufferWriter<byte>(1_024);
         var lineBytes = new List<byte>(1024);
         var buffer = new byte[8_192];
         var totalBytes = 0;
@@ -64,10 +74,9 @@ internal static class OpenAiChatStreamParser
                 }
                 if (read == 0)
                 {
-                    if (!state.SawDone && lineBytes.Count != 0)
-                    {
-                        await ProcessLine(DecodeLine(CollectionsMarshal.AsSpan(lineBytes), providerLabel), frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
-                    }
+                    if (!state.SawDone && lineBytes.Count != 0
+                        && AcceptLine(CollectionsMarshal.AsSpan(lineBytes), frame, state, providerLabel, cancellationToken))
+                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     break;
                 }
 
@@ -77,7 +86,7 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, $"response exceeded the {maxStreamBytes}-byte stream limit.");
                 totalBytes += read;
 
-                // Scan whole line segments: a line inside this read is decoded
+                // Scan whole line segments: a line inside this read is taken
                 // straight from the buffer; only a line split across reads is
                 // carried in lineBytes. Lines are processed in arrival order.
                 for (var offset = 0; offset < read;)
@@ -97,16 +106,18 @@ internal static class OpenAiChatStreamParser
                         lineBytes.AddRange(buffer.AsSpan(offset, length));
                         break;
                     }
-                    string line;
-                    if (lineBytes.Count == 0) line = DecodeLine(buffer.AsSpan(offset, length), providerLabel);
+                    bool frameComplete;
+                    if (lineBytes.Count == 0)
+                        frameComplete = AcceptLine(buffer.AsSpan(offset, length), frame, state, providerLabel, cancellationToken);
                     else
                     {
                         lineBytes.AddRange(buffer.AsSpan(offset, length));
-                        line = DecodeLine(CollectionsMarshal.AsSpan(lineBytes), providerLabel);
+                        frameComplete = AcceptLine(CollectionsMarshal.AsSpan(lineBytes), frame, state, providerLabel, cancellationToken);
                         lineBytes.Clear();
                     }
                     offset += length + 1;
-                    await ProcessLine(line, frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                    if (frameComplete)
+                        await DispatchFrame(frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                 }
             }
 
@@ -224,16 +235,43 @@ internal static class OpenAiChatStreamParser
         emissions.Clear();
     }
 
-    private static string DecodeLine(ReadOnlySpan<byte> bytes, string providerLabel)
+    // One SSE line (without its newline). Returns true when a blank line ends an
+    // event that carried data, which is then in frame. Lines must be strict UTF-8,
+    // so every byte the parser keeps or decodes later is valid.
+    private static bool AcceptLine(
+        ReadOnlySpan<byte> line,
+        ArrayBufferWriter<byte> frame,
+        ParserState state,
+        string providerLabel,
+        CancellationToken cancellationToken)
     {
-        if (bytes.Length > 0 && bytes[^1] == (byte)'\r') bytes = bytes[..^1];
-        try { return StrictUtf8.GetString(bytes); }
-        catch (DecoderFallbackException) { throw Protocol(providerLabel, "returned invalid UTF-8 in its SSE stream."); }
+        cancellationToken.ThrowIfCancellationRequested();
+        if (line.Length > 0 && line[^1] == (byte)'\r') line = line[..^1];
+        if (!Utf8.IsValid(line)) throw Protocol(providerLabel, "returned invalid UTF-8 in its SSE stream.");
+        if (state.SawDone)
+        {
+            if (line.Length != 0) throw Protocol(providerLabel, "returned data after [DONE].");
+            return false;
+        }
+
+        if (line.Length == 0) return state.HasFrameData;
+        if (line[0] == (byte)':') return false;
+        if (!line.StartsWith("data:"u8))
+            throw Protocol(providerLabel, "returned an unsupported SSE field.");
+        var value = line.Length > 5 && line[5] == (byte)' ' ? line[6..] : line[5..];
+        // Count only this value and the exact SSE inter-line newline, before
+        // growing the frame; never recount the accumulated payload.
+        var separatorBytes = state.HasFrameData ? 1 : 0;
+        if (value.Length > MaxFrameBytes - frame.WrittenCount - separatorBytes)
+            throw Protocol(providerLabel, $"SSE frame exceeded the {MaxFrameBytes}-byte limit.");
+        if (state.HasFrameData) frame.Write("\n"u8);
+        frame.Write(value);
+        state.HasFrameData = true;
+        return false;
     }
 
-    private static async ValueTask ProcessLine(
-        string line,
-        StringBuilder frame,
+    private static async ValueTask DispatchFrame(
+        ArrayBufferWriter<byte> frame,
         ParserState state,
         ReasoningMarkupNormalizer text,
         List<ToolCallBuilder> calls,
@@ -246,50 +284,24 @@ internal static class OpenAiChatStreamParser
         string providerLabel,
         Func<double>? onFirstOutput)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (state.SawDone)
+        state.HasFrameData = false;
+        try
         {
-            if (line.Length != 0) throw Protocol(providerLabel, "returned data after [DONE].");
-            return;
-        }
-
-        if (line.Length == 0)
-        {
-            if (!state.HasFrameData) return;
-            var data = frame.ToString();
-            frame.Clear();
-            state.HasFrameData = false;
-            state.FrameBytes = 0;
-            if (data == "[DONE]")
+            if (frame.WrittenSpan.SequenceEqual("[DONE]"u8))
             {
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, text, calls, onContentDelta,
+            // The document reads the frame in place, so the frame is reset only after it is disposed.
+            await ParseChunk(frame.WrittenMemory, state, text, calls, onContentDelta,
                 onReasoningDelta, onToolCallStarted, onProviderProgress,
                 telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
-            return;
         }
-
-        if (line[0] == ':') return;
-        if (!line.StartsWith("data:", StringComparison.Ordinal))
-            throw Protocol(providerLabel, "returned an unsupported SSE field.");
-        var value = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
-        // Strict line decoding guarantees valid Unicode. Count only this value
-        // and the exact SSE inter-line newline, before growing the frame; never
-        // recopy/recount the accumulated payload on every data line.
-        var valueBytes = Encoding.UTF8.GetByteCount(value);
-        var separatorBytes = state.HasFrameData ? 1 : 0;
-        if (valueBytes > MaxFrameBytes - state.FrameBytes - separatorBytes)
-            throw Protocol(providerLabel, $"SSE frame exceeded the {MaxFrameBytes}-byte limit.");
-        if (state.HasFrameData) frame.Append('\n');
-        frame.Append(value);
-        state.FrameBytes += valueBytes + separatorBytes;
-        state.HasFrameData = true;
+        finally { frame.ResetWrittenCount(); }
     }
 
     private static async ValueTask ParseChunk(
-        string json,
+        ReadOnlyMemory<byte> json,
         ParserState state,
         ReasoningMarkupNormalizer text,
         List<ToolCallBuilder> calls,
@@ -305,13 +317,7 @@ internal static class OpenAiChatStreamParser
         JsonDocument document;
         try
         {
-            document = JsonDocument.Parse(json, new JsonDocumentOptions
-            {
-                AllowTrailingCommas = false,
-                AllowDuplicateProperties = false,
-                CommentHandling = JsonCommentHandling.Disallow,
-                MaxDepth = 32
-            });
+            document = JsonDocument.Parse(json, ChunkJsonOptions);
         }
         catch (JsonException exception) { throw Protocol(providerLabel, "returned invalid JSON in an SSE chunk.", exception); }
         using (document)
@@ -923,7 +929,6 @@ internal static class OpenAiChatStreamParser
     private sealed class ParserState
     {
         internal bool HasFrameData;
-        internal int FrameBytes;
         internal bool SawDone;
         internal bool SawFinish;
         internal bool SawRole;
