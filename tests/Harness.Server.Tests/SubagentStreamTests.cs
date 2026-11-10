@@ -19,10 +19,12 @@ public sealed partial class ConversationEventsTests
             PostgresTestSupport.Configuration(connectionString, $"sse-subagents-{Guid.NewGuid():N}", "SSE Subagent Owner"));
         var stranger = await TestDatabase.InitializeAsync(
             PostgresTestSupport.Configuration(connectionString, $"sse-subagents-other-{Guid.NewGuid():N}", "SSE Subagent Stranger"));
+        // SubagentStore cancels a retiring member's jobs through ExecJobStore, which resolves execution roots.
+        var workspace = Directory.CreateTempSubdirectory("harness-sse-subagents-").FullName;
         try
         {
-            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
-            await using var strangerFactory = new DatabaseApplicationFactory(connectionString, stranger);
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, workspace);
+            await using var strangerFactory = new DatabaseApplicationFactory(connectionString, stranger, workspace);
             using var client = factory.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
             using var strangerClient = strangerFactory.CreateClient();
@@ -161,6 +163,7 @@ public sealed partial class ConversationEventsTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, stranger.Id);
+            Directory.Delete(workspace, recursive: true);
         }
     }
 }

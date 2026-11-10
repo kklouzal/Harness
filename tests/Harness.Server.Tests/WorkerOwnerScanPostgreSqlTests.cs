@@ -138,9 +138,10 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                 WHERE scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner);
             DELETE FROM memory_index_jobs WHERE owner_user_id=@owner;
             """);
-        // The busy owner's subagent is reported but a job notice in its conversation still waits to be routed; the disabled
-        // owner's subagent is unreported, and it has a device job still running.
-        await fixture.SubagentAsync(busy, reported: true, notice: true);
+        // The busy owner's subagent is reported but live (resumable, retiring later), and a background job's notice in its
+        // conversation is still to be delivered (schema 15: it wakes the member); the disabled owner's subagent is unreported,
+        // and it has a device job still running.
+        await fixture.SubagentAsync(busy, reported: true, notice: true, retired: false);
         await fixture.SubagentAsync(disabled, reported: false, notice: false);
         await fixture.SqlAsync(disabled, """
             INSERT INTO companion_devices (id, owner_user_id, state, hostname, platform, public_key_spki, spki_sha256, registered_at,
@@ -161,7 +162,10 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         var cs = fixture.ConnectionString;
         Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithGoalEvidenceAsync(cs, token));
         Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithMemoryIndexJobsAsync(cs, token));
+        // The subagent pass retires the busy owner's live member later and reports the disabled owner's; the wake scheduler's
+        // pass delivers the member's job notice (its lister names every active owner with an undelivered wake).
         Assert.Equal(new[] { busy, disabled }.Order(), (await AccountDirectory.OwnersWithSubagentWorkAsync(cs, token)).Order());
+        Assert.Equal(new[] { busy }, await AccountDirectory.OwnersWithPendingWakesAsync(cs, token));
         Assert.Equal(new[] { disabled }, await fixture.ScalarAsync<Guid[]>("SELECT array_agg(id) FROM harness_owners_with_device_jobs() AS id"));
     }
 
@@ -304,7 +308,8 @@ public sealed class WorkerOwnerScanPostgreSqlTests
         }
 
         // A subagent of the owner's newest conversation; with a notice, an undelivered job notice waits in its conversation.
-        internal async Task SubagentAsync(Guid owner, bool reported, bool notice)
+        // retired: by default a reported member has retired.
+        internal async Task SubagentAsync(Guid owner, bool reported, bool notice, bool? retired = null)
         {
             Guid parentRun = Guid.NewGuid(), child = Guid.NewGuid(), childRun = Guid.NewGuid();
             await SqlAsync(owner, """
@@ -319,7 +324,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                     VALUES (@child_run, @owner, @child, 'succeeded', clock_timestamp());
                 -- A reported child has also retired: a live member would be work (its retirement is due later).
                 INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id,retired_at)
-                    VALUES(@child_run,@owner,@conversation,@conversation,@child,'task-1','Child',@tool,CASE WHEN @reported THEN clock_timestamp() END);
+                    VALUES(@child_run,@owner,@conversation,@conversation,@child,'task-1','Child',@tool,CASE WHEN @retired THEN clock_timestamp() END);
                 INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id,
                         child_conversation_id, member_id, settled_at, summary, reported_at)
                     SELECT @child_run, @owner, @conversation, @parent_run, execution_scope_id, @child, @child_run,
@@ -328,7 +333,7 @@ public sealed class WorkerOwnerScanPostgreSqlTests
                 INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
                     SELECT gen_random_uuid(), @owner, @child, 'exec_job', gen_random_uuid(), 'Job finished.', clock_timestamp() WHERE @notice;
                 """, ("parent_run", parentRun), ("tool", Guid.NewGuid()), ("child", child), ("child_run", childRun),
-                ("reported", reported), ("notice", notice));
+                ("reported", reported), ("notice", notice), ("retired", retired ?? reported));
         }
 
         internal Task DeleteWakesAsync(Guid owner) =>
