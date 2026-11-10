@@ -472,24 +472,17 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
 
     // A rebase that stops on a conflict writes CHERRY_PICK_HEAD (and REBASE_HEAD, the same commit) and deletes the former
     // at once. Deleting a ref takes the repository's packed-refs lock, which a worktree root's sandbox keeps read-only (D2),
-    // so the deletion fails silently and CHERRY_PICK_HEAD outlives the rebase. git_sync neutralizes it where it stops
-    // (NeutralizeCherryPickHeadAsync); an agent's own rebase, or one stopped before that, leaves it naming REBASE_HEAD's
-    // commit. Once no rebase is in progress, either is a leftover, not a cherry-pick (REBASE_HEAD stays after any rebase in
-    // plain git too).
+    // so the deletion fails and CHERRY_PICK_HEAD outlives the rebase. Where git_sync's rebase stops, Harness deletes it
+    // (RemoveCherryPickHead); an agent's own rebase in exec leaves it naming REBASE_HEAD's commit. Once no rebase is in
+    // progress, that is a leftover, not a cherry-pick (REBASE_HEAD stays after any rebase in plain git too).
     private static bool IsRebaseLeftover(string serverAdministration)
     {
         if (SyncInProgress(serverAdministration, merge: false)) return false;
         var cherryPick = ReadPseudoref(Path.Combine(serverAdministration, "CHERRY_PICK_HEAD"));
-        return cherryPick == NeutralizedPseudoref
-               || cherryPick is { Length: 40 or 64 } && cherryPick == ReadPseudoref(Path.Combine(serverAdministration, "REBASE_HEAD"));
+        return cherryPick is not null && cherryPick == ReadPseudoref(Path.Combine(serverAdministration, "REBASE_HEAD"));
     }
 
-    // Where a neutralized pseudoref points: a ref Harness never creates, so the pseudoref does not resolve and git reads it as
-    // absent (refs_ref_exists), as it would read a deleted one.
-    internal const string RemovedPseudorefTarget = "refs/harness/removed-pseudoref";
-    private const string NeutralizedPseudoref = "ref: " + RemovedPseudorefTarget;
-
-    // A pseudoref file's content (an object name, or "ref: <target>"; bounded: the directory is agent-writable), or null.
+    // The object name a pseudoref file holds (bounded: the directory is agent-writable), or null.
     private static string? ReadPseudoref(string path)
     {
         try
@@ -498,8 +491,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             var buffer = new byte[128];
             var read = file.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
             var text = Encoding.ASCII.GetString(buffer, 0, read).Trim();
-            return read < buffer.Length && (text == NeutralizedPseudoref || text.Length is 40 or 64 && text.All(char.IsAsciiHexDigitLower))
-                ? text : null;
+            return read < buffer.Length && text.Length is 40 or 64 && text.All(char.IsAsciiHexDigitLower) ? text : null;
         }
         catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
         {
@@ -508,18 +500,19 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     }
 
     /// <summary>
-    /// While git_sync's rebase is stopped: the CHERRY_PICK_HEAD the stop wrote, which git meant to delete at once and could not
-    /// (packed-refs is read-only under a worktree root's sandbox), becomes a symbolic ref to a ref that does not exist. Git
-    /// then reads it as absent, as after the deletion it intended. Left as it was, rebase --continue on a resolution that
-    /// leaves the commit empty failed for good ("could not remove CHERRY_PICK_HEAD": it deletes it before moving on), so the
-    /// sync could never finish. Writing a pseudoref needs only its own lock in the worktree's git directory.
+    /// While git_sync's rebase is stopped: deletes the CHERRY_PICK_HEAD the stop wrote, which git meant to delete at once and
+    /// could not (packed-refs is read-only under a worktree root's sandbox). Left there, rebase --continue on a resolution that
+    /// leaves the commit empty failed for good ("could not remove CHERRY_PICK_HEAD": it deletes it before moving on). Git keeps
+    /// no state in it during a rebase (it deletes it at every stop), so the server removes the per-worktree file itself:
+    /// unlinkat on the worktree's git directory, opened without following links (its parent is not agent-writable; the
+    /// entry itself may be anything, and unlinking removes only the entry). The caller holds the worktree's git lane.
     /// </summary>
-    private async Task NeutralizeCherryPickHeadAsync(ExecRootDescriptor root, string serverAdministration, CancellationToken token)
+    private static void RemoveCherryPickHead(string serverAdministration)
     {
-        if (!SyncInProgress(serverAdministration, merge: false)
-            || ReadPseudoref(Path.Combine(serverAdministration, "CHERRY_PICK_HEAD")) is not { Length: 40 or 64 })
-            return;
-        await RequireAsync(root, ["symbolic-ref", "CHERRY_PICK_HEAD", RemovedPseudorefTarget], token: token);
+        if (!SyncInProgress(serverAdministration, merge: false)) return;
+        using var administration = WorkspaceFileSystem.OpenExistingDirectoryChain(Path.GetDirectoryName(serverAdministration)!,
+            [Path.GetFileName(serverAdministration)]);
+        administration.TryDeleteFile("CHERRY_PICK_HEAD");
     }
 
     // Sync -----------------------------------------------------------------------------------------
@@ -545,8 +538,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         if (merge)
             return await SyncOutcomeAsync(root, serverAdministration, merge,
                 await RunAsync(root, ["commit", "--no-edit", "--quiet"], identity, token: token, timeout: MaintenanceTimeout), token);
-        // A rebase stopped before CHERRY_PICK_HEAD was neutralized at the stop (SyncOutcomeAsync) is neutralized now.
-        await NeutralizeCherryPickHeadAsync(root, serverAdministration, token);
+        // A rebase stopped before Harness removed CHERRY_PICK_HEAD at the stop (SyncOutcomeAsync) loses it now.
+        RemoveCherryPickHead(serverAdministration);
         // A resolution that leaves the stopped commit empty (its changes are already in the base branch): rebase --continue
         // drops that commit, which the outcome says.
         var empty = await LeavesCommitEmptyAsync(root, token);
@@ -639,7 +632,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     {
         if (root.ProjectId is { } project) await RequireProjectTreeAsync(root.OwnerUserId, project, token);
         if (!SyncInProgress(serverAdministration, merge)) return;
-        if (!merge) await NeutralizeCherryPickHeadAsync(root, serverAdministration, token);
+        if (!merge) RemoveCherryPickHead(serverAdministration);
         await RequireAsync(root, merge ? ["merge", "--abort"] : ["rebase", "--abort"], token: token, timeout: MaintenanceTimeout);
     }
 
@@ -655,7 +648,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             if (result.Status == "succeeded") return new("completed", [], null);
             throw Failure(merge ? "merge" : "rebase", result);
         }
-        if (!merge) await NeutralizeCherryPickHeadAsync(root, serverAdministration, token);
+        if (!merge) RemoveCherryPickHead(serverAdministration);
         var conflicts = await ConflictedPathsAsync(root, token);
         return new("conflicts", conflicts, conflicts.Count == 0
             ? TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(result.Stderr).Trim(), 500)

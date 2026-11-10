@@ -141,7 +141,8 @@ would change in the source and the member's commits not reachable from its last 
 `unmerged`, and the team list shows it.
 
 **Merge (squash).** `git_sync start source: <handle>` needs a clean parent worktree on its branch, no sync in progress and a
-member that is not running (no activation queued, running or unsettled). Under the parent's git lane (then the member's,
+member that is not running (no activation queued, running or unsettled) and not stopped in its own `git_sync` (refused,
+naming the member: its worktree would hold conflict markers; the parent asks it with `team send` to continue or abort). Under the parent's git lane (then the member's,
 briefly, to capture its tree) it claims the merge in `coding_conversations` (`sync_operation = 'squash'`,
 `sync_source_conversation_id`; the claim also defers the member's retirement), writes a squash commit whose tree is the
 member's work and whose first parent is the member's **last merged state** (`project_branches.squashed_commit`, initially the
