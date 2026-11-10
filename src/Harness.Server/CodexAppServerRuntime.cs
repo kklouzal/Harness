@@ -163,6 +163,7 @@ internal sealed class CodexAppServerRuntime(
     {
         const int maxModels = 1_000;
         const int maxPages = 32;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
         try
@@ -225,6 +226,15 @@ internal sealed class CodexAppServerRuntime(
         }
         catch (OperationCanceledException exception) when (
             !cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
+        }
+        // Each request's timeout starts after the discovery deadline, so it cannot expire first; but a starved thread
+        // pool can run its timer callback before the deadline's. Once the discovery budget has elapsed, the
+        // discovery deadline is what expired, whichever callback ran first.
+        catch (TimeoutException exception) when (
+            !cancellationToken.IsCancellationRequested
+            && System.Diagnostics.Stopwatch.GetElapsedTime(started) >= timeout)
         {
             throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
         }
