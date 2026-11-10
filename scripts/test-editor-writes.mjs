@@ -220,6 +220,8 @@ async function scenario(name, view, body, configure = () => {}) {
     if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
     if (p === '/api/storage') return json({ error: 'Storage outside this fixture.' }, 503)
     if (p === '/api/skills/settings') return json({ mode: 'shadow' })
+    if (p === '/api/settings/subagents') return json({ activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60,
+      retirementMinutes: 60, waitTimeoutMinutes: 60, revision: 0 })
     if (p === '/api/goal-ledger/status') return json({ mode: 'shadow', observes: true, activeForAll: false,
       canaryConversationCount: 0, canaryOwnerCount: 0, providerConfigured: false, providerEligible: false,
       providerId: null, providerName: null, providerModel: null })

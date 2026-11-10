@@ -33,6 +33,8 @@ try {
   let saveFailure = 0, failStatus = false
   let skillMode = 'shadow', skillGets = 0, holdSkillPut = false, releaseSkillPut = null
   const skillPuts = [], failedRequests = []
+  let subagentSettings = { activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60, revision: 3 }
+  const subagentPuts = []
   page.on('requestfailed', request => failedRequests.push(request.method() + ' ' + new URL(request.url()).pathname))
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
@@ -47,6 +49,15 @@ try {
         settings = { ...values, revision: expectedRevision + 1 }
       }
       return route.fulfill({ json: settings })
+    }
+    // Settings → Runtime → Subagents (SubagentSettings.cs): the limits with their own revision.
+    if (pathname === '/api/settings/subagents') {
+      if (request.method() === 'PUT') {
+        const body = request.postDataJSON(); subagentPuts.push(body)
+        if (body.revision !== subagentSettings.revision) return route.fulfill({ status: 409, json: { error: 'Settings changed since they were loaded. Refresh and try again.' } })
+        subagentSettings = { ...body, revision: body.revision + 1 }
+      }
+      return route.fulfill({ json: subagentSettings })
     }
     if (pathname === '/api/goal-ledger/status') return failStatus
       ? route.fulfill({ status: 503, json: { error: 'Controlled status refresh failure' } })
@@ -132,6 +143,25 @@ try {
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
   assert.equal(puts.at(-1).reservedCompletionTokens, 5000)
   checks.push('Unsaved runtime edits survive leaving and reopening Settings while their revision is current, and then save')
+  const subagents = page.locator('form', { has: page.getByRole('heading', { name: 'Subagents' }) })
+  const activeChildren = subagents.getByLabel('Active subagents per agent', { exact: true })
+  const saveSubagents = subagents.getByRole('button', { name: 'Save subagent limits', exact: true })
+  await activeChildren.waitFor()
+  assert.equal(await activeChildren.inputValue(), '4')
+  assert.equal(await subagents.getByLabel('Retire after inactivity', { exact: true }).inputValue(), '60')
+  await activeChildren.fill('17')
+  await subagents.getByRole('alert').filter({ hasText: 'Active subagents per agent must be a whole number from 1 to 16.' }).waitFor()
+  assert.equal(await saveSubagents.isDisabled(), true)
+  assert.equal(subagentPuts.length, 0)
+  await activeChildren.fill('6'); await saveSubagents.click()
+  await subagents.getByRole('status').filter({ hasText: 'Saved.' }).waitFor()
+  assert.deepEqual(subagentPuts.at(-1), { activeChildrenPerAgent: 6, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60, revision: 3 })
+  assert.equal(subagentSettings.revision, 4)
+  subagentSettings = { ...subagentSettings, revision: 9 }
+  await activeChildren.fill('5'); await saveSubagents.click()
+  await subagents.getByRole('alert').filter({ hasText: 'Settings changed since they were loaded' }).waitFor()
+  assert.equal(subagentSettings.activeChildrenPerAgent, 6)
+  checks.push('Subagent limits load, refuse an out-of-range value before saving, save with their own revision, and report a conflict')
   const skillSelect = page.getByLabel('Skill use across all agents', { exact: true })
   await skillSelect.waitFor()
   for (let tries = 0; await skillSelect.isDisabled(); tries++) { assert.ok(tries < 500, 'skill mode loads'); await page.waitForTimeout(20) }
