@@ -315,6 +315,42 @@ public sealed class GitEngineTests : IDisposable
         return (conversation, build, worktree, mainTip);
     }
 
+    // A resolution that keeps the base branch's version leaves the stopped commit empty. rebase --continue then failed for
+    // good ("could not remove CHERRY_PICK_HEAD": the sandbox keeps packed-refs read-only, so git cannot delete it) and
+    // git_sync reported conflicts without files. The stop's CHERRY_PICK_HEAD is now neutralized, git drops the empty commit
+    // as it would outside the sandbox, and the outcome says so. A merge records its merge commit as is. A conflict still
+    // marked is never passed over.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SyncContinueDropsACommitTheResolutionLeftEmpty(bool merge)
+    {
+        SkipWithoutGit();
+        var (conversation, build, worktree, mainTip) = await DivergedAsync("branch\n");
+        var administration = _fixture.Administration(conversation);
+        var identity = _fixture.Engine.AgentIdentity("Agent", _fixture.AgentId);
+        Assert.Equal("conflicts", (await _fixture.Engine.StartSyncAsync(build, administration, "main", merge, "harness/sync-1234abcd",
+            identity, Token)).Status);
+        var marked = await _fixture.Engine.ContinueSyncAsync(build, administration, merge, identity, Token);
+        Assert.Equal(["shared.txt"], marked.Conflicts); // Markers remain: nothing is skipped.
+        Assert.True(GitEngine.SyncInProgress(administration, merge));
+
+        await File.WriteAllTextAsync(Path.Combine(worktree, "shared.txt"), "main\n", Token);
+        var finished = await _fixture.Engine.ContinueSyncAsync(build, administration, merge, identity, Token);
+        Assert.True(finished.Status == "completed", finished.Message);
+        Assert.False(GitEngine.SyncInProgress(administration, merge));
+        Assert.Equal("refs/heads/harness/sync-1234abcd", await _fixture.Engine.CurrentBranchAsync(build, Token));
+        Assert.True(await _fixture.Engine.IsAncestorAsync(build, mainTip, "HEAD", Token));
+        Assert.Equal("main\n", await File.ReadAllTextAsync(Path.Combine(worktree, "shared.txt"), Token));
+        if (merge) Assert.Null(finished.Message);
+        else
+        {
+            Assert.Contains("dropped", finished.Message, StringComparison.Ordinal);
+            Assert.Equal(mainTip, await _fixture.Engine.HeadAsync(build, Token)); // Its only commit is gone.
+        }
+        Assert.Empty(await _fixture.Engine.CheckInvariantsAsync(build, administration, "harness/sync-1234abcd", "main", null, null, Token));
+    }
+
     [Fact]
     public async Task SyncRebaseReportsConflictsThenContinuesAndAbortRestoresTheBranch()
     {

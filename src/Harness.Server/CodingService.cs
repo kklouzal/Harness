@@ -1494,13 +1494,10 @@ internal sealed partial class CodingService(
         return new(stats, text, truncated, tree.OmittedFiles);
     }
 
-    internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken)
-    {
-        var result = await engine.RunAsync(worktree.Root, ["merge-base", $"refs/heads/{worktree.Branch.BaseBranch}", "HEAD"],
-            token: cancellationToken);
-        return result.Status == "succeeded" ? Encoding.UTF8.GetString(result.Stdout).Trim()
-            : throw new GitOperationException($"This branch shares no history with {worktree.Branch.BaseBranch}.");
-    }
+    // The diff base "base": no common history is an error here (GitEngine.MergeBaseAsync returns null for it).
+    internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken) =>
+        await engine.MergeBaseAsync(worktree.Root, $"refs/heads/{worktree.Branch.BaseBranch}", "HEAD", cancellationToken)
+        ?? throw new GitOperationException($"This branch shares no history with {worktree.Branch.BaseBranch}.");
 
     /// <summary>
     /// git_sync (GAP-REPORT §4.4): brings the base branch (the default branch, or an isolated subagent's source branch)
@@ -1519,6 +1516,11 @@ internal sealed partial class CodingService(
         bool merge;
         if (action != "start" && branch.SyncOperation == "squash")
             return await ContinueOrAbortSquashAsync(worktree, branch, action, runId, runSequence, agentName, cancellationToken);
+        // An isolated member whose parent is merging its branch (a squash left in conflicts) syncs after that merge ends: the
+        // merge records the member's merged state when it completes, which a sync now would leave behind (RecordSyncedSourceAsync).
+        if (action != "abort" && await IsBeingMergedAsync(branch, cancellationToken))
+            throw new CodingConflictException("Your parent is merging your branch (its git_sync is in conflicts); sync after it continues or " +
+                "aborts that merge. Nothing was changed.");
         switch (action)
         {
             case "start":
@@ -1561,7 +1563,10 @@ internal sealed partial class CodingService(
             await Store.InsertCheckpointAsync(worktree.Branch.OwnerUserId, new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
                 head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.BaseBranch}", 0, 0, 0, []),
                 cancellationToken);
-            outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.BaseBranch}." };
+            outcome = outcome with
+            {
+                Message = $"{branch.BranchName} now contains {branch.BaseBranch}." + (outcome.Message is null ? "" : " " + outcome.Message)
+            };
         }
         // An isolated member now contains its parent's branch: its next merge into it starts from there.
         if (outcome.Status is "completed" or "up_to_date") await RecordSyncedSourceAsync(worktree, branch, cancellationToken);

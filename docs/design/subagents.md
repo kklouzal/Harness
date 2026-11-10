@@ -154,7 +154,8 @@ the member's own new work is applied; the parent's later changes are never rever
 merge of its source branch, or one finding it already contained) also moves `squashed_commit` forward, to the graph merge
 base of its branch and the source branch (the source commit it now contains; never to one the recorded state contains): the
 next merge, its review diff and the unmerged record start there, so conflicts the member resolved against its parent are
-not raised again and the parent's own changes are not shown as the member's.
+not raised again and the parent's own changes are not shown as the member's. It is a compare-and-set on the state read; a
+member's sync is refused while its parent merges from it (a squash left in conflicts), whose completion records the state.
 
 **Reminders.** The subagent sweep (`SubagentWorktrees.RemindDueAsync`) reminds a parent of idle isolated members with
 unmerged work at 1/2, 3/4 and 11/12 of the retirement setting after their last activity (30, 45 and 55 minutes of 60);
