@@ -153,7 +153,7 @@ public sealed partial class SubagentStoreTests
     }
 
     [PostgreSqlFact]
-    public async Task TheListsTeamMessagesVersionChangesExactlyWithTheTeamTabsNewestPage()
+    public async Task TheListsTeamMessagesVersionChangesWithEveryChangeTheTeamTabCanShow()
     {
         await WithStore(async f =>
         {
@@ -161,8 +161,7 @@ public sealed partial class SubagentStoreTests
             await f.Create("Beta part"); // Keeps the list (and so the version) after alpha retires.
             var alphaClaim = await f.Running(alpha);
             var tasks = (await f.List())!.TeamMessagesVersion;
-            Assert.Matches("^[0-9a-f]{32}$", tasks);
-            // A change the tab does not show (a member's state) keeps the version.
+            // A change the tab does not show (a member's title) keeps the version.
             await f.Execute("UPDATE team_members SET title='Alpha part, renamed' WHERE conversation_id=@member", ("member", alpha.Conversation));
             Assert.Equal(tasks, (await f.List())!.TeamMessagesVersion);
             // A message, a board post and a reply each change it.
@@ -176,18 +175,9 @@ public sealed partial class SubagentStoreTests
             var replied = (await f.List())!.TeamMessagesVersion;
             Assert.NotEqual(posted, replied);
             Assert.Equal(replied, (await f.List())!.TeamMessagesVersion);
-            // Its sender retiring ("(retired)" on its messages) changes it, as do a lost delivery and a lost reply target.
+            // Its sender retiring ("(retired)" on its messages) changes it.
             await f.Execute("UPDATE team_members SET retired_at=clock_timestamp() WHERE conversation_id=@member", ("member", alpha.Conversation));
-            var retired = (await f.List())!.TeamMessagesVersion;
-            Assert.NotEqual(replied, retired);
-            await f.Execute("""
-                DELETE FROM team_message_deliveries WHERE message_id=(SELECT id FROM team_messages WHERE kind='message' AND team_conversation_id=@team)
-                """, ("team", f.Parent.ConversationId));
-            var undelivered = (await f.List())!.TeamMessagesVersion;
-            Assert.NotEqual(retired, undelivered);
-            await f.Execute("UPDATE team_messages SET reply_to=NULL WHERE team_conversation_id=@team AND reply_to IS NOT NULL",
-                ("team", f.Parent.ConversationId));
-            Assert.NotEqual(undelivered, (await f.List())!.TeamMessagesVersion);
+            Assert.NotEqual(replied, (await f.List())!.TeamMessagesVersion);
         });
     }
 

@@ -115,13 +115,14 @@ function isSubagentItems(items: unknown, parentConversationId: string): items is
     && items.every(item => item.parentHandle === null || !depths.has(item.parentHandle) || depths.get(item.parentHandle) === item.depth - 1)
 }
 
-/** The server's digest (PostgreSQL md5). */
-const TEAM_MESSAGES_VERSION = /^[0-9a-f]{32}$/
+/** The server's marker: opaque, compared only for change; bounded so a snapshot cannot carry an arbitrary string. */
+const MAX_TEAM_MESSAGES_VERSION = 100
 
 /** The snapshot's `subagents` section: bounded, newest first, each member once, none retired. */
 export function isSubagentList(value: unknown, parentConversationId: string): value is SubagentList {
   if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
-    || typeof value.teamMessagesVersion !== 'string' || !TEAM_MESSAGES_VERSION.test(value.teamMessagesVersion)
+    || typeof value.teamMessagesVersion !== 'string' || value.teamMessagesVersion.length === 0
+    || value.teamMessagesVersion.length > MAX_TEAM_MESSAGES_VERSION
     || value.items.length === 0 || value.items.some(item => item.status === 'retired')) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))

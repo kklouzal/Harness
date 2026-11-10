@@ -18,8 +18,8 @@ const subagent = (overrides: Partial<Subagent> = {}): Subagent => ({
   promptTokens: 12_000, completionTokens: 900, outputTokensPerSecond: 42.25, error: null, parentHandle: null, depth: 1, waitingFor: null,
   ...overrides,
 })
-/** The server's digest of the Team tab's newest page (PostgreSQL md5). */
-const teamMessagesVersion = 'd41d8cd98f00b204e9800998ecf8427e'
+/** The server's marker of the Team tab's newest page: the newest message's time and id, and the retired member count. */
+const teamMessagesVersion = '1794826800000000:10000000-0000-4000-8000-000000000001:0'
 
 /** A member numbered n, created n minutes after 09:00 (a later one is newer). */
 const member = (n: number, overrides: Partial<Subagent> = {}): Subagent => subagent({ id: `task-${n}`, conversationId: `child-${n}`,
@@ -36,8 +36,9 @@ test('the snapshot subagent list decodes its bounded, newest-first contract', ()
   rejects({ items: [], truncated: false, teamMessagesVersion }, 'an empty list is omitted, not sent')
   rejects({ items: [subagent()] }, 'truncated is required')
   rejects({ items: [subagent()], truncated: false }, 'the team messages version is required')
-  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: 'D41D8CD98F00B204E9800998ECF8427E' }, 'not the server digest form')
-  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: teamMessagesVersion.slice(1) }, 'a short version')
+  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: '' }, 'an empty version')
+  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: 'x'.repeat(101) }, 'a version above its bound')
+  rejects({ items: [subagent()], truncated: false, teamMessagesVersion: 1 }, 'a version that is not text')
   rejects({ items: Array.from({ length: MAX_LISTED_SUBAGENTS + 1 }, (_, index) =>
     subagent({ id: `task-${index}`, conversationId: `child-${index}`, handle: `part-${index}` })), truncated: true, teamMessagesVersion }, 'more than the server bound')
   rejects({ items: [subagent(), subagent({ conversationId: 'child-2', handle: 'tests-2' })], truncated: false, teamMessagesVersion }, 'duplicate member')

@@ -5,7 +5,6 @@
 // Run: npm --prefix web run test:coding. HARNESS_CODING_SCREENSHOTS=<dir> also saves key states.
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
-import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
@@ -330,10 +329,10 @@ const snapshot = (state, conversationId, agentId) => {
   ...(state.subagents[conversationId] ? { subagents: { ...state.subagents[conversationId],
     teamMessagesVersion: teamMessagesVersion(state.teamMessages[conversationId] ?? []) } } : {}) }
 }
-// The server's digest of what the Team tab's newest page shows that can change (SubagentStore.ReadListAsync): the newest page
-// and the message after it, with each one's reply, sender retirement and recipient count.
-const teamMessagesVersion = (messages) => createHash('md5').update(messages.slice(-(TEAM_PAGE + 1))
-  .map(item => [item.id, item.replyTo, item.senderRetired, item.recipients.length].join(':')).join(',')).digest('hex')
+// The server's marker (SubagentStore.ReadListAsync): the newest message's time and id, and the team's retired senders (the
+// fixture marks retirement on the messages; the server counts retired members).
+const teamMessagesVersion = (messages) => [messages.at(-1)?.createdAt ?? '', messages.at(-1)?.id ?? '',
+  new Set(messages.filter(item => item.senderRetired).map(item => item.sender)).size].join(':')
 
 function pageSetup() {
   const sources = []

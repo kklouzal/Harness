@@ -265,11 +265,12 @@ failure, at most 500 characters. `branch`, `branchStatus` (`active`, `parked`, `
 isolated (worktree) member's branch; all three are null for a member that shares its parent's workspace. Which members are listed (every member not retired, never one whose creation a rewind
 hid), the order (newest first) and the bound (32, active members kept, `truncated` when more exist) are defined in
 [Subagents](execution.md#subagents). Each change of a member's state, start, completion or latest provider call notifies
-the parent's stream, so the list updates without polling. `teamMessagesVersion` (32 lowercase hex characters, opaque)
-changes exactly when the [team messages](#team-messages) newest page could read differently: a new message, a removed
-delivery or reply target, or a sender's retirement among the newest 101 messages of the team. Sending a message notifies
-the team's main conversation, so the web's Team messages view rereads that page when the version changes, not on
-every snapshot. A member conversation's own routes (`messages`, `runs`,
+the parent's stream, so the list updates without polling. `teamMessagesVersion` (opaque text, at most 100 characters)
+changes when the [team messages](#team-messages) newest page can read differently: a new message (task, message, post
+or reply) or a member's retirement (shown as `senderRetired`). It is the newest message's creation time and id and the
+team's retired member count; messages are never edited, and deliveries and reply targets go only with the team. Sending a
+message notifies the team's main conversation, so the web's Team messages view rereads that page when the version
+changes, not on every snapshot. A member conversation's own routes (`messages`, `runs`,
 `tool-executions`, `reasoning-messages`, `events`) are owner-scoped like any conversation's and read its transcript, also
 after retirement; new turns are refused (`409 subagent_read_only`).
 
