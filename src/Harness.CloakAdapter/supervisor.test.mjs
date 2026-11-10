@@ -71,8 +71,11 @@ async function fixture(script, { initial = '00', mode = 0o600, binary = executab
     assert.equal(bytesRead, initial.length)
     return bytes.toString('utf8', 0, bytesRead)
   }
+  // The poll ends with the deadline: a poll left running after a failed wait keeps this test process alive forever.
   async function wait(predicate) {
-    await bounded((async () => { while (!await predicate()) await delay(10) })())
+    let expired = false
+    try { await bounded((async () => { while (!expired && !await predicate()) await delay(10) })()) }
+    finally { expired = true }
   }
   return { child, path, file, closed, state, wait, output: () => output, error: () => error,
     async stop() {
