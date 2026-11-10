@@ -494,7 +494,6 @@ public sealed class OpenAiChatStreamParserTests
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
             Parse(stream));
 
-        Assert.Equal("length", exception.FinishReason);
         Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
         Assert.Equal("unfinished answer", exception.PartialTurn.Content);
         Assert.Equal(new OpenAiChatStreamParser.ProviderUsage(12, 4096, 4108), exception.Usage);
@@ -825,7 +824,7 @@ public sealed class OpenAiChatStreamParserTests
                 (_, _) => ValueTask.FromException(callbackFailure)));
 
         Assert.Same(callbackFailure, exception);
-        Assert.IsNotAssignableFrom<OpenAiChatStreamParser.IProviderStreamFailure>(exception);
+        Assert.IsNotAssignableFrom<IHarnessProviderStreamFailure>(exception);
     }
 
     [Theory]

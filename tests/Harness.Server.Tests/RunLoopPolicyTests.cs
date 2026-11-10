@@ -33,7 +33,7 @@ public sealed class RunLoopPolicyTests
         { new OpenAiChatStreamParser.ProviderStreamErrorException("provider error event",
             new OpenAiChatStreamParser.PartialProviderTurn(null, null)), false, null },
         { new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn(null, null), null), false, null },
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn(null, null), null), false, null },
         { new InvalidOperationException("schema"), false, null },
     };
 

@@ -249,7 +249,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitFailureIsDistinctFromMalformedProtocol()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn("partial answer", "partial reasoning"),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn("partial answer", "partial reasoning"),
             new OpenAiChatStreamParser.ProviderUsage(10, 4096, 4106));
 
         Assert.Equal(
@@ -261,7 +261,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitWithReasoningAndWhitespaceOnlyAnswerReportsSavedPartialOutput()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", "partial reasoning"),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", "partial reasoning"),
             null);
 
         Assert.Equal(
@@ -273,7 +273,7 @@ public sealed class RunWorkerFailureTextTests
     public void CompletionLimitWithOnlyWhitespaceAnswerReportsNoPartialOutput()
     {
         var exception = new OpenAiChatStreamParser.ProviderCompletionLimitException(
-            new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", null),
+            "llama.cpp", new OpenAiChatStreamParser.PartialProviderTurn(" \t\r\n", null),
             null);
 
         Assert.Equal(
@@ -2424,6 +2424,72 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // A cancelled tool whose run is no longer active cannot record its receipt. The cancellation
+        // still propagates unchanged; the discarded persistence failure is logged at Debug.
+        [PostgreSqlFact]
+        public async Task CancelledToolWhoseReceiptCannotBeRecordedLogsTheDiscardedFailure()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                await ConfigureCodexProvider(fixture);
+                var executor = new DelegateTurnExecutor(async (_, request, _) =>
+                {
+                    using var cancellation = new CancellationTokenSource();
+                    var callback = request.ToolCallback!(
+                        new HarnessToolCall(
+                            "native-cancelled",
+                            ExecTool.Name,
+                            JsonSerializer.Serialize(new { command = "sleep 30" })),
+                        cancellation.Token);
+                    await TestWait.UntilAsync(async () =>
+                    {
+                        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+                        await connection.OpenAsync();
+                        await using var started = new NpgsqlCommand(
+                            "SELECT EXISTS(SELECT 1 FROM tool_executions WHERE run_id=@run AND started_at IS NOT NULL)", connection);
+                        started.Parameters.AddWithValue("run", fixture.RunId);
+                        return await started.ExecuteScalarAsync() is true || callback.IsCompleted;
+                    });
+                    // The run ends elsewhere first, so the tool's receipt has no active run to join.
+                    await RunWorker.MarkFailedAsync(
+                        fixture.ConnectionString, fixture.UserId, fixture.RunId, "Ended elsewhere.");
+                    await cancellation.CancelAsync();
+                    await callback;
+                    throw new InvalidOperationException("Cancelled callback unexpectedly returned.");
+                });
+                using var client = new HttpClient(new StubHandler(_ =>
+                    throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                var logger = new TensorFoldServerStatsTests.RecordingLogger<RunWorker>();
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                    ExecuteClaimedRunAsync(
+                        fixture.ConnectionString,
+                        new LlamaCppSettings(
+                            new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                        Workspace(fixture),
+                        client,
+                        claim,
+                        logger: logger,
+                        providerTurnExecutor: executor,
+                        providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+
+                var toolId = await ScalarAsync<Guid>(fixture.ConnectionString,
+                    "SELECT id FROM tool_executions WHERE run_id=@id", fixture.RunId);
+                Assert.NotEqual("Tool execution was cancelled.", await ScalarAsync<string>(fixture.ConnectionString,
+                    "SELECT COALESCE(error, '') FROM tool_executions WHERE run_id=@id", fixture.RunId));
+                var entry = Assert.Single(logger.Entries, entry => entry.Message.Contains("cancellation receipt was not recorded", StringComparison.Ordinal));
+                Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Debug, entry.Level);
+                Assert.Contains(toolId.ToString(), entry.Message, StringComparison.Ordinal);
+                Assert.Contains(fixture.RunId.ToString(), entry.Message, StringComparison.Ordinal);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task CodexNativeToolCallbackCancellationPersistsDurableFailureBeforePropagating()
         {
@@ -2826,7 +2892,6 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 using (var request = JsonDocument.Parse(requestBody!))
                     Assert.Equal(4096, request.RootElement.GetProperty("max_tokens").GetInt32());
-                Assert.Equal("length", exception.FinishReason);
                 Assert.Equal("unfinished thought", exception.PartialTurn.ReasoningContent);
                 Assert.Equal("unfinished answer", exception.PartialTurn.Content);
 

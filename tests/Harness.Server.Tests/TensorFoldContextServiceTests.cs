@@ -67,7 +67,47 @@ public sealed class TensorFoldContextServiceTests
             CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken));
 
         Assert.Contains("configured model", error.Message, StringComparison.Ordinal);
-        Assert.Single(factory.Requests);
+        // The health read runs beside the catalog read; it does not change the outcome.
+        Assert.Equal(["/prefix/health", "/prefix/v1/models"], factory.Requests.Select(request => request.Path).Order());
+    }
+
+    // The reads overlap, but the catalog's verdict keeps precedence: a missing model is reported as such even
+    // when the health read fails too, as when the catalog was read first.
+    [Fact]
+    public async Task OrchestrationReportsTheAbsentModelEvenWhenHealthAlsoFails()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath == "/prefix/health"
+                ? new HttpResponseMessage(HttpStatusCode.InternalServerError)
+                : TensorFoldTestHttpClientFactory.Json("{\"data\":[{\"id\":\"another-model\"}]}")));
+
+        var error = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken));
+
+        Assert.Equal("TensorFold configured model was absent from model metadata.", error.Message);
+    }
+
+    // Both metadata reads precede every exact count, so one waits for the other's round trip only if they overlap.
+    [Fact]
+    public async Task OrchestrationReadsTheCatalogAndHealthInOneRoundTrip()
+    {
+        var healthArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new TensorFoldTestHttpClientFactory(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/health")
+            {
+                healthArrived.TrySetResult();
+                return TensorFoldTestHttpClientFactory.Json("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":8192}");
+            }
+            // The catalog answers only once the health read is in flight too.
+            await healthArrived.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            return TensorFoldTestHttpClientFactory.Json("{\"data\":[{\"id\":\"selected-model\"}]}");
+        });
+
+        var metadata = await CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
     }
 
     [Theory]
