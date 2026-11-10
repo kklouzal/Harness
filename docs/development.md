@@ -77,7 +77,7 @@ The correction is not a fabricated tool receipt or user request. The output-limi
 
 ## Verification
 
-Run from the repository root on the actual intended checkout. Install the JavaScript dependencies first (`npm ci` in `web/`, `src/Harness.CloakAdapter/` and `src/Harness.BrowserRuntime/`; CloakBridgeLifecycleTests drive the actual Cloak SDK). Then one command runs the whole gate:
+Run from the repository root on the actual intended checkout. Install the JavaScript dependencies first (`npm ci` in `web/`, `src/Harness.CloakAdapter/` and `src/Harness.BrowserRuntime/`; CloakBridgeLifecycleTests drive the actual Cloak SDK). The gate checks those installs before it builds: when one a selected check needs is missing or older than its `package-lock.json`, it stops and names it; `--install` runs `npm ci` there first instead. Then one command runs the whole gate:
 
 ```bash
 node scripts/gates.mjs                 # local disposable PostgreSQL
