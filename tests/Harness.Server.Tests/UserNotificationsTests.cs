@@ -107,6 +107,28 @@ public sealed class UserNotificationsTests
         Assert.Throws<ObjectDisposedException>(() => transport.Client);
     }
 
+    // Dispose claims the transport when the loop has not entered, releasing it before Dispose returns, and a loop that
+    // starts afterwards ends canceled without using it. (Before: the release waited on ExecuteTask, and a loop that
+    // started later ran on with a transport it no longer owned.)
+    [Fact]
+    public async Task ALoopThatStartsAfterDisposeNeverUsesTheReleasedTransport()
+    {
+        var keys = P256Keys();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused" }).Build();
+        using var broadcaster = new UserNotificationBroadcaster();
+        using var worker = new UserNotificationWorker(configuration, new DatabaseInitializationReadiness(), broadcaster,
+            new(true, keys.Public, keys.Private, "mailto:operator@example.test"), NullLogger<UserNotificationWorker>.Instance);
+        var transport = Assert.IsType<WebPushTransport>(typeof(UserNotificationWorker)
+            .GetField("_push", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(worker));
+        worker.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => transport.Client);
+        try { await worker.StartAsync(TestContext.Current.CancellationToken); }
+        catch (OperationCanceledException) { /* The loop already ended. */ }
+        // The readiness this loop would wait on never comes: only a loop that refused to start completes.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(5)));
+    }
+
     private sealed class PushReplyHandler(Func<HttpResponseMessage> response) : HttpMessageHandler
     {
         internal int Calls;
