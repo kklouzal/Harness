@@ -195,6 +195,35 @@ public sealed partial class RunWorkerPostgreSqlTests
             }
         }
 
+        // A subagent member's run receives the project's SUBAGENTS.md in place of its AGENTS.md (docs/context.md#project-instructions).
+        [PostgreSqlFact]
+        public async Task MemberRunsReceiveSubagentsMdInPlaceOfAgentsMd()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                var observed = new List<HarnessTurnRequest>();
+                var workspaceSettings = Workspace(fixture);
+                var root = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
+                await File.WriteAllTextAsync(Path.Combine(root, "AGENTS.md"), "agents rules\n");
+                await File.WriteAllTextAsync(Path.Combine(root, "SUBAGENTS.md"), "member rules\n");
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ParentConversationId = Guid.NewGuid() };
+                await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, claim,
+                    providerTurnExecutor: StatusRunExecutor(observed), providerPromptMetrics: new ChildPromptMetrics(),
+                    providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50));
+
+                var carrier = Assert.Single(observed[0].Messages, message => Contains(message, "[Harness project instructions"));
+                Assert.StartsWith("[Harness project instructions]\nSource: SUBAGENTS.md at the workspace root", carrier.Content, StringComparison.Ordinal);
+                Assert.Contains("member rules", carrier.Content, StringComparison.Ordinal);
+                Assert.DoesNotContain("agents rules", carrier.Content, StringComparison.Ordinal);
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task NestedInstructionsAreAppendedOncePerContextAndAgainOnlyWhenNoLongerVerbatim()
         {

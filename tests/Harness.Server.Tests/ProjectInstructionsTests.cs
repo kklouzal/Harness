@@ -34,6 +34,47 @@ public sealed class ProjectInstructionsTests : IDisposable
         Assert.DoesNotContain("claude rules", frame, StringComparison.Ordinal);
     }
 
+    // A subagent member reads a directory's SUBAGENTS.md in place of its AGENTS.md (or CLAUDE.md), with the same bound; without
+    // one it receives exactly what a root receives. Roots never read SUBAGENTS.md.
+    [Fact]
+    public async Task MembersReadSubagentsMdInPlaceOfAgentsMdAndOtherwiseWhatTheRootReads()
+    {
+        await File.WriteAllTextAsync(Path.Combine(_root, "CLAUDE.md"), "claude rules\n");
+        var claude = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        Assert.Equal("CLAUDE.md", claude!.Path);
+        Assert.Contains("Source: CLAUDE.md at the workspace root (no SUBAGENTS.md or AGENTS.md exists).",
+            ProjectInstructions.NextRootFrame(null, claude, member: true)!.Content, StringComparison.Ordinal);
+
+        await File.WriteAllTextAsync(Path.Combine(_root, "AGENTS.md"), "agents rules\n");
+        var root = await ReadRootAsync();
+        var member = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        Assert.Equal(root, member);
+        Assert.Equal(ProjectInstructions.NextRootFrame(null, root), ProjectInstructions.NextRootFrame(null, member, member: true));
+
+        await File.WriteAllTextAsync(Path.Combine(_root, "SUBAGENTS.md"), "member rules\n");
+        Assert.Equal("AGENTS.md", (await ReadRootAsync())!.Path);
+        member = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        Assert.Equal(("SUBAGENTS.md", "member rules\n"), (member!.Path, member.Content));
+        var frame = ProjectInstructions.NextRootFrame(null, member, member: true)!;
+        Assert.StartsWith("[Harness project instructions]\nSource: SUBAGENTS.md at the workspace root (the project's instructions for " +
+            "subagents, in place of AGENTS.md).\n", frame.Content, StringComparison.Ordinal);
+        Assert.Contains("\n\nmember rules\n[/Harness project instructions]", frame.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("agents rules", frame.Content, StringComparison.Ordinal);
+        // Same bound as AGENTS.md.
+        await File.WriteAllTextAsync(Path.Combine(_root, "SUBAGENTS.md"), new string('m', ProjectInstructions.MaximumContentBytes + 10));
+        var cut = await ProjectInstructions.ReadAsync(_root, ".", CancellationToken.None, member: true);
+        Assert.Equal((ProjectInstructions.MaximumContentBytes, 10L), (cut!.Content!.Length, cut.OmittedBytes));
+        // Removing every file is announced with the member's file names.
+        Assert.Contains("No SUBAGENTS.md, AGENTS.md or CLAUDE.md exists at the workspace root any more",
+            ProjectInstructions.NextRootFrame(frame.SourceSha256, null, member: true)!.Content, StringComparison.Ordinal);
+        // Nested directories follow the same order.
+        Directory.CreateDirectory(Path.Combine(_root, "sub"));
+        await File.WriteAllTextAsync(Path.Combine(_root, "sub", "AGENTS.md"), "nested agents\n");
+        await File.WriteAllTextAsync(Path.Combine(_root, "sub", "SUBAGENTS.md"), "nested member\n");
+        Assert.Equal(Path.Join("sub", "SUBAGENTS.md"), (await ProjectInstructions.ReadAsync(_root, "sub", CancellationToken.None, member: true))!.Path);
+        Assert.Equal(Path.Join("sub", "AGENTS.md"), (await ProjectInstructions.ReadAsync(_root, "sub", CancellationToken.None))!.Path);
+    }
+
     [Fact]
     public async Task OversizedFilesAreCutAtACodePointWithTheOmittedByteCount()
     {

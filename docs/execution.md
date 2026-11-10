@@ -252,7 +252,7 @@ File tools and `attach_file` take root-relative paths. An absolute path that lex
 
 When an installed language pack handles the file, a changing `file_edit` or `file_create` also returns a bounded `diagnostics` delta (new and resolved problems relative to the file before the call) and, when the root enables it in `.harness/format.json`, a reported `format` result with the formatter's sha256 and diff; neither can fail the edit or block it beyond its bound. See [Language packs](language-packs.md#after-file_edit-and-file_create).
 
-A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
+A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`; for a subagent member, `SUBAGENTS.md` first) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
 
 Exec-family and file-tool results are JSON for the model, not HTML: source text such as `<`, `&`, quotes and non-ASCII characters stays literal (only JSON-required escapes are applied), so `old_text` can be copied exactly from `file_read` or command output.
 

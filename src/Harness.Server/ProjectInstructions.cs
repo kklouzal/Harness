@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 using Npgsql;
 
 // The user's project instructions: a directory's AGENTS.md, or its CLAUDE.md when
-// no AGENTS.md entry exists. The root directory's file is a frame at a run's durable
+// no AGENTS.md entry exists; for a subagent member, that directory's SUBAGENTS.md first. The root directory's file is a frame at a run's durable
 // input (RuntimeStatusFrames: same anchor, window and retirement), recorded at most
 // once per context window and replayed unchanged; a later run whose file now reads
 // differently records a full-content update instead of rewriting earlier context.
@@ -18,6 +18,9 @@ internal static class ProjectInstructions
 {
     internal const string PrimaryFileName = "AGENTS.md";
     internal const string FallbackFileName = "CLAUDE.md";
+    // A subagent member's file: where a directory has one, members receive it in place of that directory's AGENTS.md
+    // (or CLAUDE.md), with the same bound and delivery; without one they receive what the parent does.
+    internal const string SubagentFileName = "SUBAGENTS.md";
     // File text delivered per file, and nested text appended per tool result. Large
     // enough for a substantial engineering policy (about 8-11k tokens at the measured
     // 3-4 bytes per token); a longer file is cut with its omitted byte count.
@@ -30,11 +33,13 @@ internal static class ProjectInstructions
         "These are the user's project instructions for this workspace; follow them for work here. " +
         "The agent's system prompt and Harness rules take precedence where they conflict. " +
         "Harness delivers this file once per context and sends an update when it changes.";
-    private const string NestedNote =
-        "The user's project instructions from AGENTS.md (or CLAUDE.md) files in directories above this path, " +
+    private const string NestedNoteRest =
+        " files in directories above this path, " +
         "delivered once per context. Each applies to work under its applies_to directory and refines the " +
         "workspace root's project instructions; the agent's system prompt and Harness rules take precedence " +
         "where they conflict. omitted_bytes counts text beyond the delivered bound; file_read reads it.";
+    private const string NestedNote = "The user's project instructions from AGENTS.md (or CLAUDE.md)" + NestedNoteRest;
+    private const string MemberNestedNote = "The user's project instructions from SUBAGENTS.md (or else AGENTS.md or CLAUDE.md)" + NestedNoteRest;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
 
     internal static readonly string SchemaSql = $$"""
@@ -78,11 +83,12 @@ internal static class ProjectInstructions
 
     internal sealed record RootFrame(string Content, string SourceSha256);
 
-    internal static async Task<Source?> ReadAsync(string root, string directory, CancellationToken cancellationToken)
+    // member: a subagent member's read, which takes the directory's SUBAGENTS.md first.
+    internal static async Task<Source?> ReadAsync(string root, string directory, CancellationToken cancellationToken, bool member = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
-        foreach (var name in (string[])[PrimaryFileName, FallbackFileName])
+        foreach (var name in member ? MemberFileNames : RootFileNames)
         {
             var path = directory == "." ? name : Path.Join(directory, name);
             try
@@ -102,6 +108,9 @@ internal static class ProjectInstructions
         }
         return null;
     }
+
+    private static readonly string[] RootFileNames = [PrimaryFileName, FallbackFileName];
+    private static readonly string[] MemberFileNames = [SubagentFileName, PrimaryFileName, FallbackFileName];
 
     private static async Task<Source> ReadOpenAsync(string path, FileStream stream, CancellationToken cancellationToken)
     {
@@ -149,21 +158,22 @@ internal static class ProjectInstructions
 
     // Null when nothing is due: no file and nothing delivered in this window, or the
     // last frame in this window already carries this state.
-    internal static RootFrame? NextRootFrame(string? deliveredSha256, Source? current)
+    internal static RootFrame? NextRootFrame(string? deliveredSha256, Source? current, bool member = false)
     {
         var state = StateSha256(current);
         if (deliveredSha256 == state || deliveredSha256 is null && current is null) return null;
-        var content = RenderRoot(current, update: deliveredSha256 is not null);
+        var content = RenderRoot(current, update: deliveredSha256 is not null, member);
         if (Encoding.UTF8.GetByteCount(content) > MaximumFrameBytes)
             throw new InvalidOperationException("Project instructions exceeded their persisted frame bound.");
         return new(content, state);
     }
 
-    private static string RenderRoot(Source? source, bool update)
+    private static string RenderRoot(Source? source, bool update, bool member)
     {
         if (source is null)
             return "[Harness project instructions updated]\n" +
-                   $"No {PrimaryFileName} or {FallbackFileName} exists at the workspace root any more; " +
+                   (member ? $"No {SubagentFileName}, {PrimaryFileName} or {FallbackFileName}" : $"No {PrimaryFileName} or {FallbackFileName}") +
+                   " exists at the workspace root any more; " +
                    "the project instructions delivered earlier in this context no longer apply.\n" + Close;
         if (source.Problem is not null)
             return "[Harness project instructions unavailable]\n" +
@@ -174,7 +184,9 @@ internal static class ProjectInstructions
             ? $"[Harness project instructions updated]\n{source.Path} at the workspace root changed since it was " +
               "delivered earlier in this context; this content replaces those project instructions in full.\n"
             : $"[Harness project instructions]\nSource: {source.Path} at the workspace root" +
-              (source.Path == FallbackFileName ? $" (no {PrimaryFileName} exists).\n" : ".\n"));
+              (source.Path == SubagentFileName ? $" (the project's instructions for subagents, in place of {PrimaryFileName}).\n"
+                  : source.Path != FallbackFileName ? ".\n"
+                  : member ? $" (no {SubagentFileName} or {PrimaryFileName} exists).\n" : $" (no {PrimaryFileName} exists).\n"));
         builder.Append(Authority).Append("\n\n");
         AppendContent(builder, source);
         return builder.Append(Close).ToString();
@@ -321,7 +333,7 @@ internal static class ProjectInstructions
         var touched = Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(Path.Combine(root, touchedPath)));
         var candidates = new List<(string Directory, Source Source, string Sha256)>();
         foreach (var directory in directories)
-            if (await ReadAsync(root, directory, cancellationToken) is { } source && source.Path != touched
+            if (await ReadAsync(root, directory, cancellationToken, claim.IsSubagent) is { } source && source.Path != touched
                 && hiddenPath?.Invoke(source.Path.Replace(Path.DirectorySeparatorChar, '/')) != true)
                 candidates.Add((directory, source, StateSha256(source)));
         if (candidates.Count == 0) return content;
@@ -413,7 +425,7 @@ internal static class ProjectInstructions
         }
         var result = JsonNode.Parse(content) as JsonObject
             ?? throw new InvalidOperationException("Project instructions require a JSON object tool result.");
-        result[ResultProperty] = new JsonObject { ["note"] = NestedNote, ["files"] = files };
+        result[ResultProperty] = new JsonObject { ["note"] = claim.IsSubagent ? MemberNestedNote : NestedNote, ["files"] = files };
         return result.ToJsonString(ModelInputJson.Options);
     }
 }
