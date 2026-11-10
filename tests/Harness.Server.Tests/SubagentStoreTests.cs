@@ -358,7 +358,8 @@ public sealed partial class SubagentStoreTests
     }
 
     // connectionString: a private schema (IsolatedSchema) for tests that run SubagentWorker, which visits every account.
-    private static async Task WithStore(Func<Fixture, Task> test, string? connectionString = null, SubagentWakeSignal? wake = null)
+    private static async Task WithStore(Func<Fixture, Task> test, string? connectionString = null, SubagentWakeSignal? wake = null,
+        IOwnerRuntimes? owners = null)
     {
         var cs = connectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"subagent-{Guid.NewGuid():N}", "Subagent test");
@@ -372,7 +373,7 @@ public sealed partial class SubagentStoreTests
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
             var parent = new RunWorker.RunClaim(Guid.NewGuid(), owner.Id, Guid.NewGuid(), provider.Id,
                 provider.Name, provider.Type, provider.BaseUrl, provider.Model, null, provider.RequestTimeout, AgentId: Guid.NewGuid());
-            var fixture = new Fixture(cs, configuration, parent, new SubagentStore(configuration, cancellation, conversationWake, broadcaster, wake),
+            var fixture = new Fixture(cs, configuration, parent, new SubagentStore(configuration, cancellation, conversationWake, broadcaster, wake, owners),
                 cancellation, broadcaster, token, wake);
             await fixture.Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Delegator','Original instructions');

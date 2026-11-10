@@ -197,6 +197,78 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // A retired member never runs again: its conversation's browser sessions are closed when it retires (by the parent's
+    // retire, or by the inactivity sweep), through the runtime's ownership catalogue, and no other conversation's are
+    // touched (implementation-r1 O2). With no runtime running, nothing is started to find out.
+    [PostgreSqlFact]
+    public async Task RetiringAMemberClosesItsBrowserSessions()
+    {
+        var runtime = new BrowserRuntime();
+        var owners = new TestOwnerRuntimes(runtime);
+        await WithStore(async f =>
+        {
+            var retired = await f.Create("Browser audit", "Browse and report.");
+            var swept = await f.Create("Sweep audit", "Browse and report too.");
+            await f.Complete(retired, "Done.");
+            await f.Complete(swept, "Done.");
+            var agent = f.Parent.AgentId;
+            runtime.Owners.AddRange([new(agent, retired.Conversation, "s1", 1, 0, true, true, false, false, false, false, false, false, false),
+                new(agent, swept.Conversation, "s2", 2, 0, true, true, false, false, false, false, false, false, false),
+                new(agent, f.Parent.ConversationId, "s3", 3, 0, true, true, false, false, false, false, false, false, false)]);
+            using (var result = JsonDocument.Parse(await f.Store.RetireAsync(f.Parent, await f.Tool(f.Parent), [retired.Handle], f.Token)))
+                Assert.Equal("retired", result.RootElement.GetProperty(retired.Handle).GetString());
+            Assert.Equal([$"{agent}/{retired.Conversation}/1"], runtime.Closes);
+            await f.Execute("""
+                UPDATE subagent_tasks SET created_at=created_at-interval '2 hours',reported_at=reported_at-interval '2 hours' WHERE id=@child;
+                UPDATE runs SET completed_at=completed_at-interval '2 hours' WHERE id=@child;
+                UPDATE team_members SET created_at=created_at-interval '2 hours' WHERE conversation_id=@child_conversation;
+                """, ("child", swept.Id), ("child_conversation", swept.Conversation));
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("retired", await f.State(swept.Handle));
+            Assert.Equal([$"{agent}/{retired.Conversation}/1", $"{agent}/{swept.Conversation}/2"], runtime.Closes);
+            Assert.Equal([3UL], runtime.Owners.Select(slot => slot.SlotId)); // The parent's own session stays.
+            owners.Stopped = true;
+            var idle = await f.Create("Idle audit", "Nothing open.");
+            await f.Complete(idle, "Done.");
+            await f.Store.RetireAsync(f.Parent, await f.Tool(f.Parent), [idle.Handle], f.Token);
+            Assert.Equal(2, runtime.Closes.Count);
+        }, owners: owners);
+    }
+
+    // A runtime holding browser sessions: its ownership catalogue and the scoped closes asked of it.
+    private sealed class BrowserRuntime : IExecRuntime
+    {
+        private readonly ExecFileFence _fence = new(Guid.NewGuid(), 0);
+        internal List<PlaywrightOwnershipSlot> Owners { get; } = [];
+        // Each close as agent/conversation/slot ids.
+        internal List<string> Closes { get; } = [];
+        public ExecFileFence? FileExecutionFence => _fence;
+        public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken token) =>
+            Task.FromResult(new PlaywrightOwnershipCatalog(_fence, Array.AsReadOnly(Owners.ToArray())));
+        public Task<PlaywrightScopeCloseResult> ClosePlaywrightSessionsAsync(Guid agentId, Guid? conversationId,
+            PlaywrightOwnershipCatalog expected, CancellationToken token)
+        {
+            Assert.Equal(_fence, expected.Fence);
+            Assert.All(expected.Owners, slot => Assert.True(slot.AgentId == agentId && slot.ConversationId == conversationId));
+            var slots = expected.Owners.Select(slot => slot.SlotId).ToArray();
+            Closes.Add($"{agentId}/{conversationId}/{string.Join(",", slots)}");
+            Owners.RemoveAll(slot => slots.Contains(slot.SlotId));
+            return Task.FromResult(new PlaywrightScopeCloseResult(true, true, slots.Length, true));
+        }
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
+            Guid executionId, CancellationToken token) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
+            int? activeSessionLimit, CancellationToken token) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
+            PlaywrightPageTool.Arguments arguments, CancellationToken token) => throw new NotSupportedException();
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset,
+            int waitSeconds, CancellationToken token) => throw new NotSupportedException();
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
+            CancellationToken token) => Task.FromResult<IReadOnlyList<InteractiveSessionSummary>>([]);
+        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken token) => Task.CompletedTask;
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken token) => Task.CompletedTask;
+    }
+
     [PostgreSqlFact]
     public async Task InactivityRetiresFinishedMembersAndWaitsForTheirBackgroundJobs()
     {

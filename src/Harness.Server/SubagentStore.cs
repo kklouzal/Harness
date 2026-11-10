@@ -19,7 +19,9 @@ internal sealed class SubagentStore(
     RunCancellationCoordinator cancellation,
     ConversationWakeSignal conversationWake,
     AssistantDeltaBroadcaster broadcaster,
-    SubagentWakeSignal? wake = null)
+    SubagentWakeSignal? wake = null,
+    IOwnerRuntimes? owners = null,
+    ILogger<SubagentStore>? logger = null)
 {
     internal const int MaximumSummaryCharacters = 8_000;
     // The parent conversation's live list (ReadListAsync) and a status listing.
@@ -630,6 +632,7 @@ internal sealed class SubagentStore(
         var transaction = ownerDb.Transaction;
         await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
+        var retiredConversations = new List<Guid>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
         var subtrees = await LockSubtreesAsync(connection, transaction, parent.OwnerUserId,
             locked.Where(item => item.Member is { Retired: false }).Select(item => item.Member!.Id).ToArray(), token);
@@ -660,7 +663,10 @@ internal sealed class SubagentStore(
             {
                 await StopMemberAsync(connection, transaction, parent.OwnerUserId, descendant, token);
                 if (await RetireMemberAsync(connection, transaction, descendant.Id, requested: true, token))
+                {
                     await SubagentWorktrees.SettleRetiredAsync(connection, transaction, descendant.Id, token);
+                    retiredConversations.Add(descendant.ConversationId);
+                }
                 else deferred = true;
             }
             results[handle] = deferred ? "retiring once its background jobs settle" : "retired";
@@ -670,7 +676,43 @@ internal sealed class SubagentStore(
         await transaction.CommitAsync(token);
         wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
+        await CloseRetiredBrowsersAsync(parent.OwnerUserId, retiredConversations, token);
         return content;
+    }
+
+    /// <summary>
+    /// After members retired (committed): closes their conversations' browser sessions through the owner runtime's
+    /// Playwright ownership catalogue, as conversation deletion does (ConversationDeletionSettlement), instead of leaving
+    /// them to the runtime's idle limit. A retired member never runs again, so nothing opens a new one meanwhile. Never
+    /// starts the owner's Pod (with none running, no browser exists). Best effort by contract: a refused or unconfirmed
+    /// close is logged and the sessions still end at the idle limit; the retirement stands either way.
+    /// </summary>
+    private async Task CloseRetiredBrowsersAsync(Guid owner, IReadOnlyCollection<Guid> conversations, CancellationToken token)
+    {
+        if (conversations.Count == 0 || owners?.TryRunning(owner) is not { } runtime) return;
+        try
+        {
+            var catalogue = await runtime.GetPlaywrightOwnershipAsync(token);
+            foreach (var group in catalogue.Owners.Where(slot => conversations.Contains(slot.ConversationId))
+                         .GroupBy(slot => (slot.AgentId, slot.ConversationId)))
+            {
+                var result = await runtime.ClosePlaywrightSessionsAsync(group.Key.AgentId, group.Key.ConversationId,
+                    new(catalogue.Fence, Array.AsReadOnly(group.ToArray())), token);
+                if (!(result.ControlAdmitted && result.SettlementConfirmed && result.ResourcesRetired && result.Error is null)
+                    && logger?.IsEnabled(LogLevel.Warning) == true)
+                    logger.LogWarning("Browser sessions of retired subagent conversation {ConversationId} were not confirmed closed " +
+                        "(admitted={Admitted}, settled={Settled}, retired={Retired}); they end at the runtime's idle limit",
+                        group.Key.ConversationId, result.ControlAdmitted, result.SettlementConfirmed, result.ResourcesRetired);
+            }
+        }
+        catch (Exception failure) when (failure is IOException or HttpRequestException or TimeoutException or NotSupportedException
+                                            or System.Text.Json.JsonException
+                                        || failure is OperationCanceledException && !token.IsCancellationRequested)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(failure, "Browser sessions of retired subagent conversations of owner {OwnerUserId} could not be closed; " +
+                    "they end at the runtime's idle limit", owner);
+        }
     }
 
     private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
@@ -1864,6 +1906,7 @@ internal sealed class SubagentStore(
             }
         }
         var changedParents = new HashSet<Guid>();
+        var retiredConversations = new List<Guid>();
         foreach (var (member, team) in due)
         {
             // Under its team lock, rechecked: a message, an activation or a wait that arrived since keeps the member (the
@@ -1888,10 +1931,12 @@ internal sealed class SubagentStore(
                 // Under the team lock: an isolated member's branch is parked or abandoned (SubagentWorktrees).
                 await SubagentWorktrees.SettleRetiredAsync(ownerDb.Connection, ownerDb.Transaction, member, token);
                 changedParents.Add(parent);
+                retiredConversations.Add(conversation);
             }
             await ownerDb.CommitAsync(token);
         }
         foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
+        await CloseRetiredBrowsersAsync(ownerUserId, retiredConversations, token);
         return next;
     }
 
