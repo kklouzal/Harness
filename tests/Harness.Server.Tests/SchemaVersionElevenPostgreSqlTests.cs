@@ -14,8 +14,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionElevenPostgreSqlTests
 {
-    // Starts from this build's schema: schema 13's down-SQL first (schema 12, on another branch, chains in between).
-    internal const string RestoreSchemaTenSql = SchemaVersionThirteenPostgreSqlTests.RestoreSchemaTwelveSql + """
+    // Starts from this build's schema: schema 13's and schema 12's down-SQL first.
+    internal const string RestoreSchemaTenSql = SchemaVersionTwelvePostgreSqlTests.RestoreSchemaElevenSql + """
         UPDATE harness_schema_version SET version = 10;
         -- The child lookups that triggers and owner listings run get their schema-10 text back (one task row per child
         -- conversation then), so inserts work before the schema-10 migration job rewrites every function anyway (functions

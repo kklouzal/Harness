@@ -1,17 +1,19 @@
-// The binding editor's Active memory controls (docs/design/active-memory.md section 2). A multi-user binding, or one whose
-// memory_search tool is switched off, cannot have active memory: both controls are greyed out and shown as Off.
+// The binding editor's Active memory controls (docs/design/active-memory.md section 2). A binding whose memory_search tool is
+// switched off, or a multi-user binding that does not allow memory lookups, cannot have active memory: both controls are
+// greyed out and shown as Off.
 import { useId } from 'react'
 import { bindingActiveMemoryAvailability, type BindingSummarize } from './activeMemory.ts'
 
-export function BindingActiveMemoryField({ multiUser, disabledTools, activeMemory, summarize, onChange }: {
+export function BindingActiveMemoryField({ multiUser, allowMemoryLookups, disabledTools, activeMemory, summarize, onChange }: {
   multiUser: boolean
+  allowMemoryLookups: boolean
   disabledTools: readonly string[]
   activeMemory: boolean
   summarize: BindingSummarize
   onChange: (value: { activeMemory: boolean; activeMemorySummarize: BindingSummarize }) => void
 }) {
   const id = useId()
-  const availability = bindingActiveMemoryAvailability({ multiUser, disabledTools })
+  const availability = bindingActiveMemoryAvailability({ multiUser, allowMemoryLookups, disabledTools })
   const unavailable = !availability.available
   return <fieldset aria-describedby={`${id}-help`} className="channel-binding-active-memory">
     <legend>Active memory</legend>

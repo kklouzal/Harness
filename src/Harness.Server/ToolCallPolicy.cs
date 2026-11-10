@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 /// <param name="ProjectId">The coding project, when the conversation codes in one; selects project-scope rules
 /// and the root's versioned <c>.harness/rules</c> file.</param>
 /// <param name="Mode">The coding mode the call runs in (fixed for a run; always Build for agent roots).</param>
-/// <param name="DisabledTools">Tools an Administrator switched off for the run's channel binding, as claimed.</param>
+/// <param name="DisabledTools">Tools switched off for the run, as claimed: its channel binding's switches, plus the memory retrieval tools in a multi-user conversation (MultiUserMemoryLookups).</param>
 internal sealed record ToolPolicySubject(
     Guid OwnerUserId,
     Guid AgentId,

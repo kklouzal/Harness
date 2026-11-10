@@ -281,10 +281,13 @@ public sealed class ActiveMemoryUnitTests
     {
         var agent = new ActiveMemorySettings.Agent(Enabled: true, Summarize: true, PastConversations: true);
         Assert.Equal(new ActiveMemorySettings.Resolved(true, true, true), ActiveMemorySettings.Effective(agent, null));
-        Assert.False(ActiveMemorySettings.Effective(agent, new(false, null, false, [])).Enabled);
-        Assert.Equal(new ActiveMemorySettings.Resolved(true, false, true), ActiveMemorySettings.Effective(agent with { Enabled = false }, new(true, false, false, [])));
-        Assert.False(ActiveMemorySettings.Effective(agent, new(true, null, MultiUser: true, [])).Enabled);
-        Assert.False(ActiveMemorySettings.Effective(agent, new(true, null, false, [MemoryTools.SearchName])).Enabled);
-        Assert.True(ActiveMemorySettings.Effective(agent, new(true, null, false, [MemoryTools.GetName])).Enabled);
+        Assert.False(ActiveMemorySettings.Effective(agent, new(false, null, false, false, [])).Enabled);
+        Assert.Equal(new ActiveMemorySettings.Resolved(true, false, true), ActiveMemorySettings.Effective(agent with { Enabled = false }, new(true, false, false, false, [])));
+        Assert.False(ActiveMemorySettings.Effective(agent, new(true, null, MultiUser: true, AllowMemoryLookups: false, [])).Enabled);
+        // A multi-user binding that allows memory lookups may have it (MultiUserMemoryLookups), unless memory_search is off.
+        Assert.True(ActiveMemorySettings.Effective(agent, new(true, null, MultiUser: true, AllowMemoryLookups: true, [])).Enabled);
+        Assert.False(ActiveMemorySettings.Effective(agent, new(true, null, true, true, [MemoryTools.SearchName])).Enabled);
+        Assert.False(ActiveMemorySettings.Effective(agent, new(true, null, false, false, [MemoryTools.SearchName])).Enabled);
+        Assert.True(ActiveMemorySettings.Effective(agent, new(true, null, false, false, [MemoryTools.GetName])).Enabled);
     }
 }

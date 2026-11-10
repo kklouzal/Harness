@@ -52,7 +52,7 @@ internal static class ChannelToolSwitches
                 (SELECT r.disabled_tools FROM runs r
                  WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation AND r.disabled_tools IS NOT NULL
                  ORDER BY r.created_at DESC, r.id DESC LIMIT 1),
-                harness_run_disabled_tools(@owner,@conversation))
+                harness_run_tool_exclusions(@owner,@conversation))
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversation", conversation);
@@ -145,7 +145,10 @@ internal static class ChannelToolSwitches
     }
 }
 
-/// <summary>Refuses a call to a tool switched off for the run's channel binding (section 7): the run's claim-time set.</summary>
+/// <summary>
+/// Refuses a call to a tool switched off for the run's channel binding (section 7), or a memory retrieval tool of a
+/// multi-user conversation (<see cref="MultiUserMemoryLookups"/>): the run's claim-time set.
+/// </summary>
 internal sealed class ChannelToolsPolicy : IToolCallPolicy
 {
     internal const string PolicyName = "channel_tools";
@@ -158,7 +161,10 @@ internal sealed class ChannelToolsPolicy : IToolCallPolicy
     internal static ToolPolicyDecision Evaluate(ToolPolicySubject subject, ToolPolicyOperation operation)
     {
         if (subject.DisabledTools is not { Count: > 0 } disabled || !disabled.Contains(operation.ToolName)) return ToolPolicyDecision.Allowed;
-        var error = $"{operation.ToolName} was not run: an Administrator switched it off for this channel. Use another tool, or tell the user it is unavailable here.";
+        // A retrieval tool may be off because the channel is multi-user (MultiUserMemoryLookups), not only by a switch.
+        var error = MultiUserMemoryLookups.IsRetrieval(operation.ToolName)
+            ? $"{operation.ToolName} was not run: memory lookups are off in this channel. Answer without the agent's memory, or tell the user it is unavailable here."
+            : $"{operation.ToolName} was not run: an Administrator switched it off for this channel. Use another tool, or tell the user it is unavailable here.";
         return new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName })));
     }
 }

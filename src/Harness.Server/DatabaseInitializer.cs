@@ -3802,7 +3802,10 @@ internal sealed class DatabaseInitializer(
         // Schema 11: subagent teams (SubagentSchema), after schema 10's step for the same column-order reason.
         await using (var teams = new NpgsqlCommand(SubagentSchema.Sql, connection, transaction))
             await teams.ExecuteNonQueryAsync(cancellationToken);
-        // Schema 13: siblings, the board, budgets and nesting (SubagentSchema.NestingSql), after schema 11's step.
+        // Schema 12: memory lookups in multi-user channels (MultiUserMemoryLookups), after schema 11's step likewise.
+        await using (var memoryLookups = new NpgsqlCommand(MultiUserMemoryLookups.SchemaSql, connection, transaction))
+            await memoryLookups.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 13: siblings, the board, budgets and nesting (SubagentSchema.NestingSql), after schema 12's step.
         await using (var nesting = new NpgsqlCommand(SubagentSchema.NestingSql, connection, transaction))
             await nesting.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.

@@ -7,7 +7,8 @@ namespace Harness.Server.Tests;
 public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 {
     // Next-turn estimates follow the binding now; maintenance for a run measures that run's
-    // frozen prompt (docs/channels.md#multi-user-channels).
+    // frozen prompt (docs/channels.md#multi-user-channels). The binding allows memory lookups, so the
+    // catalog stays the full one the measuring plugin expects; the prompt block is what is measured here.
     [PostgreSqlFact]
     public async Task MultiUserBlockFollowsTheBindingForEstimatesAndTheRunSnapshotForMaintenance()
     {
@@ -39,8 +40,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
                 INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
-                    conversation_kind,native_scope_id,native_conversation_id,multi_user)
-                SELECT @binding,@owner,@account,agent_id,id,'Multi-user room','group','server','room',TRUE
+                    conversation_kind,native_scope_id,native_conversation_id,multi_user,allow_memory_lookups)
+                SELECT @binding,@owner,@account,agent_id,id,'Multi-user room','group','server','room',TRUE,TRUE
                 FROM conversations WHERE id=@conversation;
                 """, owner.Id, conversationId, ("account", Guid.NewGuid()), ("binding", bindingId));
 
@@ -56,7 +57,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             // Its snapshot, not the binding, decides: turned off now, the run keeps the block.
             await ExecuteMultiUserAsync(connectionString, """
                 UPDATE runs SET multi_user_channel=TRUE WHERE id=@run;
-                UPDATE channel_bindings SET multi_user=FALSE WHERE id=@binding;
+                UPDATE channel_bindings SET multi_user=FALSE, allow_memory_lookups=FALSE WHERE id=@binding;
                 """, owner.Id, conversationId, ("run", runId), ("binding", bindingId));
             counted.Clear();
             await maintenance.TryMaintainConversationAsync(owner.Id, conversationId, runId, provider, token);

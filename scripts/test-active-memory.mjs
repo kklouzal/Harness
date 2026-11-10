@@ -140,7 +140,7 @@ const groupBinding = { id: bindingId, accountId, accountName: 'Primary', channel
   projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true,
   nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp,
   allowedUsers: [{ id: 'allowed-0', nativeUserId: 'member', displayName: null, enabled: true, createdAt: stamp, updatedAt: stamp }],
-  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent' }
+  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false }
 
 let server, browser, ownsHtml = false
 const results = []
@@ -318,8 +318,8 @@ try {
     if (request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT') {
       const body = request.body
       bindingSaves.push(body)
-      // As the server: active memory is refused on a multi-user binding or one without memory_search.
-      if (body.activeMemory === true && (body.multiUser === true || (body.disabledTools ?? []).includes('memory_search')))
+      // As the server: active memory is refused on a multi-user binding that does not allow memory lookups, or without memory_search.
+      if (body.activeMemory === true && (body.multiUser === true && body.allowMemoryLookups !== true || (body.disabledTools ?? []).includes('memory_search')))
         return { status: 400, json: { error: 'Active memory is unavailable on this binding.' } }
       const saved = { ...bindings[0], ...body, id: bindingId, selectedModel: body.model, revision: body.expectedRevision + 1,
         allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
@@ -333,6 +333,7 @@ try {
     const summarize = page.getByRole('combobox', { name: 'Summarize with model', exact: true })
     const field = page.locator('.channel-binding-active-memory')
     const multiUser = page.getByRole('checkbox', { name: 'Multi-user channel', exact: true })
+    const lookups = page.getByRole('checkbox', { name: 'Allow memory lookups', exact: true })
     const memorySearch = page.locator('.channel-binding-tools').getByRole('checkbox', { name: /Search memory/ })
     const edit = async () => {
       await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Team room/ }).click()
@@ -368,6 +369,26 @@ try {
       assert.match(await field.innerText(), /Unavailable in a multi-user channel/)
       const body = await save()
       assert.deepEqual([body.multiUser, body.activeMemory], [true, false])
+      await page.locator('.channel-binding dd', { hasText: 'off · unavailable on this binding' }).waitFor()
+    })
+    await check('allowing memory lookups makes active memory available on the multi-user binding; disallowing clears it', async () => {
+      await edit()
+      assert.deepEqual(await state(), [false, 'off', false, 'off'])
+      await lookups.check()
+      assert.deepEqual(await state(), [true, 'off', true, 'on'])
+      await enabled.selectOption('on')
+      let body = await save()
+      assert.deepEqual([body.multiUser, body.allowMemoryLookups, body.activeMemory], [true, true, true])
+      await page.locator('.channel-binding dd', { hasText: 'on · summarize on' }).waitFor()
+      await edit()
+      assert.deepEqual(await state(), [true, 'on', true, 'on'])
+      await lookups.uncheck()
+      assert.deepEqual(await state(), [false, 'off', false, 'off'])
+      await lookups.check()
+      assert.equal(await enabled.inputValue(), 'off')
+      await lookups.uncheck()
+      body = await save()
+      assert.deepEqual([body.multiUser, body.allowMemoryLookups, body.activeMemory], [true, false, false])
       await page.locator('.channel-binding dd', { hasText: 'off · unavailable on this binding' }).waitFor()
     })
     await check('turning multi-user off again leaves active memory cleared to Off, and the controls usable', async () => {

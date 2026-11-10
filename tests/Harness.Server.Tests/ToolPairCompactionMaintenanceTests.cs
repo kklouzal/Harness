@@ -27,7 +27,7 @@ public sealed partial class SubagentStoreTests
                 UPDATE conversations SET reasoning_effort='none'
                 WHERE id=@target_conversation AND owner_user_id=@owner;
                 UPDATE runs SET status='running',started_at=clock_timestamp(),provider_reasoning_effort='high',
-                    multi_user_channel=FALSE
+                    multi_user_channel=FALSE,disabled_tools=CASE WHEN @pinned THEN '{}'::text[] END
                 WHERE id=@target_run AND owner_user_id=@owner;
                 INSERT INTO tool_executions (
                     id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
@@ -37,10 +37,11 @@ public sealed partial class SubagentStoreTests
                 VALUES (gen_random_uuid(),@owner,@agent,@target_conversation,@target_run,2,2,
                     'completed-pair',gen_random_uuid(),'exec','{}','Verified output','inspect',
                     'succeeded','','',0,clock_timestamp(),clock_timestamp(),clock_timestamp());
-                """, ("target_conversation", conversationId), ("target_run", runId));
+                """, ("target_conversation", conversationId), ("target_run", runId), ("pinned", pinnedRun));
             // The parent conversation is a multi-user channel now, while the target run was claimed
-            // without the block: a pinned run measures its snapshot, an unpinned pass the binding,
-            // and a subagent child is never bound (docs/channels.md#multi-user-channels).
+            // without the block (its stored set is empty): a pinned run measures its snapshot, an unpinned
+            // pass the binding, whose memory lookups are blocked (MultiUserMemoryLookups), and a subagent
+            // child is never bound (docs/channels.md#multi-user-channels).
             await f.Execute("""
                 INSERT INTO channel_accounts(id,state_namespace,name,type,configuration,authentication_state,enabled)
                 VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
@@ -63,7 +64,9 @@ public sealed partial class SubagentStoreTests
                 FROM messages m WHERE m.run_id=@target_run AND m.run_sequence=0 AND m.role='user';
                 """, ("window", SkillContextSession.WindowKey(null, provider, expectedEffort)),
                 ("status", status), ("target_run", runId));
-            var plugin = new ToolPairScopedMetricsPlugin(provider.Type, childConversation, expectedEffort);
+            var expectedTools = childConversation ? HarnessToolCatalog.ChildTools : pinnedRun ? HarnessToolCatalog.All
+                : HarnessToolCatalog.All.Where(tool => !MultiUserMemoryLookups.IsRetrieval(tool.Name)).ToArray();
+            var plugin = new ToolPairScopedMetricsPlugin(provider.Type, expectedTools, expectedEffort);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
             var summary = new ProviderCompactionService(policy, registry,
@@ -85,7 +88,7 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    private sealed class ToolPairScopedMetricsPlugin(string type, bool child, string effort)
+    private sealed class ToolPairScopedMetricsPlugin(string type, IReadOnlyList<HarnessToolDefinition> expectedTools, string effort)
         : IProviderPlugin, IProviderPromptMetricsCapability
     {
         internal List<string> CountedInstructions { get; } = [];
@@ -108,7 +111,9 @@ public sealed partial class SubagentStoreTests
             HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools,
             HarnessPromptMeasurementOptions options, CancellationToken token)
         {
-            Assert.Same(child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All, tools);
+            // An unchanged catalogue is passed as is; a filtered one must hold exactly the expected tools, in order.
+            if (expectedTools is HarnessToolDefinition[]) Assert.Equal(expectedTools.Select(tool => tool.Name), tools.Select(tool => tool.Name));
+            else Assert.Same(expectedTools, tools);
             Assert.Equal(effort, options.ReasoningEffort);
             HarnessTranscript.Validate(messages);
             CountedInstructions.Add(messages[0].Content!);

@@ -4,6 +4,32 @@ namespace Harness.Server.Tests;
 
 public sealed class ChannelMultiUserTests
 {
+    // MultiUserMemoryLookups: every retrieval tool is a known, switchable built-in tool; memory_edit only writes and stays;
+    // a refused lookup says that lookups are off rather than blaming an Administrator's switch.
+    [Fact]
+    public void MemoryRetrievalToolsAreSwitchableAndTheirRefusalSaysLookupsAreOff()
+    {
+        Assert.Equal([MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName], MultiUserMemoryLookups.RetrievalTools);
+        Assert.All(MultiUserMemoryLookups.RetrievalTools, name => Assert.Contains(name, ChannelToolSwitches.Names));
+        Assert.False(MultiUserMemoryLookups.IsRetrieval(MemoryTools.EditName));
+        var tools = ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(false, true),
+            ChannelToolSwitches.Set(MultiUserMemoryLookups.RetrievalTools));
+        Assert.DoesNotContain(tools, tool => MultiUserMemoryLookups.IsRetrieval(tool.Name));
+        Assert.Contains(tools, tool => tool.Name == MemoryTools.EditName);
+
+        var subject = new ToolPolicySubject(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/w",
+            DisabledTools: ChannelToolSwitches.Set([.. MultiUserMemoryLookups.RetrievalTools, ExecTool.Name]));
+        foreach (var name in MultiUserMemoryLookups.RetrievalTools)
+        {
+            var refusal = ChannelToolsPolicy.Evaluate(subject, new(name, null, [])).Refusal;
+            Assert.Equal(ChannelToolsPolicy.PolicyName, refusal?.Policy);
+            Assert.Contains("memory lookups are off in this channel", refusal!.Content, StringComparison.Ordinal);
+        }
+        Assert.Contains("switched it off for this channel", ChannelToolsPolicy.Evaluate(subject, new(ExecTool.Name, "ls", [])).Refusal!.Content,
+            StringComparison.Ordinal);
+        Assert.Null(ChannelToolsPolicy.Evaluate(subject, new(MemoryTools.EditName, null, [])).Refusal);
+    }
+
     [Fact]
     public void LabelIsTheFirstUsableNameAndNeverAnId()
     {
