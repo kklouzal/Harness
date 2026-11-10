@@ -351,7 +351,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     Guid ownerUserId, Guid conversationId, ToolAvailabilityProbe? languagePacksInstalled = null,
     McpRunCatalog? mcp = null, ToolAvailabilityProbe? nodeTools = null,
     ToolAvailabilityProbe? sshTools = null, IReadOnlySet<string>? disabledTools = null, string? connectionString = null,
-    ToolAvailabilityProbe? audioTools = null)
+    ToolAvailabilityProbe? audioTools = null, bool delegates = false)
 {
     private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
     private readonly IReadOnlySet<string> disabled = disabledTools ?? ChannelToolSwitches.Empty;
@@ -359,7 +359,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         ?? (languagePacksInstalled is null && nodeTools is null && sshTools is null && audioTools is null ? null
             : throw new ArgumentException("Tool availability probes need the database.", nameof(connectionString)));
 
-    internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
+    internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false, delegates: delegates);
 
     // Set once the run resolved a coding worktree root (it does not change during a run).
     internal bool Coding { get; set; }
@@ -386,7 +386,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             audio = audioTools is not null && await audioTools(connection, transaction, cancellationToken);
         }
         var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes, ssh, audio), disabled), mcp);
+            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates), disabled), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;
@@ -400,7 +400,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     // runtime (whose outbox itself needs context counting). MCP tools come from
     // runId's snapshot, or the conversation's latest claimed run.
     internal static async Task<IReadOnlyList<HarnessToolDefinition>> ResolveAsync(bool isSubagent, string connectionString,
-        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken, Guid? runId = null)
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken, Guid? runId = null, bool delegates = false)
     {
         McpRunCatalog mcp;
         bool nodes;
@@ -421,8 +421,8 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));
         return WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
             await CodingStore.IsCodingConversationAsync(connectionString, ownerUserId, conversationId, cancellationToken),
-            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh, audio),
-            disabled), mcp);
+            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh, audio,
+            delegates), disabled), mcp);
     }
 }
 

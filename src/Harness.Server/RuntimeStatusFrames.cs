@@ -278,8 +278,17 @@ internal static class RuntimeStatusFrames
 // run's input already carries a frame there (reload, checkpoint, restart): the
 // rendered frame is reused and no new status is created or counted.
 internal sealed class RuntimeStatusSink(Guid ownerUserId, Guid anchorMessageId, bool recorded,
-    Func<bool, string, CancellationToken, Task<bool>> record)
+    Func<bool, string, CancellationToken, Task<bool>> record,
+    Func<CancellationToken, Task<SubagentStore.TeamStatus?>>? team = null,
+    Func<SubagentStore.TeamStatus, CancellationToken, Task>? teamRecorded = null)
 {
+    /// <summary>The run's team lines for its new status (none outside a team).</summary>
+    internal Task<SubagentStore.TeamStatus?> ReadTeamAsync(CancellationToken cancellationToken) =>
+        team is null ? Task.FromResult<SubagentStore.TeamStatus?>(null) : team(cancellationToken);
+
+    internal Task RecordTeamAsync(SubagentStore.TeamStatus status, CancellationToken cancellationToken) =>
+        teamRecorded is null ? Task.CompletedTask : teamRecorded(status, cancellationToken);
+
     /// <summary>Whose execution environment the frame reports on.</summary>
     internal Guid OwnerUserId { get; } = ownerUserId;
     internal Guid AnchorMessageId { get; } = anchorMessageId;

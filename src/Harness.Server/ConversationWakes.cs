@@ -82,19 +82,25 @@ internal sealed class ConversationWakeStore(
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
                       AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))
                   -- An agent message stands while the parent-side run that authorized it is in its scope's current
-                  -- epoch: a Stop of that scope revokes undelivered messages in both directions.
+                  -- epoch: a Stop of that scope revokes undelivered messages in both directions. Below the first level
+                  -- that run is itself an activation, which stands while the runs above it do (a Stop of the root
+                  -- revokes the whole team).
                   OR (wake.kind='agent_message' AND EXISTS (
                       SELECT 1 FROM team_message_deliveries wake_delivery
                       JOIN runs wake_authority ON wake_authority.id=wake_delivery.authority_run_id
                       JOIN execution_scopes wake_authority_scope ON wake_authority_scope.id=wake_authority.execution_scope_id
                       WHERE wake_delivery.id=wake.source_id
-                        AND wake_authority.autonomous_epoch=wake_authority_scope.autonomous_epoch))))
+                        AND wake_authority.autonomous_epoch=wake_authority_scope.autonomous_epoch
+                        AND harness_activation_live(wake_authority.id))))
+              -- Likewise a report to a member (a nested parent).
+              AND (wake.kind <> 'subagent' OR harness_activation_live((SELECT report_task.parent_run_id FROM subagent_tasks report_task
+                  WHERE report_task.id=wake.source_id))))
         """;
-    // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it or
-    // by its own wait's timeout, and only while its parent has a free active-children slot (SubagentStore
-    // .AdmitActivationAsync rechecks under the team lock). A pending team.wait(for: all) holds its agent's subagent
-    // reports while any child is outstanding, so N children cost the parent one activation. A superseded wait's
-    // timeout never wakes (team_waits row gone).
+    // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it, by
+    // its own wait's timeout or by its own children's reports, and only while its parent has a free active-children slot
+    // and its team a free active-members slot (SubagentStore.AdmitActivationAsync rechecks under the team lock). A pending
+    // team.wait(for: all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent
+    // one activation. A superseded wait's timeout never wakes (team_waits row gone).
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
@@ -102,15 +108,19 @@ internal sealed class ConversationWakeStore(
          OR EXISTS (SELECT 1 FROM runs active_child
             WHERE active_child.conversation_id=wake.conversation_id
               AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running')
-         OR (wake.kind IN ('agent_message','team_wait') AND (
-            SELECT count(*) FROM team_members slot_self JOIN team_members slot_member
-                ON slot_member.parent_conversation_id=slot_self.parent_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
-            WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.retired_at IS NULL
-              AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
-                  WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
-            < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
-            AND EXISTS (SELECT 1 FROM team_members live_member
-                WHERE live_member.conversation_id=wake.conversation_id AND live_member.retired_at IS NULL)))
+         OR (wake.kind IN ('agent_message','team_wait','subagent') AND EXISTS (SELECT 1 FROM team_members slot_self
+            WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.owner_user_id=wake.owner_user_id
+              AND slot_self.retired_at IS NULL
+              AND (SELECT count(*) FROM team_members slot_member
+                  WHERE slot_member.parent_conversation_id=slot_self.parent_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
+                    AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
+                        WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
+                < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
+              AND (SELECT count(*) FROM team_members slot_member
+                  WHERE slot_member.team_conversation_id=slot_self.team_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
+                    AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
+                        WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
+                < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
         AND (wake.kind = 'timer'
          OR (wake.kind = 'subagent' AND NOT EXISTS (
              SELECT 1 FROM team_waits held_wait WHERE held_wait.conversation_id=wake.conversation_id AND held_wait.mode='all'
@@ -122,7 +132,9 @@ internal sealed class ConversationWakeStore(
                               JOIN team_message_deliveries held_delivery ON held_delivery.id=held_message.source_id
                               WHERE held_message.conversation_id=held_child.conversation_id
                                 AND held_message.kind='agent_message' AND held_message.delivered_at IS NULL
-                                AND held_delivery.wake)))))
+                                AND held_delivery.wake)
+                          OR EXISTS (SELECT 1 FROM team_waits held_grandchildren
+                              WHERE held_grandchildren.conversation_id=held_child.conversation_id AND held_grandchildren.on_children)))))
          OR (wake.kind = 'agent_message' AND EXISTS (
              SELECT 1 FROM team_message_deliveries waking WHERE waking.id=wake.source_id AND waking.wake))
          OR (wake.kind = 'team_wait' AND EXISTS (

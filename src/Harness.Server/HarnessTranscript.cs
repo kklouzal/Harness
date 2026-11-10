@@ -170,12 +170,15 @@ internal static class HarnessToolCatalog
         AskUserTool.ToolDefinition
     }.Concat(SubagentTools.ToolDefinitions).ToArray());
 
-    // A subagent member (release 1: depth 1, so it cannot delegate) keeps team for its parent and loses subagent,
-    // yield_until (team wait is its timed wait) and ask_user (it asks its parent, who is the user's liaison).
+    // A subagent member keeps team and loses yield_until (team wait is its timed wait) and ask_user (it asks its parent,
+    // who is the user's liaison). One below the nesting limit when it was created keeps subagent (DelegatingChildTools);
+    // the class is fixed for the member's life, so its cached prefix stays valid.
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
         Array.AsReadOnly(All
             .Where(tool => tool.Name is not (SubagentTools.SubagentName or YieldUntilTool.Name or AskUserTool.Name))
             .ToArray());
+    internal static readonly IReadOnlyList<HarnessToolDefinition> DelegatingChildTools =
+        Array.AsReadOnly(All.Where(tool => tool.Name is not (YieldUntilTool.Name or AskUserTool.Name)).ToArray());
 
     // Known definitions support schema admission without advertising channel, coding or
     // language capabilities to conversations that do not currently have them.
@@ -191,14 +194,15 @@ internal static class HarnessToolCatalog
     // configured. Node tools also add the node parameters to the node-capable tools (companion specification 17.1);
     // without them the list is unchanged.
     private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-        Enumerable.Range(0, 256).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
-            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0)).ToArray();
+        Enumerable.Range(0, 512).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0,
+            (index & 16) != 0, (index & 32) != 0, (index & 64) != 0, (index & 128) != 0, (index & 256) != 0)).ToArray();
 
     private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language, bool voice, bool nodes,
-        bool ssh, bool audio)
+        bool ssh, bool audio, bool delegates)
     {
-        if (!cloak && !coding && !language && !nodes && !ssh && !audio) return child ? ChildTools : All;
-        var tools = (child ? ChildTools : All)
+        var role = !child ? All : delegates ? DelegatingChildTools : ChildTools;
+        if (!cloak && !coding && !language && !nodes && !ssh && !audio) return role;
+        var tools = role
             .Concat(coding ? child ? GitTools.ChildDefinitions : GitTools.Definitions : [])
             .Concat(cloak ? CloakTools.Definitions : [])
             .Concat(cloak && voice ? CloakTools.VoiceDefinitions : [])
@@ -208,10 +212,12 @@ internal static class HarnessToolCatalog
             : tools).Concat(ssh ? [SshTool.ToolDefinition] : []).Concat(audio ? [GenerateAudioTool.ToolDefinition] : []).ToArray());
     }
 
+    // delegates: a member that may create members (meaningful for a subagent only).
     internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
-        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false, bool audioTools = false) =>
-        Conversations[(audioTools ? 128 : 0) + (sshTools ? 64 : 0) + (nodeTools ? 32 : 0) + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0)
-            + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
+        bool languageTools = false, bool cloakVoice = false, bool nodeTools = false, bool sshTools = false, bool audioTools = false,
+        bool delegates = false) =>
+        Conversations[(isSubagent && delegates ? 256 : 0) + (audioTools ? 128 : 0) + (sshTools ? 64 : 0) + (nodeTools ? 32 : 0)
+            + (cloakBound && cloakVoice ? 16 : 0) + (isSubagent ? 8 : 0) + (cloakBound ? 4 : 0) + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 
     // Catalogues are rebuilt per run from the static lists plus the run's MCP snapshot, so change
     // detection compares what is advertised rather than list identity.

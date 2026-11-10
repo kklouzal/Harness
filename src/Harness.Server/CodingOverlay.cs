@@ -26,10 +26,11 @@ internal static class CodingOverlay
     /// </summary>
     // mcpInstructions is the run's framed MCP server instructions (McpRunCatalog), from its snapshot;
     // multiUserChannel is the run's multi-user channel decision (MultiUserChannel.LoadAsync).
+    // delegates: a member whose depth allows it to create members (its member block says so).
     internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
-        string? mcpInstructions = null, bool multiUserChannel = false)
+        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false)
     {
-        var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.SystemPrompt : agentPrompt;
+        var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
         prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;

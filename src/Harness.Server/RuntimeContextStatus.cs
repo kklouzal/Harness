@@ -148,6 +148,14 @@ internal sealed class RuntimeContextStatusService(
             "[/Harness context status]";
     }
 
+    /// <summary>The status with an agent's team lines (SubagentStore.TeamStatusAsync) before its closing marker.</summary>
+    internal static string WithTeam(string status, string lines)
+    {
+        const string Close = "[/Harness context status]";
+        return status.EndsWith(Close, StringComparison.Ordinal) ? status[..^Close.Length] + lines + "\n" + Close
+            : throw new InvalidOperationException("The runtime status has no closing marker.");
+    }
+
     /// <summary>
     /// "date=2026-11-08 (Sunday) time=14:05 MST": the local date, weekday and 24-hour time in the zone, with the zone's
     /// abbreviation from its tzdata rule (daylight or standard as it applies at that instant), or its UTC offset.

@@ -57,7 +57,7 @@ internal sealed class ToolPairCompactionMaintenance(
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "toolPair", cancellationToken);
             var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, _connectionString,
-                ownerUserId, conversationId, cancellationToken, triggerRunId);
+                ownerUserId, conversationId, cancellationToken, triggerRunId, loaded.Delegates);
             if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
                 loaded = loaded with
                 {
@@ -373,7 +373,8 @@ internal sealed class ToolPairCompactionMaintenance(
                        WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
                          AND selected_run.conversation_id=c.id AND selected_run.execution_scope_id=scope.id
                    ) END, c.agent_id,
-                   EXISTS (SELECT 1 FROM team_members task
+                   -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
+                   (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
@@ -452,9 +453,10 @@ internal sealed class ToolPairCompactionMaintenance(
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var isSubagent = reader.GetBoolean(17);
+        var isSubagent = !reader.IsDBNull(17);
+        var delegates = isSubagent && reader.GetBoolean(17);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel);
+            multiUserChannel, delegates);
         var scopeId = reader.GetGuid(14);
         var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
         var agentId = reader.GetGuid(16);
@@ -565,7 +567,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy, statusFrames);
+            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy, statusFrames, delegates);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -762,7 +764,7 @@ internal sealed class ToolPairCompactionMaintenance(
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
         string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy,
-        IReadOnlyList<RuntimeStatusFrame> StatusFrames);
+        IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);
     internal sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt,
         string? ReasoningContent = null, HarnessReasoningReference? ReasoningSource = null)

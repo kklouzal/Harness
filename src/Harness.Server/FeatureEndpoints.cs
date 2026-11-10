@@ -43,6 +43,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/output", ListToolOutputAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/subagents", ListLinkedSubagentsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/team/messages", ListTeamMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
@@ -2926,6 +2927,29 @@ internal static class FeatureEndpoints
         while (await reader.ReadAsync(cancellationToken))
             outputs.Add(new ToolOutputResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
         return Results.Ok(outputs);
+    }
+
+    // The Team tab: the team's board posts and messages, read-only (SubagentStore.ReadTeamMessagesAsync).
+    private static async Task<IResult> ListTeamMessagesAsync(
+        Guid conversationId,
+        HttpContext context,
+        CurrentIdentity currentIdentity,
+        SubagentStore subagents,
+        CancellationToken cancellationToken)
+    {
+        var query = context.Request.Query;
+        DateTime? before = null;
+        if (query.Keys.Any(key => key != "before") || query["before"].Count > 1)
+            return Invalid("The only query parameter is before (an ISO 8601 timestamp).");
+        if (query["before"].Count == 1)
+        {
+            if (!DateTimeOffset.TryParse(query["before"].ToString(), System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
+                return Invalid("before must be an ISO 8601 timestamp.");
+            before = parsed.UtcDateTime;
+        }
+        var page = await subagents.ReadTeamMessagesAsync(currentIdentity.User.Id, conversationId, before, cancellationToken);
+        return page is null ? Results.NotFound() : Results.Ok(page);
     }
 
     // The children a parent transcript row refers to (SubagentStore.ReadLinkedAsync); the live list is in the snapshot.

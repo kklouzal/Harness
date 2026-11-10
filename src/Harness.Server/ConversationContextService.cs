@@ -76,7 +76,7 @@ internal sealed class ConversationContextService(
                 "The selected provider does not expose exact prompt counting.");
         }
         var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, configuration.GetConnectionString("Postgres")!,
-            ownerUserId, conversationId, cancellationToken, resumeRunId);
+            ownerUserId, conversationId, cancellationToken, resumeRunId, loaded.Delegates);
         var capability = ProviderResultContract.Validate(
             await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
@@ -153,7 +153,8 @@ internal sealed class ConversationContextService(
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at,
-                   EXISTS (SELECT 1 FROM team_members task
+                   -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
+                   (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
@@ -260,9 +261,10 @@ internal sealed class ConversationContextService(
             return null;
         }
 
-        var isSubagent = reader.GetBoolean(27);
+        var isSubagent = !reader.IsDBNull(27);
+        var delegates = isSubagent && reader.GetBoolean(27);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel);
+            multiUserChannel, delegates);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;
@@ -307,7 +309,7 @@ internal sealed class ConversationContextService(
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
-            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames);
+            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames, delegates);
     }
 
     internal sealed record LoadedConversation(
@@ -318,7 +320,9 @@ internal sealed class ConversationContextService(
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
         GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames);
+        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames,
+        // A member that may delegate (its catalogue and system block); false for any other conversation.
+        bool Delegates = false);
 }
 
 internal sealed record ConversationNextTurnRequest(

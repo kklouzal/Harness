@@ -158,7 +158,7 @@ internal sealed class ConversationCompactionMaintenance(
                 configurationSnapshot.CloakBound,
                 await CodingStore.IsCodingConversationAsync(_connectionString, ownerUserId, conversationId, cancellationToken),
                 configurationSnapshot.LanguageTools, nodeTools: configurationSnapshot.NodeTools, sshTools: configurationSnapshot.SshTools,
-                audioTools: configurationSnapshot.AudioTools),
+                audioTools: configurationSnapshot.AudioTools, delegates: loaded.Delegates),
                 configurationSnapshot.DisabledTools), configurationSnapshot.Mcp);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
@@ -600,7 +600,8 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text, cc.completed_at,
-                   EXISTS (SELECT 1 FROM team_members task
+                   -- A member's delegates flag (its depth class); NULL for a conversation that is no member.
+                   (SELECT task.delegates FROM team_members task
                        WHERE task.conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
                    scope.id, {effortExpression}, c.agent_id, scope.evidence_epoch
             FROM conversations c
@@ -681,13 +682,14 @@ internal sealed class ConversationCompactionMaintenance(
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var isSubagent = reader.GetBoolean(14);
+        var isSubagent = !reader.IsDBNull(14);
+        var delegates = isSubagent && reader.GetBoolean(14);
         var scopeId = reader.GetGuid(15);
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
         var evidenceEpoch = reader.GetInt64(18);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel);
+            multiUserChannel, delegates);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;
@@ -726,7 +728,7 @@ internal sealed class ConversationCompactionMaintenance(
         }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch, replayPolicy,
-            statusFrames);
+            statusFrames, delegates);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -1149,7 +1151,7 @@ internal sealed class ConversationCompactionMaintenance(
         GoalLedgerProjection? GoalLedger,
         bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch,
-        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames);
+        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames, bool Delegates = false);
 
     private sealed record PreparedPrefix(
         int GroupCount,

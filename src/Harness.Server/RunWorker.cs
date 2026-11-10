@@ -636,11 +636,13 @@ internal sealed class RunWorker(
                       SELECT 1 FROM channel_inbound_events origin
                       WHERE origin.id=r.channel_origin_event_id AND origin.owner_user_id=r.owner_user_id
                         AND harness_channel_lineage_current(origin.binding_id, origin.route_generation, origin.connection_generation)))
-                  AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
-                      JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
+                  -- An activation starts only while every run above it stands and its team's token budget lasts
+                  -- (SubagentStore.ReportOwnerAsync cancels it, with the reason, otherwise).
+                  AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN team_members child_member ON child_member.id=child.member_id
                       WHERE child.id=r.id AND
-                        (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                         OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
+                        (NOT harness_activation_live(child.id)
+                         OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}
+                         OR {SubagentStore.OverBudgetSql("child_member.team_conversation_id")}))
                 ORDER BY r.created_at, r.id
                 -- The claim changes no key column, so NO KEY UPDATE: a foreign-key check holding the queued row
                 -- (FOR KEY SHARE, for example a message inserted for it) does not make the claim skip it.
@@ -676,7 +678,8 @@ internal sealed class RunWorker(
                       {CompactedHistoryPayload.OmitSql("r.execution_scope_id")},
                       r.default_node_id, r.node_scope, r.disabled_tools,
                       EXISTS (SELECT 1 FROM cron_jobs job WHERE job.conversation_id=r.conversation_id),
-                      candidate.resume_state;
+                      candidate.resume_state,
+                      COALESCE((SELECT delegates FROM team_members WHERE conversation_id=r.conversation_id), FALSE);
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
@@ -703,7 +706,7 @@ internal sealed class RunWorker(
                 reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15),
                 reader.IsDBNull(16) ? null : reader.GetGuid(16), reader.IsDBNull(17) ? NodeScopes.AnyDevice : reader.GetString(17),
                 reader.IsDBNull(18) ? null : ChannelToolSwitches.Set(reader.GetFieldValue<string[]>(18)),
-                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20))
+                reader.GetBoolean(19), reader.IsDBNull(20) ? null : reader.GetString(20), reader.GetBoolean(21))
             : null;
     }
 
@@ -712,15 +715,13 @@ internal sealed class RunWorker(
     // may have yielded while children finish. Each check is an admission
     // boundary, not a claim to undo admitted effects.
     // The owner's account is read live at every boundary this guards (spec 16.2): a provider request, a tool start, a frame.
-    // A subagent activation (subagent_tasks, keyed by its run) is bounded by its own parent run and the activation limit.
+    // A subagent activation (subagent_tasks, keyed by its run) is bounded by the runs above it (harness_activation_live) and
+    // the activation limit.
     internal const string ExecutionAuthoritySql = $"""
         run.status='running'
         AND EXISTS(SELECT 1 FROM users account WHERE account.id=run.owner_user_id AND account.state='active')
-        AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
-            JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
-            WHERE child.id=run.id AND
-                (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                 OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
+        AND NOT EXISTS(SELECT 1 FROM subagent_tasks child WHERE child.id=run.id AND
+                (NOT harness_activation_live(child.id) OR child.created_at < clock_timestamp()-{SubagentSettings.ActivationIntervalSql}))
         AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
             WHERE scheduled.run_id=run.id AND scheduled.cancellation_requested_at IS NOT NULL)
         """;
@@ -822,7 +823,8 @@ internal sealed class RunWorker(
             ssh is null ? null : (connection, transaction, token) =>
                 SshStore.HasEnabledHostsAsync(connection, transaction, claim.OwnerUserId, token),
             claim.DisabledTools, connectionString,
-            assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null);
+            assistantAttachments?.GeneratesAudio == true ? AudioGenerationAvailability.ConfiguredAsync : null,
+            claim.MemberDelegates);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
@@ -3570,8 +3572,8 @@ internal sealed class RunWorker(
                 return new(noded.Result.Content, noded.Result.Success, Image: noded.Result.Image, Video: noded.Result.Video, Audio: noded.Result.Audio);
             }
 
-            if (context.Claim.IsSubagent && call.Call.Name == SubagentTools.SubagentName)
-                throw new InvalidOperationException("Subagents cannot create or manage subagents; ask your parent with team send.");
+            if (context.Claim.IsSubagent && !context.Claim.MemberDelegates && call.Call.Name == SubagentTools.SubagentName)
+                throw new InvalidOperationException("This subagent is at the nesting limit and cannot create or manage subagents; ask your parent with team send.");
             if (context.Claim.IsSubagent && call.AskUser is not null)
                 throw new InvalidOperationException("A subagent has no user access: ask your parent with team send (to: parent), then team wait.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
@@ -3675,6 +3677,7 @@ internal sealed class RunWorker(
                     SubagentTools.Cancel => await store.CancelAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
                     SubagentTools.Retire => await store.RetireAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
                     SubagentTools.Send => await store.SendAsync(context.Claim, call.ExecutionId, team, cancellationToken),
+                    SubagentTools.Board => await store.BoardAsync(context.Claim, call.ExecutionId, team, cancellationToken),
                     _ => throw new InvalidOperationException("Unknown team operation.")
                 };
                 NotifyChanged();
@@ -5344,6 +5347,8 @@ internal sealed class RunWorker(
             var status = await runtimeContextStatusService.CreateAsync(
                 statusSink.OwnerUserId, promptTokenCount, contextMaximum, cancellationToken,
                 providerRuntimeSystemMessage.RuntimeSystemMessageTools);
+            var team = await statusSink.ReadTeamAsync(cancellationToken);
+            if (team is not null) status = RuntimeContextStatusService.WithTeam(status, team.Lines);
             if (RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
             {
@@ -5354,6 +5359,8 @@ internal sealed class RunWorker(
                 if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1
                     && await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken))
                 {
+                    // Its board digest is now part of the run's recorded input: those posts are read.
+                    if (team is not null) await statusSink.RecordTeamAsync(team, cancellationToken);
                     messages = projected;
                     promptTokenCount = projectedPromptTokenCount;
                     maxCompletionTokens = CalculateCompletionAdmission(
@@ -5704,7 +5711,7 @@ internal sealed class RunWorker(
         var agentId = reader.GetGuid(0);
         var agentSystemPrompt = reader.GetString(1);
         var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
-            multiUserChannel);
+            multiUserChannel, claim.MemberDelegates);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -7036,7 +7043,9 @@ internal sealed class RunWorker(
         bool CronConversation = false,
         // A run claimed again after a provider outage: what its paused execution kept in memory (ProviderOutage.cs), as
         // stored. Read through Resume inside the run's execution, so an unreadable record fails that run, not the worker.
-        string? ResumeStateJson = null)
+        string? ResumeStateJson = null,
+        // A member below the nesting limit when it was created (team_members.delegates): it has the subagent tool.
+        bool MemberDelegates = false)
     {
         internal RunResumeState? Resume => ResumeStateJson is null ? null : RunResumeState.Parse(ResumeStateJson);
         internal IReadOnlySet<string> DisabledTools => DisabledToolSet ?? ChannelToolSwitches.Empty;
@@ -7150,9 +7159,12 @@ internal sealed class RunWorker(
         // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
         bool OmitCompactedPayloads = false)
     {
+        // The team lines (SubagentStore.TeamStatusAsync) join the status when it is first created for the run.
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(claim.OwnerUserId, StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
-                connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token));
+                connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token),
+                token => SubagentStore.TeamStatusAsync(connectionString, claim, token),
+                (team, token) => SubagentStore.RecordDigestAsync(connectionString, claim, team, token));
     }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,

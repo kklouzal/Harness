@@ -30,7 +30,7 @@ internal static class RowLevelSecurity
         "native_provider_metadata", "memory_index_jobs", "ssh_keys", "ssh_hosts",
         "memory_wiki_passages", "memory_wiki_passage_jobs", "active_memory_notes", "active_memory_thresholds",
         "active_memory_calibrations", "team_members", "team_messages", "team_message_deliveries",
-        "team_waits",
+        "team_waits", "team_board_reads",
     ];
 
     // Table, its foreign key column, parent table, parent key column.

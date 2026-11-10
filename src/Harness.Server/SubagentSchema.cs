@@ -186,4 +186,116 @@ internal static class SubagentSchema
         CREATE TRIGGER runs_supersede_team_wait AFTER INSERT ON runs
             FOR EACH ROW EXECUTE FUNCTION harness_supersede_team_wait();
         """;
+
+    /// <summary>
+    /// Schema 13: siblings, the board, budgets and nesting (review/subagents/plan.md releases 2 and 3,
+    /// review/subagents/implementation-r23.md). Messages get a kind (a member's task, a direct message, a board post) and
+    /// board posts a number per team, assigned under the team lock so numbers are committed in order and each agent's
+    /// read position (team_board_reads) is exact. A member records at creation whether it may delegate (its catalogue,
+    /// fixed for its life). A wait can be implicit (no tool call: a member's run ended while its own children were still
+    /// out) and records whether it waits on children, which keeps the member outstanding for its own parent.
+    /// harness_activation_live follows an activation's authority up to the team's root, so a Stop of the root (or a
+    /// failed or cancelled ancestor run) revokes the whole subtree. Applied after the schema-11 step.
+    /// </summary>
+    internal static readonly string NestingSql = $$"""
+        ALTER TABLE subagent_settings
+            ADD COLUMN IF NOT EXISTS max_depth integer NOT NULL DEFAULT 1
+                CONSTRAINT subagent_settings_max_depth_check CHECK (max_depth BETWEEN 1 AND 4),
+            ADD COLUMN IF NOT EXISTS active_members_per_team integer NOT NULL DEFAULT 8
+                CONSTRAINT subagent_settings_team_active_check CHECK (active_members_per_team BETWEEN 1 AND 64),
+            ADD COLUMN IF NOT EXISTS messages_per_turn integer NOT NULL DEFAULT 200
+                CONSTRAINT subagent_settings_turn_messages_check CHECK (messages_per_turn BETWEEN 10 AND 2000),
+            ADD COLUMN IF NOT EXISTS messages_per_activation integer NOT NULL DEFAULT 20
+                CONSTRAINT subagent_settings_activation_messages_check CHECK (messages_per_activation BETWEEN 1 AND 200),
+            ADD COLUMN IF NOT EXISTS team_token_budget bigint NOT NULL DEFAULT 0
+                CONSTRAINT subagent_settings_token_budget_check
+                CHECK (team_token_budget = 0 OR team_token_budget BETWEEN 50000 AND 50000000);
+
+        -- Whether the member may create members of its own (depth below the limit when it was created): its tool catalogue.
+        ALTER TABLE team_members ADD COLUMN IF NOT EXISTS delegates boolean NOT NULL DEFAULT FALSE;
+
+        DO $team_message_kinds$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='team_messages'::regclass AND attname='kind' AND NOT attisdropped) THEN
+                ALTER TABLE team_messages ADD COLUMN kind text NOT NULL DEFAULT 'message'
+                    CONSTRAINT team_messages_kind_check CHECK (kind IN ('task','message','post')),
+                    ADD COLUMN number integer;
+                -- Schema 11 wrote a member's task as its first message.
+                UPDATE team_messages SET kind='task' WHERE id IN (
+                    SELECT DISTINCT ON (d.recipient_conversation_id) m.id FROM team_message_deliveries d
+                    JOIN team_messages m ON m.id=d.message_id
+                    JOIN team_members member ON member.conversation_id=d.recipient_conversation_id
+                        AND member.parent_conversation_id=m.sender_conversation_id
+                    ORDER BY d.recipient_conversation_id, m.created_at, m.id);
+                ALTER TABLE team_messages ADD CONSTRAINT team_messages_number_check
+                    CHECK ((kind = 'post') = (number IS NOT NULL) AND (number IS NULL OR number > 0));
+            END IF;
+        END $team_message_kinds$;
+        CREATE UNIQUE INDEX IF NOT EXISTS team_messages_post_idx ON team_messages (team_conversation_id, number) WHERE number IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS team_messages_reply_idx ON team_messages (reply_to) WHERE reply_to IS NOT NULL;
+
+        -- Each agent's highest board post already digested in its status or read with team board.
+        CREATE TABLE IF NOT EXISTS team_board_reads (
+            conversation_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+            read_through integer NOT NULL CHECK (read_through >= 0),
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations (id, owner_user_id) ON DELETE CASCADE
+        );
+
+        -- An implicit wait has no tool call; on_children: the agent waits for its own children's reports.
+        ALTER TABLE team_waits ALTER COLUMN tool_execution_id DROP NOT NULL;
+        ALTER TABLE team_waits ADD COLUMN IF NOT EXISTS on_children boolean NOT NULL DEFAULT FALSE;
+
+        -- An activation stands while every run above it does: walking up from the activation through the runs that
+        -- authorized it, none failed or was cancelled and every one's execution scope is still in its epoch (a Stop of
+        -- that scope revokes everything below it). True for a run that is not an activation.
+        CREATE OR REPLACE FUNCTION harness_activation_live(p_run uuid) RETURNS boolean LANGUAGE sql STABLE AS $body$
+            WITH RECURSIVE chain(run_id, depth) AS (
+                SELECT p_run, 0
+                UNION ALL
+                SELECT task.parent_run_id, chain.depth + 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
+                WHERE chain.depth < 8)
+            SELECT NOT EXISTS (
+                SELECT 1 FROM chain JOIN subagent_tasks task ON task.id = chain.run_id
+                JOIN runs authority ON authority.id = task.parent_run_id
+                JOIN execution_scopes scope ON scope.id = task.parent_execution_scope_id
+                WHERE authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch)
+        $body$;
+
+        -- When the current turn of a team's root conversation began: its latest run that a wake did not start.
+        CREATE OR REPLACE FUNCTION harness_team_turn_start(p_team uuid) RETURNS timestamptz LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(max(turn.created_at), '-infinity'::timestamptz) FROM runs turn
+            WHERE turn.conversation_id = p_team AND NOT EXISTS (SELECT 1 FROM conversation_wakes started
+                WHERE started.delivered_run_id = turn.id AND started.delivery_kind = 'turn')
+        $body$;
+
+        -- Provider tokens (input plus output) of the team's member runs since its root's turn began.
+        CREATE OR REPLACE FUNCTION harness_team_turn_tokens(p_team uuid) RETURNS bigint LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(sum(COALESCE(usage_run.prompt_tokens, 0) + COALESCE(usage_run.completion_tokens, 0)), 0)::bigint
+            FROM team_members usage_member JOIN subagent_tasks usage_task ON usage_task.member_id = usage_member.id
+            JOIN runs usage_run ON usage_run.id = usage_task.id
+            WHERE usage_member.team_conversation_id = p_team AND usage_run.created_at >= harness_team_turn_start(p_team)
+        $body$;
+
+        -- A member's run that ends while its own children are still out (or their reports still undelivered) does not
+        -- report yet: it waits (implicitly, for all of them) and reports from the activation their reports start, so its
+        -- parent never gets a premature report.
+        CREATE OR REPLACE FUNCTION harness_member_waits_for_children() RETURNS trigger LANGUAGE plpgsql AS $body$
+        BEGIN
+            IF EXISTS (SELECT 1 FROM subagent_tasks ended WHERE ended.id = NEW.id AND NOT ended.ended_waiting)
+                AND (EXISTS (SELECT 1 FROM team_members child WHERE child.parent_conversation_id = NEW.conversation_id
+                        AND child.owner_user_id = NEW.owner_user_id AND child.retired_at IS NULL AND {{SubagentStore.OutstandingSql("child")}})
+                    OR EXISTS (SELECT 1 FROM conversation_wakes report WHERE report.conversation_id = NEW.conversation_id
+                        AND report.owner_user_id = NEW.owner_user_id AND report.kind = 'subagent' AND report.delivered_at IS NULL)) THEN
+                UPDATE subagent_tasks SET ended_waiting = TRUE WHERE id = NEW.id;
+                INSERT INTO team_waits (conversation_id, owner_user_id, run_id, tool_execution_id, mode, timeout_at, on_children)
+                VALUES (NEW.conversation_id, NEW.owner_user_id, NEW.id, NULL, 'all', NULL, TRUE)
+                ON CONFLICT (conversation_id) DO NOTHING;
+            END IF;
+            RETURN NULL;
+        END $body$;
+        DROP TRIGGER IF EXISTS runs_member_waits_for_children ON runs;
+        CREATE TRIGGER runs_member_waits_for_children AFTER UPDATE OF status ON runs
+            FOR EACH ROW WHEN (NEW.status = 'succeeded' AND OLD.status IS DISTINCT FROM 'succeeded')
+            EXECUTE FUNCTION harness_member_waits_for_children();
+        """;
 }
