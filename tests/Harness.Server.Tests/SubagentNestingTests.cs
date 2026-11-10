@@ -135,8 +135,19 @@ public sealed partial class SubagentStoreTests
             Assert.Equal((alpha.Handle, "[main]"), (page.Items[1].Sender, $"[{string.Join(',', page.Items[1].Recipients)}]"));
             Assert.Equal((2, 1, $"[{alpha.Handle}]"), (page.Items[3].Number!.Value, page.Items[3].ReplyTo!.Value,
                 $"[{string.Join(',', page.Items[3].Recipients)}]"));
-            var older = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, page.Items[2].CreatedAt, f.Token))!;
+            var older = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId,
+                new(page.Items[2].CreatedAt, page.Items[2].Id), f.Token))!;
             Assert.Equal(["task", "message"], older.Items.Select(item => item.Kind));
+            // Messages created at the same instant are ordered by id: a page before one of them still reads the others
+            // before it, and never the ones after it (implementation-r23 O10).
+            await f.Execute("UPDATE team_messages SET created_at=(SELECT created_at FROM team_messages WHERE id=@first) WHERE team_conversation_id=@conversation",
+                ("first", page.Items[0].Id));
+            var tied = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, null, f.Token))!.Items;
+            // PostgreSQL orders uuids byte by byte: the ordinal order of their text.
+            Assert.Equal(tied.Select(item => item.Id.ToString("D")).Order(StringComparer.Ordinal), tied.Select(item => item.Id.ToString("D")));
+            var beforeThird = (await f.Store.ReadTeamMessagesAsync(f.Parent.OwnerUserId, f.Parent.ConversationId,
+                new(tied[2].CreatedAt, tied[2].Id), f.Token))!;
+            Assert.Equal([tied[0].Id, tied[1].Id], beforeThird.Items.Select(item => item.Id));
             Assert.Null(await f.Store.ReadTeamMessagesAsync(Guid.NewGuid(), f.Parent.ConversationId, null, f.Token));
         });
     }

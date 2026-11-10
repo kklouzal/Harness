@@ -694,8 +694,11 @@ async function route(state, request) {
     }
     // The newest TEAM_PAGE messages created strictly before `before`, oldest first (the server's page is 100).
     if (tail === 'team/messages') {
-      const before = url.searchParams.get('before')
-      const older = (state.teamMessages[id] ?? []).filter(item => before === null || Date.parse(item.createdAt) < Date.parse(before))
+      // A page before a (createdAt, id) cursor, both given together (the server orders uuids as their text).
+      const before = url.searchParams.get('before'), beforeId = url.searchParams.get('beforeId')
+      if ((before === null) !== (beforeId === null)) return json({ error: 'before and beforeId go together' }, 400)
+      const older = (state.teamMessages[id] ?? []).filter(item => before === null || Date.parse(item.createdAt) < Date.parse(before)
+        || Date.parse(item.createdAt) === Date.parse(before) && item.id < beforeId)
       return json({ items: older.slice(-TEAM_PAGE), hasMore: older.length > TEAM_PAGE })
     }
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
@@ -2229,7 +2232,7 @@ try {
       assert.deepEqual(await metas(direct), ['TaskMain→ to parser-audit-1', 'Taskparser-audit-1→ to grammar-check-4',
         'grammar-check-4→ to Main, parser-audit-1'])
       assert.equal(await panel.getByRole('button', { name: /Load older/ }).count(), 0, 'no older ones remain')
-      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}`])
+      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}&beforeId=${uuid(663)}`])
       await shot('team-desktop-messages')
     })
     await check('team: a parent snapshot rereads the newest page and keeps the older ones; Members returns the tree', async () => {
@@ -2238,7 +2241,7 @@ try {
       await emitState(plain, agentA)
       await panel.getByText('Keep going with rule 13.').waitFor()
       assert.equal(await panel.getByText('Check the grammar rules for ambiguity.').count(), 1, 'older pages stay')
-      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}`, ''])
+      assert.deepEqual(teamReads().map(item => item.search), ['', `?before=${encodeURIComponent(stamp(26))}&beforeId=${uuid(663)}`, ''])
       await list.getByRole('tab', { name: 'Members' }).click()
       await list.getByRole('toolbar', { name: 'Main and subagents' }).waitFor()
       await emitState(plain, agentA)

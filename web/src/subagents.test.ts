@@ -141,7 +141,8 @@ test('team message pages decode their bounded, oldest-first contract', () => {
   rejects({ items: [teamMessage(2), teamMessage(1)], hasMore: false }, 'newest first')
   rejects(page({ kind: 'post', number: 1, recipients: [] }, { kind: 'post', number: 1, recipients: [] }), 'duplicate post number')
   assert.equal(teamMessagesPath('c 1', null), '/api/conversations/c%201/team/messages')
-  assert.equal(teamMessagesPath('c', '2026-10-26T09:00:00.000001Z'), '/api/conversations/c/team/messages?before=2026-10-26T09%3A00%3A00.000001Z')
+  assert.equal(teamMessagesPath('c', { createdAt: '2026-10-26T09:00:00.000001Z', id: '0b7c6f8e-5d0a-4a4e-9a51-3c1f2e7d9b10' }),
+    '/api/conversations/c/team/messages?before=2026-10-26T09%3A00%3A00.000001Z&beforeId=0b7c6f8e-5d0a-4a4e-9a51-3c1f2e7d9b10')
 })
 
 test('the held team messages keep loaded older pages while the newest page overlaps them', () => {

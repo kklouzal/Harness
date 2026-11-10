@@ -358,7 +358,8 @@ public sealed partial class SubagentStoreTests
     }
 
     // connectionString: a private schema (IsolatedSchema) for tests that run SubagentWorker, which visits every account.
-    private static async Task WithStore(Func<Fixture, Task> test, string? connectionString = null, SubagentWakeSignal? wake = null)
+    private static async Task WithStore(Func<Fixture, Task> test, string? connectionString = null, SubagentWakeSignal? wake = null,
+        IOwnerRuntimes? owners = null)
     {
         var cs = connectionString ?? PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(cs, $"subagent-{Guid.NewGuid():N}", "Subagent test");
@@ -379,7 +380,7 @@ public sealed partial class SubagentStoreTests
             var execJobs = new ExecJobStore(configuration, TestWorkspaces.Create(workspace).AgentRoots(), jobWake, broadcaster, jobCancellation,
                 new ConversationWakeStore(configuration, conversationWake), conversationWake);
             var fixture = new Fixture(cs, configuration, parent,
-                new SubagentStore(configuration, cancellation, conversationWake, broadcaster, execJobs, wake),
+                new SubagentStore(configuration, cancellation, conversationWake, broadcaster, execJobs, wake, owners),
                 cancellation, broadcaster, token, wake)
             { JobCancellation = jobCancellation };
             await fixture.Execute("""

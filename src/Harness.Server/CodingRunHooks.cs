@@ -35,7 +35,10 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
                      ?? throw new InvalidOperationException("The coding conversation's branch record is missing; nothing was run.");
         // In-memory and O(1): automatic analyses of this worktree wait while the run works.
         Diagnostics?.Scheduler.TurnStarted(claim.OwnerUserId, claim.Id, branch.ConversationId);
-        return new(Service, Service.Worktree(branch), claim, root, logger, Diagnostics);
+        var worktree = Service.Worktree(branch);
+        // An isolated member's run watches its parent's branch for the guard (CodingService.SourceWatch).
+        var source = root.Mode == CodingMode.Build ? await Service.WatchSourceAsync(worktree, cancellationToken) : null;
+        return new(Service, worktree, claim, root, logger, Diagnostics, source);
     }
 
     /// <summary>
@@ -108,7 +111,7 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
 
 /// <summary>One run's coding context: its worktree, fixed mode and git-tool execution.</summary>
 internal sealed class CodingRunSession(CodingService service, CodingWorktree worktree, RunWorker.RunClaim claim, ExecutionRoot root,
-    ILogger logger, ProjectDiagnosticsService? diagnostics = null)
+    ILogger logger, ProjectDiagnosticsService? diagnostics = null, CodingService.SourceWatch? source = null)
 {
     private string? _agentName;
 
@@ -137,7 +140,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
 
     internal async Task<string> AppendGuardAsync(string content, CancellationToken cancellationToken)
     {
-        var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
+        var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken, source);
         if (violations.Count == 0) return content;
         var report = new JsonArray(violations.Select(violation => (JsonNode)new JsonObject
         {

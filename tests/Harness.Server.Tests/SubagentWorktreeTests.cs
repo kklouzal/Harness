@@ -693,5 +693,43 @@ public sealed partial class SubagentStoreTests
             Assert.Equal("LIMIT = 20\nSTEP = 1\n", await rig.File(f.Parent.ConversationId, "numbers.py"));
         });
     }
+
+    // The source-branch guard rule (implementation-r4 O4): a member's raw git that moves its parent's branch to one of its
+    // own commits is reported, while the parent was not working, until the branch is put back. The parent's own commits, a
+    // move back (a restore), and any move while the parent works are not the member's.
+    [PostgreSqlFact]
+    public async Task AMemberThatMovesItsParentsBranchIsReportedUntilItIsPutBack()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("m.txt", "member\n"));
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            var worktree = await rig.Worktree(member.Conversation);
+            var parentBranch = (await rig.Branch(f.Parent.ConversationId)).BranchName;
+            var watch = (await rig.Service.WatchSourceAsync(worktree, f.Token))!;
+            var before = watch.Tip;
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            // The member's own raw git moves the parent's branch to its tip.
+            var memberTip = (await rig.Service.Engine.ResolveAsync(worktree.Root, "HEAD", f.Token))!;
+            Assert.Equal("succeeded", (await rig.Service.Engine.RunAsync(worktree.Root, ["update-ref", $"refs/heads/{parentBranch}", memberTip],
+                token: f.Token)).Status);
+            var moved = Assert.Single(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            Assert.Equal("source_branch_moved", moved.Code);
+            Assert.Contains($"git update-ref refs/heads/{parentBranch} {before} {memberTip}", moved.Message, StringComparison.Ordinal);
+            Assert.Single(await rig.Service.GuardAsync(worktree, null, f.Token, watch)); // Still moved: still reported.
+            Assert.Equal("succeeded", (await rig.Service.Engine.RunAsync(worktree.Root, ["update-ref", $"refs/heads/{parentBranch}", before, memberTip],
+                token: f.Token)).Status);
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            // The parent's own commit (a new commit, not the member's) is not reported.
+            await rig.CommitParent("Parent work", ("p.txt", "parent\n"));
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            // A move to the member's commit while the parent works is not attributed to the member.
+            await f.Execute("UPDATE runs SET status='running',completed_at=NULL WHERE id=@run");
+            await rig.Service.Engine.RunAsync(worktree.Root, ["update-ref", $"refs/heads/{parentBranch}", memberTip], token: f.Token);
+            Assert.Empty(await rig.Service.GuardAsync(worktree, null, f.Token, watch));
+            Assert.Null(await rig.Service.WatchSourceAsync(await rig.Worktree(f.Parent.ConversationId), f.Token)); // Not a member.
+        });
+    }
 }
 

@@ -20,7 +20,9 @@ internal sealed class SubagentStore(
     ConversationWakeSignal conversationWake,
     AssistantDeltaBroadcaster broadcaster,
     ExecJobStore execJobs,
-    SubagentWakeSignal? wake = null)
+    SubagentWakeSignal? wake = null,
+    IOwnerRuntimes? owners = null,
+    ILogger<SubagentStore>? logger = null)
 {
     internal const int MaximumSummaryCharacters = 8_000;
     // The parent conversation's live list (ReadListAsync) and a status listing.
@@ -655,6 +657,7 @@ internal sealed class SubagentStore(
         await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
         var cancelJobs = new List<(Guid Conversation, Guid Job)>();
+        var retiredConversations = new List<Guid>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
         var subtrees = await LockSubtreesAsync(connection, transaction, parent.OwnerUserId,
             locked.Where(item => item.Member is { Retired: false }).Select(item => item.Member!.Id).ToArray(), token);
@@ -686,7 +689,11 @@ internal sealed class SubagentStore(
                 await StopMemberAsync(connection, transaction, parent.OwnerUserId, descendant, token);
                 var retirement = await RetireMemberAsync(connection, transaction, parent.OwnerUserId, descendant.Id, descendant.ConversationId,
                     requested: true, token);
-                if (retirement.Retired) await SubagentWorktrees.SettleRetiredAsync(connection, transaction, descendant.Id, token);
+                if (retirement.Retired)
+                {
+                    await SubagentWorktrees.SettleRetiredAsync(connection, transaction, descendant.Id, token);
+                    retiredConversations.Add(descendant.ConversationId);
+                }
                 else deferred = true;
                 cancelJobs.AddRange(retirement.Jobs.Select(job => (descendant.ConversationId, job)));
             }
@@ -698,6 +705,7 @@ internal sealed class SubagentStore(
         await CancelJobsAsync(parent.OwnerUserId, cancelJobs, token);
         wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
+        await CloseRetiredBrowsersAsync(parent.OwnerUserId, retiredConversations, token);
         return content;
     }
 
@@ -707,6 +715,41 @@ internal sealed class SubagentStore(
     private async Task CancelJobsAsync(Guid owner, IReadOnlyList<(Guid Conversation, Guid Job)> jobs, CancellationToken token)
     {
         foreach (var (conversation, job) in jobs) await execJobs.CancelAsync(owner, conversation, job, token);
+    }
+
+    /// <summary>
+    /// After members retired (committed): closes their conversations' browser sessions through the owner runtime's
+    /// Playwright ownership catalogue, as conversation deletion does (ConversationDeletionSettlement), instead of leaving
+    /// them to the runtime's idle limit. A retired member never runs again, so nothing opens a new one meanwhile. Never
+    /// starts the owner's Pod (with none running, no browser exists). Best effort by contract: a refused or unconfirmed
+    /// close is logged and the sessions still end at the idle limit; the retirement stands either way.
+    /// </summary>
+    private async Task CloseRetiredBrowsersAsync(Guid owner, IReadOnlyCollection<Guid> conversations, CancellationToken token)
+    {
+        if (conversations.Count == 0 || owners?.TryRunning(owner) is not { } runtime) return;
+        try
+        {
+            var catalogue = await runtime.GetPlaywrightOwnershipAsync(token);
+            foreach (var group in catalogue.Owners.Where(slot => conversations.Contains(slot.ConversationId))
+                         .GroupBy(slot => (slot.AgentId, slot.ConversationId)))
+            {
+                var result = await runtime.ClosePlaywrightSessionsAsync(group.Key.AgentId, group.Key.ConversationId,
+                    new(catalogue.Fence, Array.AsReadOnly(group.ToArray())), token);
+                if (!(result.ControlAdmitted && result.SettlementConfirmed && result.ResourcesRetired && result.Error is null)
+                    && logger?.IsEnabled(LogLevel.Warning) == true)
+                    logger.LogWarning("Browser sessions of retired subagent conversation {ConversationId} were not confirmed closed " +
+                        "(admitted={Admitted}, settled={Settled}, retired={Retired}); they end at the runtime's idle limit",
+                        group.Key.ConversationId, result.ControlAdmitted, result.SettlementConfirmed, result.ResourcesRetired);
+            }
+        }
+        catch (Exception failure) when (failure is IOException or HttpRequestException or TimeoutException or NotSupportedException
+                                            or System.Text.Json.JsonException
+                                        || failure is OperationCanceledException && !token.IsCancellationRequested)
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true)
+                logger.LogWarning(failure, "Browser sessions of retired subagent conversations of owner {OwnerUserId} could not be closed; " +
+                    "they end at the runtime's idle limit", owner);
+        }
     }
 
     private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
@@ -1597,12 +1640,16 @@ internal sealed class SubagentStore(
         int? ReplyTo, string Body, DateTime CreatedAt);
     internal sealed record TeamMessagePage(IReadOnlyList<TeamMessage> Items, bool HasMore);
 
+    /// <summary>The position of a team message in its team's order (creation time, then id): a page reads before one.</summary>
+    internal readonly record struct TeamMessageCursor(DateTime CreatedAt, Guid Id);
+
     /// <summary>
     /// The team messages of the conversation's team (it may be the root or any member), the newest
-    /// <see cref="MaximumTeamMessagesPage"/> created before <paramref name="before"/>, oldest first. Null when the
-    /// conversation is not the owner's; an empty page when it has no team.
+    /// <see cref="MaximumTeamMessagesPage"/> before <paramref name="before"/> in (creation time, id) order, oldest first, so
+    /// two messages created at the same instant are never skipped or repeated across pages. Null when the conversation is
+    /// not the owner's; an empty page when it has no team.
     /// </summary>
-    internal async Task<TeamMessagePage?> ReadTeamMessagesAsync(Guid ownerUserId, Guid conversationId, DateTime? before,
+    internal async Task<TeamMessagePage?> ReadTeamMessagesAsync(Guid ownerUserId, Guid conversationId, TeamMessageCursor? before,
         CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
@@ -1624,12 +1671,13 @@ internal sealed class SubagentStore(
                 (SELECT replied.number FROM team_messages replied WHERE replied.id=post.reply_to),post.body,post.created_at
             FROM team_messages post JOIN team ON post.team_conversation_id=team.id
             LEFT JOIN team_members sender ON sender.conversation_id=post.sender_conversation_id
-            WHERE post.owner_user_id=@owner AND (@before::timestamptz IS NULL OR post.created_at < @before)
+            WHERE post.owner_user_id=@owner AND (@before::timestamptz IS NULL OR (post.created_at,post.id) < (@before,@before_id))
             ORDER BY post.created_at DESC,post.id DESC LIMIT {MaximumTeamMessagesPage + 1};
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("before", NpgsqlDbType.TimestampTz, (object?)before ?? DBNull.Value);
+        command.Parameters.AddWithValue("before", NpgsqlDbType.TimestampTz, (object?)before?.CreatedAt ?? DBNull.Value);
+        command.Parameters.AddWithValue("before_id", NpgsqlDbType.Uuid, (object?)before?.Id ?? DBNull.Value);
         var items = new List<TeamMessage>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
@@ -1913,6 +1961,7 @@ internal sealed class SubagentStore(
         }
         var changedParents = new HashSet<Guid>();
         var cancelJobs = new List<(Guid Conversation, Guid Job)>();
+        var retiredConversations = new List<Guid>();
         foreach (var (member, team) in due)
         {
             // Under its team lock, rechecked: a message, an activation or a wait that arrived since keeps the member (the
@@ -1938,12 +1987,14 @@ internal sealed class SubagentStore(
                 // Under the team lock: an isolated member's branch is parked or abandoned (SubagentWorktrees).
                 await SubagentWorktrees.SettleRetiredAsync(ownerDb.Connection, ownerDb.Transaction, member, token);
                 changedParents.Add(parent);
+                retiredConversations.Add(conversation);
             }
             await ownerDb.CommitAsync(token);
             cancelJobs.AddRange(retirement.Jobs.Select(job => (conversation, job)));
         }
         await CancelJobsAsync(ownerUserId, cancelJobs, token);
         foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
+        await CloseRetiredBrowsersAsync(ownerUserId, retiredConversations, token);
         return next;
     }
 
