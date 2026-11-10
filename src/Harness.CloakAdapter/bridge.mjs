@@ -2791,8 +2791,8 @@ export class PcmUtteranceSegmenter {
         const retainedSamples = this.preRoll.byteLength / this.bytesPerSample
         acceptedSamples = Math.min(
           remainingSamples, this.maximumUtteranceSamples - retainedSamples)
-        const acceptedBytes = acceptedSamples * this.bytesPerSample
         const pcm = new PcmByteAccumulator(MAX_VOICE_PCM_BYTES, this.bufferBudget)
+        // Owned before the appends, so a budget refusal still leaves pcm where dispose releases it.
         this.active = { pcm, totalSamples: 0, speechSamples: 0, silenceSamples: 0, admitted: this.continuingSpeech }
         this.preRoll.appendTo(pcm)
         pcm.append(bytes.subarray(
