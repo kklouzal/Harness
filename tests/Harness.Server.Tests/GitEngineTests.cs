@@ -317,9 +317,10 @@ public sealed class GitEngineTests : IDisposable
 
     // A resolution that keeps the base branch's version leaves the stopped commit empty. rebase --continue then failed for
     // good ("could not remove CHERRY_PICK_HEAD": the sandbox keeps packed-refs read-only, so git cannot delete it) and
-    // git_sync reported conflicts without files. The stop's CHERRY_PICK_HEAD is now neutralized, git drops the empty commit
-    // as it would outside the sandbox, and the outcome says so. A merge records its merge commit as is. A conflict still
-    // marked is never passed over.
+    // git_sync reported conflicts without files. The server now deletes the stop's CHERRY_PICK_HEAD, git drops the empty
+    // commit as it would outside the sandbox, and the outcome says so; no ref an agent can write changes that (a planted
+    // refs/harness/removed-pseudoref, the target an earlier fix pointed it at). A merge records its merge commit as is. A
+    // conflict still marked is never passed over.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -331,6 +332,8 @@ public sealed class GitEngineTests : IDisposable
         var identity = _fixture.Engine.AgentIdentity("Agent", _fixture.AgentId);
         Assert.Equal("conflicts", (await _fixture.Engine.StartSyncAsync(build, administration, "main", merge, "harness/sync-1234abcd",
             identity, Token)).Status);
+        Assert.False(File.Exists(Path.Combine(administration, "CHERRY_PICK_HEAD")));
+        await _fixture.Git(build, Token, "update-ref", "refs/harness/removed-pseudoref", mainTip);
         var marked = await _fixture.Engine.ContinueSyncAsync(build, administration, merge, identity, Token);
         Assert.Equal(["shared.txt"], marked.Conflicts); // Markers remain: nothing is skipped.
         Assert.True(GitEngine.SyncInProgress(administration, merge));

@@ -565,7 +565,7 @@ public sealed partial class SubagentStoreTests
     // Member-side sync (release verification, live run): the member rebases its branch onto its parent's, resolves the
     // conflict and continues. The conflict wrote CHERRY_PICK_HEAD, which git cannot delete under the worktree's sandbox
     // (packed-refs is read-only there); the guard reported it as a git operation in progress and told the member to abort a
-    // rebase that had finished.
+    // rebase that had finished. The server now deletes it where the rebase stops.
     [PostgreSqlFact]
     public async Task AMemberResolvesAConflictWithItsParentsBranchAndLeavesNoOperationInProgress()
     {
@@ -577,17 +577,17 @@ public sealed partial class SubagentStoreTests
             await rig.CommitParent("Parent work", ("numbers.py", "LIMIT = 20\n"));
             var administration = (await rig.Worktree(member.Conversation)).ServerAdministration;
             Assert.Equal("conflicts", (await rig.Sync(member.Conversation, "start")).Status);
-            Assert.True(File.Exists(Path.Combine(administration, "CHERRY_PICK_HEAD")));
+            var cherryPick = Path.Combine(administration, "CHERRY_PICK_HEAD");
+            Assert.False(File.Exists(cherryPick));
             await rig.Write(member.Conversation, ("numbers.py", "LIMIT = 20\n\n\ndef square(x):\n    return x * x\n"));
             Assert.Equal("completed", (await rig.Sync(member.Conversation, "continue")).Status);
-            Assert.True(File.Exists(Path.Combine(administration, "CHERRY_PICK_HEAD")));
+            Assert.False(File.Exists(cherryPick));
             Assert.Empty(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token));
-            // A cherry-pick of its own (another commit) is still reported.
-            var cherryPick = Path.Combine(administration, "CHERRY_PICK_HEAD");
-            var leftover = await File.ReadAllTextAsync(cherryPick, f.Token);
+            // A cherry-pick of its own (another commit) is still reported; an agent's own rebase leaves one naming
+            // REBASE_HEAD's commit, which is not.
             await File.WriteAllTextAsync(cherryPick, (await rig.Resolve("HEAD"))! + "\n", f.Token);
             Assert.Equal("operation_in_progress", Assert.Single(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token)).Code);
-            await File.WriteAllTextAsync(cherryPick, leftover, f.Token);
+            File.Copy(Path.Combine(administration, "REBASE_HEAD"), cherryPick, overwrite: true);
             Assert.Empty(await rig.Service.CheckInvariantsAsync(await rig.Worktree(member.Conversation), f.Token));
         });
     }
@@ -660,6 +660,37 @@ public sealed partial class SubagentStoreTests
             var parentTip = await rig.Resolve($"refs/heads/{(await rig.Branch(f.Parent.ConversationId)).BranchName}");
             Assert.Equal(parentTip, await f.Scalar("SELECT squashed_commit FROM project_branches WHERE conversation_id=@c", ("c", member.Conversation)));
             Assert.Equal(parentTip, await rig.Resolve(SubagentWorktrees.SquashRef(member.Conversation)));
+        });
+    }
+
+    // A member stopped in its own git_sync (a rebase in conflicts, its run over) holds a half-rebased worktree with conflict
+    // markers on a detached HEAD: the parent's merge of it is refused until the member finishes or aborts its sync (D13 r6 N1),
+    // and goes through once it has.
+    [PostgreSqlFact]
+    public async Task AParentCannotMergeAMemberStoppedInItsOwnSync()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            await rig.CommitParent("Base", ("numbers.py", "LIMIT = 10\n"));
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("numbers.py", "LIMIT = 15\nSTEP = 1\n"));
+            await rig.CommitParent("Parent work", ("numbers.py", "LIMIT = 20\n"));
+            var resumed = await rig.Resume(member, "Bring my branch in.");
+            await f.Running(resumed);
+            Assert.Equal("conflicts", (await rig.Sync(member.Conversation, "start")).Status);
+            await f.Complete(resumed, "Stopped in conflicts.");
+            var refused = await Assert.ThrowsAsync<CodingConflictException>(() => rig.Merge(member.Handle));
+            Assert.Contains($"{member.Handle} is in the middle of its own git_sync (rebase with conflicts)", refused.Message, StringComparison.Ordinal);
+            Assert.Contains("team send", refused.Message, StringComparison.Ordinal);
+            Assert.Null((await rig.Branch(f.Parent.ConversationId)).SyncOperation);
+            Assert.Equal("LIMIT = 20\n", await rig.File(f.Parent.ConversationId, "numbers.py"));
+            var again = await rig.Resume(member, "Finish your sync.");
+            await f.Running(again);
+            await rig.Write(member.Conversation, ("numbers.py", "LIMIT = 20\nSTEP = 1\n"));
+            Assert.Equal("completed", (await rig.Sync(member.Conversation, "continue")).Status);
+            await f.Complete(again, "Synced.");
+            Assert.Equal("completed", (await rig.Merge(member.Handle)).Status);
+            Assert.Equal("LIMIT = 20\nSTEP = 1\n", await rig.File(f.Parent.ConversationId, "numbers.py"));
         });
     }
 }

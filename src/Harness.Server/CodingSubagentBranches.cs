@@ -280,7 +280,9 @@ internal sealed partial class CodingService
         var member = await ResolveMemberAsync(branch.OwnerUserId, parentConversationId, worktree.ConversationId, handle, cancellationToken);
         if (member.Running)
             throw new CodingConflictException($"{handle} is running; only a subagent that is not running can be merged. Wait for its report (team wait) or cancel it.");
-        await ClaimSquashAsync(branch, member.Branch.ConversationId, cancellationToken);
+        if (member.Branch.SyncOperation is { } memberSync)
+            throw new CodingConflictException(MidSyncRefusal(handle, memberSync));
+        await ClaimSquashAsync(branch, member.Branch.ConversationId, handle, cancellationToken);
         try
         {
             var (tree, tip, _) = await MemberStateAsync(member.Branch, root, cancellationToken);
@@ -313,7 +315,13 @@ internal sealed partial class CodingService
 
     // Under the source conversation's row: the squash is claimed with its member while no other merge from that member is in
     // progress and the member is not running (an activation queued, running or unsettled).
-    private async Task ClaimSquashAsync(CodingBranch branch, Guid memberConversationId, CancellationToken cancellationToken)
+    // A member stopped in its own git_sync (conflicts, between its runs) holds a half-rebased or half-merged worktree: merging
+    // that would commit its conflict markers. It finishes or aborts its sync first; the parent asks it with team send.
+    private static string MidSyncRefusal(string handle, string operation) =>
+        $"{handle} is in the middle of its own git_sync ({operation} with conflicts), so its work cannot be merged now. Ask it with " +
+        $"team send to finish it (git_sync continue) or abort it (git_sync abort), wait for its report, then merge.";
+
+    private async Task ClaimSquashAsync(CodingBranch branch, Guid memberConversationId, string handle, CancellationToken cancellationToken)
     {
         // Under the member's team lock (taken before any row, SubagentStore.LockTeamAsync): the retirement sweep and the
         // scheduler's admission decide under it too, so the member is neither retired nor started between check and claim.
@@ -330,13 +338,19 @@ internal sealed partial class CodingService
             WHERE cc.conversation_id=@conversation AND cc.owner_user_id=@owner AND cc.sync_operation IS NULL
               AND NOT EXISTS(SELECT 1 FROM coding_conversations other WHERE other.sync_source_conversation_id=@member)
               AND NOT EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.child_conversation_id=@member
-                  AND (r.status IN ('queued','running') OR t.settled_at IS NULL));
+                  AND (r.status IN ('queued','running') OR t.settled_at IS NULL))
+            RETURNING (SELECT sync_operation FROM coding_conversations member_sync WHERE member_sync.conversation_id=@member);
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", branch.ConversationId);
         command.Parameters.AddWithValue("owner", branch.OwnerUserId);
         command.Parameters.AddWithValue("member", memberConversationId);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new CodingConflictException("The subagent started running, or another merge from it or a sync here is in progress; retry when it ends.");
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new CodingConflictException("The subagent started running, or another merge from it or a sync here is in progress; retry when it ends.");
+            // Rechecked with the claim: a member's sync state changes only in its runs, which the claim excludes from here on.
+            if (!reader.IsDBNull(0)) throw new CodingConflictException(MidSyncRefusal(handle, reader.GetString(0)));
+        }
         await ownerDb.CommitAsync(cancellationToken);
     }
 
