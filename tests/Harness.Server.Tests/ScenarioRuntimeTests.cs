@@ -16,6 +16,13 @@ public sealed class ScenarioRuntimeTests
     [InlineData("curl https://example.com", false)]
     [InlineData("sleep 1 | sh", false)]
     [InlineData("echo hi > notes", false)]
-    public void OnlyAllowlistedCommandsRun(string command, bool runs) =>
+    public void OnlyAllowlistedCommandsRun(string command, bool runs)
+    {
         Assert.Equal(runs, ScenarioRuntime.Admit(command) == command);
+        // As Harness sends it: with the conversation's browser-session prefix, which a refusal keeps.
+        var sent = ExecTool.WithConversationBrowserSession(command, Guid.NewGuid());
+        var admitted = ScenarioRuntime.Admit(sent);
+        Assert.Equal(runs, admitted == sent);
+        Assert.StartsWith("export PLAYWRIGHT_CLI_SESSION=conversation-", admitted, StringComparison.Ordinal);
+    }
 }
