@@ -225,10 +225,6 @@ impl FakeHarness {
         format!("https://localhost:{port}")
     }
 
-    pub fn root_der(&self) -> Vec<u8> {
-        self.shared.root.cert.der().to_vec()
-    }
-
     pub fn root_ca(&self) -> &Ca {
         &self.shared.root
     }
@@ -269,11 +265,6 @@ impl FakeHarness {
     pub async fn session_within(&self, within: Duration) -> Option<Session> {
         let mut sessions = self.sessions.lock().await;
         tokio::time::timeout(within, sessions.recv()).await.ok().map(|session| session.expect("sessions channel open"))
-    }
-
-    /// Issues a leaf for a CSR outside the normal routes, for arranging an already-enrolled device.
-    pub fn issue_for(&self, csr_der: &[u8], lifetime_seconds: i64) -> CertificateResponse {
-        issue(&self.shared, csr_der, lifetime_seconds)
     }
 }
 

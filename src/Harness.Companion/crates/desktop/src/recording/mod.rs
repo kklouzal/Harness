@@ -1,6 +1,6 @@
 //! Bounded recording: one thread acquires frames, one encodes and writes the file. Neither blocks the
-//! caller, and only the newest frame waits for the encoder, so a slow encoder lowers the frame rate
-//! instead of growing a queue.
+//! caller, and at most one frame waits for the encoder: a frame captured while that slot is full is
+//! dropped and counted, so a slow encoder lowers the frame rate instead of growing a queue.
 pub(crate) mod convert;
 pub(crate) mod mux;
 
