@@ -234,11 +234,20 @@ internal sealed class CodexAppServerRuntime(
         // discovery deadline is what expired, whichever callback ran first.
         catch (TimeoutException exception) when (
             !cancellationToken.IsCancellationRequested
-            && System.Diagnostics.Stopwatch.GetElapsedTime(started) >= timeout)
+            && DiscoveryBudgetElapsed(System.Diagnostics.Stopwatch.GetElapsedTime(started), timeout))
         {
             throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
         }
     }
+
+    // Timers count whole ticks of a coarse clock (Environment.TickCount64: 1 ms on Linux, about 15.6 ms on Windows),
+    // not Stopwatch, so a request timer can fire up to one tick before the Stopwatch shows the same span: most
+    // likely for the first request, which starts microseconds after the discovery's start. A request timeout within
+    // one tick of the discovery budget therefore ends that budget too.
+    internal static readonly TimeSpan DiscoveryTimerTolerance = TimeSpan.FromMilliseconds(16);
+
+    internal static bool DiscoveryBudgetElapsed(TimeSpan elapsed, TimeSpan budget) =>
+        elapsed >= budget - DiscoveryTimerTolerance;
 
     private static bool ValidDefaultMetadataText(string? text, int maximum) =>
         !string.IsNullOrWhiteSpace(text) && text.Length <= maximum

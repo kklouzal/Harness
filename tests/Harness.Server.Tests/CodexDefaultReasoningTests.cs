@@ -419,6 +419,21 @@ public sealed partial class CodexAppServerClientTests
         Assert.Contains("default reasoning discovery", error.Message, StringComparison.Ordinal);
     }
 
+    // A request timeout is the discovery's when the budget has elapsed, or is within one coarse timer tick of it
+    // (a request timer may fire that early by Stopwatch); earlier, it is the request's own.
+    [Fact]
+    public void ARequestTimeoutWithinOneTimerTickOfTheDiscoveryBudgetIsTheDiscoveryTimeout()
+    {
+        var budget = TimeSpan.FromSeconds(1);
+        var tolerance = CodexAppServerRuntime.DiscoveryTimerTolerance;
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget + TimeSpan.FromMilliseconds(600), budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget, budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - TimeSpan.FromTicks(1), budget));
+        Assert.True(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - tolerance, budget));
+        Assert.False(CodexAppServerRuntime.DiscoveryBudgetElapsed(budget - tolerance - TimeSpan.FromTicks(1), budget));
+        Assert.False(CodexAppServerRuntime.DiscoveryBudgetElapsed(TimeSpan.FromMilliseconds(400), budget));
+    }
+
     [Fact]
     public void NativeConfigDtoKeepsOnlyItsOptionalReasoningPolicy()
     {
