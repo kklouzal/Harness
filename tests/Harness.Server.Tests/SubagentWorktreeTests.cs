@@ -188,6 +188,62 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // Shared members at any depth work in the nearest worktree owner up their parent chain: the root for shared members of
+    // shared members (depths 1-3), an isolated member for its own shared child. Their coding block (overlay) and coding
+    // catalogue name the same owner ExecutionRootResolver resolves (review/subagents/member-prompt-cost.md).
+    [PostgreSqlFact]
+    public async Task SharedMembersCodeInTheNearestWorktreeOwnersWorktreeAtAnyDepth()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            async Task<Child> CreateBelow(RunWorker.RunClaim claim, string title)
+            {
+                var started = await SubagentTestSupport.CreateAndStartAsync(f.Store, f.Configuration, f.ConnectionString, claim,
+                    await f.Tool(claim), title, "Check one file.", f.Token);
+                return new(started.RunId, started.ConversationId, started.Handle);
+            }
+            async Task AssertOwner(Guid member, Guid owner, bool isolated)
+            {
+                var root = await new ExecutionRootResolver(rig.Workspaces, rig.Service.Store).ResolveAsync(f.Parent.OwnerUserId, f.Parent.AgentId,
+                    member, f.Token);
+                Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
+                Assert.Equal(owner, root.CodingConversationId);
+                Assert.Equal((await rig.Worktree(owner)).ServerPath, root.ServerPath);
+                await using var connection = new Npgsql.NpgsqlConnection(f.ConnectionString);
+                await connection.OpenAsync(f.Token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, member, f.Token);
+                Assert.NotNull(overlay);
+                Assert.Equal(root.CodingConversationId, overlay.CodingConversationId);
+                Assert.Equal(member != owner, overlay.Child);
+                Assert.Equal(isolated && member == owner, overlay.Member);
+                var branch = await rig.Branch(owner);
+                Assert.Equal(branch.BranchName, overlay.Branch);
+                Assert.Equal(branch.BaseBranch, overlay.BaseBranch);
+                // Coding, and a worktree of its own only for the owner itself.
+                Assert.Equal((true, member == owner), await CodingStore.CodingCatalogAsync(f.ConnectionString, f.Parent.OwnerUserId, member,
+                    f.Token));
+            }
+
+            // Root -> shared -> shared -> shared (depth 3).
+            var lead = await f.Create("Lead part");
+            await f.Running(lead);
+            var leadClaim = Below(f.Parent, lead, delegates: true);
+            var middle = await CreateBelow(leadClaim, "Middle part");
+            await f.Running(middle);
+            var middleClaim = Below(leadClaim, middle, delegates: true);
+            var leaf = await CreateBelow(middleClaim, "Leaf part");
+            foreach (var member in new[] { lead.Conversation, middle.Conversation, leaf.Conversation })
+                await AssertOwner(member, f.Parent.ConversationId, false);
+
+            // Root -> isolated -> shared: the isolated member is the nearest owner, not the root.
+            var (isolated, _) = await rig.CreateIsolated("Isolated part");
+            await f.Running(isolated);
+            var shared = await CreateBelow(Below(f.Parent, isolated, delegates: true), "Shared part");
+            await AssertOwner(isolated.Conversation, isolated.Conversation, true);
+            await AssertOwner(shared.Conversation, isolated.Conversation, false);
+        }, "max_depth=3");
+    }
+
     [PostgreSqlFact]
     public async Task ASquashMergeBringsOnlyNewChangesAndAResumedMemberContinuesInItsWorktree()
     {

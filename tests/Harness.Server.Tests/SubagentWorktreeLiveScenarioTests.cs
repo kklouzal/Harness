@@ -149,8 +149,9 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
         }
     }
 
-    // Per conversation: activations, tokens and its tool calls (name:action, ! for a failed one); then each failed call with
-    // its arguments and error (the model's slips), the branch states and the final answer.
+    // Per conversation: activations, provider turns that called tools, tokens (each run's sum over all its provider calls, so
+    // one activation's prompt tokens repeat the fixed prefix once per call) and its tool calls (name:action, ! for a failed
+    // one); then each failed call with its arguments and error (the model's slips), the branch states and the final answer.
     private async Task RecordAsync(string cs, Guid root, CancellationToken token)
     {
         await using var read = new NpgsqlConnection(cs);
@@ -161,13 +162,15 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
                 (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(CASE WHEN te.provider_arguments_json IS JSON OBJECT THEN te.provider_arguments_json::jsonb->>'action' ELSE '?' END,'')
                     || CASE WHEN te.status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY te.sequence)
                     FROM tool_executions te WHERE te.conversation_id=c.id),
-                string_agg(DISTINCT r.status, ',')
+                string_agg(DISTINCT r.status, ','),COALESCE(sum(r.cached_prompt_tokens),0),
+                (SELECT count(DISTINCT te.provider_turn_id) FROM tool_executions te WHERE te.conversation_id=c.id)
             FROM conversations c JOIN runs r ON r.conversation_id=c.id LEFT JOIN team_members m ON m.conversation_id=c.id
             GROUP BY c.id,m.handle,m.created_at ORDER BY m.created_at NULLS FIRST;
             """, read))
         await using (var reader = await summary.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
-                SubagentLiveScenarioTests.Record(output, $"{reader.GetString(0)}: runs {reader.GetInt64(1)}, prompt {reader.GetInt64(2)}, " +
+                SubagentLiveScenarioTests.Record(output, $"{reader.GetString(0)}: runs {reader.GetInt64(1)}, tool turns {reader.GetInt64(8)}, " +
+                    $"prompt {reader.GetInt64(2)} (cached {reader.GetInt64(7)}), " +
                     $"completion {reader.GetInt64(3)}, run seconds {reader.GetDecimal(4)}, statuses {reader.GetString(6)}, " +
                     $"tools [{(reader.IsDBNull(5) ? "" : reader.GetString(5))}]");
         await using (var failed = new NpgsqlCommand("""

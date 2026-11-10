@@ -103,19 +103,22 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             }
             await using var read = new NpgsqlConnection(cs);
             await read.OpenAsync(token);
+            // Tokens are each run's sum over all its provider calls (one activation repeats the fixed prefix once per call).
             await using var summary = new NpgsqlCommand("""
                 SELECT COALESCE(m.handle,'root'),count(DISTINCT r.id),COALESCE(sum(r.prompt_tokens),0),COALESCE(sum(r.completion_tokens),0),
                     COALESCE(sum(extract(epoch FROM r.completed_at-r.started_at)),0)::numeric(10,1),
                     (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(CASE WHEN te.provider_arguments_json IS JSON OBJECT THEN te.provider_arguments_json::jsonb->>'action' ELSE '?' END,'')
                         || CASE WHEN te.status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY te.sequence)
                         FROM tool_executions te WHERE te.conversation_id=c.id),
-                    string_agg(DISTINCT r.status, ',')
+                    string_agg(DISTINCT r.status, ','),COALESCE(sum(r.cached_prompt_tokens),0),
+                    (SELECT count(DISTINCT te.provider_turn_id) FROM tool_executions te WHERE te.conversation_id=c.id)
                 FROM conversations c JOIN runs r ON r.conversation_id=c.id LEFT JOIN team_members m ON m.conversation_id=c.id
                 GROUP BY c.id,m.handle,m.created_at ORDER BY m.created_at NULLS FIRST;
                 """, read);
             await using (var reader = await summary.ExecuteReaderAsync(token))
                 while (await reader.ReadAsync(token))
-                    Record(output, $"{reader.GetString(0)}: runs {reader.GetInt64(1)}, prompt {reader.GetInt64(2)}, completion {reader.GetInt64(3)}, " +
+                    Record(output, $"{reader.GetString(0)}: runs {reader.GetInt64(1)}, tool turns {reader.GetInt64(8)}, prompt {reader.GetInt64(2)} " +
+                        $"(cached {reader.GetInt64(7)}), completion {reader.GetInt64(3)}, " +
                         $"run seconds {reader.GetDecimal(4)}, statuses {reader.GetString(6)}, tools [{(reader.IsDBNull(5) ? "" : reader.GetString(5))}]");
             await using var final = new NpgsqlCommand("""
                 SELECT content FROM messages WHERE conversation_id=@c AND role='assistant' ORDER BY created_at DESC LIMIT 1

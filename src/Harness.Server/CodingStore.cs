@@ -503,13 +503,25 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     /// <summary>
     /// SQL predicate (one boolean) true when the conversation named by <paramref name="conversation"/>
-    /// codes in a project, directly or as a subagent child of a coding conversation.
+    /// codes in a project, directly or as a subagent member below a coding conversation at any depth
+    /// (a shared member of a shared member works in the worktree two levels up).
     /// </summary>
     internal static string IsCodingConversationSql(string conversation) => $"""
-        EXISTS(SELECT 1 FROM coding_conversations coding_self WHERE coding_self.conversation_id = {conversation})
-        OR EXISTS(SELECT 1 FROM team_members coding_child
-            JOIN coding_conversations coding_parent ON coding_parent.conversation_id = coding_child.parent_conversation_id
-            WHERE coding_child.conversation_id = {conversation})
+        EXISTS(WITH RECURSIVE {ParentChainSql(conversation)}
+            SELECT 1 FROM parent_chain JOIN coding_conversations coding ON coding.conversation_id = parent_chain.conversation_id)
+        """;
+
+    /// <summary>
+    /// A recursive CTE <c>parent_chain(conversation_id, depth)</c> (after <c>WITH RECURSIVE</c>): the conversation itself at
+    /// depth 0, then its subagent parents, bounded like <see cref="ExecutionRootResolver"/>'s walk.
+    /// </summary>
+    internal static string ParentChainSql(string conversation) => $"""
+        parent_chain(conversation_id, depth) AS (
+            SELECT {conversation}::uuid, 0
+            UNION ALL
+            SELECT m.parent_conversation_id, parent_chain.depth + 1
+            FROM team_members m JOIN parent_chain ON m.conversation_id = parent_chain.conversation_id
+            WHERE parent_chain.depth < {ExecutionRootResolver.MaximumSubagentDepth})
         """;
 
     /// <summary>
