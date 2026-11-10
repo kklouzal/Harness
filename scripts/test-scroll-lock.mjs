@@ -8,7 +8,7 @@ import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
-import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureRoutes, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -609,10 +609,9 @@ try {
     // Something lays the page out after each commit and before the next frame, as the reader's pointer hit tests do.
     await page.addInitScript(() => addEventListener('DOMContentLoaded', () => new MutationObserver(() => document.body.getBoundingClientRect())
       .observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true })))
-    await page.route('**/*', async (route) => {
+    await page.route(fixtureRoutes(origin), async (route) => {
       const url = new URL(route.request().url())
       if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
-      if (!url.pathname.startsWith('/api/')) return route.continue()
       const p = url.pathname
       if (p === '/api/agents') return route.fulfill({ json: [{ id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }] })
       if (p === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: conversations })

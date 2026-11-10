@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { fixtureRoutes } from './session-test-fixture.mjs'
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
 const { createServer } = await import(require.resolve('vite'))
@@ -101,7 +102,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests=[];const errors=[]
   page.on('pageerror', error=>errors.push(error.message))
-  await page.route('**/*', async route=>{
+  await page.route(fixtureRoutes(origin), async route=>{
     const url=new URL(route.request().url())
     if (url.origin !== origin) {
       errors.push(`Unexpected external request: ${url.origin}`)

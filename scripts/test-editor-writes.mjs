@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureRoutes, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 
@@ -166,10 +166,9 @@ async function runScenario(index, name, view, body, configure = () => {}) {
       return response
     }
   }, state.controlledAccountBodies ? '/api/channel-accounts' : '/api/channel-bindings')
-  await page.route('**/*', async route => {
+  await page.route(fixtureRoutes(origin), async route => {
     const request = route.request(), url = new URL(request.url()), p = url.pathname, method = request.method()
     if (url.origin !== origin) { errors.push(`External request ${url.origin}`); return route.abort() }
-    if (!p.startsWith('/api/')) return route.continue()
     requests.push({ path: p, method })
     const attachmentRoute = /^\/api\/conversations\/([^/]+)\/attachments(?:\/([^/]+))?$/.exec(p)
     let upload = null

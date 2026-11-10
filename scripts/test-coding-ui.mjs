@@ -9,7 +9,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { fixtureRoutes, clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
@@ -660,10 +660,9 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   await page.addInitScript(pageSetup)
   if (navigation) await page.addInitScript(([key, value]) => sessionStorage.setItem(key, value), [WORKSPACE_NAVIGATION_KEY, JSON.stringify(navigation)])
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  await page.route('**/*', async (handle) => {
+  await page.route(fixtureRoutes(origin), async (handle) => {
     const request = handle.request(), url = new URL(request.url())
     if (url.origin !== origin) { state.errors.push('external request: ' + url.origin); return handle.abort() }
-    if (!url.pathname.startsWith('/api/')) return handle.continue()
     state.requests.push({ method: request.method(), path: url.pathname, search: url.search, at: Date.now() })
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)

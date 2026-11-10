@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { fixtureRoutes } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -37,10 +38,9 @@ try {
   let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false
   const mining = { pending: 0, completed: 2, failed: 1, stale: 2, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold' }
   page.on('pageerror', error => errors.push(error.message))
-  await page.route('**/*', async route => {
+  await page.route(fixtureRoutes(origin), async route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`Unexpected external request: ${url.origin}`); return route.abort() }
-    if (!url.pathname.startsWith('/api/')) return route.continue()
     const method = request.method(), path = url.pathname
     requests.push({ method, path, body: request.postData(), search: url.search })
     if (path === '/api/skills/settings') {

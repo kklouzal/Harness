@@ -6,6 +6,8 @@ import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { defaultActiveMemoryView } from './companion-test-fixture.mjs'
+import { sectionPool } from './smoke-pool-fixture.mjs'
+import { fixtureRoutes } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -64,20 +66,28 @@ createRoot(document.getElementById('root')).render(h(StrictMode, null, h(Fixture
 </script></body></html>`
 
 let server, browser, ownsHtml = false
-const results = []
+// Scenarios run concurrently (scripts/smoke-pool-fixture.mjs), each in its own context with its own fixture state;
+// results keep their order. A gate is owned by its scenario (`owned`) and by the run (`gates`).
+const results = [], scenarios = sectionPool()
 const gates = new Set()
-function gate() {
+function gate(owned) {
   let release
   const promise = new Promise(resolve => { release = resolve })
-  const entry = { promise, release: () => { gates.delete(entry); release() } }
-  gates.add(entry)
+  const entry = { promise, release: () => { gates.delete(entry); owned.delete(entry); release() } }
+  gates.add(entry); owned.add(entry)
   return entry
 }
 
-async function scenario(name, body) {
+function scenario(...args) {
+  const index = results.length
+  results.push(null)
+  scenarios.add(() => runScenario(index, ...args))
+}
+
+async function runScenario(index, name, body) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
   page.setDefaultTimeout(10_000)
-  const errors = [], writes = []
+  const errors = [], writes = [], owned = new Set()
   let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, createdCount = 0
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   page.on('pageerror', error => errors.push(error.message))
@@ -85,10 +95,9 @@ async function scenario(name, body) {
     if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) errors.push(message.text())
   })
   await page.addInitScript(value => { window.initialAgents = value }, initialAgents)
-  await page.route('**/*', async route => {
+  await page.route(fixtureRoutes(origin), async route => {
     const request = route.request(), url = new URL(request.url())
     if (url.origin !== origin) { errors.push(`External request: ${url.origin}`); return route.abort() }
-    if (!url.pathname.startsWith('/api/')) return route.continue()
     // The editor's Active memory section reads its own settings (scripts/test-active-memory.mjs covers it); these
     // scenarios count only agent writes.
     if (/^\/api\/agents\/[^/]+\/active-memory$/.test(url.pathname) && request.method() === 'GET')
@@ -113,7 +122,7 @@ async function scenario(name, body) {
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
   const select = name => page.getByRole('complementary', { name: 'Agent directory' }).getByRole('button').filter({ hasText: name }).click()
-  const holdNext = () => { held = gate(); return held }
+  const holdNext = () => { held = gate(owned); return held }
   const waitForWrite = count => page.waitForFunction(() => document.querySelector('button[type="submit"]') !== null)
     .then(async () => {
       // A routed request is the admission barrier; no wall-clock delay is used.
@@ -133,11 +142,11 @@ async function scenario(name, body) {
     await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache,
       invalidateNext: () => { invalid = true }, failNext: () => { failed = true } })
     assert.deepEqual(errors, [])
-    results.push({ check: name, passed: true })
+    results[index] = { check: name, passed: true }
   } catch (error) {
-    results.push({ check: name, passed: false, error: error.stack })
+    results[index] = { check: name, passed: false, error: error.stack }
   } finally {
-    for (const pending of [...gates]) pending.release()
+    for (const pending of [...owned]) pending.release()
     await page.close()
   }
 }
@@ -344,7 +353,9 @@ try {
     await page.locator('#agent-create-toggle').click()
     assert.match(await page.locator('#new-agent-prompt-size').textContent(), /49,152 UTF-8 bytes \(48 KiB\)/)
   })
+  await scenarios.settle()
 } finally {
+  await scenarios.settle().catch(() => {})
   for (const pending of [...gates]) pending.release()
   await browser?.close()
   await server?.close()
