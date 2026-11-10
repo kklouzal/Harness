@@ -12,8 +12,8 @@ namespace Harness.Server.Tests;
 /// members that edit a small repository in parallel, waits for all, reviews each with <c>git_inspect diff ref</c> and
 /// merges each with <c>git_sync start source</c>. In the conflict variant both change the same line: the root merges one,
 /// and the other brings the root's branch into its own (<c>git_sync start source: parent</c>), resolves the conflict and is
-/// merged after. Opt-in like <see cref="SubagentLiveScenarioTests"/> (HARNESS_TEST_TENSORFOLD_BASE_URL and
-/// HARNESS_TEST_TENSORFOLD_MODEL). The requests avoid "in one turn": gemma4 in coding mode emits one call per response and
+/// merged after. Opt-in like <see cref="SubagentLiveScenarioTests"/> (provider chosen by environment:
+/// <see cref="LiveProvider"/>). The requests avoid "in one turn": gemma4 in coding mode emits one call per response and
 /// then re-created the first member to "do it in one turn" (release verification run 4). Prints activations, tokens and every tool call that failed, for the record
 /// (review/subagents/implementation-r4.md, "Release verification").
 /// </summary>
@@ -73,16 +73,14 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
 
     private async Task RunAsync(string request, Action<string> verify)
     {
-        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
-        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model) || PostgreSqlFactAttribute.ConnectionString is null,
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL, HARNESS_TEST_TENSORFOLD_MODEL and the test database to run the live scenario.");
+        var live = LiveProvider.Require();
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         var cs = schema.ConnectionString;
-        var configuration = PostgresTestSupport.Configuration(cs, $"subagent-worktree-live-{Guid.NewGuid():N}", "Live", baseUrl!, model!);
+        var configuration = live.Configuration(cs, $"subagent-worktree-live-{Guid.NewGuid():N}");
+        var started = DateTime.UtcNow;
         var owner = await TestDatabase.InitializeAsync(configuration, token);
         var managed = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-worktree-live-" + Guid.NewGuid().ToString("N"));
         var workspaces = TestWorkspaces.Create(managed);
@@ -91,15 +89,13 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync(token);
-                await using var provider = new NpgsqlCommand(
-                    "UPDATE providers SET type='tensorfold', request_timeout_seconds=600 WHERE model=@model", connection);
-                provider.Parameters.AddWithValue("model", model!);
-                Assert.True(await provider.ExecuteNonQueryAsync(token) >= 1);
+                await live.PrepareDatabaseAsync(connection, token);
             }
             await using var factory = new DatabaseApplicationFactory(cs, owner, managed, services =>
             {
                 services.RemoveAll<IOwnerRuntimes>();
                 services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(new SandboxedRuntime(workspaces)));
+                live.ConfigureServices(services);
                 services.AddHostedService<RunWorker>();
                 services.AddHostedService<ConversationWakeWorker>();
                 services.AddHostedService<SubagentWorker>();
@@ -109,6 +105,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
             using var client = factory.CreateClient();
             factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
             factory.Services.GetRequiredService<ServerRecoveryReadiness>().MarkJobsRecovered();
+            await live.RegisterAsync(client, token);
             var agent = (await PostgresTestSupport.CreateConversation(client)).AgentId;
             // The repository: the agent workspace's seed directory, imported as the project's first commit.
             var seed = Path.Combine(workspaces.EnsureAgentWorkspace(owner.Id, agent), "seed");
@@ -119,6 +116,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
             var project = (await coding.CreateProjectAsync(owner.Id, "Live team " + Guid.NewGuid().ToString("N")[..6], "main", agent, null, null,
                 agent, "seed", token)).Project;
             var root = (await coding.CreateConversationAsync(owner.Id, project, agent, "Lead", null, token)).Branch;
+            await live.UseAsync(cs, root.ConversationId, token);
             using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{root.ConversationId}/turns",
                 new { content = request, requestId = "worktree-live" }, token))
                 Assert.Equal(System.Net.HttpStatusCode.Accepted, admitted.StatusCode);
@@ -140,6 +138,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
                 if (DateTime.UtcNow - quietSince > TimeSpan.FromSeconds(12)) break;
             }
             await RecordAsync(cs, root.ConversationId, token);
+            SubagentLiveScenarioTests.Record(output, $"Provider {live.Label}; wall {(DateTime.UtcNow - started).TotalSeconds:F0} s");
             verify(coding.Worktree((await coding.Store.GetBranchAsync(owner.Id, root.ConversationId, token))!).ServerPath);
         }
         finally
@@ -159,7 +158,7 @@ public sealed class SubagentWorktreeLiveScenarioTests(ITestOutputHelper output)
         await using (var summary = new NpgsqlCommand("""
             SELECT COALESCE(m.handle,'root'),count(DISTINCT r.id),COALESCE(sum(r.prompt_tokens),0),COALESCE(sum(r.completion_tokens),0),
                 COALESCE(sum(extract(epoch FROM r.completed_at-r.started_at)),0)::numeric(10,1),
-                (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(te.provider_arguments_json::jsonb->>'action','')
+                (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(CASE WHEN te.provider_arguments_json IS JSON OBJECT THEN te.provider_arguments_json::jsonb->>'action' ELSE '?' END,'')
                     || CASE WHEN te.status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY te.sequence)
                     FROM tool_executions te WHERE te.conversation_id=c.id),
                 string_agg(DISTINCT r.status, ',')

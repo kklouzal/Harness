@@ -502,8 +502,7 @@ internal sealed class OpenAiCompatibleContextService
             exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextDiagnosticException(
-                ContextFailureMessage("vLLM", "exact prompt counting", exception), exception);
+            throw Wrapped("vLLM", "exact prompt counting", exception);
         }
     }
 
@@ -585,8 +584,7 @@ internal sealed class OpenAiCompatibleContextService
                 or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextDiagnosticException(
-                ContextFailureMessage("llama.cpp", "exact prompt counting", exception), exception);
+            throw Wrapped("llama.cpp", "exact prompt counting", exception);
         }
     }
 
@@ -641,8 +639,7 @@ internal sealed class OpenAiCompatibleContextService
             exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextDiagnosticException(
-                ContextFailureMessage("llama.cpp", "exact prompt counting", exception), exception);
+            throw Wrapped("llama.cpp", "exact prompt counting", exception);
         }
     }
 
@@ -710,8 +707,7 @@ internal sealed class OpenAiCompatibleContextService
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
             if (required)
-                throw new ProviderContextDiagnosticException(
-                    ContextFailureMessage("llama.cpp", "props metadata discovery", exception), exception);
+                throw Wrapped("llama.cpp", "props metadata discovery", exception);
             return null;
         }
     }
@@ -779,8 +775,7 @@ internal sealed class OpenAiCompatibleContextService
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
             if (required)
-                throw new ProviderContextDiagnosticException(
-                    ContextFailureMessage(providerLabel, "model metadata discovery", exception), exception);
+                throw Wrapped(providerLabel, "model metadata discovery", exception);
             return null;
         }
     }
@@ -1013,6 +1008,14 @@ internal sealed class OpenAiCompatibleContextService
         context = 0;
         return false;
     }
+
+    // A failed pre-turn request (metadata, counting) as a context diagnostic that keeps the HTTP status a provider refused it
+    // with: ProviderTransientRetry.Classify reads it, so a 5xx or 429 is a retry or an outage pause, not a failed run.
+    private static ProviderContextDiagnosticException Wrapped(string provider, string stage, Exception exception) =>
+        new(ContextFailureMessage(provider, stage, exception), exception)
+        {
+            StatusCode = (exception as ProviderContextDiagnosticException)?.StatusCode
+        };
 
     private static string ContextFailureMessage(string provider, string stage, Exception exception) =>
         exception switch

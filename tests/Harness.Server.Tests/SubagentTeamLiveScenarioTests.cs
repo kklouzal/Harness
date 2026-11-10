@@ -3,7 +3,7 @@ using Xunit;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Releases 2 and 3 against a live TensorFold model (implementation-r23 O5), opt-in like
+/// Releases 2 and 3 (and schema 15's member job notices) against a live model (implementation-r23 O5), opt-in like
 /// <see cref="SubagentLiveScenarioTests"/>: siblings that work through the team board, and a member that delegates one
 /// level further (maximum depth 2). Each records activations, tokens and failed calls per conversation for
 /// review/subagents/followups.md.
@@ -25,6 +25,32 @@ public sealed class SubagentTeamLiveScenarioTests(ITestOutputHelper output)
            Then call team wait with for "all".
         2. When its report arrives, reply with one line: the number it reported.
         """;
+
+    // Schema 15 (plan-audit-fixes.md, finding 1): a member's background job's completion wakes the member, not its parent.
+    private const string BackgroundJobRequest = """
+        Use a subagent for this, exactly as follows, and do not do the work yourself.
+        1. Create one subagent with the subagent tool, title "Waiter", prompt: "Start this command as a background job with the exec tool (background: true): sleep 20 && echo job-finished. Then end your turn with one short sentence; do not wait for it, poll it or run anything else. When its completion notice arrives, report the job's output only."
+           Then call team wait with for "all".
+        2. When its report arrives, reply with one line: what it reported.
+        """;
+
+    [Fact]
+    public Task AMembersBackgroundJobWakesTheMemberNotItsParent() => SubagentLiveScenarioTests.RunScenarioAsync(output, BackgroundJobRequest,
+        null, async (cs, token) =>
+        {
+            // The job ran in the member's conversation, its notice went there (never to the root), and it woke the member.
+            Assert.Equal(1L, await SubagentLiveScenarioTests.ScalarAsync<long>(cs, """
+                SELECT count(*) FROM exec_jobs j JOIN team_members m ON m.conversation_id=j.conversation_id WHERE j.status='succeeded'
+                """, token));
+            Assert.Equal(0L, await SubagentLiveScenarioTests.ScalarAsync<long>(cs, """
+                SELECT count(*) FROM conversation_wakes w WHERE w.kind='exec_job'
+                  AND NOT EXISTS(SELECT 1 FROM team_members m WHERE m.conversation_id=w.conversation_id)
+                """, token));
+            Assert.True(await SubagentLiveScenarioTests.ScalarAsync<long>(cs, """
+                SELECT count(*) FROM conversation_wakes w JOIN team_members m ON m.conversation_id=w.conversation_id
+                WHERE w.kind='exec_job' AND w.delivered_at IS NOT NULL
+                """, token) >= 1);
+        });
 
     [Fact]
     public Task SiblingsShareAFindingOnTheBoard() => SubagentLiveScenarioTests.RunScenarioAsync(output, BoardRequest, null,

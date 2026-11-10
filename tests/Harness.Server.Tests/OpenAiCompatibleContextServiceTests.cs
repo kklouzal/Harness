@@ -1129,6 +1129,11 @@ public sealed class OpenAiCompatibleContextServiceTests
             service.GetVllmOrchestrationMetadataAsync(Provider(), CancellationToken.None));
         Assert.Contains("HTTP 503", exception.Message);
         Assert.DoesNotContain("sensitive", exception.ToString());
+        // The status survives the metadata-discovery wrapper, so the run pauses for the outage (or retries) instead of
+        // failing: found live, when a LiteLLM route's /v1/models answered 502 for minutes while chat still worked.
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, exception.StatusCode);
+        Assert.Equal(ProviderTransientRetry.FailureKind.ServerError,
+            ProviderTransientRetry.Classify(exception, providerDeadlineExpired: false)!.Kind);
     }
 
     private static ProviderConfig Provider(string model = "selected") => new(
