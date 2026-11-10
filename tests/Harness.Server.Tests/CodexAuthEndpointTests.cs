@@ -426,10 +426,12 @@ public sealed class CodexAuthEndpointTests
     {
         var cancellationObserved = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
+        var pollStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var service = new StubAccountService
         {
             PollLogin = async (_, _, cancellationToken) =>
             {
+                pollStarted.TrySetResult();
                 try { await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken); }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -442,11 +444,15 @@ public sealed class CodexAuthEndpointTests
         await using var factory = new CodexAuthFactory(service);
         using var client = factory.CreateClient();
         await StartLoginAsync(client);
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+        using var cancellation = new CancellationTokenSource();
 
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => client.GetAsync(
+        // Cancelled once the service is polling: a fixed 100 ms could expire before the request reached it.
+        var poll = client.GetAsync(
             "/api/provider-plugins/codex/authentication/login/opaque-login-id?waitSeconds=25",
-            cancellation.Token));
+            cancellation.Token);
+        await pollStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await cancellation.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => poll);
         await cancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
