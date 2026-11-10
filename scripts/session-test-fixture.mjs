@@ -76,6 +76,9 @@ export function installFetchEventStreams() {
     const closeOnAbort = () => end(new DOMException('Aborted', 'AbortError'))
     if (init.signal?.aborted) closeOnAbort()
     else init.signal?.addEventListener('abort', closeOnAbort, { once: true })
-    return Promise.resolve(new Response(body, { headers: { 'Content-Type': 'text/event-stream' } }))
+    // A smoke that must see the state before a stream opens (a reconnect's "Reconnecting…") sets
+    // window.__holdEventStreams to a promise; streams requested meanwhile open once it settles.
+    const response = () => new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+    return window.__holdEventStreams ? window.__holdEventStreams.then(response) : Promise.resolve(response())
   }
 }

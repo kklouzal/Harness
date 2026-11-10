@@ -1471,8 +1471,11 @@ try {
       assert.equal(terminalInput(state, first.id), 'ls -la\ré€\x1b', 'Escape still reaches the shell, the Tab does not')
     })
     await check('a dropped connection reattaches from its output offset; skipped output is marked', async () => {
+      // The reconnect waits a random 0-1 s, so its stream is held open until "Reconnecting…" has been seen.
+      await page.evaluate(() => { window.__holdEventStreams = new Promise(resolve => { window.__releaseEventStreams = resolve }) })
       await page.evaluate((id) => window.__sources.find(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)).onerror(new Event('error')), first.id)
       await inspector.getByText('Reconnecting…').waitFor()
+      await page.evaluate(() => { window.__holdEventStreams = null; window.__releaseEventStreams() })
       await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.endsWith(`/terminals/${id}/events?offset=18`)), first.id, { timeout: 5000 })
       await emitFrame(first, 'terminal-output', frame(first, { output: 'total 48\r\n', startOffset: 2_000_000, nextOffset: 2_000_010, outputBytes: 2_000_010 }))
       await page.waitForFunction(() => document.querySelector('.coding-terminal-view .xterm-rows')?.textContent?.includes('earlier output is no longer retained'))
