@@ -27,8 +27,8 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, waitingForLabel,
-  type MainStatus, type Subagent, type SubagentStatus,
+  childRunStatus, isActiveSubagent, subagentBranchLabel, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
+  waitingForLabel, type MainStatus, type Subagent, type SubagentStatus,
 } from './subagents.ts'
 import { TeamMessages } from './TeamMessages.tsx'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -44,6 +44,8 @@ type ListEntry = {
   tokens: { input: number; output: number } | null; retiresAt: string | null
   /** Null for Main; a member's tree level (1 at the top) and its parent as the tree shows it. */
   member: { subagent: Subagent; level: number; orphanOf: string | null } | null
+  /** An isolated member's branch and its merge state (subagentBranchLabel). */
+  branch: { name: string; label: string; unmerged: boolean } | null
 }
 
 const retirementTime = (value: string) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -71,10 +73,11 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   setTeamOpen: (open: boolean) => void
 }) {
   const entries = useMemo((): ListEntry[] => [
-    { key: 'main', title: 'Main', handle: null, status: main.status, rate: main.rate, tokens: null, retiresAt: null, member: null },
+    { key: 'main', title: 'Main', handle: null, status: main.status, rate: main.rate, tokens: null, retiresAt: null, member: null, branch: null },
     ...subagentTree(subagents).map(({ subagent: item, level, orphanOf }) => ({ key: item.id, title: item.title, handle: item.handle,
       status: item.status, rate: item.outputTokensPerSecond, tokens: { input: item.promptTokens, output: item.completionTokens },
-      retiresAt: item.retiresAt, member: { subagent: item, level, orphanOf } })),
+      retiresAt: item.retiresAt, member: { subagent: item, level, orphanOf },
+      branch: item.branch ? { name: item.branch, label: subagentBranchLabel(item)!, unmerged: Boolean(item.unmerged) } : null })),
   ], [main.rate, main.status, subagents])
   const tabsId = useId()
   const tab = teamOpen ? 'messages' : 'members'
@@ -136,7 +139,10 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
               {parent !== null && <span className={`subagent-parent${member?.orphanOf ? ' orphan' : ''}`}> · under {parent}</span>}</span>
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}
               {member?.subagent.waitingFor && <span className="subagent-waiting-for"> · {waitingForLabel(member.subagent.waitingFor)}</span>}
-              {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}</span>
+              {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}
+              {entry.branch && <span className={`subagent-branch${entry.branch.unmerged ? ' unmerged' : ''}`}
+                title={`Own worktree on branch ${entry.branch.name}${entry.branch.unmerged ? '; not merged into the main branch yet' : ''}`}>
+                {' · '}{entry.branch.label}</span>}</span>
             {entry.tokens ? <span className="subagent-usage" title="Provider tokens of all its activations: input / output">
               {tokenCountLabel(entry.tokens.input)} / {tokenCountLabel(entry.tokens.output)} tok</span>
               : <span aria-hidden="true" className="subagent-usage" />}
@@ -154,10 +160,12 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
 })
 
 /** The banner above a shown child's transcript. */
-function SubagentBanner({ title, status, waiting, pausedFor, error, coding, back }: {
+function SubagentBanner({ title, status, waiting, pausedFor, error, coding, branch, back }: {
   title: string; status: SubagentStatus | null
   /** What it waits for, from the list or a lookup; unknown when neither supplied it. */
   waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
+  /** An isolated member's own branch (it works in its own worktree), or null. */
+  branch: string | null
   /** What the child's run is paused for (docs/providers.md#provider-outages); null when not paused. */
   pausedFor: string | null
   error: string | null; coding: boolean; back: () => void
@@ -172,7 +180,10 @@ function SubagentBanner({ title, status, waiting, pausedFor, error, coding, back
           {pausedFor !== null
             ? <span className="subagent-status waiting" title="It resumes by itself when its provider answers again.">Paused · {pausedFor}</span>
             : status && <span className={`subagent-status ${status}`} title={subagentStatusDescription(status, waiting)}>{subagentStatusLabel(status)}</span>}</p>
-        {coding && <small>It works in this conversation’s worktree; the coding bar and inspector show the main conversation.</small>}
+        {coding && (branch
+          ? <small>It works in its own worktree on <code>{branch}</code>, which the main conversation merges; the coding bar and inspector
+            show the main conversation.</small>
+          : <small>It works in this conversation’s worktree; the coding bar and inspector show the main conversation.</small>)}
         {error && <small className="subagent-banner-error">{error}</small>}
       </div>
       <button className="secondary-button" onClick={back} type="button">Back to Main</button>
@@ -210,7 +221,8 @@ const HISTORY_PROBLEM = 'The subagent’s full history could not be loaded'
 export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active }: {
   conversationId: string
   /** From the parent's list or a lookup; a status of null is read from the child's own run. */
-  details: { title: string; status: SubagentStatus | null; error: string | null; waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown' }
+  details: { title: string; status: SubagentStatus | null; error: string | null; waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
+    branch?: string | null }
   coding: boolean
   back: () => void
   assistantName: string | null
@@ -515,7 +527,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
       || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
 
   return <>
-    <SubagentBanner back={back} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
+    <SubagentBanner back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
       ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
       title={details.title} />
     {view.problem && <div className="subagent-view-problem" role="status">

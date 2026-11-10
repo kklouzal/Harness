@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 13;
+    internal const int SchemaVersion = 14;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3808,6 +3808,9 @@ internal sealed class DatabaseInitializer(
         // Schema 13: siblings, the board, budgets and nesting (SubagentSchema.NestingSql), after schema 12's step.
         await using (var nesting = new NpgsqlCommand(SubagentSchema.NestingSql, connection, transaction))
             await nesting.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 14: isolated worktree members (SubagentWorktreeSchema), after schema 13's step.
+        await using (var worktreeMembers = new NpgsqlCommand(SubagentWorktreeSchema.Sql, connection, transaction))
+            await worktreeMembers.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

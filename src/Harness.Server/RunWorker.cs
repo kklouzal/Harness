@@ -948,6 +948,7 @@ internal sealed class RunWorker(
         if (codingSession is not null)
         {
             toolCatalog.Coding = true;
+            toolCatalog.OwnWorktree = codingSession.Worktree.ConversationId == claim.ConversationId;
             await toolCatalog.RefreshAsync(cancellationToken);
             contextTools.Coding = codingSession;
         }
@@ -3671,12 +3672,20 @@ internal sealed class RunWorker(
                     NotifyChanged();
                     return new(content, true, TerminalContent: "Waiting for the team.");
                 }
+                // An isolated member forks from a snapshot of this conversation's worktree (git, before the store's transaction).
+                var fork = team.Action == SubagentTools.Create && team.Isolation == SubagentWorktrees.Worktree
+                    ? await (context.Coding ?? throw new InvalidOperationException(
+                        "isolation worktree is available only in coding conversations; omit it. Nothing was created."))
+                        .ForkForSubagentAsync(call.ExecutionId, cancellationToken)
+                    : null;
                 content = team.Action switch
                 {
-                    SubagentTools.Create => await store.CreateAsync(context.Claim, call.ExecutionId, team, context.ReasoningEfforts, cancellationToken),
+                    SubagentTools.Create => await store.CreateAsync(context.Claim, call.ExecutionId, team, context.ReasoningEfforts,
+                        cancellationToken, fork),
                     SubagentTools.Status => await store.StatusAsync(context.Claim, call.ExecutionId, team.Handles, cancellationToken),
                     SubagentTools.Cancel => await store.CancelAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
-                    SubagentTools.Retire => await store.RetireAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken),
+                    SubagentTools.Retire => await store.RetireAsync(context.Claim, call.ExecutionId, team.Handles!, cancellationToken,
+                        team.DiscardUnmerged),
                     SubagentTools.Send => await store.SendAsync(context.Claim, call.ExecutionId, team, cancellationToken),
                     SubagentTools.Board => await store.BoardAsync(context.Claim, call.ExecutionId, team, cancellationToken),
                     _ => throw new InvalidOperationException("Unknown team operation.")

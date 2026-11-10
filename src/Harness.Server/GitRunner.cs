@@ -32,8 +32,8 @@ internal sealed record GitRunRequest(
     internal static readonly FrozenSet<string> Subcommands = new[]
     {
         // Issued by the server.
-        "add", "branch", "cat-file", "clean", "commit", "commit-tree", "config", "diff", "diff-tree", "for-each-ref",
-        "gc", "grep", "hash-object", "init", "ls-files", "ls-tree", "merge", "merge-base", "mktree", "read-tree",
+        "add", "branch", "cat-file", "cherry-pick", "clean", "commit", "commit-tree", "config", "diff", "diff-tree", "for-each-ref",
+        "gc", "grep", "hash-object", "init", "ls-files", "ls-tree", "merge", "merge-base", "merge-tree", "mktree", "read-tree",
         "rebase", "reset", "restore", "rev-list", "rev-parse", "show", "status", "symbolic-ref", "update-ref",
         "worktree", "write-tree",
         // Inspection, read-only (fsck writes only with --lost-found).

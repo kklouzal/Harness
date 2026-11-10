@@ -15,7 +15,8 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionThirteenPostgreSqlTests
 {
-    internal const string RestoreSchemaTwelveSql = """
+    // From this build's schema: schema 14's down-SQL first.
+    internal const string RestoreSchemaTwelveSql = SchemaVersionFourteenPostgreSqlTests.RestoreSchemaThirteenSql + """
         UPDATE harness_schema_version SET version = 12;
         DROP TRIGGER IF EXISTS runs_member_waits_for_children ON runs;
         -- harness_activation_live, team_waits.on_children and the five new subagent_settings columns stay (reset to their

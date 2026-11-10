@@ -361,8 +361,10 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
 
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false, delegates: delegates);
 
-    // Set once the run resolved a coding worktree root (it does not change during a run).
+    // Set once the run resolved a coding worktree root (it does not change during a run), and whether that worktree is the
+    // conversation's own (an isolated subagent member's; always for a root).
     internal bool Coding { get; set; }
+    internal bool OwnWorktree { get; set; }
 
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
@@ -386,7 +388,7 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             audio = audioTools is not null && await audioTools(connection, transaction, cancellationToken);
         }
         var next = WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
-            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates), disabled), mcp);
+            scope == CloakToolScope.Voice, nodes, ssh, audio, delegates, OwnWorktree), disabled), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;
@@ -419,10 +421,10 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         }
         var scope = CloakToolService.Scope(
             await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));
+        var (coding, ownWorktree) = await CodingStore.CodingCatalogAsync(connectionString, ownerUserId, conversationId, cancellationToken);
         return WithMcp(ChannelToolSwitches.Without(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
-            await CodingStore.IsCodingConversationAsync(connectionString, ownerUserId, conversationId, cancellationToken),
-            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh, audio,
-            delegates), disabled), mcp);
+            coding, await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice, nodes, ssh,
+            audio, delegates, ownWorktree), disabled), mcp);
     }
 }
 

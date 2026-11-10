@@ -14,7 +14,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionElevenPostgreSqlTests
 {
-    // Starts from this build's schema: schema 13's and schema 12's down-SQL first.
+    // Starts from this build's schema: schema 14's, 13's and 12's down-SQL first (chained in RestoreSchemaElevenSql).
     internal const string RestoreSchemaTenSql = SchemaVersionTwelvePostgreSqlTests.RestoreSchemaElevenSql + """
         UPDATE harness_schema_version SET version = 10;
         -- The child lookups that triggers and owner listings run get their schema-10 text back (one task row per child

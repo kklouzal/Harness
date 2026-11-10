@@ -24,7 +24,7 @@ internal static partial class SubagentTools
     // Wake: null when the call left it out (send wakes by default, a board reply does not).
     internal sealed record Arguments(string Action, string? Title = null, string? Prompt = null,
         IReadOnlyList<string>? Handles = null, string? ReasoningEffort = null, string? Message = null, bool? Wake = null,
-        bool WaitForAll = false, int? TimeoutMinutes = null, int? ReplyTo = null);
+        bool WaitForAll = false, int? TimeoutMinutes = null, int? ReplyTo = null, string? Isolation = null, bool DiscardUnmerged = false);
 
     // A member's fixed system block, one constant text per depth class (it may delegate or not), so its prefix is cached
     // across members and activations.
@@ -77,11 +77,35 @@ internal static partial class SubagentTools
         additionalProperties = false
     });
 
+    // Coding conversations (fixed per conversation): create takes isolation and retire takes discard_unmerged
+    // (docs/design/subagents.md#isolated-worktree-members). Chat agents keep the schema above, token for token.
+    private static readonly JsonElement CodingSubagentInput = JsonSerializer.SerializeToElement(new
+    {
+        type = "object",
+        properties = new
+        {
+            action = new { type = "string", @enum = new[] { Create, Status, Cancel, Retire } },
+            title = new { type = "string", maxLength = MaxTitleCharacters },
+            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result; grants no new authority." },
+            handles = new { type = "string", description = "Comma-separated." },
+            reasoning_effort = new { type = "string" },
+            isolation = new { type = "string", @enum = new[] { SubagentWorktrees.Shared, SubagentWorktrees.Worktree } },
+            discard_unmerged = new { type = "boolean" }
+        },
+        required = new[] { "action" },
+        additionalProperties = false
+    });
+
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
         "Delegate scoped work to helpers that share your workspace and tools, not your history. create returns a handle " +
         "(queued past the active limit). Reports arrive by themselves; verify them. Resume a finished helper with team send " +
         "instead of a new one.",
         SubagentInput, RequiresStrictArguments: false);
+
+    internal static readonly HarnessToolDefinition CodingSubagentDefinition = new(SubagentName,
+        SubagentDefinition.Description + " isolation worktree (parallel edits) gives it its own branch: review it with " +
+        "git_inspect diff ref=<handle>, merge it with git_sync start source=<handle>.",
+        CodingSubagentInput, RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
         "send: to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
@@ -100,10 +124,10 @@ internal static partial class SubagentTools
 
     private static readonly Dictionary<string, string[]> ActionProperties = new(StringComparer.Ordinal)
     {
-        [Create] = ["title", "prompt", "reasoning_effort"],
+        [Create] = ["title", "prompt", "reasoning_effort", "isolation"],
         [Status] = ["handles"],
         [Cancel] = ["handles"],
-        [Retire] = ["handles"],
+        [Retire] = ["handles", "discard_unmerged"],
         [Send] = ["to", "message", "wake"],
         [Board] = ["to", "message", "wake", "reply_to"],
         [Wait] = ["for", "timeout"],
@@ -128,7 +152,7 @@ internal static partial class SubagentTools
             return false;
         }
         string[] allowed = name == SubagentName
-            ? ["action", "title", "prompt", "handles", "reasoning_effort"]
+            ? ["action", "title", "prompt", "handles", "reasoning_effort", "isolation", "discard_unmerged"]
             : ["action", "to", "message", "reply_to", "wake", "for", "timeout"];
         if (!AttachmentToolJson.TryParseObject(json, name, allowed, out var document, out error))
             return false;
@@ -181,15 +205,32 @@ internal static partial class SubagentTools
             case Create:
                 if (!TryText(root, "title", MaxTitleCharacters, true, out var title, out error)
                     || !TryText(root, "prompt", MaxPromptCharacters, true, out var prompt, out error)
-                    || !TryText(root, "reasoning_effort", 100, false, out var effort, out error))
+                    || !TryText(root, "reasoning_effort", 100, false, out var effort, out error)
+                    || !TryText(root, "isolation", 20, false, out var isolation, out error))
                     return false;
-                arguments = new(Create, title, prompt, ReasoningEffort: effort);
+                if (isolation is not (null or SubagentWorktrees.Shared or SubagentWorktrees.Worktree))
+                {
+                    error = "subagent isolation must be shared or worktree.";
+                    return false;
+                }
+                arguments = new(Create, title, prompt, ReasoningEffort: effort,
+                    Isolation: isolation == SubagentWorktrees.Worktree ? isolation : null);
                 return true;
             case Status:
             case Cancel:
             case Retire:
                 if (!TryAddresses(root, "handles", action != Status, false, out var handles, out error)) return false;
-                arguments = new(action, Handles: handles);
+                var discard = false;
+                if (root.TryGetProperty("discard_unmerged", out var discardValue) && discardValue.ValueKind != JsonValueKind.Null)
+                {
+                    if (discardValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                    {
+                        error = "subagent discard_unmerged must be true or false.";
+                        return false;
+                    }
+                    discard = discardValue.GetBoolean();
+                }
+                arguments = new(action, Handles: handles, DiscardUnmerged: discard);
                 return true;
             default:
                 error = "subagent action must be create, status, cancel or retire.";

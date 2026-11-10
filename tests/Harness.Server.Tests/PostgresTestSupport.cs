@@ -78,9 +78,23 @@ internal static class PostgresTestSupport
                 retirements.Parameters.AddWithValue("ids", userIds);
                 await retirements.ExecuteNonQueryAsync();
             }
-        await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
-        command.Parameters.AddWithValue("ids", userIds);
-        await command.ExecuteNonQueryAsync();
+        // A raw cascade from the user row locks rows in table order, unlike the services' lock orders; a subagent sweep or
+        // branch maintenance that another test's ReconcileAsync runs for this owner meanwhile can deadlock it. The deleted
+        // owner's rows must go, or global probes (wake peeks) in later tests find them: the deadlock victim retries.
+        for (var attempt = 1; ; attempt++)
+        {
+            await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
+            command.Parameters.AddWithValue("ids", userIds);
+            try
+            {
+                await command.ExecuteNonQueryAsync();
+                return;
+            }
+            catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.DeadlockDetected && attempt < 5)
+            {
+                await Task.Delay(100 * attempt);
+            }
+        }
     }
 }
 

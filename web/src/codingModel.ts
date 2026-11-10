@@ -76,6 +76,7 @@ export type Tone = 'neutral' | 'positive' | 'info' | 'warning' | 'danger' | 'mer
 export function branchStatusPresentation(status: BranchStatus, pullRequest: Pick<PullRequest, 'state' | 'number'> | null): { label: string; tone: Tone } {
   if (status === 'merged' || pullRequest?.state === 'merged') return { label: 'Merged', tone: 'merged' }
   if (status === 'abandoned') return { label: 'Abandoned', tone: 'neutral' }
+  if (status === 'parked') return { label: 'Parked', tone: 'neutral' }
   if (pullRequest?.state === 'open') return { label: `PR #${pullRequest.number} open`, tone: 'positive' }
   if (pullRequest?.state === 'closed') return { label: `PR #${pullRequest.number} closed`, tone: 'warning' }
   return { label: 'Active', tone: 'info' }

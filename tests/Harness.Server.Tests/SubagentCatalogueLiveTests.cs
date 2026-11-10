@@ -55,4 +55,39 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         Assert.True(rootAfter <= rootBefore, $"The root catalogue grew from {rootBefore} to {rootAfter} tokens.");
         Assert.True(rootAfter <= rootReleaseOne, $"The root catalogue grew from {rootReleaseOne} (release 1) to {rootAfter} tokens.");
     }
+
+    // Release 4 (implementation-r4.md): isolated worktrees change only coding catalogues. Agents without a coding worktree keep
+    // their lists (SubagentWorktreeToolTests asserts identity); this counts what the coding variants cost per call.
+    [Fact]
+    public async Task IsolatedWorktreesChangeOnlyCodingCatalogues()
+    {
+        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
+        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
+        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model),
+            "Set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL to count against a live tokenizer.");
+        using var client = new HttpClient { BaseAddress = new Uri(baseUrl!.TrimEnd('/') + "/"), Timeout = TimeSpan.FromSeconds(30) };
+        var token = TestContext.Current.CancellationToken;
+        async Task<int> Count(IReadOnlyList<HarnessToolDefinition> tools)
+        {
+            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(model!, [HarnessMessage.User("Hello.")], stream: false,
+                maxCompletionTokens: 1, tools: tools, providerType: ProviderTypes.TensorFold);
+            using var response = await client.PostAsync("v1/tokenize", new ByteArrayContent(payload)
+            {
+                Headers = { ContentType = new("application/json") }
+            }, token);
+            response.EnsureSuccessStatusCode();
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+            return body.RootElement.GetProperty("count").GetInt32();
+        }
+        var chat = await Count(HarnessToolCatalog.ForConversation(false, false));
+        var chatChild = await Count(HarnessToolCatalog.ForConversation(true, false));
+        var codingBefore = await Count([.. HarnessToolCatalog.All, .. GitTools.Definitions]);
+        var codingAfter = await Count(HarnessToolCatalog.ForConversation(false, false, coding: true));
+        var sharedChild = await Count(HarnessToolCatalog.ForConversation(true, false, coding: true));
+        var isolatedChild = await Count(HarnessToolCatalog.ForConversation(true, false, coding: true, ownWorktree: true));
+        SubagentLiveScenarioTests.Record(output, $"model {model}: chat root {chat}, chat member {chatChild} (unchanged lists); coding root " +
+            $"{codingBefore} -> {codingAfter} ({codingAfter - codingBefore:+#;-#;0}); coding shared member {sharedChild}; isolated member " +
+            $"{isolatedChild} ({isolatedChild - sharedChild:+#;-#;0} for git_checkpoint and git_sync)");
+        Assert.Equal(await Count(HarnessToolCatalog.All), chat);
+    }
 }

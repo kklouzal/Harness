@@ -340,8 +340,15 @@ internal sealed record CodingBranch(
     Guid ConversationId, Guid ProjectId, Guid OwnerUserId, Guid AgentId, string BranchName, string BaseCommit,
     Guid? ForkedFromCheckpointId, string Status, string WorktreeState, string? WorktreeError,
     DateTime LastActivityAt, DateTime CreatedAt, bool ConversationExists, CodingMode Mode, long ModeRevision,
-    string? SyncOperation, string DefaultBranch, string? Title, string? RenamingDefaultBranch = null)
+    string? SyncOperation, string DefaultBranch, string? Title, string? RenamingDefaultBranch = null,
+    Guid? SourceConversationId = null, string? SourceBranch = null)
 {
+    // An isolated subagent member's branch (docs/design/subagents.md#isolated-worktree-members) is based on, syncs from and is
+    // merged into its source: the branch of the coding conversation it was forked from. Every other branch's base is the
+    // project's default branch.
+    internal string BaseBranch => SourceBranch ?? DefaultBranch;
+    internal bool IsMember => SourceConversationId is not null;
+
     internal ExecRootDescriptor BuildRoot => ExecRootDescriptor.Worktree(OwnerUserId, AgentId, ProjectId, ConversationId, CodingMode.Build);
     internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(OwnerUserId, AgentId, ProjectId);
 }
@@ -422,7 +429,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         b.conversation_id, b.project_id, b.owner_user_id, b.agent_id, b.branch_name, b.base_commit,
         b.forked_from_checkpoint_id, b.status, b.worktree_state, b.worktree_error, b.last_activity_at, b.created_at,
         cc.conversation_id IS NOT NULL, COALESCE(cc.mode, 'build'), COALESCE(cc.mode_revision, 0), cc.sync_operation,
-        p.default_branch, c.title, p.renaming_default_branch
+        p.default_branch, c.title, p.renaming_default_branch, b.source_conversation_id, source.branch_name
         """;
 
     private const string BranchFrom = """
@@ -430,6 +437,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         JOIN projects p ON p.id = b.project_id
         LEFT JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
         LEFT JOIN conversations c ON c.id = b.conversation_id
+        LEFT JOIN project_branches source ON source.conversation_id = b.source_conversation_id
         """;
 
     internal const string CheckpointColumns = """
@@ -494,14 +502,23 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             WHERE coding_child.conversation_id = {conversation})
         """;
 
-    internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// For the tool catalogue: whether the conversation codes in a project, and whether in a worktree of its own (a coding
+    /// conversation, or an isolated subagent member; a shared member works in its parent's).
+    /// </summary>
+    internal static async Task<(bool Coding, bool OwnWorktree)> CodingCatalogAsync(string connectionString, Guid ownerUserId,
+        Guid conversationId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand($"SELECT {IsCodingConversationSql("@conversation")};", connection);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {IsCodingConversationSql("@conversation")},
+                EXISTS(SELECT 1 FROM coding_conversations own WHERE own.conversation_id = @conversation);
+            """, connection);
         command.Parameters.AddWithValue("conversation", conversationId);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        return (reader.GetBoolean(0), reader.GetBoolean(1));
     }
 
     // Projects ---------------------------------------------------------------------------------
@@ -889,12 +906,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// </summary>
     internal static async Task<bool> TryInsertCodingRowsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid projectId, Guid conversationId, Guid agentId, string branchTitle, string? baseCommit,
-        Guid? forkedFromCheckpointId, CancellationToken cancellationToken)
+        Guid? forkedFromCheckpointId, CancellationToken cancellationToken, string? branchName = null, Guid? sourceConversationId = null)
     {
+        // An isolated subagent member (SubagentWorktrees) names its branch and its source conversation.
         await using var coding = new NpgsqlCommand("""
             INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit,
-                forked_from_checkpoint_id, worktree_state)
-            SELECT @id, p.id, @owner, @agent, @branch, COALESCE(@base, p.main_commit), @fork, 'pending'
+                forked_from_checkpoint_id, worktree_state, source_conversation_id)
+            SELECT @id, p.id, @owner, @agent, @branch, COALESCE(@base, p.main_commit), @fork, 'pending', @source
             FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready' AND p.deletion_claimed_at IS NULL;
             INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id)
             SELECT @id, @owner, @project WHERE EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @id);
@@ -903,7 +921,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         coding.Parameters.AddWithValue("owner", ownerUserId);
         coding.Parameters.AddWithValue("agent", agentId);
         coding.Parameters.AddWithValue("project", projectId);
-        coding.Parameters.AddWithValue("branch", CodingSchema.BranchName(branchTitle, conversationId));
+        coding.Parameters.AddWithValue("branch", branchName ?? CodingSchema.BranchName(branchTitle, conversationId));
+        coding.Parameters.Add(new NpgsqlParameter("source", NpgsqlDbType.Uuid) { Value = (object?)sourceConversationId ?? DBNull.Value });
         coding.Parameters.Add(new NpgsqlParameter("base", NpgsqlDbType.Text) { Value = (object?)baseCommit ?? DBNull.Value });
         coding.Parameters.Add(new NpgsqlParameter("fork", NpgsqlDbType.Uuid) { Value = (object?)forkedFromCheckpointId ?? DBNull.Value });
         return await coding.ExecuteNonQueryAsync(cancellationToken) == 2;
@@ -1789,7 +1808,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         CodingModes.Parse(reader.GetString(offset + 13)), reader.GetInt64(offset + 14),
         reader.IsDBNull(offset + 15) ? null : reader.GetString(offset + 15), reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
-        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
+        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
+        reader.IsDBNull(offset + 19) ? null : reader.GetGuid(offset + 19),
+        reader.IsDBNull(offset + 20) ? null : reader.GetString(offset + 20));
 
     internal static CodingCheckpoint ReadCheckpoint(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetInt32(offset + 2),

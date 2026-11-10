@@ -78,6 +78,7 @@ internal sealed class ConversationWakeStore(
                               AND task.parent_conversation_id=wake.conversation_id
                               AND task.parent_execution_scope_id=wake.execution_scope_id)
                         WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
+                        WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
                     END)
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
                       AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))
@@ -100,7 +101,8 @@ internal sealed class ConversationWakeStore(
     // its own wait's timeout or by its own children's reports, and only while its parent has a free active-children slot
     // and its team a free active-members slot (SubagentStore.AdmitActivationAsync rechecks under the team lock). A pending
     // team.wait(for: all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent
-    // one activation. A superseded wait's timeout never wakes (team_waits row gone).
+    // one activation. A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
+    // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too.
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
             WHERE wake_member.conversation_id=wake.conversation_id
@@ -108,7 +110,7 @@ internal sealed class ConversationWakeStore(
          OR EXISTS (SELECT 1 FROM runs active_child
             WHERE active_child.conversation_id=wake.conversation_id
               AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running')
-         OR (wake.kind IN ('agent_message','team_wait','subagent') AND EXISTS (SELECT 1 FROM team_members slot_self
+         OR (wake.kind IN ('agent_message','team_wait','subagent','team_notice') AND EXISTS (SELECT 1 FROM team_members slot_self
             WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.owner_user_id=wake.owner_user_id
               AND slot_self.retired_at IS NULL
               AND (SELECT count(*) FROM team_members slot_member
@@ -139,6 +141,9 @@ internal sealed class ConversationWakeStore(
              SELECT 1 FROM team_message_deliveries waking WHERE waking.id=wake.source_id AND waking.wake))
          OR (wake.kind = 'team_wait' AND EXISTS (
              SELECT 1 FROM team_waits live_wait WHERE live_wait.tool_execution_id=wake.source_id))
+         OR (wake.kind = 'team_notice' AND EXISTS (
+             SELECT 1 FROM team_notices waking_notice WHERE waking_notice.id=wake.source_id AND waking_notice.wake)
+             AND NOT EXISTS (SELECT 1 FROM team_waits notice_wait WHERE notice_wait.conversation_id=wake.conversation_id))
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
                AND wake_job.status = 'interrupted'))

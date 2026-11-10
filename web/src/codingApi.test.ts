@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
-  decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
+  decodeCodingSnapshot, decodeCodingState, decodeParkedDiff, decodeParkedMerge, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
   decodeProject, decodeProjectCreated, decodeProjectProblems,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
@@ -186,6 +186,31 @@ test('the live coding state names its conversation and plan path', () => {
       invariantViolations: [] }, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(10)))
   assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, git: null,
     gitError: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(11)))
+})
+
+test('isolated subagent branches: sub-branch names, squash syncs and parked branches decode', () => {
+  const member = 'harness/sub/add-tests-0000/parser-fix-2'
+  assert.equal(decodeCodingSnapshot(snapshot({ branch: member, syncOperation: 'squash', parkedBranches: 2 })).parkedBranches, 2)
+  assert.equal(decodeCodingSnapshot(snapshot()).parkedBranches, 0) // An older server omits the count.
+  assert.throws(() => decodeCodingSnapshot(snapshot({ parkedBranches: -1 })))
+  assert.throws(() => decodeCodingSnapshot(snapshot({ branch: 'harness/sub/add-tests-0000/Parser' })))
+  const parked = { conversationId: id(20), handle: 'parser-fix-2', title: 'Parser fix', branch: member, parkedAt: stamp,
+    unmerged: { commits: 2, files: 3, insertions: 40, deletions: 5 } }
+  const state = (overrides: Record<string, unknown>) => ({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`,
+    gitError: null, git: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [], ...overrides })
+  assert.deepEqual(decodeCodingState(state({ parkedBranches: [parked] }), id(10)).parkedBranches, [parked])
+  assert.deepEqual(decodeCodingState(state({}), id(10)).parkedBranches, [])
+  // A member's own coding state: its base is its parent's branch.
+  assert.equal(decodeCodingState(state({ base: 'harness/add-tests-0000', conversation: branch({ branchName: member, status: 'parked' }) }),
+    id(10)).base, 'harness/add-tests-0000')
+  for (const bad of [{ handle: 'Parser' }, { branch: 'main' }, { unmerged: { commits: -1, files: 0, insertions: 0, deletions: 0 } }, { parkedAt: 'x' }])
+    assert.throws(() => decodeCodingState(state({ parkedBranches: [{ ...parked, ...bad }] }), id(10)), JSON.stringify(bad))
+  assert.throws(() => decodeCodingState(state({ parkedBranches: [parked, parked] }), id(10)), 'each branch once')
+  assert.deepEqual(decodeParkedMerge({ status: 'merged', commit: sha('c'), filesChanged: 1, insertions: 2, deletions: 0 }),
+    { status: 'merged', commit: sha('c'), filesChanged: 1, insertions: 2, deletions: 0 })
+  assert.throws(() => decodeParkedMerge({ status: 'conflicts', commit: null, filesChanged: 0, insertions: 0, deletions: 0 }))
+  assert.equal(decodeParkedDiff({ branch: member, fromCommit: sha('a'), filesChanged: 1, insertions: 1, deletions: 0, patch: 'diff --git',
+    truncated: false }).filesChanged, 1)
 })
 
 test('mode results and running-job refusals', () => {

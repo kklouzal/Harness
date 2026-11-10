@@ -1616,7 +1616,7 @@ public sealed class CodingProjectsPostgreSqlTests
         // The overlay reaches prompt assembly and the coding catalogue.
         var overlay = (await CodingOverlay.LoadAsync(connection, transaction, conversation, Token))!;
         Assert.False(overlay.Child);
-        Assert.True(await CodingStore.IsCodingConversationAsync(harness.ConnectionString, harness.Owner.Id, conversation, Token));
+        Assert.True((await CodingStore.CodingCatalogAsync(harness.ConnectionString, harness.Owner.Id, conversation, Token)).Coding);
         Assert.Contains(GitTools.SyncName, (await ConversationToolCatalog.ResolveAsync(false, harness.ConnectionString,
             harness.Owner.Id, conversation, Token)).Select(tool => tool.Name));
     }

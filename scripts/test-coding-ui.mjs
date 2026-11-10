@@ -105,6 +105,8 @@ function fixture() {
     subagents: {}, allSubagents: {}, subagentLinks: {},
     /** Conversation -> its team's messages, oldest first (addTeam; GET .../team/messages in pages of TEAM_PAGE). */
     teamMessages: {},
+    /** Conversation -> its isolated subagents' parked branches (GET .../coding `parkedBranches`); merges and deletes by member. */
+    parked: {}, parkedMerges: [], parkedDeletes: [],
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
     problems: {},
   }
@@ -310,6 +312,7 @@ const codingSection = (state, conversationId) => {
     buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
     projectDiagnosticsRevision: state.problems[conversationId]?.analysis?.revision ?? null,
+    parkedBranches: (state.parked[conversationId] ?? []).length,
     diagnostics: entry.projectId === p1 ? [{ id: uuid(71), projectId: p1, conversationId: null, runId: null, kind: 'storage_warning',
       code: 'project_quota', message: 'The project uses 10.4 GiB, above its soft quota of 10.0 GiB. Remove finished conversations or raise the quota.',
       occurrences: 1, createdAt: stamp(4), lastSeenAt: stamp(4) }] : [] }
@@ -554,7 +557,29 @@ async function route(state, request) {
           invariantViolations: [] }, gitError: offline ? offlineRefusal(state, entry.projectId).json.error : null,
         latestCheckpoint: state.checkpoints[id]?.[0] ?? null,
         pendingRewind: state.rewinds[id] ?? null,
-        buildRequested: mode.mode === 'plan' && state.buildRequests[id] ? { questionId: state.buildRequests[id] } : null, diagnostics: [] })
+        buildRequested: mode.mode === 'plan' && state.buildRequests[id] ? { questionId: state.buildRequests[id] } : null, diagnostics: [],
+        parkedBranches: state.parked[id] ?? [] })
+    }
+    // Parked subagent branches (CodingEndpoints): their diff, the user's merge (one conflicting fixture) and delete.
+    const parkedMatch = /^parked-branches\/([^/]+)(\/diff|\/merge)?$/.exec(tail)
+    if (parkedMatch) {
+      const [, member, action] = parkedMatch
+      const parked = (state.parked[id] ?? []).find(item => item.conversationId === member)
+      if (!parked) return json({ error: 'No parked branch of this conversation has that id.' }, 404)
+      if (action === '/diff') return json({ branch: parked.branch, fromCommit: sha('d'), filesChanged: 1, insertions: 2, deletions: 0, truncated: false,
+        patch: 'diff --git a/src/lexer.ts b/src/lexer.ts\nindex 1111111..2222222 100644\n--- a/src/lexer.ts\n+++ b/src/lexer.ts\n@@ -1 +1,3 @@\n export const lexer = 1\n+export const tokens = 2\n+export const done = true\n' })
+      if (action === '/merge') {
+        state.parkedMerges.push(member)
+        if (parked.handle === 'lexer-tests-2') return json({ error: 'Merging lexer-tests-2 conflicts with this conversation\u2019s branch in 1 file(s); nothing was changed. Ask the agent to merge it (git_sync start source: lexer-tests-2) and resolve the conflicts.',
+          code: 'merge_conflicts', conflicts: ['src/lexer.ts'] }, 409)
+        state.parked[id] = state.parked[id].filter(item => item !== parked)
+        return json({ status: 'merged', commit: sha('e'), filesChanged: 3, insertions: 40, deletions: 5 })
+      }
+      if (method === 'DELETE') {
+        state.parkedDeletes.push(member)
+        state.parked[id] = state.parked[id].filter(item => item !== parked)
+        return { status: 204 }
+      }
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -2222,6 +2247,57 @@ try {
     const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: s => addSubagents(s, c1, agentA) })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
+    await check('subagents (coding): an isolated member shows its branch state, and its view names its own worktree', async () => {
+      const branch = 'harness/sub/add-the-coding-ui-1000/lexer-tests-2'
+      state.subagents[c1].items[2] = { ...state.subagents[c1].items[2], branch, branchStatus: 'active',
+        unmerged: { commits: 2, files: 3, insertions: 40, deletions: 5 } }
+      await emitState(c1, agentA)
+      const isolated = entry(page, 'Lexer tests')
+      await isolated.getByText('3 files unmerged').waitFor()
+      assert.match(await isolated.locator('.subagent-branch').getAttribute('title') ?? '', /Own worktree on branch harness\/sub\//)
+      await isolated.click()
+      await page.getByRole('region', { name: 'Subagent view' }).getByText(/works in its own worktree on/).waitFor()
+      await page.getByRole('region', { name: 'Subagent view' }).locator('code', { hasText: branch }).waitFor()
+      await shot('subagents-desktop-isolated')
+      await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+      state.subagents[c1].items[2] = { ...state.subagents[c1].items[2], unmerged: null }
+      await emitState(c1, agentA)
+      await isolated.getByText('nothing to merge').waitFor()
+    })
+    await check('parked branches: the inspector lists them; inspect, a refused conflicting merge, merge and delete', async () => {
+      const parked = (member, handle, title) => ({ conversationId: member, handle, title, branch: `harness/sub/add-the-coding-ui-1000/${handle}`,
+        parkedAt: stamp(30), unmerged: { commits: 1, files: 1, insertions: 2, deletions: 0 } })
+      state.parked[c1] = [parked(uuid(651), 'parser-fix-4', 'Parser fix'), parked(uuid(652), 'lexer-tests-2', 'Lexer tests'),
+        parked(uuid(653), 'docs-pass-5', 'Docs pass')]
+      await emitState(c1, agentA)
+      const inspector = page.locator('.coding-inspector')
+      if (await inspector.getByRole('tab', { name: /Changes/ }).count() === 0)
+        await inspector.getByRole('button', { name: /open the coding inspector/ }).click()
+      await inspector.getByRole('tab', { name: /Changes/ }).click()
+      const section = inspector.getByRole('region', { name: 'Parked subagent branches' })
+      await section.getByText('harness/sub/add-the-coding-ui-1000/parser-fix-4').waitFor()
+      const row = section.locator('.parked-branch', { hasText: 'parser-fix-4' })
+      await row.getByText('1 commit, 1 file +2 −0', { exact: false }).waitFor()
+      await row.getByRole('button', { name: 'Inspect' }).click()
+      await row.getByText('src/lexer.ts').waitFor()
+      await shot('desktop-inspector-parked')
+      // A conflicting merge changes nothing and says how the agent resolves it.
+      await section.locator('.parked-branch', { hasText: 'lexer-tests-2' }).getByRole('button', { name: 'Merge…' }).click()
+      await page.getByRole('dialog', { name: 'Merge lexer-tests-2 into this conversation' }).getByRole('button', { name: 'Merge', exact: true }).click()
+      await section.getByRole('alert').getByText(/Conflicting files: src\/lexer\.ts/).waitFor()
+      await section.getByRole('alert').getByText(/git_sync start source: lexer-tests-2/).waitFor()
+      await row.getByRole('button', { name: 'Merge…' }).click()
+      await page.getByRole('dialog', { name: 'Merge parser-fix-4 into this conversation' }).getByRole('button', { name: 'Merge', exact: true }).click()
+      await section.getByRole('status').getByText('Merged parser-fix-4: 3 files +40 −5, one commit on this branch.').waitFor()
+      await section.locator('.parked-branch', { hasText: 'docs-pass-5' }).getByRole('button', { name: 'Delete…' }).click()
+      await page.getByRole('dialog', { name: "Delete docs-pass-5's branch" }).getByRole('button', { name: 'Delete branch' }).click()
+      await section.getByRole('status').getByText('Deleted docs-pass-5\'s branch.').waitFor()
+      assert.deepEqual(state.parkedMerges, [uuid(652), uuid(651)])
+      assert.deepEqual(state.parkedDeletes, [uuid(653)])
+      await emitState(c1, agentA)
+      await section.locator('.parked-branch').filter({ hasText: 'parser-fix-4' }).waitFor({ state: 'detached' })
+    })
     await check('subagents (coding): the child shares the worktree; the coding bar and inspector stay the parent’s', async () => {
       await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
       await entry(page, 'Parser audit').click()

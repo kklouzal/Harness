@@ -27,6 +27,9 @@ public sealed class GitRunnerTests
         var worktree = ExecRootDescriptor.Worktree(TestWorkspaces.Owner, agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build);
         GitRunRequest.Validate(Request(worktree, "status", "--porcelain=v2"));
         GitRunRequest.Validate(Request(ExecRootDescriptor.Project(TestWorkspaces.Owner, agent, Guid.NewGuid()), "init", "--bare"));
+        // A squash merge from an isolated subagent's branch and its unmerged-work preview (docs/design/subagents.md).
+        GitRunRequest.Validate(Request(worktree, "cherry-pick", "--no-commit", "-m", "1", new string('a', 40)));
+        GitRunRequest.Validate(Request(worktree, "merge-tree", "--write-tree", "--no-messages", "--merge-base=" + new string('a', 40), "HEAD", "HEAD"));
         GitRunRequest.Validate(Request(worktree, "commit", "-m", "") with
         {
             Environment = new Dictionary<string, string>(Identity) { ["GIT_INDEX_FILE"] = "harness-index" },
@@ -72,12 +75,10 @@ public sealed class GitRunnerTests
     [InlineData("apply")]
     [InlineData("bundle")]
     [InlineData("checkout")]
-    [InlineData("cherry-pick")]
     [InlineData("commit-graph")]
     [InlineData("format-patch")]
     [InlineData("maintenance")]
     [InlineData("merge-file")]
-    [InlineData("merge-tree")]
     [InlineData("mv")]
     [InlineData("notes")]
     [InlineData("pack-refs")]
