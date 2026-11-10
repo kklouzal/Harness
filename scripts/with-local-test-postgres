@@ -20,8 +20,10 @@ Usage: scripts/with-local-test-postgres COMMAND [ARG ...]
 
 Starts (or reuses) a disposable PostgreSQL container on 127.0.0.1, with its data
 on tmpfs and durability turned off, and runs COMMAND with HARNESS_TEST_POSTGRES and
-a fresh HARNESS_TEST_SCHEMA. Every schema the run created under that name is dropped
-afterwards. The database, roles and extension match the Kubernetes test database:
+a fresh HARNESS_TEST_SCHEMA. Every schema and database the run created under that name is dropped
+afterwards. Each test class gets a copy of one database this run migrates once (the
+harness_test_template database, created here, holds only the extension; the role gets
+CREATEDB for that). The database, roles and extension match the Kubernetes test database:
 database harness_test owned by the LOGIN role harness_test (NOBYPASSRLS), the
 NOLOGIN role harness_test_runtime granted to it, and the vector extension.
 
@@ -85,10 +87,16 @@ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'harness_test_runtime')
 GRANT harness_test_runtime TO harness_test;
 SELECT 'CREATE DATABASE harness_test OWNER harness_test'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'harness_test') \gexec
+-- Local only: the suite copies one migrated database per test class from this template (CREATE DATABASE needs it).
+ALTER ROLE harness_test CREATEDB;
+SELECT 'CREATE DATABASE harness_test_template OWNER harness_test'
+WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'harness_test_template') \gexec
 SQL
-psql_admin --dbname harness_test <<'SQL' >/dev/null
+for database in harness_test harness_test_template; do
+  psql_admin --dbname "$database" <<'SQL' >/dev/null
 CREATE EXTENSION IF NOT EXISTS vector;
 SQL
+done
 
 port="$(docker port "$container" 5432/tcp | head -n 1)"
 port="${port##*:}"
@@ -100,10 +108,13 @@ cleanup() {
   psql_admin --dbname harness_test --set schema="$schema" <<'SQL' >/dev/null 2>&1 || true
 SELECT format('DROP SCHEMA IF EXISTS %I CASCADE', nspname) FROM pg_namespace
 WHERE nspname = :'schema' OR nspname LIKE replace(:'schema', '_', '\_') || '\_%' \gexec
+SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database
+WHERE datname LIKE replace(:'schema', '_', '\_') || '\_%' \gexec
 SQL
 }
 trap cleanup EXIT
 
 export HARNESS_TEST_POSTGRES="Host=127.0.0.1;Port=$port;Database=harness_test;Username=harness_test;Password=$password"
 export HARNESS_TEST_SCHEMA="$schema"
+export HARNESS_TEST_TEMPLATE_DATABASE=harness_test_template
 "$@"

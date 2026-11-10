@@ -32,7 +32,10 @@ internal static class TestDatabase
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Lazy<string>> ClassSchemas = new(StringComparer.Ordinal);
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> SuiteSearchPaths = new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim MigrationGate = new(1, 1);
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string SearchPath, string IdentityKey), byte> SharedAccounts = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Database, string SearchPath, string IdentityKey), byte> SharedAccounts = new();
+    // Set by scripts/with-local-test-postgres: a database to copy, holding the extension and nothing else.
+    private const string TemplateSetting = "HARNESS_TEST_TEMPLATE_DATABASE";
+    private static readonly Lazy<string?> RunTemplate = new(CreateRunTemplate);
     private static readonly HashSet<string> Migrated = new(StringComparer.Ordinal);
 
     // Fixtures log in as the schema owner, which row-level security does not bind, while all application
@@ -104,7 +107,27 @@ internal static class TestDatabase
     private static string CreateClassSchema(string baseConnection, string testClass)
     {
         var builder = new NpgsqlConnectionStringBuilder(baseConnection);
-        var name = ClassSchemaName(builder.SearchPath!.Split(',')[0], testClass);
+        var baseSchema = builder.SearchPath!.Split(',')[0];
+        var name = ClassSchemaName(baseSchema, testClass);
+        if (RunTemplate.Value is { } template)
+        {
+            // A copy of the run's migrated template, as its own database: the base schema name in it is the class's.
+            using (var connection = new NpgsqlConnection(baseConnection))
+            {
+                connection.Open();
+                using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+                drop.ExecuteNonQuery();
+                using var create = new NpgsqlCommand($"""CREATE DATABASE "{name}" TEMPLATE "{template}" """, connection);
+                create.ExecuteNonQuery();
+            }
+            builder.Database = name;
+            builder.ApplicationName = name;
+            var copy = builder.ConnectionString;
+            MigrationGate.Wait();
+            try { Migrated.Add(copy); }
+            finally { MigrationGate.Release(); }
+            return copy;
+        }
         using (var connection = new NpgsqlConnection(baseConnection))
         {
             connection.Open();
@@ -120,15 +143,76 @@ internal static class TestDatabase
         return builder.ConnectionString;
     }
 
+    /// <summary>
+    /// With <c>HARNESS_TEST_TEMPLATE_DATABASE</c> (local runs only: it needs CREATEDB), each class gets a copy of one
+    /// database whose base schema this run migrated once, instead of a schema it migrates itself: the copy takes tens of
+    /// milliseconds, a migration about a second under the product's one migration lock. The copy is exactly what the
+    /// migration leaves (provider imports marked done, as <see cref="EnsureMigratedAsync"/> marks them). The migration
+    /// path itself stays tested by every test that migrates a schema of its own (PrivatePostgresSchema, instance schemas).
+    /// </summary>
+    private static string? CreateRunTemplate()
+    {
+        if (Environment.GetEnvironmentVariable(TemplateSetting) is not { Length: > 0 } source || Base.Value is not { } baseConnection)
+            return null;
+        var builder = new NpgsqlConnectionStringBuilder(baseConnection);
+        var schema = builder.SearchPath!.Split(',')[0];
+        var name = schema + "_t";
+        using (var connection = new NpgsqlConnection(baseConnection))
+        {
+            connection.Open();
+            using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+            drop.ExecuteNonQuery();
+            using var create = new NpgsqlCommand($"""CREATE DATABASE "{name}" TEMPLATE "{source}" """, connection);
+            create.ExecuteNonQuery();
+        }
+        builder.Database = name;
+        builder.Pooling = false;
+        var template = builder.ConnectionString;
+        Task.Run(async () =>
+        {
+            await using (var connection = new NpgsqlConnection(template))
+            {
+                await connection.OpenAsync();
+                await using var create = new NpgsqlCommand($"""CREATE SCHEMA "{schema}" """, connection);
+                await create.ExecuteNonQueryAsync();
+            }
+            var configuration = new ConfigurationBuilder()
+                .AddInMemoryCollection([new KeyValuePair<string, string?>("ConnectionStrings:Postgres", template)]).Build();
+            await DatabaseInitializer.MigrateAsync(configuration);
+            await using (var connection = new NpgsqlConnection(template))
+            {
+                await connection.OpenAsync();
+                await using var imported = new NpgsqlCommand(
+                    "UPDATE provider_registry_imports SET chat_imported=TRUE, goal_ledger_imported=TRUE, compaction_imported=TRUE, embedding_imported=TRUE", connection);
+                await imported.ExecuteNonQueryAsync();
+            }
+        }).GetAwaiter().GetResult();
+        // Copies need a template no session is connected to; it was unpooled, so none is.
+        return name;
+    }
+
     /// <summary>Drops the per-class schemas this process created; the base schema belongs to the wrapper that named it.</summary>
     internal static async Task DropClassSchemasAsync()
     {
         if (Base.IsValueCreated is false || Base.Value is not { } baseConnection) return;
+        NpgsqlConnection.ClearAllPools();
+        if (RunTemplate.IsValueCreated && RunTemplate.Value is { } template)
+        {
+            var databases = ClassSchemas.Values.Where(schema => schema.IsValueCreated)
+                .Select(schema => new NpgsqlConnectionStringBuilder(schema.Value).Database!).Append(template).ToArray();
+            await Parallel.ForEachAsync(databases, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (name, token) =>
+            {
+                await using var connection = new NpgsqlConnection(baseConnection);
+                await connection.OpenAsync(token);
+                await using var drop = new NpgsqlCommand($"""DROP DATABASE IF EXISTS "{name}" WITH (FORCE)""", connection);
+                await drop.ExecuteNonQueryAsync(token);
+            });
+            return;
+        }
         // Instance schemas first: theirs are named after the class schemas.
         var names = InstanceScope.CreatedSchemas.Concat(ClassSchemas.Values.Where(schema => schema.IsValueCreated)
             .Select(schema => new NpgsqlConnectionStringBuilder(schema.Value).SearchPath!.Split(',')[0])).ToArray();
         if (names.Length == 0) return;
-        NpgsqlConnection.ClearAllPools();
         // Each drop removes a whole migrated schema; a few at once keep the end of the run short.
         await Parallel.ForEachAsync(names, new ParallelOptions { MaxDegreeOfParallelism = 4 }, async (name, token) =>
         {
@@ -168,7 +252,8 @@ internal static class TestDatabase
         var displayName = configuration["TestDatabase:DisplayName"] ?? "Test User";
         var connectionString = configuration.GetConnectionString("Postgres")!;
         var instanceScoped = InstanceScope.Is(connectionString);
-        if (IsShared(connectionString) && !SharedAccounts.TryAdd((SearchPath(connectionString)!, identityKey), 0))
+        if (IsShared(connectionString) && !SharedAccounts.TryAdd(
+                (new NpgsqlConnectionStringBuilder(connectionString).Database ?? "", SearchPath(connectionString)!, identityKey), 0))
             throw new InvalidOperationException(
                 $"'{identityKey}' already initialized on the shared schema, which migrates once. Use a PrivatePostgresSchema to run the schema path again.");
         await EnsureMigratedAsync(configuration, cancellationToken);

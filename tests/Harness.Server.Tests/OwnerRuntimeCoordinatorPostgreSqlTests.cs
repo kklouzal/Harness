@@ -193,10 +193,11 @@ public sealed class OwnerRuntimeCoordinatorPostgreSqlTests(PrivatePostgresSchema
                 configuration, TimeProvider.System, NullLogger<OwnerRuntimeCoordinator>.Instance);
         }
 
-        internal async Task StartAsync()
+        /// <summary>Starts the coordinator; unless told otherwise, returns once startup reconciliation has finished.</summary>
+        internal async Task StartAsync(bool reconciled = true)
         {
             await Coordinator.StartAsync(CancellationToken.None);
-            await Coordinator.StartupReconciled.WaitAsync(TimeSpan.FromSeconds(30));
+            if (reconciled) await Coordinator.StartupReconciled.WaitAsync(TimeSpan.FromSeconds(30));
         }
 
         /// <summary>One idle review, past the idle timeout.</summary>

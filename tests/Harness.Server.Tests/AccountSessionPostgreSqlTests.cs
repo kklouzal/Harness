@@ -1039,7 +1039,8 @@ public sealed partial class AccountSessionPostgreSqlTests
             closed.Stop();
             await using var rig = new OwnerRuntimeCoordinatorPostgreSqlTests.WorkRig(
                 $"Host=127.0.0.1;Port={port};Database=none;Username=none;Password=none;Timeout=1;Pooling=false", new NoopExecRuntime());
-            await rig.StartAsync();
+            // Startup reconciliation cannot finish without a database: acquisition is refused instead.
+            await rig.StartAsync(reconciled: false);
             await Assert.ThrowsAsync<OwnerRuntimeUnavailableException>(() =>
                 rig.Coordinator.AcquireAsync(Guid.NewGuid(), OwnerRuntimePurpose.Run, TestContext.Current.CancellationToken));
             Assert.Equal(0, rig.Pods.Creates);
