@@ -35,8 +35,14 @@ internal sealed class NativeAuthenticationScopeFile
             CheckLinks();
             if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException($"Persistent {_label} authentication requires the supported Linux host.");
             if (!Directory.Exists(_home)) throw new IOException($"The preexisting private {_label} home is unavailable.");
-            Directory.CreateDirectory(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            if (File.GetUnixFileMode(_directory) != (UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute))
+            const UnixFileMode privateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+            if (!Directory.Exists(_directory))
+            {
+                Directory.CreateDirectory(_directory, privateMode);
+                // A setgid home makes the new directory 02700; Harness's own directory is set to exactly 0700.
+                File.SetUnixFileMode(_directory, privateMode);
+            }
+            if (!WorkspaceFileSystem.IsOwnerOnlyDirectoryMode((uint)File.GetUnixFileMode(_directory)))
                 throw new IOException($"{_label} authentication scope directory must have mode 0700.");
             // Also persist creation of the metadata directory in the preexisting
             // private home before any native credential write is admitted.
@@ -95,7 +101,7 @@ internal sealed class NativeAuthenticationScopeFile
             throw new IOException($"{_label} scope directory could not be safely opened.", new Win32Exception(error));
         }
         using var directory = new SafeFileHandle((IntPtr)directoryDescriptor, ownsHandle: true);
-        RequireTypeOwnerMode(directory, 0x4000, 0x1c0);
+        RequireTypeOwnerMode(directory, 0x4000);
         var fileDescriptor = OpenAt(directory, "authentication-scope.json", 0x80000 | 0x20000 | 0x800);
         if (fileDescriptor < 0)
         {
@@ -140,17 +146,19 @@ internal sealed class NativeAuthenticationScopeFile
             throw new IOException($"{_label} home could not be safely opened.", new Win32Exception(error));
         }
         var handle = new SafeFileHandle((IntPtr)descriptor, ownsHandle: true);
-        try { RequireTypeOwnerMode(handle, 0x4000, 0x1c0); return handle; }
+        try { RequireTypeOwnerMode(handle, 0x4000); return handle; }
         catch { handle.Dispose(); throw; }
     }
 
-    private void RequireTypeOwnerMode(SafeFileHandle handle, ushort type, ushort permissions)
+    // A directory must be owner-only 0700 (S_ISGID allowed); a regular file must have exactly filePermissions.
+    private void RequireTypeOwnerMode(SafeFileHandle handle, ushort type, ushort filePermissions = 0)
     {
         const uint fields = 0x0001 | 0x0002 | 0x0008;
         if (Statx(handle, "", 0x1000, fields, out var metadata) != 0)
             throw new IOException($"{_label} metadata object could not be verified.", new Win32Exception(Marshal.GetLastPInvokeError()));
         if ((metadata.Mask & fields) != fields || (metadata.Mode & 0xf000) != type
-            || (metadata.Mode & 0x0fff) != permissions || metadata.Uid != GetEffectiveUserId())
+            || (type == 0x4000 ? !WorkspaceFileSystem.IsOwnerOnlyDirectoryMode(metadata.Mode) : (metadata.Mode & 0x0fff) != filePermissions)
+            || metadata.Uid != GetEffectiveUserId())
             throw new IOException($"{_label} metadata requires the owned private directory and regular file.");
     }
 

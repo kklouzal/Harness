@@ -204,6 +204,29 @@ public sealed class CodexAuthenticationScopeStoreTests
         Assert.False(File.Exists(Path.Combine(home.Path, "auth.json")));
     }
 
+    // A home on setgid storage (or under a setgid TMPDIR) is 02700, and so was the .harness directory created in it:
+    // every read failed as "could not be verified". The new directory is exactly 0700 and the inherited bit is accepted.
+    [Fact]
+    public async Task AHomeUnderASetgidParentPublishesAndReadsItsScope()
+    {
+        const UnixFileMode owner = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+        var parent = Directory.CreateTempSubdirectory("harness-codex-setgid-");
+        try
+        {
+            File.SetUnixFileMode(parent.FullName, owner | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute
+                | UnixFileMode.SetGroup);
+            var home = Directory.CreateDirectory(System.IO.Path.Combine(parent.FullName, "home"), owner).FullName;
+            Assert.Equal(owner | UnixFileMode.SetGroup, File.GetUnixFileMode(home));
+            var settings = new CodexSettings("/unused/codex", home, CodexSettings.DefaultRequiredVersion);
+            var store = new CodexAuthenticationScopeStore(settings);
+            var attempt = await store.BeginLoginAsync();
+            await store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded);
+            Assert.Equal(1, await new CodexAuthenticationScopeStore(settings).ReadGenerationAsync());
+            Assert.Equal(owner, File.GetUnixFileMode(System.IO.Path.GetDirectoryName(store.FilePath)!));
+        }
+        finally { parent.Delete(recursive: true); }
+    }
+
     [Theory]
     [InlineData("fifo")]
     [InlineData("symlink")]

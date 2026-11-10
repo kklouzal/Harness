@@ -214,7 +214,7 @@ public sealed class CodingProjectsPostgreSqlTests
                 Assert.Equal("main", project.GetProperty("defaultBranch").GetString());
                 var id = project.GetProperty("id").GetGuid();
                 Assert.True(File.Exists(Path.Combine(harness.OwnerRoot, "projects", id.ToString("D"), "repo.git", "HEAD")));
-                Assert.Contains("/.harness/exec-output/", await File.ReadAllTextAsync(
+                Assert.Equal(GitEngine.RepositoryExclude, await File.ReadAllTextAsync(
                     Path.Combine(harness.OwnerRoot, "projects", id.ToString("D"), "repo.git", "info", "exclude"), Token));
                 using var rules = await harness.Client.GetAsync("/api/rules", Token);
                 Assert.Contains((await Json(rules)).GetProperty("rules").EnumerateArray(),
@@ -422,6 +422,11 @@ public sealed class CodingProjectsPostgreSqlTests
             var root = await resolver.ResolveAsync(harness.Owner.Id, agent, conversation, Token);
             Assert.Equal(ExecutionRootKind.Worktree, root.Kind);
             _ = resolver.Prepare(root);
+            // A project created before the default excludes gets them before its next run captures anything.
+            var exclude = Path.Combine(harness.Service.ProjectPath(harness.Owner.Id, project), "repo.git", "info", "exclude");
+            await File.WriteAllTextAsync(exclude, "# Harness runtime directories (not project content)\n/.home/\n", Token);
+            await harness.Factory.Services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(harness.Owner.Id, root, Token);
+            Assert.Equal(GitEngine.RepositoryExclude, await File.ReadAllTextAsync(exclude, Token));
             var baseCheckpoint = Assert.Single(await harness.Store.ListCheckpointsAsync(harness.Owner.Id, conversation, 10, null, Token));
             Assert.Equal(CodingCheckpointKind.Base, baseCheckpoint.Kind);
 
@@ -430,6 +435,8 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Null(await harness.Service.SnapshotAsync(worktree, harness.Owner.Id, run, 3, Token));
             await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "parser.c"), "int parse(void);\n", Token);
             await File.WriteAllBytesAsync(Path.Combine(worktree.ServerPath, "dump.bin"), new byte[GitEngine.LargeFileBytes + 10], Token);
+            Directory.CreateDirectory(Path.Combine(worktree.ServerPath, "__pycache__"));
+            await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "__pycache__", "parser.cpython-312.pyc"), "bytecode", Token);
             // Concurrent requests for the same completed state coalesce into one capture.
             var concurrent = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ =>
                 harness.Service.SnapshotAsync(worktree, harness.Owner.Id, run, 3, Token)));
@@ -440,6 +447,7 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(GitEngine.SnapshotRef(conversation, run, 1), snapshot.RefName);
             Assert.Equal(3, snapshot.RunSequence);
             Assert.Equal(["dump.bin"], snapshot.OmittedFiles);
+            Assert.Equal("parser.c", await GitAsync(harness, worktree.Root, "ls-tree", "-r", "--name-only", snapshot.CommitSha));
             Assert.Equal(baseCheckpoint.CommitSha, await GitAsync(harness, worktree.Root, "rev-parse", snapshot.CommitSha + "^"));
             Assert.Equal(branch.BaseCommit, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
             var diagnostics = await harness.Store.ListOpenDiagnosticsAsync(harness.Owner.Id, project, conversation, 10, Token);

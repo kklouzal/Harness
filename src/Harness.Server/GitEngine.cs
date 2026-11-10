@@ -45,6 +45,25 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         "/.home/", "/.tmp/", "/.tools/", "/.playwright*/"
     ];
 
+    /// <summary>
+    /// Caches and dependency trees that tools regenerate and no project means to version, excluded by default so
+    /// turn commits and checkpoints do not carry them where a project has no ignore rule (docs/coding.md). Only
+    /// unambiguous names: <c>build/</c>, <c>dist/</c>, <c>bin/</c> and the like are often source. Being exclude
+    /// rules, they never untrack a file the project tracks, and a project's <c>.gitignore</c> outranks them, so
+    /// a <c>!</c> pattern there includes any of them again.
+    /// </summary>
+    internal static readonly string[] DefaultExcludedPatterns =
+    [
+        "__pycache__/", "*.py[co]", ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".venv/",
+        "node_modules/", ".DS_Store", "Thumbs.db"
+    ];
+
+    /// <summary>The whole of <c>repo.git/info/exclude</c>, which Harness owns: no sandbox can write <c>repo.git/info</c>.</summary>
+    internal static readonly string RepositoryExclude =
+        "# Harness runtime directories (not project content)\n" + string.Join('\n', ExcludedRuntimePatterns) + "\n"
+        + "# Harness default excludes: regenerated caches and dependencies (a project's .gitignore can include them again)\n"
+        + string.Join('\n', DefaultExcludedPatterns) + "\n";
+
     private static readonly IReadOnlyDictionary<string, string> Index =
         new Dictionary<string, string>(StringComparer.Ordinal) { [GitRunRequest.IndexFileVariable] = SnapshotIndex };
 
