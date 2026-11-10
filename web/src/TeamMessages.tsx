@@ -87,7 +87,7 @@ export function TeamMessages({ conversationId, refreshKey }: {
     if (!state || !first || older.loading) return
     setOlder({ loading: true, problem: null })
     try {
-      const page = decodeTeamMessagePage(await api<unknown>(teamMessagesPath(conversationId, first.createdAt), { signal: state.controller.signal }))
+      const page = decodeTeamMessagePage(await api<unknown>(teamMessagesPath(conversationId, first), { signal: state.controller.signal }))
       if (state.controller.signal.aborted) return
       setHeld(current => current && withOlderPage(current, page))
       setOlder({ loading: false, problem: null })

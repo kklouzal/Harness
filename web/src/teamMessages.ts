@@ -1,5 +1,5 @@
 // A team's board and messages (GET /api/conversations/{id}/team/messages; docs/api.md#team-messages), read-only for the
-// user: the main agent talks with its team and relays. Pages of the newest messages created before a timestamp, oldest
+// user: the main agent talks with its team and relays. Pages of the newest messages before a (createdAt, id) cursor, oldest
 // first; the Chat page's Team messages view (TeamMessages.tsx) keeps the newest page current and loads older ones on request.
 import { isRecord, isOneOf } from './jsonValues.ts'
 
@@ -71,8 +71,13 @@ export function decodeTeamMessagePage(value: unknown): TeamMessagePage {
   return { items, hasMore: value.hasMore }
 }
 
-export const teamMessagesPath = (conversationId: string, before: string | null): string =>
-  `/api/conversations/${encodeURIComponent(conversationId)}/team/messages${before === null ? '' : `?before=${encodeURIComponent(before)}`}`
+/**
+ * The newest page, or the page before a held message: the server orders by (createdAt, id), and the cursor names both, so
+ * messages created at the same instant are neither skipped nor repeated across pages.
+ */
+export const teamMessagesPath = (conversationId: string, before: Pick<TeamMessage, 'createdAt' | 'id'> | null): string =>
+  `/api/conversations/${encodeURIComponent(conversationId)}/team/messages${before === null ? ''
+    : `?before=${encodeURIComponent(before.createdAt)}&beforeId=${encodeURIComponent(before.id)}`}`
 
 /**
  * The held messages after a fresh newest page: the older ones loaded before are kept when the page still overlaps them;

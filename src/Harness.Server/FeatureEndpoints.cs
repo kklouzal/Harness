@@ -2949,15 +2949,18 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var query = context.Request.Query;
-        DateTime? before = null;
-        if (query.Keys.Any(key => key != "before") || query["before"].Count > 1)
-            return Invalid("The only query parameter is before (an ISO 8601 timestamp).");
+        SubagentStore.TeamMessageCursor? before = null;
+        if (query.Keys.Any(key => key is not ("before" or "beforeId")) || query["before"].Count > 1 || query["beforeId"].Count > 1
+            || query["before"].Count != query["beforeId"].Count)
+            return Invalid("The only query parameters are before (an ISO 8601 timestamp) and beforeId (a message id), together.");
         if (query["before"].Count == 1)
         {
             if (!DateTimeOffset.TryParse(query["before"].ToString(), System.Globalization.CultureInfo.InvariantCulture,
                     System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
                 return Invalid("before must be an ISO 8601 timestamp.");
-            before = parsed.UtcDateTime;
+            if (!Guid.TryParseExact(query["beforeId"].ToString(), "D", out var id))
+                return Invalid("beforeId must be a message id.");
+            before = new(parsed.UtcDateTime, id);
         }
         var page = await subagents.ReadTeamMessagesAsync(currentIdentity.User.Id, conversationId, before, cancellationToken);
         return page is null ? Results.NotFound() : Results.Ok(page);

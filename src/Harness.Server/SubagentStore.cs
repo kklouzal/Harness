@@ -1576,12 +1576,16 @@ internal sealed class SubagentStore(
         int? ReplyTo, string Body, DateTime CreatedAt);
     internal sealed record TeamMessagePage(IReadOnlyList<TeamMessage> Items, bool HasMore);
 
+    /// <summary>The position of a team message in its team's order (creation time, then id): a page reads before one.</summary>
+    internal readonly record struct TeamMessageCursor(DateTime CreatedAt, Guid Id);
+
     /// <summary>
     /// The team messages of the conversation's team (it may be the root or any member), the newest
-    /// <see cref="MaximumTeamMessagesPage"/> created before <paramref name="before"/>, oldest first. Null when the
-    /// conversation is not the owner's; an empty page when it has no team.
+    /// <see cref="MaximumTeamMessagesPage"/> before <paramref name="before"/> in (creation time, id) order, oldest first, so
+    /// two messages created at the same instant are never skipped or repeated across pages. Null when the conversation is
+    /// not the owner's; an empty page when it has no team.
     /// </summary>
-    internal async Task<TeamMessagePage?> ReadTeamMessagesAsync(Guid ownerUserId, Guid conversationId, DateTime? before,
+    internal async Task<TeamMessagePage?> ReadTeamMessagesAsync(Guid ownerUserId, Guid conversationId, TeamMessageCursor? before,
         CancellationToken token)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token);
@@ -1603,12 +1607,13 @@ internal sealed class SubagentStore(
                 (SELECT replied.number FROM team_messages replied WHERE replied.id=post.reply_to),post.body,post.created_at
             FROM team_messages post JOIN team ON post.team_conversation_id=team.id
             LEFT JOIN team_members sender ON sender.conversation_id=post.sender_conversation_id
-            WHERE post.owner_user_id=@owner AND (@before::timestamptz IS NULL OR post.created_at < @before)
+            WHERE post.owner_user_id=@owner AND (@before::timestamptz IS NULL OR (post.created_at,post.id) < (@before,@before_id))
             ORDER BY post.created_at DESC,post.id DESC LIMIT {MaximumTeamMessagesPage + 1};
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
-        command.Parameters.AddWithValue("before", NpgsqlDbType.TimestampTz, (object?)before ?? DBNull.Value);
+        command.Parameters.AddWithValue("before", NpgsqlDbType.TimestampTz, (object?)before?.CreatedAt ?? DBNull.Value);
+        command.Parameters.AddWithValue("before_id", NpgsqlDbType.Uuid, (object?)before?.Id ?? DBNull.Value);
         var items = new List<TeamMessage>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
