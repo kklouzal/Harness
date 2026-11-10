@@ -18,7 +18,7 @@ namespace Harness.Server.Tests;
 internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IExecRuntime, IAsyncDisposable
 {
     private const string Relay = """
-        import os, pty, select, signal, sys
+        import os, pty, select, signal, sys, time
         rows, columns = int(sys.argv[2]), int(sys.argv[3])
         def size(fd, r, c):
             import fcntl, struct, termios
@@ -29,9 +29,20 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
             signal.signal(signal.SIGHUP, signal.SIG_DFL)
             os.execv("/bin/bash", ["/bin/bash", "--noprofile", "--norc", "-c", sys.argv[1]])
         size(master, rows, columns)
-        pending, sources = b"", [0, master]
+        # As the launcher does: a stop is signalled, then forced after a bounded wait. Bash can lose a hangup
+        # that arrives while it is still starting, and an unforced stop would then never end.
+        pending, sources, kill_at = b"", [0, master], None
+        def stop():
+            global kill_at
+            os.kill(pid, signal.SIGHUP)
+            if kill_at is None:
+                kill_at = time.monotonic() + 2
         while master in sources:
-            readable, _, _ = select.select(sources, [], [])
+            if kill_at is not None and time.monotonic() >= kill_at:
+                os.kill(pid, signal.SIGKILL)
+                kill_at = float("inf")
+            wait = None if kill_at is None else max(0, min(kill_at - time.monotonic(), 2))
+            readable, _, _ = select.select(sources, [], [], wait)
             if master in readable:
                 try:
                     data = os.read(master, 8192)
@@ -45,7 +56,7 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
                 chunk = os.read(0, 65536)
                 if not chunk:
                     sources.remove(0)
-                    os.kill(pid, signal.SIGHUP)
+                    stop()
                     continue
                 pending += chunk
                 while len(pending) >= 5 and len(pending) >= 5 + int.from_bytes(pending[1:5], "big"):
@@ -57,7 +68,7 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
                         size(master, int.from_bytes(payload[0:2], "big"), int.from_bytes(payload[2:4], "big"))
                         os.kill(pid, signal.SIGWINCH)
                     elif operation == 3:
-                        os.kill(pid, signal.SIGHUP)
+                        stop()
         _, status = os.waitpid(pid, 0)
         print("Harness interactive cleanup confirmed all owned descendants stopped.", file=sys.stderr)
         sys.exit(os.waitstatus_to_exitcode(status) & 0xff)

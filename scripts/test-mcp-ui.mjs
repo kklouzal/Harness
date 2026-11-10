@@ -1447,6 +1447,11 @@ try {
       for (const step of steps) step === '\b' ? document.execCommand('delete') : document.execCommand('insertText', false, step)
     }, edits)
     const suggestions = page.getByRole('listbox', { name: /^Suggestions for / })
+    // A list stays on screen while the request for an edited value waits out its debounce, so a wait for one option can
+    // pass on the previous value's list; wait for the edited value's whole list (or its request) instead.
+    const suggestionsAre = (argument, values) => page.waitForFunction(([label, expected]) =>
+      [...document.querySelectorAll(`[role="listbox"][aria-label="${label}"] [role="option"]`)].map(option => option.textContent).join('\n') === expected,
+    [`Suggestions for ${argument}`, values.join('\n')])
     await check('M3 chat: the slash menu offers the MCP prompt with its server, description and argument hint', async () => {
       await composer.click()
       await composer.pressSequentially('/g')
@@ -1494,6 +1499,9 @@ try {
       assert.equal(await composer.inputValue(), '/github-review acme/web ')
       assert.equal(state.bodies.some(item => item.path.endsWith('/commands')), false, 'choosing a suggestion does not send')
       await composer.pressSequentially('focus=err')
+      // “e”, “er” and “err” list the same suggestion.
+      const deadline = Date.now() + 10_000
+      while (completions().at(-1)?.value !== 'err' && Date.now() < deadline) await page.waitForTimeout(25)
       await suggestions.getByRole('option', { name: 'error handling' }).waitFor()
       assert.deepEqual(completions().at(-1), { serverId: github, ref: promptRef, argument: 'focus', value: 'err', context: { repo: 'acme/web' } })
       await page.keyboard.press('Tab')
@@ -1557,7 +1565,7 @@ try {
       assert.equal(await owner.evaluate(element => element === document.activeElement), true, 'the first variable takes focus')
       await typeAtOnce(owner, 'a', 'c')
       const list = dialog.getByRole('listbox', { name: 'Suggestions for owner' })
-      await list.getByRole('option', { name: 'acme' }).waitFor()
+      await suggestionsAre('owner', ['acme'])
       // Escape closes the suggestions, not the dialog; editing the value offers them again.
       await page.keyboard.press('Escape')
       await list.waitFor({ state: 'detached' })
@@ -1569,7 +1577,7 @@ try {
       assert.equal(await owner.inputValue(), 'acme')
       assert.equal(await dialog.isVisible(), true, 'Enter on a suggestion neither submits nor closes')
       await dialog.getByRole('combobox', { name: 'name' }).fill('web')
-      await dialog.getByRole('listbox', { name: 'Suggestions for name' }).getByRole('option', { name: 'web' }).waitFor()
+      await suggestionsAre('name', ['web'])
       await dialog.getByRole('combobox', { name: 'number' }).fill('42')
       await dialog.getByText('No suggestions.').waitFor()
       const ref = { type: 'resource_template', uri: issueTemplate }

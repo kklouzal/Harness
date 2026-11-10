@@ -2734,6 +2734,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     };
                 }));
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                // The fixture's provider snapshot times out after 1 s without stream bytes; this case asserts the
+                // overflow, so a scheduling stall between reads of its 1 MiB body must not become a timeout first.
+                claim = claim with { ProviderRequestTimeout = TimeSpan.FromSeconds(10) };
 
                 var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
                     ExecuteClaimedRunAsync(
