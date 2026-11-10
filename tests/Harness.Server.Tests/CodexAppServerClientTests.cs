@@ -378,32 +378,58 @@ public sealed partial class CodexAppServerClientTests
     [Fact]
     public async Task TimeoutBoundsBlockingWriteAndTerminatesPotentiallyCorruptedConnection()
     {
-        var factory = InitializedFactory(process => process.ServerLifetime);
-        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
-            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        // The timeout covers the whole request, so under load it can expire before the frame's write begins (the
+        // 512 kB serialization and a GC pause come first). Nothing is on the wire then and the connection stays.
+        // That case is asserted too, and the timeout doubles until the write begins and blocks, which must
+        // terminate the connection before the timeout reaches the caller.
+        for (var timeout = TimeSpan.FromMilliseconds(50); ; timeout *= 2)
+        {
+            var factory = InitializedFactory(process => process.ServerLifetime);
+            await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+            var process = factory.Process!;
+            var writesBefore = process.InputWrites;
 
-        var exception = await Assert.ThrowsAsync<TimeoutException>(() =>
-            connection.RequestAsync<JsonElement>(
-                "blocked-write",
-                new { payload = new string('x', 512_000) },
-                TimeSpan.FromMilliseconds(50)));
+            var exception = await Assert.ThrowsAsync<TimeoutException>(() =>
+                connection.RequestAsync<JsonElement>(
+                    "blocked-write",
+                    new { payload = new string('x', 512_000) },
+                    timeout));
 
-        Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
-        Assert.True(factory.Process!.KillCalled);
-        Assert.True(connection.HasExited);
+            Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
+            if (process.InputWrites > writesBefore)
+            {
+                Assert.True(process.KillCalled);
+                Assert.True(connection.HasExited);
+                return;
+            }
+            Assert.False(process.KillCalled);
+            Assert.False(connection.HasExited);
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the request's write never began");
+        }
     }
 
     [Fact]
     public async Task CancellationIgnoringWriteTimesOutTerminallyAndCleansUpOnlyAfterLateCompletion()
     {
-        var process = new CancellationIgnoringWriteProcess();
-        var connection = new CodexAppServerConnection(process);
-        var request = connection.RequestAsync<JsonElement>(
-            "blocked-write", timeout: TimeSpan.FromMilliseconds(50));
-        await process.WriteStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        // As in TimeoutBoundsBlockingWriteAndTerminatesPotentiallyCorruptedConnection: the timeout can expire before
+        // the write begins. That case is benign (no byte written, the process is not stopped); the timeout then
+        // doubles until the write begins, so the terminal contract below is asserted in every run.
+        CancellationIgnoringWriteProcess process;
+        CodexAppServerConnection connection;
+        for (var timeout = TimeSpan.FromMilliseconds(50); ; timeout *= 2)
+        {
+            process = new CancellationIgnoringWriteProcess();
+            connection = new CodexAppServerConnection(process);
+            var timedOut = await Assert.ThrowsAsync<TimeoutException>(() =>
+                connection.RequestAsync<JsonElement>("blocked-write", timeout: timeout));
+            Assert.Contains("blocked-write", timedOut.Message, StringComparison.Ordinal);
+            if (process.WriteStarted.Task.IsCompleted) break;
+            Assert.False(process.HasExited);
+            await connection.DisposeAsync();
+            Assert.True(timeout < TimeSpan.FromSeconds(10), "the request's write never began");
+        }
 
-        var exception = await Assert.ThrowsAsync<TimeoutException>(() => request);
-        Assert.Contains("blocked-write", exception.Message, StringComparison.Ordinal);
         await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
             connection.RequestAsync<JsonElement>("after-terminal", timeout: TimeSpan.FromSeconds(5)));
 
@@ -3959,6 +3985,40 @@ public sealed partial class CodexAppServerClientTests
         }
     }
 
+    private sealed class CountingWriteStream(Stream inner) : Stream
+    {
+        private int _writes;
+        internal int Writes => Volatile.Read(ref _writes);
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count)
+        {
+            Interlocked.Increment(ref _writes);
+            inner.Write(buffer, offset, count);
+        }
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref _writes);
+            return inner.WriteAsync(buffer, cancellationToken);
+        }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override ValueTask DisposeAsync() => inner.DisposeAsync();
+    }
+
     private sealed class FakeProcessFactory(Func<FakeProcess, Task> server) : ICodexAppServerProcessFactory
     {
         internal CodexAppServerLaunchOptions? Options { get; private set; }
@@ -3985,10 +4045,13 @@ public sealed partial class CodexAppServerClientTests
         internal CodexAccountStatus? AutomaticAccountStatus { get; set; }
         internal int AccountReadCount { get; private set; }
         internal bool AuthenticationGracefulClosure { get; set; }
+        private readonly CountingWriteStream _input;
+        // Writes the client has begun on stdin (each frame is one write).
+        internal int InputWrites => _input.Writes;
 
         internal FakeProcess(Func<FakeProcess, Task> server)
         {
-            StandardInput = _clientInput.Writer.AsStream();
+            StandardInput = _input = new CountingWriteStream(_clientInput.Writer.AsStream());
             StandardOutput = _serverOutput.Reader.AsStream();
             StandardError = _serverError.Reader.AsStream();
             _clientReader = new StreamReader(_clientInput.Reader.AsStream());
