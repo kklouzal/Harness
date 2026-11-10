@@ -76,8 +76,8 @@ const testApp = path.join(root, 'tests/Harness.Server.Tests/bin/Debug/net10.0/Ha
 const backendCommand = () => {
   const run = [testApp, ...backendFilter(), ...backendArgs]
   if (db === 'local') return ['scripts/with-local-test-postgres', ...run]
-  // The cluster test database shares its PostgreSQL instance with production: half the parallelism, about half
-  // the connections (the local database peaked at 72 with the default).
+  // The cluster test database shares its PostgreSQL instance with production: a quarter of the default parallelism
+  // (16 classes at once on this host), so far fewer connections than the 95 the local database peaked at.
   if (db === 'kubernetes') return ['scripts/with-kubernetes-test-postgres', ...run, '--max-threads', '4']
   return run
 }
