@@ -446,16 +446,17 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal(2L, await rig.ScalarAsync<long>("SELECT count(*) FROM runs WHERE conversation_id=ANY(@ids)", ("ids", new[] { first, second })));
     }
 
-    // Returns once a backend waits on one of these, never sooner; a lock nobody waits on leaves it polling.
-    private static async Task WaitUntilBlockedByAsync(string connectionString, int[] holders, CancellationToken cancellationToken)
+    // Returns once that many backends wait on one of these, never sooner; a lock nobody waits on leaves it polling.
+    private static async Task WaitUntilBlockedByAsync(string connectionString, int[] holders, CancellationToken cancellationToken, int waiters = 1)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         await using var monitor = new NpgsqlConnection(connectionString);
         await monitor.OpenAsync(deadline.Token);
         await using var command = new NpgsqlCommand(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_blocking_pids(pid) && @holders)", monitor);
+            "SELECT count(*) >= @waiters FROM pg_stat_activity WHERE pg_blocking_pids(pid) && @holders", monitor);
         command.Parameters.AddWithValue("holders", holders);
+        command.Parameters.AddWithValue("waiters", waiters);
         while (await command.ExecuteScalarAsync(deadline.Token) is not true)
             await Task.Delay(10, deadline.Token);
     }
@@ -932,6 +933,142 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM users WHERE id=@id", ("id", targetId)));
         Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM conversations WHERE owner_user_id=@id", ("id", targetId)));
         Assert.Equal("completed", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+    }
+
+    // A purge reaches a subagent team whose members are still live: a shared member, a nested one below it, an isolated one
+    // with unmerged work on its branch, and a retired isolated one whose branch is parked. The retirement and reminder sweeps
+    // run for a deleting account (they settle what is left); each batch of the purge locks the teams it reaches before the
+    // account row (AccountPurge.DeleteConversationBatchAsync, SubagentStore.LockTeamsAsync). Here a sweep's transaction holds
+    // the team lock and its row (the member, or the member's branch) while the purge starts, then writes what that sweep
+    // writes: a retirement parks the branch and inserts its notice, a reminder inserts its wake, both key-sharing the account
+    // row. A purge that locked the account row first and cascaded into the member row would deadlock with the retirement
+    // (40P01); one that never waited would delete the team under the reminder, whose insert then fails. The real retirement
+    // and reminder sweep (SubagentStore.ReconcileAsync) queue behind them, and the scheduler, which holds the account active
+    // before it takes a team lock (ConversationWakeStore.TryQueueDueRunAsync), never queues: the account is deleting.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AC67_APurgeLocksItsLiveTeamsBeforeTheAccountRowSoNoSweepDeadlocksWithIt(bool reminder)
+    {
+        await using var rig = await StartAsync();
+        var (targetId, _) = await rig.AccountAsync();
+        var (agent, root, shared, nested, isolated, parked, project) =
+            (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var (rootRun, sharedRun, nestedRun, isolatedRun, parkedRun) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var delivery = Guid.NewGuid();
+        // Members idle for 61 minutes: the real sweep below finds them due for retirement.
+        await rig.ExecAsync("""
+            INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Lead', 'Prompt');
+            INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model) VALUES
+                (@root, @owner, @agent, 'Lead', @provider, 'm'), (@shared, @owner, @agent, '[Subagent] Shared', @provider, 'm'),
+                (@nested, @owner, @agent, '[Subagent] Nested', @provider, 'm'), (@isolated, @owner, @agent, '[Subagent] Isolated', @provider, 'm'),
+                (@parked, @owner, @agent, '[Subagent] Parked', @provider, 'm');
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                SELECT r.id, @owner, r.conversation, 'succeeded', clock_timestamp()-interval '62 minutes', clock_timestamp()-interval '61 minutes'
+                FROM (VALUES (@root_run::uuid, @root::uuid), (@shared_run, @shared), (@nested_run, @nested), (@isolated_run, @isolated),
+                    (@parked_run, @parked)) r(id, conversation);
+            INSERT INTO team_members (id, owner_user_id, team_conversation_id, parent_conversation_id, parent_member_id, depth, conversation_id,
+                    handle, title, isolation, delegates, created_at, retired_at)
+                SELECT m.id, @owner, @root, m.parent, m.parent_member, m.depth, m.conversation, m.handle, m.title, m.isolation, m.delegates,
+                    clock_timestamp()-interval '62 minutes', CASE WHEN m.retired THEN clock_timestamp()-interval '30 minutes' END
+                FROM (VALUES (@shared_run::uuid, @root::uuid, NULL::uuid, 1, @shared::uuid, 'shared-1', 'Shared', 'shared', TRUE, FALSE),
+                    (@nested_run, @shared, @shared_run, 2, @nested, 'nested-2', 'Nested', 'shared', FALSE, FALSE),
+                    (@isolated_run, @root, NULL, 1, @isolated, 'isolated-3', 'Isolated', 'worktree', FALSE, FALSE),
+                    (@parked_run, @root, NULL, 1, @parked, 'parked-4', 'Parked', 'worktree', FALSE, TRUE))
+                    m(id, parent, parent_member, depth, conversation, handle, title, isolation, delegates, retired);
+            INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id, child_conversation_id,
+                    member_id, created_at, settled_at, reported_at)
+                SELECT t.id, @owner, t.parent, t.parent_run, parent_run.execution_scope_id, t.child, t.id, clock_timestamp()-interval '62 minutes',
+                    clock_timestamp()-interval '61 minutes', clock_timestamp()-interval '61 minutes'
+                FROM (VALUES (@shared_run::uuid, @root::uuid, @root_run::uuid, @shared::uuid), (@nested_run, @shared, @shared_run, @nested),
+                    (@isolated_run, @root, @root_run, @isolated), (@parked_run, @root, @root_run, @parked)) t(id, parent, parent_run, child)
+                JOIN runs parent_run ON parent_run.id=t.parent_run;
+            -- A message from the lead to its shared member, not delivered yet.
+            INSERT INTO team_messages (id, owner_user_id, team_conversation_id, sender_conversation_id, body) VALUES (@message, @owner, @root, @root, 'Keep going.');
+            INSERT INTO team_message_deliveries (id, owner_user_id, message_id, recipient_conversation_id, authority_run_id, wake)
+                VALUES (@delivery, @owner, @message, @shared, @root_run, TRUE);
+            INSERT INTO conversation_wakes (id, owner_user_id, conversation_id, execution_scope_id, kind, source_id, content, wake_at)
+                SELECT gen_random_uuid(), @owner, @shared, id, 'agent_message', @delivery, '[Team message] Keep going.', clock_timestamp()
+                FROM execution_scopes WHERE conversation_id=@shared;
+            -- The lead's coding branch, the isolated member's branch with unmerged work and the retired member's parked branch.
+            INSERT INTO projects (id, owner_user_id, name, default_branch, state, main_commit) VALUES (@project, @owner, 'Team project', 'main', 'ready', @commit);
+            INSERT INTO project_branches (conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                VALUES (@root, @project, @owner, @agent, 'harness/lead-12345678', @commit, 'present');
+            INSERT INTO project_branches (conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state, status,
+                    source_conversation_id, squashed_commit, unmerged) VALUES
+                (@isolated, @project, @owner, @agent, 'harness/sub/lead-12345678/isolated-3', @commit, 'present', 'active', @root, @commit, @work::jsonb),
+                (@parked, @project, @owner, @agent, 'harness/sub/lead-12345678/parked-4', @commit, 'removed', 'parked', @root, @commit, @work::jsonb);
+            INSERT INTO coding_conversations (conversation_id, owner_user_id, project_id) VALUES (@root, @owner, @project), (@isolated, @owner, @project),
+                (@parked, @owner, @project);
+            UPDATE users SET state='deleting' WHERE id=@owner;
+            INSERT INTO account_lifecycle_settlements (user_id, kind, phase, settled_at) VALUES (@owner, 'delete', 'purging', clock_timestamp());
+            """, ("owner", targetId), ("agent", agent), ("provider", rig.SharedProvider), ("root", root), ("shared", shared), ("nested", nested),
+            ("isolated", isolated), ("parked", parked), ("root_run", rootRun), ("shared_run", sharedRun), ("nested_run", nestedRun),
+            ("isolated_run", isolatedRun), ("parked_run", parkedRun), ("message", Guid.NewGuid()), ("delivery", delivery), ("project", project),
+            ("commit", new string('a', 40)), ("work", """{"commits":1,"files":1,"insertions":2,"deletions":0}"""));
+        Assert.Equal(3L, await rig.ScalarAsync<long>("SELECT count(*) FROM team_members WHERE team_conversation_id=@root AND retired_at IS NULL", ("root", root)));
+        var subagents = rig.Factory.Services.GetRequiredService<SubagentStore>();
+        var wakes = rig.Factory.Services.GetRequiredService<ConversationWakeStore>();
+
+        await using (var sweep = new NpgsqlConnection(rig.Cs))
+        {
+            await sweep.OpenAsync(Token);
+            await using var transaction = await sweep.BeginTransactionAsync(Token);
+            // The sweep's own order: the team lock, then its row (RetireDueAsync: the member; RemindDueAsync: its branch).
+            await SubagentStore.LockTeamAsync(sweep, transaction, root, Token);
+            await using (var row = new NpgsqlCommand(reminder
+                ? "SELECT 1 FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id WHERE m.id=@member FOR NO KEY UPDATE OF b"
+                : "SELECT 1 FROM team_members WHERE id=@member FOR NO KEY UPDATE", sweep, transaction))
+            {
+                row.Parameters.AddWithValue("member", isolatedRun);
+                Assert.Equal(1, await row.ExecuteScalarAsync(Token));
+            }
+            var purging = Task.Run(rig.PassAsync, Token);
+            await WaitUntilBlockedByAsync(rig.Cs, [sweep.ProcessID], Token);
+            // The scheduler does not queue behind the team lock: a deleting account admits no new activation.
+            Assert.Null(await wakes.TryQueueDueRunAsync(targetId, shared, "llama.cpp", null, DateTime.UtcNow, Token).WaitAsync(TimeSpan.FromSeconds(10), Token));
+            // The real retirement and reminder sweep: its members are due, so it waits for the team lock too.
+            var reconciling = Task.Run(() => subagents.ReconcileAsync(Token), Token);
+            await WaitUntilBlockedByAsync(rig.Cs, [sweep.ProcessID], Token, waiters: 2);
+            Assert.False(purging.IsCompleted);
+            if (reminder)
+            {
+                Assert.True(await SubagentWorktrees.NotifyAsync(sweep, transaction, targetId, root, [isolatedRun], wake: true,
+                    "[Harness worktree reminder] isolated-3 has unmerged work.", Token));
+                await using var mark = new NpgsqlCommand("UPDATE project_branches SET reminded_at=clock_timestamp() WHERE conversation_id=@member", sweep, transaction);
+                mark.Parameters.AddWithValue("member", isolated);
+                await mark.ExecuteNonQueryAsync(Token);
+            }
+            else
+            {
+                await using (var retire = new NpgsqlCommand("UPDATE team_members SET retired_at=clock_timestamp() WHERE id=@member", sweep, transaction))
+                {
+                    retire.Parameters.AddWithValue("member", isolatedRun);
+                    await retire.ExecuteNonQueryAsync(Token);
+                }
+                await SubagentWorktrees.SettleRetiredAsync(sweep, transaction, isolatedRun, Token);
+                await using var notices = new NpgsqlCommand("SELECT count(*) FROM team_notices WHERE conversation_id=@root AND NOT wake", sweep, transaction);
+                notices.Parameters.AddWithValue("root", root);
+                Assert.Equal(1L, await notices.ExecuteScalarAsync(Token));
+            }
+            await transaction.CommitAsync(Token);
+            Assert.Equal(1, await purging.WaitAsync(TimeSpan.FromSeconds(60), Token));
+            await reconciling.WaitAsync(TimeSpan.FromSeconds(60), Token);
+        }
+
+        // Neither side was a deadlock victim: the purge finished in this pass, and every row of the team went with the account,
+        // the ones the sweep wrote while the purge waited included.
+        Assert.Equal("completed", await rig.ScalarAsync<string>("SELECT phase FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        Assert.Null(await rig.ScalarAsync<string>("SELECT blocker FROM account_lifecycle_settlements WHERE user_id=@id", ("id", targetId)));
+        var columns = await OwnerColumnsAsync(rig);
+        foreach (var table in new[] { "team_members", "subagent_tasks", "runs", "conversation_wakes", "team_messages", "team_message_deliveries",
+                     "team_notices", "project_branches", "coding_conversations" })
+            Assert.Contains(columns, column => column.Table == table);
+        foreach (var (table, column) in columns)
+        {
+            if (table is "account_audit_events" or "account_lifecycle_settlements" or "channel_event_receipts") continue;
+            Assert.True(0L == await rig.ScalarAsync<long>($"SELECT count(*) FROM {table} WHERE {column}=@id", ("id", targetId)), $"{table}.{column} still names the purged owner");
+        }
     }
 
     [PostgreSqlFact]
