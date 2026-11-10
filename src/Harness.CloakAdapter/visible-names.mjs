@@ -23,6 +23,10 @@ export const MEMBER_ENUMERATION_INTERVAL_MS = 15 * 60_000
 export const MAX_ENUMERATED_SCOPES = 256
 // The named lane stops starting lookups for new events while this many wait.
 export const MAX_NAME_LANE_PENDING = 1_000
+// A failed lookup is reported once per distinct error message per failure backoff; this many
+// recent messages are remembered (oldest forgotten first), each cut to MAX_FAILURE_KEY_CHARS.
+export const MAX_REPORTED_NAME_FAILURES = 32
+const MAX_FAILURE_KEY_CHARS = 1_000
 const MAX_NAME_CHARS = 500
 const MEMBER_SEARCH_LIMIT = 25
 
@@ -155,15 +159,19 @@ function bounded(work, timeoutMs, timers) {
 
 // Resolves visible names for delivery. Answers from the cache when it holds a fresh
 // profile (and always in a DM, where no lookup exists); otherwise starts one bounded,
-// deduplicated, rate-limited lookup and waits at most `waitMs` for it. Never rejects.
+// deduplicated, rate-limited lookup and waits at most `waitMs` for it. Never rejects: a
+// failed lookup sends the fallback name, backs off, and is passed to `onFailure` (the
+// bridge's diagnostic), at most once per distinct error message per failure backoff.
 export function createVisibleNameResolver({
-  client, cache, now = monotonicNow, timers = globalThis,
+  client, cache, onFailure, now = monotonicNow, timers = globalThis,
   waitMs = NAME_WAIT_MS, lookupTimeoutMs = NAME_LOOKUP_TIMEOUT_MS,
   maxInFlight = NAME_LOOKUPS_IN_FLIGHT, burst = NAME_LOOKUP_BURST, refillMs = NAME_LOOKUP_REFILL_MS,
   failureBackoffMs = NAME_FAILURE_BACKOFF_MS, enumerationIntervalMs = MEMBER_ENUMERATION_INTERVAL_MS,
 }) {
+  if (typeof onFailure !== 'function') throw new Error('Cloak name resolver needs a failure reporter.')
   const lookups = new Map()
   const searches = new Map()
+  const failureReportedAt = new Map()
   const enumerations = new Map()
   const enumeratedAt = new Map()
   const controllers = new Set()
@@ -206,6 +214,19 @@ export function createVisibleNameResolver({
       searches.set(key, task)
     }
     return task
+  }
+
+  // close() aborts lookups in flight; that stop is not a failure.
+  const reportFailure = (reason) => {
+    if (closed) return
+    const key = String(reason instanceof Error ? reason.message : reason).slice(0, MAX_FAILURE_KEY_CHARS)
+    const reportedAt = failureReportedAt.get(key)
+    if (reportedAt !== undefined && now() - reportedAt < failureBackoffMs) return
+    failureReportedAt.delete(key)
+    failureReportedAt.set(key, now())
+    while (failureReportedAt.size > MAX_REPORTED_NAME_FAILURES)
+      failureReportedAt.delete(failureReportedAt.keys().next().value)
+    onFailure(reason)
   }
 
   const mayEnumerate = scopeId => !enumerations.has(sameId(scopeId))
@@ -255,7 +276,10 @@ export function createVisibleNameResolver({
       }
       if (name !== null) await search(scopeId, name)
       if (!cache.entry(scopeId, userId)?.fresh) cache.failed(scopeId, userId)
-    })().catch(() => cache.failed(scopeId, userId)).finally(() => lookups.delete(key))
+    })().catch((reason) => {
+      cache.failed(scopeId, userId)
+      reportFailure(reason)
+    }).finally(() => lookups.delete(key))
     lookups.set(key, task)
     return task
   }

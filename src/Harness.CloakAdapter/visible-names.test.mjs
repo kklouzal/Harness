@@ -39,7 +39,8 @@ function fakeClient({ members = [], search = null } = {}) {
   }
 }
 const resolverFor = (fake, cache, overrides = {}) =>
-  createVisibleNameResolver({ client: () => fake.client, cache, waitMs: 50, lookupTimeoutMs: 200, ...overrides })
+  createVisibleNameResolver({ client: () => fake.client, cache, onFailure: () => {}, waitMs: 50, lookupTimeoutMs: 200,
+    ...overrides })
 
 test('visible name is the trimmed nickname, else display name, else username; a DM has no nickname', () => {
   assert.equal(visibleName({ username: 'ann', displayName: 'Ann B', nickname: ' Annie ' }), 'Annie')
@@ -154,6 +155,38 @@ test('delivery waits at most the bound, the lookup is abandoned at its timeout, 
   time.advance(5_000)
   assert.ok(resolver.resolve('server', 'u-1') instanceof Promise, 'after the backoff it is retried')
   resolver.close()
+})
+
+test('a failed lookup is reported once per distinct error per backoff, and the fallback name is still sent', async () => {
+  const time = clock()
+  const cache = new VisibleNameCache({ now: time.now })
+  const reported = []
+  let failure = 'offline'
+  const fake = fakeClient({ search: () => Promise.reject(new Error(failure)) })
+  const resolver = resolverFor(fake, cache, { now: time.now, failureBackoffMs: 5_000, burst: 100,
+    onFailure: reason => reported.push(reason.message) })
+  for (const id of ['a', 'b', 'c']) cache.username('server', id, `name-${id}`)
+  assert.equal(await resolver.resolve('server', 'a'), 'name-a')
+  assert.deepEqual(reported, ['offline'])
+  // The same failure for other users within the backoff does not flood.
+  assert.equal(await resolver.resolve('server', 'b'), 'name-b')
+  assert.equal(await resolver.resolve('server', 'c'), 'name-c')
+  assert.deepEqual(reported, ['offline'])
+  // A different failure is reported at once; the first again only after its backoff.
+  failure = 'forbidden'
+  time.advance(5_000)
+  assert.equal(await resolver.resolve('server', 'a'), 'name-a')
+  failure = 'offline'
+  assert.equal(await resolver.resolve('server', 'b'), 'name-b')
+  assert.deepEqual(reported, ['offline', 'forbidden', 'offline'])
+  assert.equal(fake.calls.length, 5)
+  // A lookup stopped by close() is not a failure.
+  time.advance(5_000)
+  const stopped = resolver.resolve('server', 'c')
+  resolver.close()
+  await stopped
+  assert.deepEqual(reported, ['offline', 'forbidden', 'offline'])
+  assert.throws(() => createVisibleNameResolver({ client: () => fake.client, cache }), /failure reporter/)
 })
 
 test('lookups are rate-limited and bounded in flight', async () => {
@@ -333,7 +366,8 @@ test('close() ends lookups in flight at once and starts no further SDK call', as
     fetchMembers: (scopeId) => { calls.push(['members', scopeId]); return members.promise },
     searchMembers: (scopeId, query) => { calls.push(['search', scopeId, query]); return Promise.resolve([]) },
   }
-  const resolver = createVisibleNameResolver({ client: () => client, cache, waitMs: 10_000, lookupTimeoutMs: 10_000 })
+  const resolver = createVisibleNameResolver({ client: () => client, cache, onFailure: () => {},
+    waitMs: 10_000, lookupTimeoutMs: 10_000 })
   const waiting = resolver.resolve('server', 'u-1')
   assert.ok(waiting instanceof Promise)
   await new Promise(resolve => setImmediate(resolve))

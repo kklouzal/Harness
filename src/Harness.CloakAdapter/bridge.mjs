@@ -95,8 +95,6 @@ const ALL_ACTIVITY_REACTIONS = Object.freeze([
   ...Object.values(ACTIVITY_PHASE_REACTIONS), DELAY_REACTION,
   ...ACTIVITY_COUNTER_REACTIONS,
 ])
-const LEGACY_ACTIVITY_REACTION_IDS = Object.freeze(Object.fromEntries(
-  ALL_ACTIVITY_REACTIONS.map((reaction) => [reaction, reaction])))
 
 export const REQUIRED_PERMISSIONS = Object.freeze([
   'view_text', 'message_send', 'embed_link', 'upload_file', 'send_in_thread', 'reaction_add',
@@ -327,11 +325,14 @@ function emitVoiceEvent(kind, connection, fields = {}) {
   emit({ type: 'voice_event', kind, scopeId: connection?.serverId ?? null,
     conversationId: connection?.channelId ?? null, occurredAt: new Date().toISOString(), ...fields })
 }
-// Receive state belongs to one attachment: its counters are reported, then everything per speaker
-// is forgotten, so the maps stay bounded by one membership's speakers, a repair backoff never
+// Receive state belongs to one attachment: its counters are reported and their periodic report
+// stops (the next session's first counter starts it again), then everything per speaker is
+// forgotten, so the maps stay bounded by one membership's speakers, a repair backoff never
 // carries into the next session, and speech heard before a detach never holds a later reply.
-function resetVoiceReceiveState() {
+export function resetVoiceReceiveState() {
   reportVoiceDiagnostics()
+  clearInterval(voiceDiagnosticsTimer)
+  voiceDiagnosticsTimer = null
   voiceDiagnostics.clear()
   voiceDiagnosticsReported = ''
   voiceLevels.clear()
@@ -3250,23 +3251,17 @@ export function resolveActivityReactionIds(catalog) {
   return Object.freeze(resolved)
 }
 
-export function activityReactionCleanupIds(resolvedIds = LEGACY_ACTIVITY_REACTION_IDS) {
-  return [...new Set([
-    ...ALL_ACTIVITY_REACTIONS.map((reaction) => resolvedIds[reaction]),
-    ...ALL_ACTIVITY_REACTIONS,
-  ])]
+// The catalog IDs (resolveActivityReactionIds, distinct per reaction) a recovered activity
+// clears. Raw-character reactions from before catalog IDs (2026-09) are not cleared: they stay.
+export function activityReactionCleanupIds(resolvedIds) {
+  return ALL_ACTIVITY_REACTIONS.map((reaction) => resolvedIds[reaction])
 }
 
-export function activityCounterReactionCleanupIds(
-  resolvedIds = LEGACY_ACTIVITY_REACTION_IDS,
-) {
-  return [...new Set([
-    ...ACTIVITY_COUNTER_REACTIONS.map((reaction) => resolvedIds[reaction]),
-    ...ACTIVITY_COUNTER_REACTIONS,
-  ])]
+export function activityCounterReactionCleanupIds(resolvedIds) {
+  return ACTIVITY_COUNTER_REACTIONS.map((reaction) => resolvedIds[reaction])
 }
 
-export function activityReactions(command, resolvedIds = LEGACY_ACTIVITY_REACTION_IDS) {
+export function activityReactions(command, resolvedIds) {
   validateActivityCommand(command)
   const desired = []
   if (command.phase != null)
@@ -4860,9 +4855,7 @@ function recordReactionUncertainty(state, reaction, adding) {
 }
 
 export async function reconcileActivityReactions(
-  message, state, desiredReactions,
-  reservedReactions = ALL_ACTIVITY_REACTIONS,
-  counterReactions = ACTIVITY_COUNTER_REACTIONS,
+  message, state, desiredReactions, reservedReactions, counterReactions,
 ) {
   if (!state || !(state.knownPresent instanceof Set)
       || !(state.knownAbsent instanceof Set)
@@ -4893,7 +4886,7 @@ export async function reconcileActivityReactions(
       : [...state.knownPresent, ...state.uncertainAdds, ...state.uncertainRemovals]
     : state.recovered
       ? [...knownCounterRemovals, ...state.uncertainRemovals, ...uncertainCounterAdds,
-        ...counterReactions, ...ALL_ACTIVITY_REACTIONS]
+        ...counterReactions]
       : [...knownCounterRemovals, ...state.uncertainRemovals, ...uncertainCounterAdds]
   const removals = [...new Set(removalCandidates)]
     .filter((reaction) => (terminal || !additions.has(reaction))
@@ -6364,7 +6357,9 @@ async function start(raw) {
     },
     serialize: serializeOutboundLine, errorText: safeError,
   })
-  nameResolver = createVisibleNameResolver({ client: () => activeClient, cache: names })
+  nameResolver = createVisibleNameResolver({ client: () => activeClient, cache: names,
+    onFailure: reason => emit({ type: 'diagnostic',
+      message: `visible name lookup failed: ${safeError(reason)}`.slice(0, 4_000) }) })
   const resolver = nameResolver
   // Message-ordered events (messages, commands, answers, edits, deletes) leave through
   // one lane, so an envelope waiting for a name never lets a later event overtake it.

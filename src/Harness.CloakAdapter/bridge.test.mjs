@@ -3514,13 +3514,14 @@ test('activity commands map phases, delay, digits, and overflow exactly', () => 
     occurredAt: '2026-01-02T03:04:05Z', phase: 'thinking',
     isProviderDelayed: false, activeSubagentCount: 0 }
   assert.equal(validateActivityCommand(command), command)
-  assert.deepEqual(activityReactions(command), ['🧠'])
+  const ids = resolveActivityReactionIds(activityEmojiCatalog())
+  assert.deepEqual(activityReactions(command, ids), [ids['🧠']])
   assert.deepEqual(activityReactions({ ...command, phase: 'using_tools',
-    isProviderDelayed: true, activeSubagentCount: 3 }), ['🛠️', '⏳', '3️⃣'])
+    isProviderDelayed: true, activeSubagentCount: 3 }, ids), [ids['🛠️'], ids['⏳'], ids['3️⃣']])
   assert.deepEqual(activityReactions({ ...command, phase: null,
-    activeSubagentCount: 10 }), ['9️⃣', '➕'])
+    activeSubagentCount: 10 }, ids), [ids['9️⃣'], ids['➕']])
   assert.deepEqual(activityReactions({ ...command, phase: null,
-    activeSubagentCount: 0 }), [])
+    activeSubagentCount: 0 }, ids), [])
   assert.throws(() => validateActivityCommand({ ...command, phase: 'cloak-specific' }),
     /Invalid Cloak activity/)
   assert.throws(() => validateActivityCommand({ ...command, activeSubagentCount: -1 }),
@@ -3663,7 +3664,7 @@ test('normal terminal activity removes only reactions known to this bridge', asy
   assert.deepEqual([...state.knownPresent], [])
 })
 
-test('unknown recovered activity preserves catalog statuses while converging counters and legacy IDs', async () => {
+test('unknown recovered activity preserves catalog statuses and converges only catalog counter IDs', async () => {
   const ids = resolveActivityReactionIds(activityEmojiCatalog())
   const removed = []
   const added = []
@@ -3671,7 +3672,7 @@ test('unknown recovered activity preserves catalog statuses while converging cou
   const applied = await reconcileActivityReactions({
     unreact: async (reaction) => {
       removed.push(reaction)
-      if (reaction === '👀') throw Object.assign(new Error('already absent'), { code: -7 })
+      if (reaction === ids['1️⃣']) throw Object.assign(new Error('already absent'), { code: -7 })
     },
     react: async (reaction) => added.push(reaction),
   }, state, [ids['🧠'], ids['2️⃣']], activityReactionCleanupIds(ids),
@@ -3680,10 +3681,9 @@ test('unknown recovered activity preserves catalog statuses while converging cou
   assert.equal(removed.includes(ids['✍️']), false)
   assert.equal(removed.includes(ids['1️⃣']), true)
   assert.equal(removed.includes(ids['2️⃣']), false)
-  assert.equal(removed.includes('👀'), true)
-  assert.equal(removed.includes('✍️'), true)
-  assert.equal(removed.includes('1️⃣'), true)
-  assert.equal(removed.includes('➕'), true)
+  // Only catalog IDs: raw-character reactions from before catalog IDs are left in place.
+  const counterIds = ['1️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '➕'].map((reaction) => ids[reaction])
+  assert.deepEqual(removed, counterIds)
   assert.equal([...removed, ...added].every((reaction) => typeof reaction === 'string'), true)
   assert.deepEqual(added, ['101', '107'])
   assert.equal(applied, state)
@@ -3920,12 +3920,12 @@ test('recovered terminal cleanup covers reserved IDs and checkpoints converged r
       throw new CloakActionError(Op.UPDATE_MESSAGE_REACTIONS, code, 'already absent')
     },
     react: async () => assert.fail('terminal activity must not add reactions'),
-  }, state, [], ['mapped', 'legacy'], [])
+  }, state, [], ['mapped', 'reserved'], [])
   assert.deepEqual(removed,
-    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'legacy'])
+    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'reserved'])
   assert.deepEqual([...state.knownPresent], [])
   assert.deepEqual([...state.knownAbsent],
-    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'legacy'])
+    ['known', 'possibly-added', 'possibly-removed', 'mapped', 'reserved'])
   assert.deepEqual([...state.uncertainAdds], [])
   assert.deepEqual([...state.uncertainRemovals], [])
   assert.equal(state.recovered, false)
@@ -5473,6 +5473,35 @@ test('bot state commands show and clear Thinking through the SDK and report thei
   const results = events.filter(event => event.type === 'bot_state_result')
   assert.deepEqual(results.map(event => [event.operationId, event.succeeded, event.retryable]),
     [['a', true, false], ['b', true, false], ['c', false, false], ['d', false, false]])
+})
+
+test('the voice receive report timer runs only while a session counts, and restarts with the next one', async (t) => {
+  const { countVoiceDiagnostic, resetVoiceReceiveState } = await import('./bridge.mjs')
+  const live = new Set()
+  const realSet = globalThis.setInterval
+  const realClear = globalThis.clearInterval
+  t.mock.method(globalThis, 'setInterval', (...args) => { const timer = realSet(...args); live.add(timer); return timer })
+  t.mock.method(globalThis, 'clearInterval', (timer) => { live.delete(timer); realClear(timer) })
+  const events = []
+  const original = process.stdout.write
+  process.stdout.write = (chunk) => { events.push(...String(chunk).trim().split('\n').map(line => JSON.parse(line))); return true }
+  try {
+    // Counters other tests left behind belong to no session here.
+    resetVoiceReceiveState()
+    live.clear()
+    events.length = 0
+    countVoiceDiagnostic('frame', 'speaker-1')
+    countVoiceDiagnostic('frame', 'speaker-1')
+    assert.equal(live.size, 1, 'the first counter of a session starts one report timer')
+    resetVoiceReceiveState()
+    assert.equal(live.size, 0, 'the detach report stops the timer')
+    countVoiceDiagnostic('frame', 'speaker-2')
+    assert.equal(live.size, 1, 'the next session starts it again')
+    resetVoiceReceiveState()
+    assert.equal(live.size, 0)
+  } finally { process.stdout.write = original }
+  assert.deepEqual(events.filter(event => event.type === 'diagnostic').map(event => event.message),
+    ['voice receive: frame:speaker-1=2', 'voice receive: frame:speaker-2=1'])
 })
 
 test('voice receive repair fires for a stream with no frames or with speech the bot cannot decode', async () => {
