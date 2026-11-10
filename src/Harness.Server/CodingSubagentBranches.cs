@@ -258,19 +258,29 @@ internal sealed partial class CodingService
     // progress and the member is not running (an activation queued, running or unsettled).
     private async Task ClaimSquashAsync(CodingBranch branch, Guid memberConversationId, CancellationToken cancellationToken)
     {
-        await using var ownerDb = await Store.ScopeAsync(branch.OwnerUserId, cancellationToken);
+        // Under the member's team lock (taken before any row, SubagentStore.LockTeamAsync): the retirement sweep and the
+        // scheduler's admission decide under it too, so the member is neither retired nor started between check and claim.
+        await using var ownerDb = await Store.BeginAsync(branch.OwnerUserId, cancellationToken);
+        await using (var team = new NpgsqlCommand("SELECT team_conversation_id FROM team_members WHERE conversation_id=@member",
+            ownerDb.Connection, ownerDb.Transaction))
+        {
+            team.Parameters.AddWithValue("member", memberConversationId);
+            if (await team.ExecuteScalarAsync(cancellationToken) is Guid teamId)
+                await SubagentStore.LockTeamAsync(ownerDb.Connection, ownerDb.Transaction, teamId, cancellationToken);
+        }
         await using var command = new NpgsqlCommand("""
             UPDATE coding_conversations cc SET sync_operation='squash',sync_started_at=clock_timestamp(),sync_source_conversation_id=@member
             WHERE cc.conversation_id=@conversation AND cc.owner_user_id=@owner AND cc.sync_operation IS NULL
               AND NOT EXISTS(SELECT 1 FROM coding_conversations other WHERE other.sync_source_conversation_id=@member)
               AND NOT EXISTS(SELECT 1 FROM subagent_tasks t JOIN runs r ON r.id=t.id WHERE t.child_conversation_id=@member
                   AND (r.status IN ('queued','running') OR t.settled_at IS NULL));
-            """, ownerDb.Connection);
+            """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("conversation", branch.ConversationId);
         command.Parameters.AddWithValue("owner", branch.OwnerUserId);
         command.Parameters.AddWithValue("member", memberConversationId);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new CodingConflictException("The subagent started running, or another merge from it or a sync here is in progress; retry when it ends.");
+        await ownerDb.CommitAsync(cancellationToken);
     }
 
     private async Task SetSquashCommitAsync(CodingBranch branch, string squash, CancellationToken cancellationToken)
@@ -574,6 +584,14 @@ internal sealed partial class CodingService
     {
         await using var ownerDb = await Store.BeginAsync(member.OwnerUserId, cancellationToken);
         Guid? memberId = null, parent = null;
+        // The team lock before any row (SubagentStore.LockTeamAsync): the notice inserts key-share the team's runs.
+        await using (var team = new NpgsqlCommand("SELECT team_conversation_id FROM team_members WHERE conversation_id=@member",
+            ownerDb.Connection, ownerDb.Transaction))
+        {
+            team.Parameters.AddWithValue("member", member.ConversationId);
+            if (await team.ExecuteScalarAsync(cancellationToken) is Guid teamId)
+                await SubagentStore.LockTeamAsync(ownerDb.Connection, ownerDb.Transaction, teamId, cancellationToken);
+        }
         await using (var command = new NpgsqlCommand("""
             UPDATE project_branches SET status='parked',unmerged=@unmerged::jsonb,status_changed_at=clock_timestamp()
             WHERE conversation_id=@member AND owner_user_id=@owner AND status='abandoned';

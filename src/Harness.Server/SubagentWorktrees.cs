@@ -259,56 +259,49 @@ internal static class SubagentWorktrees
     /// </summary>
     internal static async Task<(bool Sent, TimeSpan? Next)> RemindDueAsync(string connectionString, Guid owner, CancellationToken token)
     {
-        await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
-        var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
-        var settings = await SubagentSettings.ReadAsync(connection, transaction, token);
-        var retirement = TimeSpan.FromMinutes(settings.RetirementMinutes);
-        var candidates = new List<ReminderCandidate>();
+        TimeSpan retirement;
+        List<(ReminderCandidate Candidate, Guid Team)> candidates;
         DateTime now;
-        await using (var command = new NpgsqlCommand($"""
-            SELECT m.id,m.handle,m.parent_conversation_id,b.branch_name,b.unmerged::text,{SubagentStore.LastActivitySql("m")},b.reminded_at,
-                clock_timestamp()
-            FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
-            WHERE m.owner_user_id=@owner AND m.isolation='worktree' AND m.retire_requested_at IS NULL AND {SubagentStore.RetirableSql("m")}
-              AND NOT {MergingSql("m")} AND b.source_conversation_id IS NOT NULL AND b.status='active' AND b.unmerged IS NOT NULL
-            ORDER BY m.parent_conversation_id,m.created_at,m.id
-            FOR UPDATE OF b SKIP LOCKED;
-            """, connection, transaction))
+        // Read without locks; each family with a due mark is decided again under its team lock (the lock order every team
+        // writer follows: the team lock, then rows; SubagentStore.LockTeamAsync).
+        await using (var read = await OwnerDb.ScopeAsync(connectionString, owner, token))
         {
-            command.Parameters.AddWithValue("owner", owner);
-            now = DateTime.UtcNow;
-            await using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token))
-            {
-                now = reader.GetDateTime(7);
-                var activity = reader.GetDateTime(5);
-                DateTime? reminded = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
-                if (NextMark(activity, reminded, retirement, now) is { } next)
-                    candidates.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3),
-                        Unmerged.Parse(reader.GetString(4))!, activity, next));
-            }
+            var settings = await SubagentSettings.ReadAsync(read.Connection, read.Transaction, token);
+            retirement = TimeSpan.FromMinutes(settings.RetirementMinutes);
+            (candidates, now) = await CandidatesAsync(read.Connection, read.Transaction, owner, null, retirement, token, lockRows: false);
         }
         var window = retirement * CoalesceFraction;
         DateTime? soonest = null;
         var sent = false;
-        foreach (var family in candidates.GroupBy(candidate => candidate.Parent))
+        foreach (var family in candidates.GroupBy(item => (item.Candidate.Parent, item.Team)))
         {
-            var included = family.Any(candidate => candidate.NextMark <= now)
-                ? family.Where(candidate => candidate.NextMark <= now + window).ToList() : [];
+            var unlocked = family.Select(item => item.Candidate).ToList();
+            if (!unlocked.Any(candidate => candidate.NextMark <= now))
+            {
+                foreach (var candidate in unlocked) if (soonest is null || candidate.NextMark < soonest) soonest = candidate.NextMark;
+                continue;
+            }
+            await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
+            var (connection, transaction) = (ownerDb.Connection, ownerDb.Transaction);
+            await SubagentStore.LockTeamAsync(connection, transaction, family.Key.Team, token);
+            var (locked, at) = await CandidatesAsync(connection, transaction, owner, family.Key.Parent, retirement, token, lockRows: true);
+            var members = locked.Select(item => item.Candidate).ToList();
+            var included = members.Any(candidate => candidate.NextMark <= at)
+                ? members.Where(candidate => candidate.NextMark <= at + window).ToList() : [];
             if (included.Count > 0)
             {
                 var text = new StringBuilder("[Harness worktree reminder] Isolated subagents with unmerged work. At retirement each ")
                     .Append("branch is parked for the user, not merged into yours:\n");
                 foreach (var candidate in included.Take(MaximumReminderLines))
                 {
-                    var minutes = Math.Max(0, (int)Math.Ceiling((candidate.Activity + retirement - now).TotalMinutes));
+                    var minutes = Math.Max(0, (int)Math.Ceiling((candidate.Activity + retirement - at).TotalMinutes));
                     text.Append(CultureInfo.InvariantCulture, $"- {candidate.Handle} ({candidate.Branch}): {candidate.Work.Describe()}; retires in {minutes} min\n");
                 }
                 if (included.Count > MaximumReminderLines) text.Append(CultureInfo.InvariantCulture, $"- and {included.Count - MaximumReminderLines} more\n");
                 text.Append("For each: merge it (git_inspect diff ref: <handle> to review, then git_sync start source: <handle>), ")
                     .Append("resume it (team send), or subagent retire with discard_unmerged: true.");
                 // Without an authorizing parent run (none of them ever ran) there is nobody to remind; the marks pass anyway.
-                sent |= await NotifyAsync(connection, transaction, owner, family.Key, included.Select(candidate => candidate.Member).ToArray(),
+                sent |= await NotifyAsync(connection, transaction, owner, family.Key.Parent, included.Select(candidate => candidate.Member).ToArray(),
                     wake: true, text.ToString(), token);
                 await using var mark = new NpgsqlCommand("""
                     UPDATE project_branches b SET reminded_at=marked.at FROM team_members m,
@@ -320,14 +313,47 @@ internal static class SubagentWorktrees
                     included.Select(candidate => candidate.NextMark).ToArray());
                 await mark.ExecuteNonQueryAsync(token);
             }
-            foreach (var candidate in family)
+            await ownerDb.CommitAsync(token);
+            foreach (var candidate in members)
             {
-                var next = included.Contains(candidate) ? NextMark(candidate.Activity, candidate.NextMark, retirement, now) : candidate.NextMark;
+                var next = included.Contains(candidate) ? NextMark(candidate.Activity, candidate.NextMark, retirement, at) : candidate.NextMark;
                 if (next is { } due && (soonest is null || due < soonest)) soonest = due;
             }
         }
-        await ownerDb.CommitAsync(token);
-        return (sent, soonest is { } at ? (at > now ? at - now : TimeSpan.Zero) : null);
+        return (sent, soonest is { } when ? (when > now ? when - now : TimeSpan.Zero) : null);
+    }
+
+    // Idle isolated members with unmerged work and a reminder mark left: the owner's, or one parent's (whose team lock the
+    // caller holds; their branch rows are then locked NO KEY UPDATE, as checkpoint inserts key-share them).
+    private static async Task<(List<(ReminderCandidate Candidate, Guid Team)> Candidates, DateTime Now)> CandidatesAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid? parent, TimeSpan retirement,
+        CancellationToken token, bool lockRows)
+    {
+        var candidates = new List<(ReminderCandidate, Guid)>();
+        var now = DateTime.UtcNow;
+        await using var command = new NpgsqlCommand($"""
+            SELECT m.id,m.handle,m.parent_conversation_id,b.branch_name,b.unmerged::text,{SubagentStore.LastActivitySql("m")},b.reminded_at,
+                clock_timestamp(),m.team_conversation_id
+            FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
+            WHERE m.owner_user_id=@owner AND (@parent::uuid IS NULL OR m.parent_conversation_id=@parent)
+              AND m.isolation='worktree' AND m.retire_requested_at IS NULL AND {SubagentStore.RetirableSql("m")}
+              AND NOT {MergingSql("m")} AND b.source_conversation_id IS NOT NULL AND b.status='active' AND b.unmerged IS NOT NULL
+            ORDER BY m.parent_conversation_id,m.created_at,m.id
+            {(lockRows ? "FOR NO KEY UPDATE OF b" : "")};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.Add(new NpgsqlParameter("parent", NpgsqlDbType.Uuid) { Value = (object?)parent ?? DBNull.Value });
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token))
+        {
+            now = reader.GetDateTime(7);
+            var activity = reader.GetDateTime(5);
+            DateTime? reminded = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
+            if (NextMark(activity, reminded, retirement, now) is { } next)
+                candidates.Add((new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3),
+                    Unmerged.Parse(reader.GetString(4))!, activity, next), reader.GetGuid(8)));
+        }
+        return (candidates, now);
     }
 
     /// <summary>

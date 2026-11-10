@@ -442,4 +442,53 @@ public sealed partial class SubagentStoreTests
             Assert.False((await rig.Remind()).Sent);
         });
     }
+
+    // The team lock before any row (SubagentStore.LockTeamAsync; SubagentLockOrderTests): a merge claim and the reminder
+    // sweep decide under it, so the retirement sweep and the scheduler, which decide under it too, never interleave with them.
+    [PostgreSqlFact]
+    public async Task AMergeClaimAndTheReminderSweepDecideUnderTheTeamLock()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Done.", ("x.txt", "x\n"));
+            await using (var control = await f.Open())
+            await using (var transaction = await control.BeginTransactionAsync(f.Token))
+            {
+                await SubagentStore.LockTeamAsync(control, transaction, f.Parent.ConversationId, f.Token);
+                var merge = rig.Merge(member.Handle);
+                await Task.Delay(500, f.Token);
+                Assert.False(merge.IsCompleted);
+                await transaction.CommitAsync(f.Token);
+                Assert.Equal("completed", (await merge).Status);
+            }
+            var resumed = await rig.Resume(member, "More.");
+            await rig.Work(resumed, "Done again.", ("y.txt", "y\n"));
+            await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            await rig.Age(member.Conversation, 31);
+            var waitTool = await f.Tool(f.Parent with { Id = resumed.Id, ConversationId = member.Conversation,
+                ParentConversationId = f.Parent.ConversationId }, "team");
+            await using (var control = await f.Open())
+            await using (var transaction = await control.BeginTransactionAsync(f.Token))
+            {
+                await SubagentStore.LockTeamAsync(control, transaction, f.Parent.ConversationId, f.Token);
+                var remind = rig.Remind();
+                await Task.Delay(500, f.Token);
+                Assert.False(remind.IsCompleted);
+                // Work for the member arrives under the lock (a wait; a message or an activation alike): no reminder.
+                await using (var wait = new Npgsql.NpgsqlCommand(
+                    "INSERT INTO team_waits(conversation_id,owner_user_id,run_id,tool_execution_id,mode) VALUES(@c,@owner,@r,@t,'any');", control, transaction))
+                {
+                    wait.Parameters.AddWithValue("c", member.Conversation);
+                    wait.Parameters.AddWithValue("owner", f.Parent.OwnerUserId);
+                    wait.Parameters.AddWithValue("r", resumed.Id);
+                    wait.Parameters.AddWithValue("t", waitTool);
+                    await wait.ExecuteNonQueryAsync(f.Token);
+                }
+                await transaction.CommitAsync(f.Token);
+                Assert.False((await remind).Sent);
+            }
+            Assert.Empty(await rig.Notices(wake: true));
+        });
+    }
 }
