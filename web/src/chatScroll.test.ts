@@ -140,6 +140,17 @@ test('an unlocked transcript clamped to its bottom by the layout locks again', (
   assert.equal(observe(unlocked, metrics(150, 550), { now: 1_000 }).state.locked, true)
 })
 
+test('a move up never locks short of the bottom, even when the transcript overflows by less than the threshold', () => {
+  // An older section revealed in a transcript 28 px taller than its viewport: at its bottom (28) and then moved to the
+  // top (0), still within the threshold of the bottom. Moving up is leaving it, not returning: no lock, nothing released.
+  const atBottom = { ...observe(opened(), metrics(28, 728, 700)).state, locked: false }
+  const top = observe(atBottom, metrics(0, 728, 700), { now: 1_000 })
+  assert.equal(top.state.locked, false)
+  assert.equal(top.scrollTop, 0)
+  // Moving back down to within the threshold is returning, and locks as before.
+  assert.equal(observe(top.state, metrics(28 - LOCK_THRESHOLD + 5, 728, 700), { now: 1_000 }).state.locked, true)
+})
+
 test('an unlocked transcript stays unlocked through layout that does not move it, even near its bottom', () => {
   // Load older history on a transcript that fits its viewport: nothing has scrolled.
   const unlocked = { ...opened(), locked: false }

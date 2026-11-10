@@ -73,8 +73,10 @@ export function observeChatScroll(
     return { state: next, scrollTop: input || distance < 1 ? null : bottomOf(metrics), readerMoved: false }
   }
   // Unlocked, every move is the reader's (the layout does not move an unlocked transcript, writes are recorded), except a
-  // clamp to the bottom, which locks it just as returning there does.
-  if (Math.abs(moved) > EPSILON && distance <= LOCK_THRESHOLD)
+  // clamp to the bottom, which locks it just as returning there does. Returning is a move down to within the threshold;
+  // a clamp is a move up that lands at the bottom itself. A move up that stops short of it is leaving the bottom, also
+  // when the whole transcript overflows by less than the threshold (an older section just revealed at the top).
+  if (moved > EPSILON ? distance <= LOCK_THRESHOLD : moved < -EPSILON && distance < 1)
     return { state: { ...next, locked: true }, scrollTop: distance < 1 ? null : bottomOf(metrics), readerMoved: false }
   return { state: next, scrollTop: null, readerMoved: Math.abs(moved) > EPSILON }
 }
