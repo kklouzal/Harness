@@ -94,13 +94,13 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
                 """, read);
             await using (var reader = await summary.ExecuteReaderAsync(token))
                 while (await reader.ReadAsync(token))
-                    output.WriteLine($"{reader.GetString(0)}: runs {reader.GetInt64(1)}, prompt {reader.GetInt64(2)}, completion {reader.GetInt64(3)}, " +
+                    Record(output, $"{reader.GetString(0)}: runs {reader.GetInt64(1)}, prompt {reader.GetInt64(2)}, completion {reader.GetInt64(3)}, " +
                         $"run seconds {reader.GetDecimal(4)}, statuses {reader.GetString(6)}, tools [{(reader.IsDBNull(5) ? "" : reader.GetString(5))}]");
             await using var final = new NpgsqlCommand("""
                 SELECT content FROM messages WHERE conversation_id=@c AND role='assistant' ORDER BY created_at DESC LIMIT 1
                 """, read);
             final.Parameters.AddWithValue("c", conversation.Id);
-            output.WriteLine("Final answer: " + (await final.ExecuteScalarAsync(token) as string ?? "(none)"));
+            Record(output, "Final answer: " + (await final.ExecuteScalarAsync(token) as string ?? "(none)"));
             Assert.True(await ScalarAsync<long>(cs, "SELECT count(*) FROM team_members", token) >= 2);
         }
         finally
@@ -108,6 +108,14 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             await PostgresTestSupport.DeleteUsers(cs, owner.Id);
             Directory.Delete(workspace, recursive: true);
         }
+    }
+
+    // Test output, and a line in HARNESS_TEST_SUBAGENT_RECORD when set (passing tests' output is not shown by default).
+    internal static void Record(ITestOutputHelper output, string line)
+    {
+        output.WriteLine(line);
+        if (Environment.GetEnvironmentVariable("HARNESS_TEST_SUBAGENT_RECORD") is { Length: > 0 } path)
+            File.AppendAllText(path, line + Environment.NewLine);
     }
 
     private static async Task<T> ScalarAsync<T>(string cs, string sql, CancellationToken token)

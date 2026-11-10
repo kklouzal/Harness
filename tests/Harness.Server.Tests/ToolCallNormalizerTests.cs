@@ -261,7 +261,7 @@ public sealed class ToolCallNormalizerTests
     [InlineData("memory-edit", "memory_edit")]
     [InlineData("FILE-READ", "file_read")]
     [InlineData("files_read", "file_read")]
-    [InlineData("subagent_creates", "subagent_create")]
+    [InlineData("subagents", "subagent")]
     [InlineData("Exec", "exec")]
     public void UniqueNearMissNamesRunTheAdvertisedToolOnlyWithValidArguments(string received, string canonical)
     {
@@ -269,7 +269,7 @@ public sealed class ToolCallNormalizerTests
         {
             "memory_edit" => "{\"action\":\"remember\",\"content\":\"The user prefers tests.\"}",
             "file_read" => "{\"path\":\"a.txt\"}",
-            "subagent_create" => "{\"title\":\"t\",\"prompt\":\"p\"}",
+            "subagent" => "{\"action\":\"create\",\"title\":\"t\",\"prompt\":\"p\"}",
             _ => "{\"command\":\"true\"}"
         };
         var admission = Admit(received, arguments);
@@ -291,15 +291,15 @@ public sealed class ToolCallNormalizerTests
     [Fact]
     public void ChildCatalogRestrictionsBoundNearMissResolution()
     {
-        var nearMiss = Admit("subagent_creates", "{\"title\":\"t\",\"prompt\":\"p\"}", child: true);
+        var nearMiss = Admit("subagents", "{\"action\":\"create\",\"title\":\"t\",\"prompt\":\"p\"}", child: true);
         Assert.Null(nearMiss.Correction);
-        Assert.Equal("subagent_creates", nearMiss.ExecutedName);
-        Assert.Contains("'subagent_create' is not available in this run.", nearMiss.Error, StringComparison.Ordinal);
+        Assert.Equal("subagents", nearMiss.ExecutedName);
+        Assert.Contains("'subagent' is not available in this run.", nearMiss.Error, StringComparison.Ordinal);
         Assert.DoesNotContain("Closest advertised tools: subagent", nearMiss.Error, StringComparison.Ordinal);
         // Exact names keep the existing runtime guard as the authority.
-        var exact = Admit("subagent_create", "{\"title\":\"t\",\"prompt\":\"p\"}", child: true);
+        var exact = Admit("subagent", "{\"action\":\"create\",\"title\":\"t\",\"prompt\":\"p\"}", child: true);
         Assert.Null(exact.Error);
-        Assert.Equal("subagent_create", exact.ExecutedName);
+        Assert.Equal("subagent", exact.ExecutedName);
         Assert.Null(Admit("Yield_Until", "{\"delay_seconds\":60,\"reason\":\"r\"}", child: true).Correction);
     }
 

@@ -7,7 +7,8 @@ namespace Harness.Server.Tests;
 /// <summary>
 /// The per-call prompt tokens of the real foreground catalogue with the two team tools against the same catalogue with the
 /// four schema-10 tools, counted by a live TensorFold tokenizer (its exact /v1/tokenize over the chat request Harness sends).
-/// Opt-in: set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL. Prints the counts for the record
+/// Opt-in: set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL. Prints the counts (and appends them to
+/// HARNESS_TEST_SUBAGENT_RECORD when set) for the record
 /// (review/subagents/implementation-r1.md); the offline byte guard is SubagentToolsTests.DelegationToolsCostNoMoreThanTheFourTheyReplaced.
 /// </summary>
 public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
@@ -42,7 +43,7 @@ public sealed class SubagentCatalogueLiveTests(ITestOutputHelper output)
         var (rootBefore, rootAfter) = (await Count(before), await Count(after));
         var (childOld, childNew) = (await Count(childBefore), await Count(HarnessToolCatalog.ChildTools));
         var (fourTools, twoTools) = (await Count(SubagentToolsTests.ScheduleTenDelegationTools), await Count(SubagentTools.ToolDefinitions));
-        output.WriteLine($"model {model}: no tools {none}; root catalogue {rootBefore} -> {rootAfter} ({rootAfter - rootBefore:+#;-#;0}); " +
+        SubagentLiveScenarioTests.Record(output, $"model {model}: no tools {none}; root catalogue {rootBefore} -> {rootAfter} ({rootAfter - rootBefore:+#;-#;0}); " +
             $"child catalogue {childOld} -> {childNew} ({childNew - childOld:+#;-#;0}); delegation tools alone {fourTools - none} -> {twoTools - none}");
         Assert.True(rootAfter <= rootBefore, $"The root catalogue grew from {rootBefore} to {rootAfter} tokens.");
     }

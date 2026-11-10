@@ -29,7 +29,7 @@ public sealed class HarnessTranscriptTests
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                 "memory_search", "memory_get", "memory_list", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user",
-                "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait"
+                "subagent", "team"
             ],
             names);
     }

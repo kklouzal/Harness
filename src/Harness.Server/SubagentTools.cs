@@ -32,6 +32,8 @@ internal static partial class SubagentTools
         End each activation with a concise report for the parent, at most 8000 characters: what you changed or found, files, evidence and tests actually run, failures, open items. Never claim unperformed work. You may be continued later with the same context.
         """;
 
+    // No self-evident property descriptions: every token here is paid on every provider call of every agent
+    // (implementation-r1.md, catalogue measurement). Length bounds stay advertised (the chat template drops them).
     private static readonly JsonElement SubagentInput = JsonSerializer.SerializeToElement(new
     {
         type = "object",
@@ -39,9 +41,9 @@ internal static partial class SubagentTools
         {
             action = new { type = "string", @enum = new[] { Create, Status, Cancel, Retire } },
             title = new { type = "string", maxLength = MaxTitleCharacters },
-            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, constraints, expected result; grants no new authority." },
-            handles = new { type = "string", description = "Handle(s), comma-separated." },
-            reasoning_effort = new { type = "string", description = "One of your provider's efforts; default yours." }
+            prompt = new { type = "string", maxLength = MaxPromptCharacters, description = "Task, scope, facts, expected result; grants no new authority." },
+            handles = new { type = "string", description = "Comma-separated." },
+            reasoning_effort = new { type = "string" }
         },
         required = new[] { "action" },
         additionalProperties = false
@@ -53,11 +55,11 @@ internal static partial class SubagentTools
         properties = new
         {
             action = new { type = "string", @enum = new[] { Send, Wait } },
-            to = new { type = "string", description = "parent, children (active ones) or handle(s), comma-separated." },
+            to = new { type = "string" },
             message = new { type = "string", maxLength = SubagentSchema.MaximumMessageCharacters },
-            wake = new { type = "boolean", description = "Default true: wakes an idle recipient." },
+            wake = new { type = "boolean" },
             @for = new { type = "string", @enum = new[] { "any", "all" } },
-            timeout = new { type = "integer", minimum = 1, description = "Minutes." }
+            timeout = new { type = "integer", minimum = 1 }
         },
         required = new[] { "action" },
         additionalProperties = false
@@ -66,14 +68,13 @@ internal static partial class SubagentTools
     internal static readonly HarnessToolDefinition SubagentDefinition = new(SubagentName,
         "Delegate scoped work to helper agents that share your workspace and tools, not your history. create returns a " +
         "handle; past the active limit it queues. Reports arrive automatically; verify them. To continue a finished agent, " +
-        "team send to it: it keeps its context, so do not re-brief a new one. status, cancel and retire take handles; " +
-        "finished agents retire after an idle hour.",
+        "team send to it rather than briefing a new one. status, cancel and retire take handles.",
         SubagentInput, RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
-        "Talk with your team. send: reaches a running agent between its calls and wakes an idle one unless wake is " +
-        "false; never obliges a reply. wait: final call when only team work remains; resumes you on the next report " +
-        "(for any) or once all active children reported (for all), on a message, or after timeout.",
+        "send: to parent, children (active ones) or handles; reaches a running agent between its calls, wakes an idle one " +
+        "unless wake is false; needs no reply. wait: final call; resumes you on the next report (for any) or when all " +
+        "children reported (for all), on a message, or after timeout minutes.",
         TeamInput, RequiresStrictArguments: false);
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions = [SubagentDefinition, TeamDefinition];
@@ -83,6 +84,16 @@ internal static partial class SubagentTools
         new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" };
 
     internal static bool IsKnown(string name) => name is SubagentName or TeamName;
+
+    private static readonly Dictionary<string, string[]> ActionProperties = new(StringComparer.Ordinal)
+    {
+        [Create] = ["title", "prompt", "reasoning_effort"],
+        [Status] = ["handles"],
+        [Cancel] = ["handles"],
+        [Retire] = ["handles"],
+        [Send] = ["to", "message", "wake"],
+        [Wait] = ["for", "timeout"],
+    };
 
     [GeneratedRegex("^[a-z][a-z0-9-]{0,22}[0-9]$")]
     private static partial Regex HandlePattern();
@@ -112,6 +123,15 @@ internal static partial class SubagentTools
             var root = document.RootElement;
             var action = root.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String
                 ? actionValue.GetString() : null;
+            // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting.
+            if (action is not null && ActionProperties.TryGetValue(action, out var applicable))
+                foreach (var property in root.EnumerateObject())
+                    if (property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null
+                        && !applicable.Contains(property.Name, StringComparer.Ordinal))
+                    {
+                        error = $"{property.Name} does not apply to {name} {action}.";
+                        return false;
+                    }
             return name == SubagentName
                 ? TryParseSubagent(root, action, out arguments, out error)
                 : TryParseTeam(root, action, out arguments, out error);

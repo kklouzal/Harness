@@ -42,7 +42,7 @@ public sealed class ToolAdvertisingTests
             ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
             ("ask_user", "blocking choice", "{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}],\"allow_custom_response\":true}"),
             ("subagent", "scoped work", "{\"action\":\"create\",\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
-            ("team", "only team work remains", "{\"action\":\"wait\",\"for\":\"all\"}")
+            ("team", "final call", "{\"action\":\"wait\",\"for\":\"all\"}")
         ];
         return examples.Select(row => new object[] { row.Name, row.Trigger, row.Json });
     }

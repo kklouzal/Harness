@@ -1035,7 +1035,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                         "memory_search", "memory_get", "memory_list", "memory_edit",
-                        "cron_list", "cron_edit", "yield_until", "ask_user", "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait"
+                        "cron_list", "cron_edit", "yield_until", "ask_user", "subagent", "team"
                     },
                     request.Tools!.Select(tool => tool.Name));
                 Assert.NotNull(request.ToolCallback);
@@ -1988,7 +1988,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                 "memory_search", "memory_get", "memory_list", "memory_edit", "cron_list", "cron_edit",
-                "yield_until", "ask_user", "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait"
+                "yield_until", "ask_user", "subagent", "team"
             }, tools
                 .Select(tool => tool.GetProperty("function").GetProperty("name").GetString())
                 .ToArray());

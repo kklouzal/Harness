@@ -28,6 +28,7 @@ internal sealed class SubagentStore(
     // Likewise an activation of a member whose creation a rewind hid: that turn no longer exists for the parent.
     internal const string RewoundReason = "Its creation was rewound.";
     internal static readonly TimeSpan ActiveInterval = TimeSpan.FromSeconds(2);
+    internal static readonly TimeSpan DeferredRetirementInterval = TimeSpan.FromSeconds(30);
     // The legacy (schema 10) shape; SubagentSchema (schema 11) turns it into the activation table.
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS subagent_tasks (
@@ -1159,22 +1160,19 @@ internal sealed class SubagentStore(
                 if (await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, member.Id, requested: false, token))
                     changedParents.Add(member.Parent);
             }
+            // The next retirement due; one that only waits for its background jobs is looked at again after a while (a job's
+            // end does not signal this worker), not on every pass.
             await using (var soonest = new NpgsqlCommand($"""
-                SELECT min({LastActivitySql("m")}+{SubagentSettings.RetirementIntervalSql})-clock_timestamp()
-                FROM team_members m WHERE m.owner_user_id=@owner AND {RetirableSql("m")} AND m.retire_requested_at IS NULL;
+                SELECT min(CASE WHEN m.retire_requested_at IS NOT NULL OR {LastActivitySql("m")} <= clock_timestamp()-{SubagentSettings.RetirementIntervalSql}
+                        THEN @deferred
+                        ELSE {LastActivitySql("m")}+{SubagentSettings.RetirementIntervalSql}-clock_timestamp() END)
+                FROM team_members m WHERE m.owner_user_id=@owner AND {RetirableSql("m")};
                 """, ownerDb.Connection, ownerDb.Transaction))
             {
                 soonest.Parameters.AddWithValue("owner", ownerUserId);
+                soonest.Parameters.AddWithValue("deferred", DeferredRetirementInterval);
                 if (await soonest.ExecuteScalarAsync(token) is TimeSpan remaining)
                     next = remaining < ActiveInterval ? ActiveInterval : remaining;
-            }
-            // A retirement waiting for background jobs is looked at again on the active interval.
-            await using (var requested = new NpgsqlCommand(
-                "SELECT EXISTS(SELECT 1 FROM team_members WHERE owner_user_id=@owner AND retired_at IS NULL AND retire_requested_at IS NOT NULL)",
-                ownerDb.Connection, ownerDb.Transaction))
-            {
-                requested.Parameters.AddWithValue("owner", ownerUserId);
-                if (await requested.ExecuteScalarAsync(token) is true) next = ActiveInterval;
             }
             await ownerDb.CommitAsync(token);
         }

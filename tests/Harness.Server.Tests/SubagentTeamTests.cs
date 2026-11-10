@@ -271,3 +271,32 @@ public sealed partial class SubagentStoreTests
         });
     }
 }
+
+public sealed partial class SubagentStoreTests
+{
+    // A restart fails the runs that lost their executor; every team state is durable: the interrupted activation is
+    // settled and reported, a waiting member keeps its wait and its timeout still wakes it.
+    [PostgreSqlFact]
+    public async Task ARestartReportsInterruptedActivationsAndKeepsWaits()
+    {
+        await using var schema = await WorkerWake.Schema.CreateAsync("subagent_restart");
+        await WithStore(async f =>
+        {
+            var running = await f.Create("Interrupted");
+            await f.Running(running);
+            var waiting = await f.Create("Waiting");
+            await f.Wait(await f.Running(waiting), timeout: 5);
+            await f.Complete(waiting, "Asked.");
+            await RunWorker.FailInterruptedRunsAsync(f.ConnectionString, f.Token);
+            await f.Store.RecoverAsync(f.Token);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Contains("Status: failed", (string)(await f.Scalar("SELECT content FROM conversation_wakes WHERE kind='subagent' AND source_id=@r",
+                ("r", running.Id)))!);
+            Assert.Equal("waiting", await f.State(waiting.Handle));
+            await f.Execute("UPDATE conversation_wakes SET wake_at=clock_timestamp()-interval '1 second' WHERE kind='team_wait'");
+            var resumed = (await f.Activate(waiting.Conversation))!;
+            Assert.Contains("Timed out after 5 min", (string)(await f.Scalar("SELECT content FROM messages WHERE run_id=@r AND role='user'",
+                ("r", resumed.Id)))!);
+        }, schema.ConnectionString);
+    }
+}

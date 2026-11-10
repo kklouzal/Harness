@@ -155,6 +155,8 @@ public sealed class SubagentToolsTests
     [InlineData("{\"action\":\"status\",\"handles\":\"Not A Handle\"}")]
     [InlineData("{\"action\":\"status\",\"handles\":[\"a-1\"]}")]
     [InlineData("{\"action\":\"cancel\",\"handles\":\"parent\"}")]
+    [InlineData("{\"action\":\"status\",\"title\":\"x\"}")]
+    [InlineData("{\"action\":\"create\",\"title\":\"x\",\"prompt\":\"y\",\"handles\":\"a-1\"}")]
     public void SubagentRejectsInvalidArguments(string json) => Reject(SubagentTools.SubagentName, json);
 
     [Theory]
@@ -168,6 +170,8 @@ public sealed class SubagentToolsTests
     [InlineData("{\"action\":\"wait\",\"timeout\":1.5}")]
     [InlineData("{\"action\":\"wait\",\"timeout\":\"5\"}")]
     [InlineData("{\"action\":\"send\",\"to\":\"a-1\",\"message\":\"x\",\"handles\":\"a-1\"}")]
+    [InlineData("{\"action\":\"wait\",\"to\":\"parent\"}")]
+    [InlineData("{\"action\":\"send\",\"to\":\"parent\",\"message\":\"x\",\"timeout\":5}")]
     public void TeamRejectsInvalidArguments(string json) => Reject(SubagentTools.TeamName, json);
 
     [Fact]

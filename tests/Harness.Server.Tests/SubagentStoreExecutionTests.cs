@@ -47,7 +47,7 @@ public sealed partial class SubagentStoreTests
                         Assert.Contains("Parent evidence", readResult.Content);
                         var result = await request.OrderedToolCallback!(new(forbidden, []), f.Token);
                         Assert.False(result.Success);
-                        Assert.Contains("cannot invoke subagent controls", result.Content);
+                        Assert.Contains("cannot create or manage subagents", result.Content);
                     }
                     else if (turns == 1)
                         return new(null, null, null, null, [read, forbidden], new(null, null, null), HarnessFinishReason.ToolCalls);
@@ -56,7 +56,7 @@ public sealed partial class SubagentStoreTests
                         var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
                         Assert.Equal(2, results.Length);
                         Assert.Contains(results, result => result.Content!.Contains("Parent evidence", StringComparison.Ordinal));
-                        Assert.Contains(results, result => result.Content!.Contains("cannot invoke subagent controls", StringComparison.Ordinal));
+                        Assert.Contains(results, result => result.Content!.Contains("cannot create or manage subagents", StringComparison.Ordinal));
                     }
                     return new(inline ? "child-thread" : null, inline ? "child-turn" : null,
                         "Inspected shared evidence. Nested delegation was rejected. No files changed.", null, [],
