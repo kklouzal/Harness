@@ -51,6 +51,22 @@ public sealed class ChannelVoiceStopTests
         Assert.False(ChannelVoiceStopWord.MayBeCommand("Nova, what's up?"));
     }
 
+    // A stop cancels the delivery at once and completes when the bridge has stopped the audio, not before.
+    [Fact]
+    public async Task AStopCompletesWhenTheBridgeHasStoppedTheAudio()
+    {
+        var account = Guid.NewGuid();
+        var bridge = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var stops = new ChannelVoicePlaybackStops((_, _) => bridge.Task);
+        var delivery = stops.Begin(account);
+        var stopping = stops.StopAsync(account, default);
+        Assert.True(delivery.IsCancellationRequested);
+        Assert.False(stopping.IsCompleted);
+        bridge.SetResult();
+        Assert.True(await stopping);
+        stops.End(account, delivery);
+    }
+
     [Fact]
     public async Task StoppingEndsTheActiveDeliveryBeforeTheBridgeIsAskedAndAnIdleAccountStillStopsAudio()
     {
@@ -64,10 +80,11 @@ public sealed class ChannelVoiceStopTests
             return Task.CompletedTask;
         });
         delivery = stops.Begin(account);
-        var started = System.Diagnostics.Stopwatch.GetTimestamp();
-        Assert.True(await stops.StopAsync(account, default));
-        var latency = System.Diagnostics.Stopwatch.GetElapsedTime(started);
-        Assert.True(latency < TimeSpan.FromMilliseconds(50), $"{latency.TotalMilliseconds} ms");
+        // A stop is immediate: it waits on nothing but the bridge. With a bridge that has already answered, the stop
+        // has completed by the time the call returns (no delay, timer, lock wait or I/O of its own).
+        var stopping = stops.StopAsync(account, default);
+        Assert.True(stopping.IsCompletedSuccessfully);
+        Assert.True(await stopping);
         Assert.Equal(["bridge after delivery"], order);
         stops.End(account, delivery);
         // No reply in progress: music or a clip may still be playing, so the bridge is asked anyway.

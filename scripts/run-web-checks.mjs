@@ -79,12 +79,17 @@ const run = (name, sharedOutput) => new Promise(resolve => {
   delete env[PREBUILT_VARIABLE]
   if (sharedOutput) env[PREBUILT_VARIABLE] = sharedOutput
   const child = spawn('npm', ['run', '--silent', name], { cwd: web, env, stdio: ['ignore', log, log] })
-  child.on('error', error => { fs.writeSync(log, String(error)); child.emit('close', 127) })
-  child.on('close', code => {
+  // A spawn failure is followed by Node's own 'close'; the check settles once, and its log is closed once.
+  let settled = false
+  const finish = code => {
+    if (settled) return
+    settled = true
     fs.closeSync(log)
     report({ name, code: code ?? 1, seconds: (performance.now() - started) / 1000 })
     resolve()
-  })
+  }
+  child.on('error', error => { if (!settled) fs.writeSync(log, String(error)); finish(127) })
+  child.on('close', finish)
 })
 
 const started = performance.now()

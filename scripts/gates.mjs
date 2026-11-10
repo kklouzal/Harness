@@ -5,7 +5,7 @@
 // missing. Nothing is skipped silently: a check left out by --only/--changed is listed as not run.
 //
 // Usage: node scripts/gates.mjs [--db local|kubernetes|none] [--jobs N] [--web-jobs N] [--logs DIR]
-//                               [--only REGEX] [--changed [BASE]] [--backend-args "ARGS"]
+//                               [--only REGEX] [--changed [BASE]] [--backend-args "ARGS"] [--install]
 //   --db          where the backend suite's PostgreSQL comes from (default local: scripts/with-local-test-postgres;
 //                 kubernetes: scripts/with-kubernetes-test-postgres; none: database tests are skipped, so the
 //                 summary marks the gate incomplete)
@@ -16,6 +16,8 @@
 //                 merge base with master, plus uncommitted changes) can affect; when only backend test files changed,
 //                 the backend suite runs just their classes. Not a release gate.
 //   --backend-args extra arguments for the backend test application, e.g. "--filter-class Harness.Server.Tests.X"
+//   --install     run `npm ci` first in each JavaScript package the selected checks need whose install is missing or
+//                 older than its package-lock.json. Without it such a gate stops before the build and names them.
 import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -24,12 +26,20 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const argv = process.argv.slice(2)
+// An option's value is the next argument as given, even when it starts with "--" (--backend-args "--filter-class X").
 const option = (name, fallback) => {
   const i = argv.indexOf(name)
   if (i < 0) return fallback
+  if (i + 1 >= argv.length) throw new Error(`${name} needs a value`)
+  return argv[i + 1]
+}
+// --changed takes an optional BASE: the next argument, unless it is another option.
+const changedOption = (() => {
+  const i = argv.indexOf('--changed')
+  if (i < 0) return undefined
   const value = argv[i + 1]
   return value === undefined || value.startsWith('--') ? true : value
-}
+})()
 const db = option('--db', 'local')
 if (!['local', 'kubernetes', 'none'].includes(db)) throw new Error('--db must be local, kubernetes or none')
 const positive = (name, fallback) => {
@@ -41,9 +51,8 @@ const jobs = positive('--jobs', 2)
 const webJobs = positive('--web-jobs', 2)
 const logs = path.resolve(String(option('--logs', fs.mkdtempSync(path.join(os.tmpdir(), 'harness-gates-')))))
 fs.mkdirSync(logs, { recursive: true })
-const only = typeof option('--only') === 'string' ? new RegExp(option('--only')) : null
-const changedOption = option('--changed')
-const backendArgs = typeof option('--backend-args') === 'string' ? option('--backend-args').split(/\s+/).filter(Boolean) : []
+const only = option('--only') !== undefined ? new RegExp(option('--only')) : null
+const backendArgs = option('--backend-args', '').split(/\s+/).filter(Boolean)
 
 const git = (...args) => execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
 
@@ -85,10 +94,11 @@ const backendCommand = () => {
 // name, command, whether it can be affected by the change set, and its weight: the backend suite and the web smokes
 // each use most of the host, so they run beside each other and the light checks share the remaining slots.
 const checks = [
-  { name: 'backend', command: backendCommand, affected: () => touches(dotnetSources) || touches(/^src\/Harness\.CloakAdapter\//), heavy: true },
-  { name: 'web', command: () => ['node', 'scripts/run-web-checks.mjs', '--jobs', String(webJobs), '--logs', path.join(logs, 'web')], affected: () => touches(/^(web\/|scripts\/(test-|run-web-checks|[\w-]+-fixture\.mjs|generate-playwright))/), heavy: true },
+  // installs: the npm packages a check needs installed (CloakBridgeLifecycleTests drive the real Cloak SDK).
+  { name: 'backend', installs: ['src/Harness.CloakAdapter'], command: backendCommand, affected: () => touches(dotnetSources) || touches(/^src\/Harness\.CloakAdapter\//), heavy: true },
+  { name: 'web', installs: ['web', 'src/Harness.BrowserRuntime'], command: () => ['node', 'scripts/run-web-checks.mjs', '--jobs', String(webJobs), '--logs', path.join(logs, 'web')], affected: () => touches(/^(web\/|scripts\/(test-|run-web-checks|[\w-]+-fixture\.mjs|generate-playwright))/), heavy: true },
   { name: 'format', command: () => ['dotnet', 'format', 'Harness.slnx', '--verify-no-changes', '--no-restore'], affected: () => touches(/\.(cs|csproj|slnx|editorconfig)$|^\.editorconfig$/) },
-  { name: 'cloak-adapter', command: () => ['npm', '--prefix', 'src/Harness.CloakAdapter', 'test'], affected: () => touches(/^src\/Harness\.CloakAdapter\//) },
+  { name: 'cloak-adapter', installs: ['src/Harness.CloakAdapter'], command: () => ['npm', '--prefix', 'src/Harness.CloakAdapter', 'test'], affected: () => touches(/^src\/Harness\.CloakAdapter\//) },
   { name: 'exec-launcher', command: () => ['bash', 'scripts/test-exec-launcher'], affected: () => touches(/^(tests\/Harness\.ExecLauncher\.Tests\/|src\/Harness\.Server\/native\/|scripts\/test-exec-launcher)/) },
   { name: 'playwright-owner-protocol', command: () => ['node', 'scripts/generate-playwright-owner-protocol.mjs', '--check'], affected: () => touches(/playwright|BrowserRuntime|native\//i) },
   { name: 'fetch-pinned-archive', command: () => ['node', 'scripts/test-fetch-pinned-archive.mjs'], affected: () => touches(/fetch-pinned-archive/) },
@@ -108,25 +118,47 @@ const run = (name, command, env = {}) => new Promise(resolve => {
   const log = fs.openSync(logFile(name), 'w')
   fs.writeSync(log, `$ ${command.join(' ')}\n`)
   const child = spawn(command[0], command.slice(1), { cwd: root, stdio: ['ignore', log, log], env: { ...process.env, ...env } })
-  child.on('error', error => { fs.writeSync(log, `${error}\n`); child.emit('close', 127) })
-  child.once('close', code => {
+  // A spawn failure is followed by Node's own 'close'; the check settles once, and its log is closed once.
+  let settled = false
+  const finish = code => {
+    if (settled) return
+    settled = true
     fs.closeSync(log)
     const result = { name, code: code ?? 1, seconds: (performance.now() - started) / 1000 }
     results.push(result)
     process.stdout.write(`${result.code === 0 ? 'ok  ' : 'FAIL'} ${name} (${result.seconds.toFixed(1)}s)\n`)
     resolve(result)
-  })
+  }
+  child.on('error', error => { if (!settled) fs.writeSync(log, `${error}\n`); finish(127) })
+  child.on('close', finish)
 })
 
 const started = performance.now()
-const build = await run('build', ['dotnet', 'build', 'Harness.slnx', '-p:UseSharedCompilation=false'])
 const notRun = []
+const selected = checks.filter(check => {
+  const chosen = (!only || only.test(check.name)) && check.affected()
+  if (!chosen) notRun.push(check.name)
+  return chosen
+})
+
+// An npm package is installed when `npm ci` has written node_modules/.package-lock.json since package-lock.json changed.
+const installed = directory => {
+  const marker = path.join(root, directory, 'node_modules', '.package-lock.json')
+  return fs.existsSync(marker) && fs.statSync(marker).mtimeMs >= fs.statSync(path.join(root, directory, 'package-lock.json')).mtimeMs
+}
+const missing = [...new Set(selected.flatMap(check => check.installs ?? []))].filter(directory => !installed(directory))
+if (missing.length && !argv.includes('--install')) {
+  console.error(`Not installed or older than package-lock.json: ${missing.join(', ')}.\n`
+    + `Run npm ci there (${missing.map(directory => `(cd ${directory} && npm ci)`).join('; ')}) or pass --install.`)
+  process.exit(2)
+}
+for (const directory of missing) {
+  const install = await run(`install-${directory.replace(/[^\w.-]/g, '_')}`, ['npm', 'ci', '--prefix', directory, '--no-audit', '--no-fund'])
+  if (install.code !== 0) { console.log(`install failed: ${directory}`); process.exit(1) }
+}
+
+const build = await run('build', ['dotnet', 'build', 'Harness.slnx', '-p:UseSharedCompilation=false'])
 if (build.code === 0) {
-  const selected = checks.filter(check => {
-    const chosen = (!only || only.test(check.name)) && check.affected()
-    if (!chosen) notRun.push(check.name)
-    return chosen
-  })
   const heavy = selected.filter(check => check.heavy)
   const light = selected.filter(check => !check.heavy)
   await Promise.all([
