@@ -1206,7 +1206,10 @@ impl App {
             }
             if count.is_multiple_of(240) {
                 let time = now();
-                self.artifacts.sweep(time);
+                // What could not be removed stays counted and is retried by the next sweep.
+                if let Err(error) = self.artifacts.sweep(time) {
+                    self.diag("artifact_sweep", error.to_string());
+                }
                 self.jobs.sweep(time);
                 let _ = self.journal.maintain(time);
             }

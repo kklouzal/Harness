@@ -113,6 +113,19 @@ pub fn read(params: &ReadParams) -> Result<ReadResult, CallError> {
     Ok(ReadResult { path: params.path.clone(), data_b64: STANDARD.encode(&data), offset, size: size as i64, sha256 })
 }
 
+/// The whole file when it holds at most `max` bytes, otherwise None. The bound applies to what is read
+/// through the open handle, not only to the size it reported: a file that grows after the check (a live
+/// log), or one whose size is not its content length (procfs), is never read past `max + 1` bytes.
+fn read_within(path: &Path, max: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > max {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    file.take(max + 1).read_to_end(&mut data)?;
+    Ok((data.len() as u64 <= max).then_some(data))
+}
+
 pub fn list(params: &ListParams, deadline: Instant, cancel: &CancelToken) -> Result<ListResult, CallError> {
     let path = absolute(&params.path)?;
     let max = params.max_entries.unwrap_or(LIST_DEFAULT);
@@ -214,16 +227,8 @@ pub fn search(params: &SearchParams, deadline: Instant, cancel: &CancelToken) ->
         {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
-            truncated = true;
-            continue;
-        };
-        if metadata.len() > SEARCH_FILE_MAX_BYTES {
-            truncated = true;
-            continue;
-        }
-        // An unreadable file means not everything was searched, so "no match" could mislead.
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        // An unreadable or oversized file means not everything was searched, so "no match" could mislead.
+        let Ok(Some(bytes)) = read_within(entry.path(), SEARCH_FILE_MAX_BYTES) else {
             truncated = true;
             continue;
         };
@@ -387,6 +392,22 @@ mod tests {
         }
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         replacer.join().unwrap();
+    }
+
+    /// procfs reports a size of 0 for files with content, the stale-size case a growing file also hits.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_search_read_is_bounded_by_what_it_reads_not_by_the_reported_size() {
+        let path = Path::new("/proc/self/maps");
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+        let whole = std::fs::read(path).unwrap();
+        assert!(whole.len() > 64);
+        assert!(read_within(path, 64).unwrap().is_none(), "content past the bound was read whole");
+        let dir = dir();
+        let small = dir.join("small");
+        std::fs::write(&small, b"needle").unwrap();
+        assert_eq!(read_within(&small, 6).unwrap().as_deref(), Some(&b"needle"[..]));
+        assert!(read_within(&small, 5).unwrap().is_none());
     }
 
     #[cfg(unix)]

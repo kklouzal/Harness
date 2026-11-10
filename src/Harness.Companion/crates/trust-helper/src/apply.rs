@@ -389,6 +389,19 @@ fn remove_retired_images(helper: &std::path::Path) {
     }
 }
 
+/// The outcome of `schtasks /Delete`. Its exit status is 1 both for a task that does not exist and for a refusal
+/// such as access denied, and its text is localized, so absence is read from the task's definition file instead:
+/// a failed delete with the definition gone is a schedule already removed, anything else a failure to report.
+#[cfg(any(windows, test))]
+fn schedule_removal_outcome(deleted: bool, definition: std::io::Result<std::fs::Metadata>, stderr: &[u8]) -> Result<(), String> {
+    match definition {
+        _ if deleted => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("schtasks /Delete failed and the task's state is unknown ({error}): {}", String::from_utf8_lossy(stderr).chars().take(400).collect::<String>())),
+        Ok(_) => Err(format!("schtasks /Delete: {}", String::from_utf8_lossy(stderr).chars().take(400).collect::<String>())),
+    }
+}
+
 /// Removes the schedule and the helper binary. The spool stays empty-or-user-owned: nothing with
 /// machine rights deletes files in it.
 pub fn uninstall_helper(paths: &MachinePaths) -> Result<(), String> {
@@ -1030,8 +1043,8 @@ mod platform {
 
     pub fn unregister_schedule() -> Result<(), String> {
         let output = schtasks().args(["/Delete", "/F", "/TN", TASK]).output().map_err(|e| format!("schtasks: {e}"))?;
-        let _ = output;
-        Ok(())
+        // Task Scheduler keeps each task's definition at System32\Tasks\<folder>\<name>.
+        super::schedule_removal_outcome(output.status.success(), std::fs::symlink_metadata(system32("Tasks").join(TASK)), &output.stderr)
     }
 
     pub fn remove_helper_binary(helper: &Path) -> Result<(), String> {
@@ -1427,6 +1440,27 @@ mod retire_tests {
         left.sort();
         assert_eq!(left, ["other.exe.retired-1", "trust-helper.exe", "trust-helper.exe.retired-folder", "trust-helper.task.xml"]);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod schedule_removal_tests {
+    use super::schedule_removal_outcome;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn a_failed_schedule_removal_is_a_failure_unless_the_task_is_gone() {
+        let present = || std::fs::symlink_metadata(std::env::current_exe().unwrap());
+        assert_eq!(schedule_removal_outcome(true, present(), b""), Ok(()));
+        assert_eq!(schedule_removal_outcome(true, Err(Error::from(ErrorKind::NotFound)), b""), Ok(()));
+        // Not found: already removed, whatever the localized text says.
+        assert_eq!(schedule_removal_outcome(false, Err(Error::from(ErrorKind::NotFound)), b"ERROR: ..."), Ok(()));
+        // Refused with the task still defined: reported, with schtasks' own words.
+        let refused = schedule_removal_outcome(false, present(), b"ERROR: Access is denied.").unwrap_err();
+        assert!(refused.contains("Access is denied."), "{refused}");
+        // The definition cannot be checked: unknown is not success.
+        let unknown = schedule_removal_outcome(false, Err(Error::from(ErrorKind::PermissionDenied)), b"ERROR: x").unwrap_err();
+        assert!(unknown.contains("unknown"), "{unknown}");
     }
 }
 

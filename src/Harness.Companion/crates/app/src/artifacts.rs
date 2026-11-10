@@ -94,8 +94,13 @@ impl ArtifactStore {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "json")
                     && let Ok(bytes) = std::fs::read(&path)
-                    && let Ok(meta) = serde_json::from_slice::<Meta>(&bytes)
+                    && let Ok(mut meta) = serde_json::from_slice::<Meta>(&bytes)
                 {
+                    // The data file is the authority on whether the bytes exist: once it is gone the
+                    // artifact is a tombstone, whatever its record said when it was written.
+                    if !meta.expired && is_absent(&dir.join(format!("{}.data", meta.id))) {
+                        meta.expired = true;
+                    }
                     metas.insert(meta.id.clone(), meta);
                 }
             }
@@ -117,12 +122,16 @@ impl ArtifactStore {
         inner.reserved + inner.metas.values().filter(|m| !m.expired).map(|m| m.size).sum::<u64>()
     }
 
-    fn drop_bytes(&self, meta: &mut Meta) {
-        let _ = std::fs::remove_file(self.data_path(&meta.id));
-        meta.expired = true;
-        if let Ok(bytes) = serde_json::to_vec(meta) {
-            let _ = write_private(&self.meta_path(&meta.id), &bytes);
+    /// Removes an artifact's bytes, leaving its tombstone. A restart derives the tombstone from the missing
+    /// data file, so nothing is written here. If the bytes could not be removed they still exist, so the
+    /// artifact stays live and counted, and the error says why.
+    fn drop_bytes(&self, meta: &mut Meta) -> std::io::Result<()> {
+        match std::fs::remove_file(self.data_path(&meta.id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
         }
+        meta.expired = true;
+        Ok(())
     }
 
     /// Makes room or refuses. Only expired data and old captures are ever removed for this.
@@ -131,13 +140,21 @@ impl ArtifactStore {
         if Self::used(&inner) + bytes > self.quota {
             let mut captures: Vec<(i64, String)> = inner.metas.values().filter(|m| !m.expired && m.kind == ArtifactKind::Capture).map(|m| (m.created_at, m.id.clone())).collect();
             captures.sort();
+            let mut failure = None;
             for (_, id) in captures {
                 if Self::used(&inner) + bytes <= self.quota {
                     break;
                 }
-                if let Some(meta) = inner.metas.get_mut(&id) {
-                    self.drop_bytes(meta);
+                if let Some(meta) = inner.metas.get_mut(&id)
+                    && let Err(error) = self.drop_bytes(meta)
+                {
+                    failure.get_or_insert(error);
                 }
+            }
+            if Self::used(&inner) + bytes > self.quota
+                && let Some(error) = failure
+            {
+                return Err(CallError::new(codes::STORAGE_LIMIT, format!("The companion's {} byte storage quota cannot hold {bytes} more bytes: an old capture could not be removed: {error}", self.quota)));
             }
         }
         if Self::used(&inner) + bytes > self.quota {
@@ -218,25 +235,42 @@ impl ArtifactStore {
         Ok(())
     }
 
-    /// Bounded cleanup: expires bytes at their retention and forgets tombstones after a while.
-    pub fn sweep(&self, now: i64) {
+    /// Bounded cleanup: expires bytes at their retention and forgets tombstones after a while. What could
+    /// not be removed stays as it was (live bytes counted, a tombstone kept) for the next sweep, and the
+    /// first such error is returned.
+    pub fn sweep(&self, now: i64) -> std::io::Result<()> {
         let mut inner = self.inner.lock().expect("artifact lock");
         let ids: Vec<String> = inner.metas.keys().cloned().collect();
+        let mut failure = None;
         for id in ids {
             let Some(meta) = inner.metas.get_mut(&id) else { continue };
-            if !meta.expired && meta.expires_at <= now {
-                self.drop_bytes(meta);
+            if !meta.expired
+                && meta.expires_at <= now
+                && let Err(error) = self.drop_bytes(meta)
+            {
+                failure.get_or_insert(error);
             }
             if meta.expired && meta.expires_at + TOMBSTONE_SECONDS <= now {
-                let _ = std::fs::remove_file(self.meta_path(&id));
-                inner.metas.remove(&id);
+                match std::fs::remove_file(self.meta_path(&id)) {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                        failure.get_or_insert(error);
+                    }
+                    _ => {
+                        inner.metas.remove(&id);
+                    }
+                }
             }
         }
+        failure.map_or(Ok(()), Err)
     }
 
     pub fn used_bytes(&self) -> u64 {
         Self::used(&self.inner.lock().expect("artifact lock"))
     }
+}
+
+fn is_absent(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Size and SHA-256 of a file, streaming.
@@ -296,6 +330,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A restart must not count bytes that are gone: the data file decides, not the record (which used to be
+    /// rewritten as a tombstone, a write whose failure was ignored and left phantom quota behind).
+    #[test]
+    fn a_restart_treats_an_artifact_without_its_bytes_as_expired() {
+        let (store, dir) = store(1024);
+        let meta = store.store_bytes(&[7u8; 300], "a/b", ArtifactKind::Capture, 100).unwrap();
+        std::fs::remove_file(dir.join(format!("{}.data", meta.id))).unwrap();
+        let reopened = ArtifactStore::open_with_quota(&dir, 1024).unwrap();
+        assert_eq!(reopened.get(&meta.id, 100).unwrap_err().code, codes::ARTIFACT_EXPIRED);
+        assert_eq!(reopened.used_bytes(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Bytes that could not be removed still exist: they stay live and counted, and the refusal says why.
+    #[cfg(unix)]
+    #[test]
+    fn an_eviction_that_cannot_remove_bytes_keeps_them_counted_and_says_so() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = store(100);
+        let capture = store.store_bytes(&[1u8; 80], "image/png", ArtifactKind::Capture, 1).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(dir.join(format!("{}.data", capture.id))).is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // root removes anything
+        }
+        let refused = store.reserve(50).err().unwrap();
+        assert_eq!(refused.code, codes::STORAGE_LIMIT);
+        assert!(refused.message.contains("could not be removed"), "{}", refused.message);
+        assert!(store.get(&capture.id, 1).is_ok());
+        assert_eq!(store.used_bytes(), 80);
+        assert!(store.sweep(1 + ARTIFACT_RETENTION_SECONDS).is_err());
+        assert!(store.get(&capture.id, 1).is_ok(), "a failed expiry keeps the bytes live for the next sweep");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        store.sweep(1 + ARTIFACT_RETENTION_SECONDS).unwrap();
+        assert_eq!(store.get(&capture.id, 1 + ARTIFACT_RETENTION_SECONDS).unwrap_err().code, codes::ARTIFACT_EXPIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reservations_count_and_release() {
         let (store, dir) = store(100);
@@ -311,12 +384,12 @@ mod tests {
     fn expiry_gives_artifact_expired_then_unknown_and_survives_restart() {
         let (store, dir) = store(1024);
         let meta = store.store_bytes(b"x", "a/b", ArtifactKind::File, 100).unwrap();
-        store.sweep(100 + ARTIFACT_RETENTION_SECONDS);
+        store.sweep(100 + ARTIFACT_RETENTION_SECONDS).unwrap();
         assert_eq!(store.get(&meta.id, 100 + ARTIFACT_RETENTION_SECONDS).unwrap_err().code, codes::ARTIFACT_EXPIRED);
         assert_eq!(store.used_bytes(), 0);
         let reopened = ArtifactStore::open_with_quota(&dir, 1024).unwrap();
         assert_eq!(reopened.get(&meta.id, 100 + ARTIFACT_RETENTION_SECONDS).unwrap_err().code, codes::ARTIFACT_EXPIRED);
-        reopened.sweep(100 + 2 * ARTIFACT_RETENTION_SECONDS);
+        reopened.sweep(100 + 2 * ARTIFACT_RETENTION_SECONDS).unwrap();
         assert_eq!(reopened.get(&meta.id, 100 + 2 * ARTIFACT_RETENTION_SECONDS).unwrap_err().code, codes::ARTIFACT_UNKNOWN);
         let _ = std::fs::remove_dir_all(&dir);
     }
