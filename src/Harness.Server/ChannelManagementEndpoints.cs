@@ -2457,28 +2457,28 @@ internal static partial class ChannelManagementEndpoints
     private static void PreventCaching(HttpContext context) =>
         context.Response.Headers.CacheControl = "no-store";
 
-    private sealed record CreateChannelAccountRequest(
+    internal sealed record CreateChannelAccountRequest(
         string? Name,
         string? Type,
         JsonElement? Configuration);
 
-    private sealed record UpdateChannelAccountRequest(
+    internal sealed record UpdateChannelAccountRequest(
         string? Name,
         JsonElement? Configuration,
         [property: System.Text.Json.Serialization.JsonRequired] bool Enabled,
         [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision);
 
-    private sealed record UpdateVoiceFollowTargetRequest(
+    internal sealed record UpdateVoiceFollowTargetRequest(
         string? UserId,
         [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision);
 
-    private sealed record ConfigureChannelAuthenticationRequest(JsonElement? Credentials);
+    internal sealed record ConfigureChannelAuthenticationRequest(JsonElement? Credentials);
 
-    private sealed record StartFreshConversationManagementRequest(
+    internal sealed record StartFreshConversationManagementRequest(
         string? RequestId,
         [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision);
 
-    private sealed record SaveChannelBindingRequest(
+    internal sealed record SaveChannelBindingRequest(
         Guid AccountId,
         Guid AgentId,
         string? DisplayName,
@@ -2509,7 +2509,7 @@ internal static partial class ChannelManagementEndpoints
         bool? ActiveMemory = null,
         string? ActiveMemorySummarize = null);
 
-    private sealed record SaveAllowedUserRequest(
+    internal sealed record SaveAllowedUserRequest(
         string? NativeUserId,
         string? DisplayName,
         bool Enabled = true);

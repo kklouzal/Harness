@@ -384,8 +384,8 @@ internal static class CommandEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    private sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId);
-    private sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
+    internal sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId);
+    internal sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
     private sealed record CommandListResponse(
         IReadOnlyList<CommandResponse> Commands, IReadOnlyList<CommandDiagnosticResponse> Diagnostics);
     // Mcp is set exactly for an MCP prompt (source "mcp"): its server, prompt and declared arguments,

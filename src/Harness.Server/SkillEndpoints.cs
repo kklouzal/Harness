@@ -215,7 +215,7 @@ internal static class SkillEndpoints
         }
         return Results.NoContent();
     }
-    private sealed record SkillModeRequest(string Mode);
-    private sealed record SkillActivationRequest(int ExpectedRevision);
+    internal sealed record SkillModeRequest(string Mode);
+    internal sealed record SkillActivationRequest(int ExpectedRevision);
     private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName);
 }
