@@ -149,10 +149,11 @@ internal static class CodingOverlay
     /// the last notice in this context window (no notice means Build), so Plan mode is announced
     /// again after every compaction; a note for each files-only user rewind not yet noted; and, once,
     /// where a forked conversation started (its files come from another conversation's checkpoint
-    /// while its transcript starts empty).
+    /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
+    /// report the plan to its parent, the user's liaison; the root's text is unchanged.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
-        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null)
+        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false)
     {
         var current = CodingModes.Name(mode);
         var modeDue = current != (lastNoticedMode ?? "build");
@@ -163,9 +164,11 @@ internal static class CodingOverlay
                 .Append("This conversation is in Plan mode: investigate and plan, but do not change the project. ")
                 .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append("/; write the plan to ")
                 .Append(PlanPath(codingConversationId)).Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
-                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user with ")
-                .Append("intent request_build_mode to ask the user to switch to Build mode (they get a Switch to Build control; ")
-                .Append("the Plan/Build toggle and /build also switch).\n");
+                .Append("read-only (only .harness/plans, .home and .tmp are writable). ")
+                .Append(member
+                    ? "When the plan is ready, tell your parent (team send to: parent, or your report); only the user switches to Build mode.\n"
+                    : "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to Build mode (they " +
+                        "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
                 .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
@@ -322,13 +325,13 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
         if (operation.Device is not null || NodeTools.DeviceOnly.Contains(operation.ToolName))
         {
             var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which uses no device, because a device has no " +
-                "read-only sandbox. Continue planning on Harness, or ask the user to switch to Build mode (ask_user with intent request_build_mode).";
+                $"read-only sandbox. Continue planning on Harness, or {AskForBuild(subject)}.";
             return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
         }
         if (operation.RemoteEffect)
         {
             var refused = $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not run commands on other systems. " +
-                "ssh action list still works. Continue planning, or ask the user to switch to Build mode (ask_user with intent request_build_mode).";
+                $"ssh action list still works. Continue planning, or {AskForBuild(subject)}.";
             return new(new(PolicyName, refused, ModelInputJson.Serialize(new { status = "refused", error = refused, policy = PolicyName, mode = "plan" })));
         }
         var plan = CodingOverlay.PlanPath(PlanConversation(subject.WorkspaceRoot));
@@ -336,8 +339,8 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
         if (operation.Mcp is { ReadOnly: false } mcp)
         {
             var refusal = $"{operation.ToolName} was not run: this conversation is in Plan mode, which allows only MCP tools marked read-only, " +
-                $"and '{mcp.ToolName}' on MCP server '{mcp.ServerName}' is not. Continue planning with read-only tools, or ask the user " +
-                "to switch to Build mode (ask_user with intent request_build_mode) or to mark the tool read-only in Settings → MCP servers.";
+                $"and '{mcp.ToolName}' on MCP server '{mcp.ServerName}' is not. Continue planning with read-only tools, or " +
+                $"{AskForBuild(subject)} or to mark the tool read-only in Settings → MCP servers.";
             return new(new(PolicyName, refusal, ModelInputJson.Serialize(new { status = "refused", error = refusal, policy = PolicyName, mode = "plan" })));
         }
         string? error = operation.ToolName switch
@@ -346,16 +349,22 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
                 when operation.Paths.Count > 0 && operation.Paths.All(path => IsPlanPath(path.Path, subject.WorkspaceRoot)) => null,
             FileTools.EditName or FileTools.CreateName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, where files change only under {CodingOverlay.PlanDirectory}/. " +
-                $"Write the plan to {plan}, then ask the user to switch to Build mode (ask_user with intent request_build_mode) to make this change.",
+                $"Write the plan to {plan}, then {AskForBuild(subject)} to make this change.",
             GitTools.CheckpointName or GitTools.SyncName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not change the branch or files. " +
-                "Ask the user to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.",
+                (subject.Member ? "Ask your parent (team send to: parent) to have the user switch to Build mode first"
+                    : "Ask the user to switch to Build mode first (ask_user with intent request_build_mode)") + "; git_inspect still works.",
             _ => null
         };
         return error is null
             ? ToolPolicyDecision.Allowed
             : new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName, mode = "plan" })));
     }
+
+    // How the refused agent gets Build mode: the root asks the user; a member, which has no ask_user, asks its parent.
+    private static string AskForBuild(ToolPolicySubject subject) => subject.Member
+        ? "ask your parent (team send to: parent) to have the user switch to Build mode"
+        : "ask the user to switch to Build mode (ask_user with intent request_build_mode)";
 
     // The worktree directory is named by its coding conversation (a subagent child shares it).
     private static Guid PlanConversation(string root) =>

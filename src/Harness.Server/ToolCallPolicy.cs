@@ -13,7 +13,9 @@ internal sealed record ToolPolicySubject(
     string WorkspaceRoot,
     Guid? ProjectId = null,
     CodingMode Mode = CodingMode.Build,
-    IReadOnlySet<string>? DisabledTools = null);
+    IReadOnlySet<string>? DisabledTools = null,
+    // A subagent member's run (it has no ask_user: it asks its parent).
+    bool Member = false);
 
 /// <summary>A path a tool call reads or writes, as the model supplied it.</summary>
 internal sealed record ToolPathAccess(string Path, PathAccess Access);

@@ -65,13 +65,9 @@ internal sealed class ConversationWakeStore(
                     AND wake_origin.autonomous_epoch=wake_scope.autonomous_epoch
                     AND wake_origin.id = CASE wake.kind
                         WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
-                        WHEN 'exec_job' THEN (SELECT COALESCE(task.parent_run_id, job.originating_run_id)
-                            FROM exec_jobs job LEFT JOIN subagent_tasks task
-                                ON task.id=job.originating_run_id AND task.owner_user_id=job.owner_user_id
-                                AND task.parent_conversation_id=wake.conversation_id
-                                AND task.parent_execution_scope_id=wake.execution_scope_id
+                        WHEN 'exec_job' THEN (SELECT job.originating_run_id FROM exec_jobs job
                             WHERE job.id=wake.source_id AND job.owner_user_id=wake.owner_user_id
-                              AND (job.conversation_id=wake.conversation_id OR task.id IS NOT NULL))
+                              AND job.conversation_id=wake.conversation_id)
                         WHEN 'runtime' THEN wake.source_id
                         WHEN 'subagent' THEN (SELECT task.parent_run_id FROM subagent_tasks task
                             WHERE task.id=wake.source_id AND task.owner_user_id=wake.owner_user_id
@@ -79,7 +75,10 @@ internal sealed class ConversationWakeStore(
                               AND task.parent_execution_scope_id=wake.execution_scope_id)
                         WHEN 'team_wait' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
                         WHEN 'team_notice' THEN (SELECT authority_run_id FROM team_notices WHERE id=wake.source_id)
-                    END)
+                    END
+                    -- A member's job notice stands while the activation that started the job does (a Stop of the root
+                    -- revokes the whole team); true for any other conversation's run.
+                    AND (wake.kind <> 'exec_job' OR harness_activation_live(wake_origin.id)))
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
                       AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))
                   -- An agent message stands while the parent-side run that authorized it is in its scope's current
@@ -98,10 +97,11 @@ internal sealed class ConversationWakeStore(
                   WHERE report_task.id=wake.source_id))))
         """;
     // A wake may start or steer a run. An idle subagent member is started only by an addressed message that wakes it, by
-    // its own wait's timeout or by its own children's reports, and only while its parent has a free active-children slot
-    // and its team a free active-members slot (SubagentStore.AdmitActivationAsync rechecks under the team lock). A pending
-    // team.wait(for: all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent
-    // one activation. A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
+    // its own wait's timeout, by its own children's reports or by the completion of its own background job (unless its
+    // retirement is under way: the jobs it cancels end silently), and only while its parent has a free active-children
+    // slot and its team a free active-members slot (SubagentStore.AdmitActivationAsync rechecks under the team lock).
+    // Retired members never hold a slot (SubagentStore.OccupiesSlotSql), so the counts skip them. A pending team.wait(for:
+    // all) holds its agent's subagent reports while any child is outstanding, so N children cost the parent one activation. A superseded wait's timeout never wakes (team_waits row gone). A Harness notice (team_notices) wakes
     // only when it is a reminder, and is held while its agent waits in team wait: what ends the wait delivers it too.
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (NOT EXISTS (SELECT 1 FROM team_members wake_member
@@ -110,16 +110,19 @@ internal sealed class ConversationWakeStore(
          OR EXISTS (SELECT 1 FROM runs active_child
             WHERE active_child.conversation_id=wake.conversation_id
               AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running')
-         OR (wake.kind IN ('agent_message','team_wait','subagent','team_notice') AND EXISTS (SELECT 1 FROM team_members slot_self
+         OR (wake.kind IN ('agent_message','team_wait','subagent','team_notice','exec_job') AND EXISTS (SELECT 1 FROM team_members slot_self
             WHERE slot_self.conversation_id=wake.conversation_id AND slot_self.owner_user_id=wake.owner_user_id
               AND slot_self.retired_at IS NULL
+              AND (wake.kind <> 'exec_job' OR slot_self.retire_requested_at IS NULL)
               AND (SELECT count(*) FROM team_members slot_member
                   WHERE slot_member.parent_conversation_id=slot_self.parent_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
+                    AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
                 < (SELECT active_children_per_agent FROM subagent_settings WHERE singleton)
               AND (SELECT count(*) FROM team_members slot_member
                   WHERE slot_member.team_conversation_id=slot_self.team_conversation_id AND slot_member.owner_user_id=slot_self.owner_user_id
+                    AND slot_member.retired_at IS NULL
                     AND EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
                         WHERE slot_task.member_id=slot_member.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL)))
                 < (SELECT active_members_per_team FROM subagent_settings WHERE singleton))))
@@ -310,9 +313,9 @@ internal sealed class ConversationWakeStore(
         return (wakeId, wakeAtUtc, providerResult);
     }
 
-    // Returns whether the notice was left in a running subagent child's conversation, which SubagentStore routes to the
-    // parent once the child ends: the caller then calls ChildJobNoticeCommitted after committing.
-    internal async Task<bool> EnqueueExecCompletionAsync(
+    // The job's own conversation receives the notice, a subagent member's included: it wakes the member under the usual
+    // slot rules (AutonomousWakeSql). A retired member has no unsettled job (its retirement cancels and settles them first).
+    internal async Task EnqueueExecCompletionAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid jobId,
@@ -335,29 +338,16 @@ internal sealed class ConversationWakeStore(
             INSERT INTO conversation_wakes (
                 id, owner_user_id, conversation_id, execution_scope_id, kind, source_id,
                 content, wake_at, channel_origin_event_id)
-            SELECT @id, job.owner_user_id, COALESCE(task.parent_conversation_id, job.conversation_id),
-                   COALESCE(task.parent_execution_scope_id, origin.execution_scope_id),
-                   'exec_job', job.id, @content, @wake_at,
-                   CASE WHEN task.id IS NULL THEN origin.channel_origin_event_id
-                        ELSE parent.channel_origin_event_id END
+            SELECT @id, job.owner_user_id, job.conversation_id, origin.execution_scope_id,
+                   'exec_job', job.id, @content, @wake_at, origin.channel_origin_event_id
             FROM exec_jobs job
             JOIN runs origin ON origin.id=job.originating_run_id AND origin.owner_user_id=job.owner_user_id
                 AND origin.conversation_id=job.conversation_id
-            LEFT JOIN subagent_tasks task ON task.id=origin.id AND task.owner_user_id=job.owner_user_id
-                AND task.child_conversation_id=job.conversation_id
-                AND origin.status NOT IN ('queued','running')
-            LEFT JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
-                AND parent.conversation_id=task.parent_conversation_id
             WHERE job.id=@source_id AND job.owner_user_id=@owner_user_id AND job.conversation_id=@conversation_id
             ON CONFLICT (kind, source_id) DO UPDATE
-            SET conversation_id=EXCLUDED.conversation_id,
-                execution_scope_id=EXCLUDED.execution_scope_id,
-                content=EXCLUDED.content,
-                channel_origin_event_id=EXCLUDED.channel_origin_event_id
+            SET content=EXCLUDED.content
             WHERE conversation_wakes.delivered_at IS NULL
-              AND conversation_wakes.steering_run_id IS NULL
-            RETURNING conversation_wakes.conversation_id=@conversation_id AND EXISTS(SELECT 1 FROM team_members child
-                WHERE child.conversation_id=@conversation_id AND child.owner_user_id=@owner_user_id);
+              AND conversation_wakes.steering_run_id IS NULL;
             """, connection, transaction);
         insert.Parameters.AddWithValue("id", Guid.NewGuid());
         insert.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -367,42 +357,8 @@ internal sealed class ConversationWakeStore(
         insert.Parameters.AddWithValue(
             "wake_at", NpgsqlDbType.TimestampTz,
             completedAt.Add(ExecCompletionGracePeriod));
-        return await insert.ExecuteScalarAsync(cancellationToken) is true;
+        await insert.ExecuteNonQueryAsync(cancellationToken);
     }
-
-    // A job can finish just before the child does, or enqueue from an older
-    // snapshot after its report was committed. Reconcile durable pending notices
-    // independently of report state; reserved notices retain their delivery owner.
-    // The child may have ended (and been reported) before this notice committed: only the route can deliver it now.
-    internal void ChildJobNoticeCommitted() => subagentWake?.Signal();
-
-    // Undelivered job notices in a finished subagent child's conversation, each with its parent's routing identity.
-    private const string TerminalChildJobWakesSql = """
-                FROM conversation_wakes wake
-                JOIN exec_jobs job ON job.id=wake.source_id AND job.owner_user_id=wake.owner_user_id
-                    AND job.conversation_id=wake.conversation_id
-                JOIN subagent_tasks task ON task.id=job.originating_run_id
-                    AND task.owner_user_id=job.owner_user_id AND task.child_conversation_id=job.conversation_id
-                JOIN runs child ON child.id=task.id AND child.status NOT IN ('queued','running')
-                JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
-                    AND parent.conversation_id=task.parent_conversation_id
-                WHERE wake.owner_user_id=@owner AND wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
-        """;
-    internal const string RouteTerminalChildJobWakesSql = """
-            WITH pending AS (
-                SELECT wake.id, task.parent_conversation_id, task.parent_execution_scope_id,
-                       parent.channel_origin_event_id
-        """ + TerminalChildJobWakesSql + """
-                ORDER BY wake.wake_at,wake.id LIMIT 64 FOR UPDATE OF wake SKIP LOCKED
-            )
-            UPDATE conversation_wakes wake
-            SET conversation_id=pending.parent_conversation_id,
-                execution_scope_id=pending.parent_execution_scope_id,
-                channel_origin_event_id=pending.channel_origin_event_id
-            FROM pending WHERE wake.id=pending.id;
-            """;
-    // A select-list item: whether any such notice remains (one the route skipped as locked, or beyond its batch).
-    internal const string UnroutedTerminalChildJobWakesSql = "EXISTS(SELECT 1 " + TerminalChildJobWakesSql + ")";
 
     // Called in the transaction that records the child's terminal report. The
     // durable source identity makes recovery/idempotent completion safe.
@@ -517,11 +473,7 @@ internal sealed class ConversationWakeStore(
                       SELECT 1 FROM exec_jobs job
                       WHERE job.id=wake.source_id
                         AND job.owner_user_id=wake.owner_user_id
-                        AND (job.conversation_id=wake.conversation_id OR EXISTS (
-                            SELECT 1 FROM subagent_tasks task WHERE task.id=job.originating_run_id
-                              AND task.owner_user_id=wake.owner_user_id
-                              AND task.parent_conversation_id=wake.conversation_id
-                              AND task.parent_execution_scope_id=wake.execution_scope_id))
+                        AND job.conversation_id=wake.conversation_id
                         AND job.steer_on_complete))
                 GROUP BY wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
@@ -557,11 +509,7 @@ internal sealed class ConversationWakeStore(
                 SELECT 1 FROM exec_jobs job
                 WHERE job.id=wake.source_id
                   AND job.owner_user_id=wake.owner_user_id
-                  AND (job.conversation_id=wake.conversation_id OR EXISTS (
-                      SELECT 1 FROM subagent_tasks task WHERE task.id=job.originating_run_id
-                        AND task.owner_user_id=wake.owner_user_id
-                        AND task.parent_conversation_id=wake.conversation_id
-                        AND task.parent_execution_scope_id=wake.execution_scope_id))
+                  AND job.conversation_id=wake.conversation_id
                   AND job.steer_on_complete))
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;

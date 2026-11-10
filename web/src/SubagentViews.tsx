@@ -94,6 +94,9 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   const tabKey = entries.some(entry => entry.key === focusKey) ? focusKey : selectedKey ?? 'main'
   const toolbar = useRef<HTMLDivElement>(null)
   const active = subagents.filter(item => isActiveSubagent(item.status)).length
+  // The listed members' provider tokens together (retired members leave the list; subagent status has the whole team's).
+  const listedTokens = subagents.reduce((sum, item) => ({ input: sum.input + item.promptTokens, output: sum.output + item.completionTokens }),
+    { input: 0, output: 0 })
   const move = (event: KeyboardEvent<HTMLDivElement>) => {
     const index = entries.findIndex(entry => entry.key === tabKey)
     const next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? Math.min(entries.length - 1, index + 1)
@@ -108,7 +111,9 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   return (
     <section aria-labelledby="subagent-list-title" className="subagent-list">
       <div className="subagent-list-header">
-        <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span></h3>
+        <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span>
+          {subagents.length > 0 && <span className="subagent-list-total" title="Provider tokens of the listed subagents together: input / output">
+            {' · '}{tokenCountLabel(listedTokens.input)} / {tokenCountLabel(listedTokens.output)} tok</span>}</h3>
         <div aria-label="Team views" className="subagent-list-tabs" onKeyDown={moveTab} role="tablist">
           {TEAM_TABS.map(item => <button aria-controls={`${tabsId}-panel`} aria-selected={tab === item.value} id={`${tabsId}-${item.value}`}
             key={item.value} onClick={() => setTeamOpen(item.value === 'messages')} role="tab" tabIndex={tab === item.value ? 0 : -1}

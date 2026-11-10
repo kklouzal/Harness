@@ -366,14 +366,22 @@ public sealed partial class SubagentStoreTests
         using var cancellation = new RunCancellationCoordinator();
         using var conversationWake = new ConversationWakeSignal();
         using var broadcaster = new AssistantDeltaBroadcaster();
+        using var jobWake = new ExecJobWakeSignal();
+        using var jobCancellation = new ExecJobCancellationCoordinator();
+        var workspace = Directory.CreateTempSubdirectory("harness-subagent-store-").FullName;
         var token = TestContext.Current.CancellationToken;
         try
         {
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
             var parent = new RunWorker.RunClaim(Guid.NewGuid(), owner.Id, Guid.NewGuid(), provider.Id,
                 provider.Name, provider.Type, provider.BaseUrl, provider.Model, null, provider.RequestTimeout, AgentId: Guid.NewGuid());
-            var fixture = new Fixture(cs, configuration, parent, new SubagentStore(configuration, cancellation, conversationWake, broadcaster, wake),
-                cancellation, broadcaster, token, wake);
+            // The job store retirement cancels through, with the completion notices it enqueues.
+            var execJobs = new ExecJobStore(configuration, TestWorkspaces.Create(workspace).AgentRoots(), jobWake, broadcaster, jobCancellation,
+                new ConversationWakeStore(configuration, conversationWake), conversationWake);
+            var fixture = new Fixture(cs, configuration, parent,
+                new SubagentStore(configuration, cancellation, conversationWake, broadcaster, execJobs, wake),
+                cancellation, broadcaster, token, wake)
+            { JobCancellation = jobCancellation };
             await fixture.Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Delegator','Original instructions');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
@@ -386,7 +394,11 @@ public sealed partial class SubagentStoreTests
             // No provider adapter or provider client exists in this fixture: lifecycle operations cannot spend inference calls.
             await test(fixture);
         }
-        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+            Directory.Delete(workspace, recursive: true);
+        }
     }
 
     // A member's activation: Id is its run (and activation) id.
@@ -403,6 +415,7 @@ public sealed partial class SubagentStoreTests
         internal RunCancellationCoordinator Cancellation => cancellation;
         internal AssistantDeltaBroadcaster Broadcaster => broadcaster;
         internal CancellationToken Token => token;
+        internal ExecJobCancellationCoordinator JobCancellation { get; init; } = null!;
         private int toolSequence;
 
         internal async Task<NpgsqlConnection> Open()

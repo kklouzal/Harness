@@ -261,11 +261,14 @@ internal static class SubagentSchema
                 WHERE authority.status IN ('failed','cancelled') OR authority.autonomous_epoch <> scope.autonomous_epoch)
         $body$;
 
-        -- When the current turn of a team's root conversation began: its latest run that a wake did not start.
+        -- When the current turn of a team's root conversation began: its latest run that a wake did not start. Schema 15:
+        -- newest first with a limit (the runs index walks back from the newest run and stops at the first turn) instead of
+        -- max() over every run of the conversation; the same value (runs.created_at is NOT NULL).
         CREATE OR REPLACE FUNCTION harness_team_turn_start(p_team uuid) RETURNS timestamptz LANGUAGE sql STABLE AS $body$
-            SELECT COALESCE(max(turn.created_at), '-infinity'::timestamptz) FROM runs turn
-            WHERE turn.conversation_id = p_team AND NOT EXISTS (SELECT 1 FROM conversation_wakes started
-                WHERE started.delivered_run_id = turn.id AND started.delivery_kind = 'turn')
+            SELECT COALESCE((SELECT turn.created_at FROM runs turn
+                WHERE turn.conversation_id = p_team AND NOT EXISTS (SELECT 1 FROM conversation_wakes started
+                    WHERE started.delivered_run_id = turn.id AND started.delivery_kind = 'turn')
+                ORDER BY turn.created_at DESC LIMIT 1), '-infinity'::timestamptz)
         $body$;
 
         -- Provider tokens (input plus output) of the team's member runs since its root's turn began.
@@ -297,5 +300,31 @@ internal static class SubagentSchema
         CREATE TRIGGER runs_member_waits_for_children AFTER UPDATE OF status ON runs
             FOR EACH ROW WHEN (NEW.status = 'succeeded' AND OLD.status IS DISTINCT FROM 'succeeded')
             EXECUTE FUNCTION harness_member_waits_for_children();
+        """;
+
+    /// <summary>
+    /// Schema 15 (review/subagents/plan-audit-fixes.md): a member's background job notifies the member, which it wakes (plan
+    /// section 8), instead of being moved to its parent once the member's run had ended. Notices schema 14 moved to a parent
+    /// and that are still undelivered and unreserved go back to a live member (under its own execution scope); a retired
+    /// member's are deleted (it never runs again; its parent had its report). The release's function changes (the wake
+    /// predicates, harness_team_turn_start, harness_owners_with_subagent_work) are rewritten by the steps that define them.
+    /// Applied after the schema-14 step; idempotent.
+    /// </summary>
+    internal const string MemberJobNoticesSql = """
+        WITH routed AS (
+            SELECT wake.id, job.conversation_id, origin.execution_scope_id, origin.channel_origin_event_id,
+                member.retired_at IS NOT NULL AS retired
+            FROM conversation_wakes wake
+            JOIN exec_jobs job ON job.id = wake.source_id AND job.owner_user_id = wake.owner_user_id
+            JOIN runs origin ON origin.id = job.originating_run_id AND origin.owner_user_id = job.owner_user_id
+                AND origin.conversation_id = job.conversation_id
+            JOIN team_members member ON member.conversation_id = job.conversation_id AND member.owner_user_id = job.owner_user_id
+            WHERE wake.kind = 'exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+              AND wake.conversation_id <> job.conversation_id),
+        moved AS (
+            UPDATE conversation_wakes wake SET conversation_id = routed.conversation_id, execution_scope_id = routed.execution_scope_id,
+                channel_origin_event_id = routed.channel_origin_event_id
+            FROM routed WHERE wake.id = routed.id AND NOT routed.retired)
+        DELETE FROM conversation_wakes wake USING routed WHERE wake.id = routed.id AND routed.retired;
         """;
 }

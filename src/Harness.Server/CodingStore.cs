@@ -460,13 +460,23 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         OwnerDb.BeginAsync(ConnectionString, ownerUserId, cancellationToken);
 
     // ICodingRootSource. A conversation codes in a worktree while its coding row exists; after the
-    // conversation is gone the binding keeps resolving (build mode) until the worktree is removed.
+    // conversation is gone the binding keeps resolving (build mode) until the worktree is removed. An isolated subagent
+    // member has a coding row of its own, but its effective mode follows its parents' (plan section 6: members of a
+    // Plan-mode parent are Plan mode): Plan when any coding conversation up its parent chain is in Plan mode, resolved
+    // here, when its run's root is resolved, so a later switch of the parent applies to the member's next run.
     public async Task<CodingRootBinding?> FindCodingConversationAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
-            SELECT b.project_id, cc.mode
+        await using var command = new NpgsqlCommand($"""
+            SELECT b.project_id, CASE WHEN EXISTS (
+                    WITH RECURSIVE above(conversation_id, depth) AS (
+                        SELECT parent_conversation_id, 1 FROM team_members WHERE conversation_id = @conversation AND owner_user_id = @owner
+                        UNION ALL
+                        SELECT m.parent_conversation_id, above.depth + 1 FROM team_members m JOIN above ON m.conversation_id = above.conversation_id
+                        WHERE above.depth < {ExecutionRootResolver.MaximumSubagentDepth})
+                    SELECT 1 FROM above JOIN coding_conversations parent_mode ON parent_mode.conversation_id = above.conversation_id
+                    WHERE parent_mode.mode = 'plan') THEN 'plan' ELSE cc.mode END
             FROM project_branches b
             LEFT JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
             WHERE b.conversation_id = @conversation AND b.owner_user_id = @owner

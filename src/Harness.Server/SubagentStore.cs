@@ -4,7 +4,7 @@ using Npgsql;
 using NpgsqlTypes;
 
 /// <summary>
-/// Subagent teams (review/subagents/plan.md, releases 1-3; docs/execution.md#subagents). A member (team_members) is one
+/// Subagent teams (review/subagents/plan.md; docs/design/subagents.md, docs/execution.md#subagents). A member (team_members) is one
 /// child agent, at a depth below the team's root (a member below the nesting limit creates members of its own); each of
 /// its runs is an activation (subagent_tasks, keyed by the child run's id), which owns that run's delegation authority,
 /// report and cleanup settlement as one delegation always did. Members are started, resumed and asked through agent
@@ -19,6 +19,7 @@ internal sealed class SubagentStore(
     RunCancellationCoordinator cancellation,
     ConversationWakeSignal conversationWake,
     AssistantDeltaBroadcaster broadcaster,
+    ExecJobStore execJobs,
     SubagentWakeSignal? wake = null)
 {
     internal const int MaximumSummaryCharacters = 8_000;
@@ -60,10 +61,12 @@ internal sealed class SubagentStore(
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_scope_idx ON subagent_tasks(parent_execution_scope_id,created_at,id);
         CREATE INDEX IF NOT EXISTS subagent_tasks_unreported_idx ON subagent_tasks(created_at,id) WHERE reported_at IS NULL;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_conversation_idx ON subagent_tasks(parent_conversation_id,created_at,id);
-        -- ReadListAsync's bounded probes: a parent's unreported (every active) children, and the children of its current turn's runs.
+        -- Parent-scoped probes of unreported activations, and the activations a parent run authorized (the parent_run_id
+        -- foreign key's cascade from runs).
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_unreported_idx ON subagent_tasks(parent_conversation_id) WHERE reported_at IS NULL;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_run_idx ON subagent_tasks(parent_run_id);
-        -- ReadListAsync tells a parent's continuation runs (wake deliveries) from the runs that start a turn.
+        -- Tells a conversation's continuation runs (wake deliveries) from the runs that start a turn (harness_team_turn_start,
+        -- memory and skill provenance).
         CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
         """;
 
@@ -72,7 +75,10 @@ internal sealed class SubagentStore(
 
     // ---- Shared SQL: one definition for every reader, keyed by a team_members alias. ----
 
-    // The member holds one of its parent's active-children slots: an activation queued, running or not yet settled.
+    // The member holds one of its parent's active-children slots: an activation queued, running or not yet settled. Never
+    // true for a retired member: it retires only with no slot occupied (RetirableSql, or subagent retire's running check,
+    // both under the team lock) and gets no activation afterwards (InsertActivationSql, AdmitActivationAsync), and an
+    // activation's run status and settlement only move forward. Slot counts therefore skip retired members.
     internal static string OccupiesSlotSql(string member) => $"""
         EXISTS (SELECT 1 FROM subagent_tasks slot_task JOIN runs slot_run ON slot_run.id=slot_task.id
             WHERE slot_task.member_id={member}.id AND (slot_run.status IN ('queued','running') OR slot_task.settled_at IS NULL))
@@ -151,15 +157,28 @@ internal sealed class SubagentStore(
             WHERE activity_task.member_id={member}.id))
         """;
 
-    // A member that may retire now: alive, nothing outstanding or running, no pending wait or message, and no parent
-    // git_sync merging from its worktree (SubagentWorktrees). A member retires after its own members: their reports and
-    // messages still address its conversation.
+    // A member that may retire now: alive, nothing outstanding or running, no pending wait or message, no notice about to
+    // wake it, and no parent git_sync merging from its worktree (SubagentWorktrees). A member retires after its own members:
+    // their reports and messages still address its conversation.
     internal static string RetirableSql(string member) => $"""
         {member}.retired_at IS NULL AND NOT {OccupiesSlotSql(member)} AND NOT {OutstandingSql(member)}
             AND NOT EXISTS (SELECT 1 FROM team_waits retire_wait WHERE retire_wait.conversation_id={member}.conversation_id)
+            AND NOT {PendingNoticeSql(member)}
             AND NOT EXISTS (SELECT 1 FROM team_members retire_child WHERE retire_child.parent_member_id={member}.id
                 AND retire_child.retired_at IS NULL)
             AND NOT {SubagentWorktrees.MergingSql(member)}
+        """;
+
+    // A report from one of its children, or the completion of one of its background jobs, that is to wake the member but has
+    // not yet (its parent's or team's slots are taken): retiring it now would lose it. A notice a Stop revoked, an
+    // interrupted job's notice (never a wake) and the notices of the jobs its own retirement cancels (retirement requested)
+    // do not hold it; retirement deletes them.
+    private static string PendingNoticeSql(string member) => $"""
+        EXISTS (SELECT 1 FROM conversation_wakes wake
+            WHERE wake.conversation_id={member}.conversation_id AND wake.owner_user_id={member}.owner_user_id AND wake.delivered_at IS NULL
+              AND (wake.kind='subagent' OR (wake.kind='exec_job' AND {member}.retire_requested_at IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM exec_jobs notice_job WHERE notice_job.id=wake.source_id AND notice_job.status='interrupted')))
+              AND {ConversationWakeStore.UnsuppressedWakeSql})
         """;
 
     private static string JobsUnsettledSql(string member) => $"""
@@ -269,10 +288,10 @@ internal sealed class SubagentStore(
         await using var slots = new NpgsqlCommand($"""
             SELECT (SELECT count(*) FROM team_members sibling
                     WHERE sibling.parent_conversation_id=self.parent_conversation_id AND sibling.owner_user_id=@owner
-                      AND {OccupiesSlotSql("sibling")}) < {SubagentSettings.ActiveChildrenSql}
+                      AND sibling.retired_at IS NULL AND {OccupiesSlotSql("sibling")}) < {SubagentSettings.ActiveChildrenSql}
                 AND (SELECT count(*) FROM team_members mate
                     WHERE mate.team_conversation_id=self.team_conversation_id AND mate.owner_user_id=@owner
-                      AND {OccupiesSlotSql("mate")}) < {SubagentSettings.TeamActiveSql}
+                      AND mate.retired_at IS NULL AND {OccupiesSlotSql("mate")}) < {SubagentSettings.TeamActiveSql}
             -- Rechecked under the lock: a retirement decides under it too.
             FROM team_members self WHERE self.conversation_id=@conversation AND self.owner_user_id=@owner AND self.retired_at IS NULL;
             """, connection, transaction);
@@ -314,8 +333,9 @@ internal sealed class SubagentStore(
             SELECT (SELECT count(*) FROM team_members m JOIN tool_executions creation ON creation.id=m.creation_tool_id
                     WHERE m.parent_conversation_id=@conversation AND creation.run_id=@run),
                 (SELECT count(*) FROM team_members WHERE team_conversation_id=@team),
-                (SELECT count(*) FROM team_members m WHERE m.parent_conversation_id=@conversation AND {OccupiesSlotSql("m")}),
-                (SELECT count(*) FROM team_members m WHERE m.team_conversation_id=@team AND {OccupiesSlotSql("m")}),
+                (SELECT count(*) FROM team_members m WHERE m.parent_conversation_id=@conversation AND m.retired_at IS NULL
+                    AND {OccupiesSlotSql("m")}),
+                (SELECT count(*) FROM team_members m WHERE m.team_conversation_id=@team AND m.retired_at IS NULL AND {OccupiesSlotSql("m")}),
                 CASE WHEN {SubagentSettings.TeamTokenBudgetSql} > 0 THEN harness_team_turn_tokens(@team) ELSE 0 END;
             """, connection, transaction))
         {
@@ -558,12 +578,16 @@ internal sealed class SubagentStore(
         }.Where(entry => entry.Value is not null).ToDictionary());
         var missing = handles?.Where(handle => items.All(item => item.Handle != handle))
             .Select(handle => new Dictionary<string, object?> { ["handle"] = handle, ["state"] = "unknown" }) ?? [];
-        // The whole team's provider tokens, retired members included (the parent's own runs are its own context).
+        // The provider tokens of every member below this agent, nested ones and retired ones included: the whole team for
+        // its root, the agent's own sub-team for a member (the agent's own runs are its own context).
         string teamTokens;
         await using (var team = new NpgsqlCommand("""
+            WITH RECURSIVE below(id,level) AS (
+                SELECT m.id,1 FROM team_members m WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation
+                UNION ALL
+                SELECT m.id,below.level+1 FROM team_members m JOIN below ON m.parent_member_id=below.id WHERE below.level < 8)
             SELECT COALESCE(sum(r.prompt_tokens),0)::bigint,COALESCE(sum(r.completion_tokens),0)::bigint
-            FROM team_members m JOIN subagent_tasks t ON t.member_id=m.id JOIN runs r ON r.id=t.id
-            WHERE m.owner_user_id=@owner AND m.parent_conversation_id=@conversation;
+            FROM below JOIN subagent_tasks t ON t.member_id=below.id JOIN runs r ON r.id=t.id;
             """, connection, transaction))
         {
             AddParent(team, parent);
@@ -630,6 +654,7 @@ internal sealed class SubagentStore(
         var transaction = ownerDb.Transaction;
         await LockSelfAsync(connection, transaction, parent, token);
         var results = new Dictionary<string, string>();
+        var cancelJobs = new List<(Guid Conversation, Guid Job)>();
         var locked = await LockMembersAsync(connection, transaction, parent, handles, token);
         var subtrees = await LockSubtreesAsync(connection, transaction, parent.OwnerUserId,
             locked.Where(item => item.Member is { Retired: false }).Select(item => item.Member!.Id).ToArray(), token);
@@ -654,23 +679,34 @@ internal sealed class SubagentStore(
                 continue;
             }
             // A member retires with its subtree, deepest first; a waiting member's wait and a queued member's pending
-            // messages end with it.
+            // messages end with it. Its background jobs are cancelled once this commits; it retires when they have settled.
             var deferred = false;
             foreach (var descendant in below.AsEnumerable().Reverse().Append(found))
             {
                 await StopMemberAsync(connection, transaction, parent.OwnerUserId, descendant, token);
-                if (await RetireMemberAsync(connection, transaction, descendant.Id, requested: true, token))
-                    await SubagentWorktrees.SettleRetiredAsync(connection, transaction, descendant.Id, token);
+                var retirement = await RetireMemberAsync(connection, transaction, parent.OwnerUserId, descendant.Id, descendant.ConversationId,
+                    requested: true, token);
+                if (retirement.Retired) await SubagentWorktrees.SettleRetiredAsync(connection, transaction, descendant.Id, token);
                 else deferred = true;
+                cancelJobs.AddRange(retirement.Jobs.Select(job => (descendant.ConversationId, job)));
             }
-            results[handle] = deferred ? "retiring once its background jobs settle" : "retired";
+            results[handle] = deferred ? "retiring once its background jobs are cancelled" : "retired";
         }
         var content = JsonSerializer.Serialize(results);
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
+        await CancelJobsAsync(parent.OwnerUserId, cancelJobs, token);
         wake?.Signal();
         broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
+    }
+
+    // A retiring member's background jobs, cancelled through the job store's own path (process signal, cancelled notice),
+    // each in its own transaction after the retirement decision committed: a job is never cancelled for a retirement that
+    // rolled back. A failure here leaves the member marked; the sweep cancels what is left on its next pass.
+    private async Task CancelJobsAsync(Guid owner, IReadOnlyList<(Guid Conversation, Guid Job)> jobs, CancellationToken token)
+    {
+        foreach (var (conversation, job) in jobs) await execJobs.CancelAsync(owner, conversation, job, token);
     }
 
     private sealed record LockedMember(Guid Id, Guid ConversationId, bool Retired, bool Running, Guid? ActiveRun);
@@ -776,27 +812,54 @@ internal sealed class SubagentStore(
     }
 
     /// <summary>
-    /// Retires a member (docs/execution.md#subagents): it is no longer resumable, addressable or listed; its pending wakes
-    /// go; its conversation stays as the parent's archived history. Deferred (marked requested) while one of its background
-    /// jobs is unsettled. Returns whether it retired now. The caller holds the member row or the sweep's lock.
+    /// Retires a member (docs/execution.md#subagents): it is no longer resumable, addressable or listed; every undelivered
+    /// wake of its conversation goes (messages held for it, notices from its children, its jobs' notices: nobody can act on
+    /// them); its conversation stays as the parent's archived history. While one of its background jobs is unsettled it is
+    /// marked (retirement requested, so the notices of the jobs it cancels wake nobody) and retires on a later pass, once
+    /// the jobs it returns, cancelled by the caller after commit (CancelJobsAsync), have settled. The caller holds the team
+    /// lock and the member row.
     /// </summary>
-    private static async Task<bool> RetireMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid member,
-        bool requested, CancellationToken token)
+    private static async Task<(bool Retired, Guid[] Jobs)> RetireMemberAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid member, Guid conversation, bool requested, CancellationToken token)
     {
-        await using var command = new NpgsqlCommand($"""
+        bool retired;
+        Guid[] jobs;
+        await using (var command = new NpgsqlCommand($"""
             WITH target AS (
-                SELECT m.id,m.owner_user_id,m.conversation_id,{JobsUnsettledSql("m")} AS deferred FROM team_members m
-                WHERE m.id=@member AND m.retired_at IS NULL),
+                SELECT m.id,{JobsUnsettledSql("m")} AS deferred FROM team_members m
+                WHERE m.id=@member AND m.owner_user_id=@owner AND m.retired_at IS NULL),
             marked AS (
                 UPDATE team_members m SET retired_at=CASE WHEN target.deferred THEN NULL ELSE clock_timestamp() END,
-                    retire_requested_at=CASE WHEN @requested THEN COALESCE(m.retire_requested_at,clock_timestamp()) ELSE m.retire_requested_at END
+                    retire_requested_at=CASE WHEN @requested OR target.deferred THEN COALESCE(m.retire_requested_at,clock_timestamp())
+                        ELSE m.retire_requested_at END
                 FROM target WHERE m.id=target.id
                 RETURNING m.retired_at IS NOT NULL AS retired)
-            SELECT retired FROM marked;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("member", member);
-        command.Parameters.AddWithValue("requested", requested);
-        return await command.ExecuteScalarAsync(token) is true;
+            SELECT retired,ARRAY(SELECT job.id FROM exec_jobs job WHERE job.conversation_id=@conversation AND job.owner_user_id=@owner
+                    AND job.status IN ('queued','running') AND NOT retired ORDER BY job.created_at,job.id)
+            FROM marked;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("member", member);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("conversation", conversation);
+            command.Parameters.AddWithValue("requested", requested);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return (false, []);
+            (retired, jobs) = (reader.GetBoolean(0), reader.GetFieldValue<Guid[]>(1));
+        }
+        if (retired)
+        {
+            await using var wakes = new NpgsqlCommand("""
+                WITH locked AS MATERIALIZED (
+                    SELECT id FROM conversation_wakes WHERE conversation_id=@conversation AND owner_user_id=@owner AND delivered_at IS NULL
+                    ORDER BY wake_at, created_at, id FOR UPDATE)
+                DELETE FROM conversation_wakes WHERE id IN (SELECT id FROM locked);
+                """, connection, transaction);
+            wakes.Parameters.AddWithValue("conversation", conversation);
+            wakes.Parameters.AddWithValue("owner", owner);
+            await wakes.ExecuteNonQueryAsync(token);
+        }
+        return (retired, jobs);
     }
 
     // ---- team send and team board ----
@@ -1648,7 +1711,7 @@ internal sealed class SubagentStore(
     /// <summary>
     /// Settles, cancels, reports and retires, for every account: a disabled owner's expired activation still ends. No new
     /// work starts here. Returns how long the worker may sleep before something becomes due without a signal: the active
-    /// interval while an activation is outstanding or a job notice unrouted, else until the earliest retirement.
+    /// interval while an activation is outstanding, else until the earliest retirement or reminder.
     /// </summary>
     internal async Task<TimeSpan?> ReconcileAsync(CancellationToken token)
     {
@@ -1663,37 +1726,22 @@ internal sealed class SubagentStore(
 
     private async Task<TimeSpan?> ReconcileOwnerAsync(Guid ownerUserId, CancellationToken token)
     {
-        // One batch: a listed owner whose work finished since the list was read costs this one round trip.
-        int routed;
+        // A listed owner whose work finished since the list was read costs this one round trip.
         bool outstanding;
-        bool unrouted;
         await using (var check = await OwnerDb.ScopeAsync(connectionString, ownerUserId, token))
         {
-            await using var batch = new NpgsqlBatch(check.Connection, check.Transaction);
-            var route = new NpgsqlBatchCommand(ConversationWakeStore.RouteTerminalChildJobWakesSql);
-            route.Parameters.AddWithValue("owner", ownerUserId);
-            batch.BatchCommands.Add(route);
-            // After the route: notices it skipped (locked, or beyond its batch) still wait.
-            var pending = new NpgsqlBatchCommand("SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE owner_user_id=@owner AND reported_at IS NULL),"
-                + ConversationWakeStore.UnroutedTerminalChildJobWakesSql);
-            pending.Parameters.AddWithValue("owner", ownerUserId);
-            batch.BatchCommands.Add(pending);
-            await using var reader = await batch.ExecuteReaderAsync(token);
-            while (reader.FieldCount == 0 && await reader.NextResultAsync(token)) { }
-            await reader.ReadAsync(token);
-            outstanding = reader.GetBoolean(0);
-            unrouted = reader.GetBoolean(1);
-            await reader.DisposeAsync();
-            routed = route.RecordsAffected;
+            await using var command = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM subagent_tasks WHERE owner_user_id=@owner AND reported_at IS NULL)", check.Connection, check.Transaction);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            outstanding = await command.ExecuteScalarAsync(token) is true;
         }
-        if (routed > 0) conversationWake.Signal();
         if (outstanding) await ReportOwnerAsync(ownerUserId, token);
         var retireIn = await RetireDueAsync(ownerUserId, token);
         // Expiry reminders of isolated members with unmerged work (SubagentWorktrees); a sent one is a new wake.
         var (reminded, remindIn) = await SubagentWorktrees.RemindDueAsync(connectionString, ownerUserId, token);
         if (reminded) conversationWake.Signal();
         if (remindIn is { } remind && (retireIn is null || remind < retireIn)) retireIn = remind < ActiveInterval ? ActiveInterval : remind;
-        return outstanding || unrouted ? ActiveInterval : retireIn;
+        return outstanding ? ActiveInterval : retireIn;
     }
 
     private async Task ReportOwnerAsync(Guid ownerUserId, CancellationToken token)
@@ -1864,6 +1912,7 @@ internal sealed class SubagentStore(
             }
         }
         var changedParents = new HashSet<Guid>();
+        var cancelJobs = new List<(Guid Conversation, Guid Job)>();
         foreach (var (member, team) in due)
         {
             // Under its team lock, rechecked: a message, an activation or a wait that arrived since keeps the member (the
@@ -1882,15 +1931,18 @@ internal sealed class SubagentStore(
                 if (!await reader.ReadAsync(token)) continue;
                 (conversation, parent) = (reader.GetGuid(0), reader.GetGuid(1));
             }
-            await DeleteLiveWakesAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversation, token);
-            if (await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, member, requested: false, token))
+            var retirement = await RetireMemberAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, member, conversation,
+                requested: false, token);
+            if (retirement.Retired)
             {
                 // Under the team lock: an isolated member's branch is parked or abandoned (SubagentWorktrees).
                 await SubagentWorktrees.SettleRetiredAsync(ownerDb.Connection, ownerDb.Transaction, member, token);
                 changedParents.Add(parent);
             }
             await ownerDb.CommitAsync(token);
+            cancelJobs.AddRange(retirement.Jobs.Select(job => (conversation, job)));
         }
+        await CancelJobsAsync(ownerUserId, cancelJobs, token);
         foreach (var parent in changedParents) broadcaster.NotifyDurableStateChanged(ownerUserId, parent);
         return next;
     }

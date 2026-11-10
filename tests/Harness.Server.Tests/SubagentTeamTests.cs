@@ -197,32 +197,6 @@ public sealed partial class SubagentStoreTests
         });
     }
 
-    [PostgreSqlFact]
-    public async Task InactivityRetiresFinishedMembersAndWaitsForTheirBackgroundJobs()
-    {
-        await WithStore(async f =>
-        {
-            var child = await f.Create();
-            await f.Complete(child, "Done.");
-            Assert.True(await f.Store.ReconcileAsync(f.Token) is { } delay && delay > TimeSpan.FromMinutes(50));
-            var job = Guid.NewGuid();
-            var tool = await f.Tool(await f.Running(new(child.Id, child.Conversation)), "exec");
-            await f.Execute("""
-                UPDATE runs SET status='succeeded' WHERE id=@child;
-                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,timeout_policy,timeout_seconds,status)
-                    VALUES(@job,@owner,@agent,@child_conversation,@child,@tool,'sleep 600','override',60,'queued');
-                UPDATE subagent_tasks SET created_at=created_at-interval '2 hours',reported_at=reported_at-interval '2 hours' WHERE id=@child;
-                UPDATE runs SET completed_at=completed_at-interval '2 hours' WHERE id=@child;
-                UPDATE team_members SET created_at=created_at-interval '2 hours' WHERE conversation_id=@child_conversation;
-                """, ("job", job), ("child", child.Id), ("child_conversation", child.Conversation), ("tool", tool));
-            await f.Store.ReconcileAsync(f.Token);
-            Assert.Equal("finished", await f.State(child.Handle)); // Deferred while its job runs.
-            await f.Execute("UPDATE exec_jobs SET status='cancelled',completed_at=clock_timestamp() WHERE id=@job", ("job", job));
-            await f.Store.ReconcileAsync(f.Token);
-            Assert.Equal("retired", await f.State(child.Handle));
-        });
-    }
-
     // A send and a retirement of the same member serialize on its row: the send either lands before the member retires
     // (and then defers nothing, as its wake is deleted with it) or sees it retired.
     [PostgreSqlFact]

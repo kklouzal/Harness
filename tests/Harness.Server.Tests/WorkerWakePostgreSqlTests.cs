@@ -87,56 +87,6 @@ public sealed partial class SubagentStoreTests
             finally { await worker.StopAsync(CancellationToken.None); }
         }, schema.ConnectionString, wake);
     }
-
-    // A job notice enqueued from a snapshot taken while the child ran, committed after the child was reported, stays in
-    // the child's conversation; only the route moves it, and its producer signals once committed.
-    [PostgreSqlFact]
-    public async Task AChildJobNoticeCommittedAfterTheReportWakesTheIdleWorkerToRouteIt()
-    {
-        await using var schema = await WorkerWake.Schema.CreateAsync("subagent_notice");
-        using var wake = new SubagentWakeSignal();
-        await WithStore(async f =>
-        {
-            var child = await f.Create();
-            var job = Guid.NewGuid();
-            await f.Execute("""
-                UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child;
-                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
-                    provider_call_id,command,status,exit_code,requested_at,started_at,completed_at)
-                VALUES(@job,@owner,@agent,@child_conversation,@child,1,1,'detached-job','command','succeeded',0,
-                    clock_timestamp(),clock_timestamp(),clock_timestamp());
-                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,
-                    command,steer_on_complete,status,started_at,completed_at,error)
-                VALUES(@job,@owner,@agent,@child_conversation,@child,@job,'command',true,'cancelled',
-                    clock_timestamp(),clock_timestamp(),'Cancellation requested');
-                """, ("child", child.Id), ("child_conversation", child.Conversation), ("job", job));
-            using var conversationWake = new ConversationWakeSignal();
-            var wakes = new ConversationWakeStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"),
-                conversationWake, subagentWake: wake);
-            await using var connection = await f.Open();
-            await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, f.Token);
-            await using (var snapshot = new NpgsqlCommand("SELECT 1", connection, transaction))
-                await snapshot.ExecuteScalarAsync(f.Token);
-            await f.Finish(child, "succeeded", "Done.");
-            await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
-            await f.Store.ReconcileAsync(f.Token);
-            Assert.Equal(1L, await f.WakeCount(child.Id));
-            using var worker = StartableWorker(f, wake);
-            await worker.StartAsync(f.Token);
-            try
-            {
-                await Task.Delay(WorkerWake.Settle, f.Token);
-                Assert.True(await wakes.EnqueueExecCompletionAsync(connection, transaction, job, f.Parent.OwnerUserId,
-                    child.Conversation, "command", "cancelled", DateTime.UtcNow, null, "Cancellation requested", 0, 0, f.Token));
-                await transaction.CommitAsync(f.Token);
-                wakes.ChildJobNoticeCommitted();
-                await WorkerWake.UntilAsync(async () => await f.Scalar(
-                    "SELECT conversation_id FROM conversation_wakes WHERE kind='exec_job' AND source_id=@job", ("job", job)) is Guid routed
-                    && routed == f.Parent.ConversationId, "the routed job notice", f.Token);
-            }
-            finally { await worker.StopAsync(CancellationToken.None); }
-        }, schema.ConnectionString, wake);
-    }
 }
 
 public sealed partial class GoalLedgerDynamicWorkerTests

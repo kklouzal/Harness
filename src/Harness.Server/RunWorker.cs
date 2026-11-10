@@ -3537,7 +3537,8 @@ internal sealed class RunWorker(
             if (context.ToolPolicy is { } policy)
             {
                 var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
-                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode, context.Claim.DisabledTools),
+                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode, context.Claim.DisabledTools,
+                    context.Claim.IsSubagent),
                     PolicyOperation(call, mcpTarget, nodeRoute), cancellationToken);
                 if (decision.Refusal is { } refusal)
                 {

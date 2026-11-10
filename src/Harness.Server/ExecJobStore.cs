@@ -106,10 +106,9 @@ internal sealed class ExecJobStore(
             // Keep acknowledgement and metadata in the same transaction; do not
             // add a fallible database read after cancellation has committed.
             result = result with { Capacity = await _scheduling.ReadCapacityAsync(connection, transaction, ownerId, token) };
-            var childNotice = false;
             if (conversationWakeStore is not null)
             {
-                childNotice = await conversationWakeStore.EnqueueExecCompletionAsync(
+                await conversationWakeStore.EnqueueExecCompletionAsync(
                     connection,
                     transaction,
                     result.JobId,
@@ -131,7 +130,6 @@ internal sealed class ExecJobStore(
             wakeSignal.SignalCompleted(jobId);
             wakeSignal.Signal();
             conversationWakeSignal?.Signal();
-            if (childNotice) conversationWakeStore!.ChildJobNoticeCommitted();
             deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
             return result;
         }

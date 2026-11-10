@@ -110,9 +110,11 @@ public sealed class CodingContractTests
             Assert.False(tool.GetProperty("function").GetProperty("strict").GetBoolean());
     }
 
-    private static ToolPolicyDecision Plan(string tool, params string[] paths) => PlanModeToolPolicy.Evaluate(
+    private static ToolPolicyDecision Plan(string tool, params string[] paths) => Plan(false, tool, paths);
+
+    private static ToolPolicyDecision Plan(bool member, string tool, params string[] paths) => PlanModeToolPolicy.Evaluate(
         new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), $"/srv/projects/{Guid.NewGuid():D}/worktrees/{Conversation:D}", Guid.NewGuid(),
-            CodingMode.Plan),
+            CodingMode.Plan, Member: member),
         new(tool, null, paths.Select(path => new ToolPathAccess(path, PathAccess.Write)).ToArray()));
 
     [Fact]
@@ -168,6 +170,29 @@ public sealed class CodingContractTests
         Assert.DoesNotContain("no GitHub upstream", upstream);
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
         Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
+    }
+
+    // A subagent member has no ask_user: its Plan-mode notice and refusals send it to its parent. The root's texts are
+    // pinned byte for byte (its cached context and token count stay as they were).
+    [Fact]
+    public void PlanModeSendsAMemberToItsParentAndKeepsTheRootsText()
+    {
+        const string RootSentence = "When the plan is ready, call ask_user with intent request_build_mode to ask the user to switch to " +
+            "Build mode (they get a Switch to Build control; the Plan/Build toggle and /build also switch).\n[/Harness coding notice]";
+        Assert.EndsWith("exec runs with the worktree read-only (only .harness/plans, .home and .tmp are writable). " + RootSentence,
+            CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [])!);
+        var member = CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], member: true)!;
+        Assert.DoesNotContain("ask_user", member, StringComparison.Ordinal);
+        Assert.EndsWith("writable). When the plan is ready, tell your parent (team send to: parent, or your report); only the user " +
+            "switches to Build mode.\n[/Harness coding notice]", member);
+        Assert.Equal("git_checkpoint was not run: this conversation is in Plan mode, which does not change the branch or files. Ask the user " +
+            "to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.", Plan(GitTools.CheckpointName).Refusal!.Error);
+        foreach (var refusal in new[] { Plan(true, GitTools.SyncName), Plan(true, FileTools.EditName, "src/app.cs") })
+        {
+            Assert.DoesNotContain("ask_user", refusal.Refusal!.Error, StringComparison.Ordinal);
+            Assert.Contains("ask your parent (team send to: parent) to have the user switch to Build mode", refusal.Refusal.Error,
+                StringComparison.OrdinalIgnoreCase);
+        }
     }
 
     [Fact]

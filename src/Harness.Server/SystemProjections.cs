@@ -96,9 +96,6 @@ internal static class SystemProjections
             WHERE account.id IN (SELECT owner_user_id FROM subagent_tasks WHERE reported_at IS NULL)
                -- Live members retire after inactivity (SubagentStore.ReconcileAsync).
                OR account.id IN (SELECT owner_user_id FROM team_members WHERE retired_at IS NULL)
-               OR account.id IN (SELECT wake.owner_user_id FROM conversation_wakes wake
-                    WHERE wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
-                      AND EXISTS (SELECT 1 FROM team_members task WHERE task.conversation_id=wake.conversation_id))
             ORDER BY account.id
             $fn$;
         CREATE OR REPLACE FUNCTION harness_owners_with_device_jobs() RETURNS SETOF uuid

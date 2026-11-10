@@ -280,8 +280,9 @@ public sealed class ConversationWakePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // Plan section 8: a member's job notifies the member, running (at a boundary) or idle (it wakes it), never its parent.
     [PostgreSqlFact]
-    public async Task ChildJobCompletionRoutesToActiveChildOrTerminalChildsParent()
+    public async Task ChildJobCompletionGoesToTheChildRunningOrIdle()
     {
         await VerifyChildJobCompletionRouteAsync(childTerminal: false);
         await VerifyChildJobCompletionRouteAsync(childTerminal: true);
@@ -325,35 +326,39 @@ public sealed class ConversationWakePostgreSqlTests
                 await transaction.CommitAsync(token);
             }
             var candidate = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
-            var expectedConversation = childTerminal ? conversation : childConversation;
-            var expectedRun = childTerminal ? run : child;
-            Assert.Equal(expectedConversation, candidate.ConversationId);
-            Assert.Equal(expectedRun, candidate.ActiveRunId);
+            Assert.Equal(childConversation, candidate.ConversationId);
+            Assert.Equal(childTerminal ? null : child, candidate.ActiveRunId);
             var wake = Assert.Single(candidate.Wakes);
             Assert.Equal("exec_job", wake.Kind);
-            Assert.NotNull(await store.ReserveSteeringAsync(owner.Id, wake.Id, expectedRun, token));
+            if (!childTerminal) Assert.NotNull(await store.ReserveSteeringAsync(owner.Id, wake.Id, child, token));
             await using (var verify = new NpgsqlCommand("SELECT conversation_id FROM exec_jobs WHERE id=@job", connection))
             {
                 verify.Parameters.AddWithValue("job", job);
                 Assert.Equal(childConversation, await verify.ExecuteScalarAsync(token));
             }
-            // If delivery was reserved for a live child but it ended first, its
-            // undelivered notice must not manufacture another child run.
+            // If delivery was reserved for a live child but it ended first, the reservation ends with the run (as in any
+            // conversation): the member is resumable, so the undelivered notice now wakes it.
             if (!childTerminal)
             {
                 await using var finish = new NpgsqlCommand("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@child", connection);
                 finish.Parameters.AddWithValue("child", child);
                 await finish.ExecuteNonQueryAsync(token);
-                Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
-                Assert.Null(await store.TryQueueDueRunAsync(owner.Id, childConversation, "llama.cpp", null, DateTime.UtcNow, token));
+                var idle = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
+                Assert.Equal((childConversation, (Guid?)null), (idle.ConversationId, idle.ActiveRunId));
             }
             else
             {
+                // A Stop of the root revokes the idle member's notice with the activation that started the job.
                 await using var transaction = await connection.BeginTransactionAsync(token);
                 Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
                     owner.Id, run, token, suppressAutonomousWakes: true));
                 await transaction.CommitAsync(token);
                 Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+                await using var conversations = new NpgsqlCommand(
+                    "SELECT count(*) FROM conversation_wakes WHERE source_id=@job AND conversation_id=@child_conversation", connection);
+                conversations.Parameters.AddWithValue("job", job);
+                conversations.Parameters.AddWithValue("child_conversation", childConversation);
+                Assert.Equal(1L, await conversations.ExecuteScalarAsync(token));
             }
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
@@ -365,7 +370,11 @@ public sealed class ConversationWakePostgreSqlTests
         using var cancellation = new RunCancellationCoordinator();
         using var wakeSignal = new ConversationWakeSignal();
         using var broadcaster = new AssistantDeltaBroadcaster();
-        var children = new SubagentStore(config, cancellation, wakeSignal, broadcaster);
+        using var jobWake = new ExecJobWakeSignal();
+        using var jobCancellation = new ExecJobCancellationCoordinator();
+        // Only creation here: no retirement, so the job store's workspace is never touched.
+        var children = new SubagentStore(config, cancellation, wakeSignal, broadcaster,
+            new ExecJobStore(config, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), jobWake, broadcaster, jobCancellation));
         var parent = await ClaimAsync(connectionString, parentRun);
         var started = await SubagentTestSupport.CreateAndStartAsync(children, config, connectionString, parent, creationTool,
             "Review bounded work", "Inspect the assigned code and report evidence.", TestContext.Current.CancellationToken);

@@ -133,6 +133,17 @@ public sealed class SubagentToolsTests
             JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }))
     ];
 
+    // The schema-10 catalogues as this build's tool lists would have been then: chat root and child (ask_user with the child
+    // text, no team), and the coding variants with the plain git tools (a child got git_inspect only).
+    internal static (HarnessToolDefinition[] Root, HarnessToolDefinition[] Child, HarnessToolDefinition[] CodingRoot,
+        HarnessToolDefinition[] CodingChild) ScheduleTenCatalogues()
+    {
+        var root = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name)).Concat(ScheduleTenDelegationTools).ToArray();
+        var child = HarnessToolCatalog.ChildTools.Where(tool => tool.Name != SubagentTools.TeamName)
+            .Append(AskUserTool.ToolDefinition with { Description = ScheduleTenChildAskUserDescription }).ToArray();
+        return (root, child, [.. root, .. GitTools.Definitions], [.. child, .. GitTools.ChildDefinitions]);
+    }
+
     internal static int ToolBytes(IReadOnlyList<HarnessToolDefinition> tools)
     {
         using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("m", [], false, 1, tools: tools));
@@ -151,6 +162,17 @@ public sealed class SubagentToolsTests
         Assert.True(after <= releaseOne, $"subagent+team serialize to {after} bytes; release 1's took {releaseOne}.");
         // The whole root catalogue therefore does not grow either; a child's has team and no longer ask_user.
         Assert.True(ToolBytes(HarnessToolCatalog.ChildTools) < ToolBytes(HarnessToolCatalog.All));
+    }
+
+    // Live GB10 runs repeated a send without message on the generic refusal; the refusal now shows the call to make.
+    [Theory]
+    [InlineData("{\"action\":\"send\",\"to\":\"checker-2\",\"wake\":true}")]
+    [InlineData("{\"to\":\"checker-2\",\"message\":\"  \"}")]
+    public void ASendWithoutMessageIsRefusedWithTheCallToMake(string json)
+    {
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, json, out _, out var error));
+        Assert.Equal("team send needs message, the text to deliver; nothing was sent. Call it as " +
+            "{\"action\":\"send\",\"to\":\"checker-2\",\"message\":\"...\"}.", error);
     }
 
     [Fact]

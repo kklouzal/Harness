@@ -2032,7 +2032,8 @@ try {
         ['docs-sweep-3Docs sweep', 'Queued', '0 / 0 tok', '—output rate unknown', false, null],
         ['parser-audit-1Parser audit', 'Running', '12.3k / 950 tok', '42.3 tok/s', false, null],
         ['lexer-tests-2Lexer tests', 'Finished · retires', '12.3k / 950 tok', '61 tok/s', true, null]])
-      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 2 active')
+      // The listed members' tokens together.
+      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 2 active · 24.6k / 1.9k tok')
       assert.equal(await list.getByRole('toolbar', { name: 'Main and subagents' }).count(), 1)
       // Finished entries are dimmed with a muted (AA) text colour, never lowered opacity.
       const [finished, activeColor] = await Promise.all([entry(page, 'Lexer tests'), entry(page, 'Parser audit')].map(item =>
@@ -2188,7 +2189,7 @@ try {
       const status = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-status')
       assert.equal(await status('token-probe-5').getAttribute('title'), 'Asked grammar-check-4 a question and waits for its reply.')
       assert.equal(await status('grammar-check-4').getAttribute('title'), 'Waits for the reports of its own subagents.')
-      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 3 active')
+      assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 3 active · \S+ \/ \S+ tok$/)
       // Keyboard order is the tree's flat order.
       await entry(page, 'Main').focus()
       for (const expected of ['fuzz-run-6', 'docs-sweep-3', 'parser-audit-1', 'grammar-check-4']) {

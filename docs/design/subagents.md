@@ -1,11 +1,11 @@
-# Subagent teams: as-built design (releases 1-3)
+# Subagent teams: as-built design
 
 Status: releases 1-4 of the owner-approved plan [`review/subagents/plan.md`](../../review/subagents/plan.md) (revision 4),
 schema 11 (release 1), 13 (releases 2 and 3; implementation record
 [`review/subagents/implementation-r23.md`](../../review/subagents/implementation-r23.md)) and 14 (release 4,
-[`review/subagents/implementation-r4.md`](../../review/subagents/implementation-r4.md)). User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
+[`review/subagents/implementation-r4.md`](../../review/subagents/implementation-r4.md)), and 15 (plan-conformance audit fixes,
+[`review/subagents/plan-audit-fixes.md`](../../review/subagents/plan-audit-fixes.md)). User-facing behavior: [Subagents](../execution.md#subagents); API: [api.md](../api.md#subagent-list);
 implementation record, deviations and measurements: [`review/subagents/implementation-r1.md`](../../review/subagents/implementation-r1.md).
-Later releases (siblings and the board, nesting, isolated worktrees) build on the structures below.
 
 ## Objective
 
@@ -21,7 +21,9 @@ names the cost it avoids.
 | `team_messages` | message, written once | team, sender conversation, `reply_to` (release 2), body |
 | `team_message_deliveries` | recipient of a message | recipient conversation, **authority run**, `wake` |
 | `team_waits` | pending `team wait` | waiting run, receipt, mode `any`/`all`, timeout |
-| `subagent_settings` | instance | the five release-1 limits and a revision |
+| `team_board_reads` | agent (conversation) | the highest board post already digested in its status or read with `team board` (release 2) |
+| `team_notices` | Harness notice (release 4) | recipient conversation, **authority run**, `wake` (an expiry reminder wakes; a parked-branch notice does not) |
+| `subagent_settings` | instance | the ten limits (plan section 5) and a revision |
 
 A board post (release 2) is a message without deliveries. Delivery reuses `conversation_wakes`: kind `agent_message`
 (source: the delivery) and kind `team_wait` (source: the wait's receipt). The member row is written before any message of
@@ -43,11 +45,18 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
    run failed or cancelled, scope epoch moved, activation time limit).
 4. **End.** Settlement and reports as in schema 10 (`ReconcileOwnerAsync`), per activation. Silent (reported, no wake):
    an activation that ended with `team wait` (`ended_waiting`), or one its parent cancelled or whose creation was rewound.
-5. **Retirement** (`RetireDueAsync`, same worker): a member with no unsettled or unreported activation, no wait and no
-   waking message retires when its last activity is older than the setting, when retirement was requested, or when its
-   creation receipt is hidden; deferred while a background job of its conversation is unsettled. Retirement deletes its
-   undelivered messages, wait and timeout and sets `retired_at`; the conversation stays (owner rule, plan revision 4). The
-   worker sleeps until the next retirement is due (`ReconcileAsync` returns the delay).
+5. **Retirement** (`RetireDueAsync`, same worker): a member with no unsettled or unreported activation, no wait, no
+   waking message and no report or job notice about to wake it retires when its last activity is older than the setting,
+   when retirement was requested, or when its creation receipt is hidden. Its background jobs are cancelled first, through
+   the job store's own cancellation path (`ExecJobStore.CancelAsync`, after the retirement decision commits; the member is
+   marked `retire_requested_at`, so the cancellation notices wake nobody), and it retires on a later pass once they have
+   settled. Retirement deletes every undelivered wake of its conversation (held messages, its wait and timeout, notices
+   from its children, its jobs' notices: nobody can act on them) and sets `retired_at`; the conversation stays (owner rule,
+   plan revision 4). The worker sleeps until the next retirement or reminder is due (`ReconcileAsync` returns the delay).
+6. **Background jobs** (schema 15). A member's job notifies the member: at its next boundary while it runs, and as a wake
+   (an activation under the usual slot and admission rules) while it is idle, like a message. The notice stands while the
+   activation that started the job does (`harness_activation_live`), so a Stop of the root revokes it. Schema 14 moved a
+   notice to the parent once the member's run had ended; schema 15's migration moved those still pending back.
 
 ## Waits
 
@@ -91,7 +100,7 @@ depth class (`SubagentTools.MemberSystemPrompt`).
 **Messaging.** `team send` reaches the sender's parent (`parent` or its handle), children (`children` = active ones, or
 handles) and siblings (handles; authority: the run that authorized the sender's activation, which is in the shared
 parent's conversation). Anyone else is refused per recipient (`not_sent`) and pointed at the board. `team board` posts to
-the whole team (numbered); a reply (`reply_to`) is also delivered to the post's author as an agent message, without a wake
+the whole team (numbered); a reply (`to: "#n"`) is also delivered to the post's author as an agent message, without a wake
 unless `wake: true`. Posts are never pushed otherwise: an agent's next status frame carries one line per new post (at most
 8, then a count), the children waiting for its reply, and the team's token use when a budget is set
 (`SubagentStore.TeamStatusAsync`, appended to the frame that is recorded with the run's input; the read position advances
@@ -186,6 +195,3 @@ branch records then follow the ordinary rule (a branch whose conversation is gon
 `reconcile`; a parked branch goes with its parent conversation). Restarts lose nothing: every mark is durable, a crash
 mid-merge leaves `squash` in progress for continue or abort, and the sweep and maintenance resume where they were.
 
-## Later releases
-
-- Release 4 (isolated worktrees): built, above.
