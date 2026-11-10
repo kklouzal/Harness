@@ -28,7 +28,18 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
         """;
 
     [Fact]
-    public async Task TwoChildrenWaitAllAQuestionAndAResumeAgainstALiveModel()
+    public Task TwoChildrenWaitAllAQuestionAndAResumeAgainstALiveModel() =>
+        RunScenarioAsync(output, Request, null, async (cs, token) =>
+            Assert.True(await ScalarAsync<long>(cs, "SELECT count(*) FROM team_members", token) >= 2));
+
+    /// <summary>
+    /// Runs <paramref name="request"/> as the user's turn in a new chat conversation against the live model, with the real
+    /// workers, until nothing can run, then records each conversation's activations, tokens and tool calls (name:action, !
+    /// for a failed one), every failed call with its arguments, and the final answer; <paramref name="verify"/> checks the
+    /// outcome. <paramref name="settings"/>: subagent settings to set first (an UPDATE's SET list), or null.
+    /// </summary>
+    internal static async Task RunScenarioAsync(ITestOutputHelper output, string request, string? settings,
+        Func<string, CancellationToken, Task> verify)
     {
         var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
         var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
@@ -50,6 +61,11 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
                     "UPDATE providers SET type='tensorfold', request_timeout_seconds=600 WHERE model=@model", connection);
                 provider.Parameters.AddWithValue("model", model!);
                 Assert.True(await provider.ExecuteNonQueryAsync(token) >= 1);
+                if (settings is not null)
+                {
+                    await using var limits = new NpgsqlCommand($"UPDATE subagent_settings SET {settings}", connection);
+                    await limits.ExecuteNonQueryAsync(token);
+                }
             }
             await using var factory = new DatabaseApplicationFactory(cs, owner, workspace, services =>
             {
@@ -62,7 +78,7 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             factory.Services.GetRequiredService<ServerRecoveryReadiness>().MarkJobsRecovered();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
-                new { content = Request, requestId = "live-scenario" }, token))
+                new { content = request, requestId = "live-scenario" }, token))
                 Assert.Equal(System.Net.HttpStatusCode.Accepted, admitted.StatusCode);
 
             // Done when nothing is queued or running and no wake can start a run, for a quiet interval.
@@ -86,7 +102,8 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             await using var summary = new NpgsqlCommand("""
                 SELECT COALESCE(m.handle,'root'),count(DISTINCT r.id),COALESCE(sum(r.prompt_tokens),0),COALESCE(sum(r.completion_tokens),0),
                     COALESCE(sum(extract(epoch FROM r.completed_at-r.started_at)),0)::numeric(10,1),
-                    (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(te.provider_arguments_json::jsonb->>'action',''), ' ' ORDER BY te.sequence)
+                    (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(te.provider_arguments_json::jsonb->>'action','')
+                        || CASE WHEN te.status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY te.sequence)
                         FROM tool_executions te WHERE te.conversation_id=c.id),
                     string_agg(DISTINCT r.status, ',')
                 FROM conversations c JOIN runs r ON r.conversation_id=c.id LEFT JOIN team_members m ON m.conversation_id=c.id
@@ -101,7 +118,16 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
                 """, read);
             final.Parameters.AddWithValue("c", conversation.Id);
             Record(output, "Final answer: " + (await final.ExecuteScalarAsync(token) as string ?? "(none)"));
-            Assert.True(await ScalarAsync<long>(cs, "SELECT count(*) FROM team_members", token) >= 2);
+            await using (var failed = new NpgsqlCommand("""
+                SELECT COALESCE(m.handle,'root'),te.provider_tool_name,COALESCE(te.provider_arguments_json,''),te.status,COALESCE(te.error,'')
+                FROM tool_executions te LEFT JOIN team_members m ON m.conversation_id=te.conversation_id
+                WHERE te.status<>'succeeded' ORDER BY te.requested_at,te.sequence;
+                """, read))
+            await using (var reader = await failed.ExecuteReaderAsync(token))
+                while (await reader.ReadAsync(token))
+                    Record(output, $"  {reader.GetString(0)} {reader.GetString(1)} {reader.GetString(2)} -> {reader.GetString(3)}: " +
+                        TextBounds.Truncate(reader.GetString(4).ReplaceLineEndings(" "), 300));
+            await verify(cs, token);
         }
         finally
         {
@@ -118,7 +144,7 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             File.AppendAllText(path, line + Environment.NewLine);
     }
 
-    private static async Task<T> ScalarAsync<T>(string cs, string sql, CancellationToken token)
+    internal static async Task<T> ScalarAsync<T>(string cs, string sql, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(cs);
         await connection.OpenAsync(token);
