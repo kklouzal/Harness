@@ -9,6 +9,8 @@ internal static class ExecSandbox
     internal const string IdentityArgument = "--identity";
 
     private const string SetsidPath = "/usr/bin/setsid";
+    private const string EnvPath = "/usr/bin/env";
+    internal const string DiagnosticsVariable = "DOTNET_EnableDiagnostics";
     private const int OPath = 0x200000;
     private const int OCloexec = 0x80000;
     private const int PrSetNoNewPrivileges = 38;
@@ -168,14 +170,22 @@ internal static class ExecSandbox
         return startInfo;
     }
 
-    // Managed fallback: --harness-exec-sandbox [--policy ...] WORKSPACE setsid TARGET ARG...
+    // Managed fallback: env DOTNET_EnableDiagnostics=0 dotnet Harness.Server.dll --harness-exec-sandbox [--policy ...]
+    // WORKSPACE setsid TARGET ARG...
+    // The sandbox runtime replaces itself with its target (execv), so its shutdown never runs, and the debugger pipes and
+    // diagnostic socket it would create in TMPDIR at startup stay behind for every launch (the server's upstream git, the
+    // fallback's exec and git). Nothing attaches to it, so it starts without them. env sets that for the sandbox runtime
+    // alone, whatever environment the caller gives the start afterwards (git and exec replace it whole); Run removes it
+    // again before the exec, so the target never sees it.
     private static ProcessStartInfo ManagedStartInfo(string workingDirectory, ExecSandboxPolicy? policy)
     {
         var assemblyPath = typeof(ExecSandbox).Assembly.Location;
         if (string.IsNullOrWhiteSpace(assemblyPath) || !Path.IsPathFullyQualified(assemblyPath))
             throw new InvalidOperationException("Harness server assembly path is unavailable for sandboxed execution.");
 
-        var startInfo = BaseStartInfo(workingDirectory, ResolveDotnetHost());
+        var startInfo = BaseStartInfo(workingDirectory, EnvPath);
+        startInfo.ArgumentList.Add(DiagnosticsVariable + "=0");
+        startInfo.ArgumentList.Add(ResolveDotnetHost());
         startInfo.ArgumentList.Add(assemblyPath);
         startInfo.ArgumentList.Add(InvocationArgument);
         policy?.AppendArguments(startInfo.ArgumentList);
@@ -246,6 +256,10 @@ internal static class ExecSandbox
         try
         {
             ApplyLandlock(workspace, rules, denyNetwork);
+            // ManagedStartInfo's setting for this runtime only. execv passes the C environment, which
+            // Environment.SetEnvironmentVariable does not change on Unix.
+            if (Unsetenv(DiagnosticsVariable) != 0)
+                ThrowLastError("Could not remove the sandbox's diagnostics setting");
             return Exec(executable, arguments[(index + 1)..]);
         }
         catch (Exception exception)
@@ -514,6 +528,11 @@ internal static class ExecSandbox
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "free")]
     private static extern void Free(IntPtr pointer);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "unsetenv", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Unsetenv(string name);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "execv", SetLastError = true, CharSet = CharSet.Ansi,
