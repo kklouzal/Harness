@@ -140,7 +140,7 @@ const groupBinding = { id: bindingId, accountId, accountName: 'Primary', channel
   projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true,
   nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp,
   allowedUsers: [{ id: 'allowed-0', nativeUserId: 'member', displayName: null, enabled: true, createdAt: stamp, updatedAt: stamp }],
-  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent' }
+  disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false }
 
 let server, browser, ownsHtml = false
 const results = []

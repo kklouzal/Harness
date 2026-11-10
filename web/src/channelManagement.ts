@@ -160,6 +160,8 @@ export type ChannelBinding = NodeAssignment & {
   activeMemory: boolean
   /** Summarize with the model: the agent's setting, or this binding's override. */
   activeMemorySummarize: BindingSummarize
+  /** A multi-user binding whose agent may look up its memory (memory_search, memory_get, memory_list); off by default. */
+  allowMemoryLookups: boolean
 }
 
 /**
@@ -454,7 +456,8 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)
         || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))
         || typeof item.activeMemory !== 'boolean' || !isOneOf(BINDING_SUMMARIZE_VALUES, item.activeMemorySummarize)
-        || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, disabledTools: item.disabledTools as string[] }).available) {
+        || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, disabledTools: item.disabledTools as string[] }).available
+        || typeof item.allowMemoryLookups !== 'boolean' || item.allowMemoryLookups && !item.multiUser) {
       throw new Error('Channel bindings response is invalid.')
     }
     const userIds = new Set<string>()
@@ -517,6 +520,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       disabledTools: item.disabledTools as string[],
       activeMemory: item.activeMemory,
       activeMemorySummarize: item.activeMemorySummarize,
+      allowMemoryLookups: item.allowMemoryLookups,
     }
   })
 }

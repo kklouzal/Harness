@@ -163,7 +163,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
-    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+    nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
     allowedUsers: [{ id: 'allowed', nativeUserId: 'user', displayName: 'User', enabled: true, createdAt: timestamp, updatedAt: timestamp }],
   }])
@@ -193,7 +193,7 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
     channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.multiUser, true)
@@ -205,6 +205,26 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     assert.throws(() => decodeChannelBindings([{ ...base, multiUser: invalid }]), /bindings response is invalid/)
 })
 
+test('memory lookups are a strict boolean flag that only a multi-user binding can have', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
+    agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
+    displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
+    nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
+    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: true,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
+  }
+  assert.equal(decodeChannelBindings([base])[0]?.allowMemoryLookups, true)
+  assert.equal(decodeChannelBindings([{ ...base, allowMemoryLookups: false }])[0]?.allowMemoryLookups, false)
+  assert.equal(decodeChannelBindings([{ ...base, multiUser: false, allowMemoryLookups: false }])[0]?.allowMemoryLookups, false)
+  assert.throws(() => decodeChannelBindings([{ ...base, multiUser: false }]), /bindings response is invalid/)
+  for (const invalid of [undefined, null, 0, 1, 'false', 'true'])
+    assert.throws(() => decodeChannelBindings([{ ...base, allowMemoryLookups: invalid }]), /bindings response is invalid/)
+})
+
 test('voice coalescing is a strict boolean flag of voice bindings', () => {
   const base = {
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
@@ -214,7 +234,7 @@ test('voice coalescing is a strict boolean flag of voice bindings', () => {
     nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single',
     channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   assert.equal(decodeChannelBindings([base])[0]?.voiceCoalescing, true)
@@ -237,7 +257,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
     channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
-    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent',
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, disabledTools: [], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
   }
   const [binding] = decodeChannelBindings([base])
@@ -348,7 +368,7 @@ test('bindings carry the tools switched off for them, as strings', () => {
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
     multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
-    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'], activeMemory: false, activeMemorySummarize: 'agent',
+    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: ['exec', 'ssh'], activeMemory: false, activeMemorySummarize: 'agent', allowMemoryLookups: false,
   }])
   assert.ok(binding)
   assert.deepEqual(binding.disabledTools, ['exec', 'ssh'])
@@ -363,7 +383,7 @@ test('bindings carry active memory, which is never on for a multi-user binding o
     nativeScopeId: 'server', nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
     multiUser: false, voiceCoalescing: false, nodeRestricted: true, showThinking: true, showTokenUsage: true, projectId: null, projectName: null,
     attachDiff: false, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 0,
-    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: [], activeMemory: true, activeMemorySummarize: 'off',
+    createdAt: '2026-11-06T00:00:00Z', updatedAt: '2026-11-06T00:00:00Z', allowedUsers: [], disabledTools: [], activeMemory: true, activeMemorySummarize: 'off', allowMemoryLookups: false,
   }])
   assert.ok(binding)
   assert.deepEqual([binding.activeMemory, binding.activeMemorySummarize], [true, 'off'])
