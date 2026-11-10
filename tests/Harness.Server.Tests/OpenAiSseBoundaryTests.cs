@@ -136,6 +136,38 @@ public sealed class OpenAiSseBoundaryTests
         }
     }
 
+    // Events are parsed in place from one reused frame buffer. A frame's document is still read after a
+    // subscriber awaits (the tool call and finish follow the content), so neither the next event nor a
+    // read that reuses the transport buffer may overwrite that frame before its document is disposed.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(64)]
+    [InlineData(8192)]
+    public async Task AFrameStaysIntactWhileItsDocumentIsInUse(int chunk)
+    {
+        static string Event(int index) =>
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"part" + index + " \",\"tool_calls\":[{\"index\":" + index
+            + ",\"id\":\"call" + index + "\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"n\\\":" + index
+            + "}\"}}]},\"finish_reason\":" + (index == 2 ? "\"tool_calls\"" : "null") + "}]}\n\n";
+        var wire = Encoding.UTF8.GetBytes(Event(0) + Event(1) + Event(2) + Done);
+        var seen = new List<string>();
+        var turn = await OpenAiChatStreamParser.ParseAsync(new ScribblingStream(wire, chunk),
+            async (delta, _) =>
+            {
+                seen.Add("c:" + delta);
+                await Task.Delay(1, TestContext.Current.CancellationToken);
+            },
+            onToolCallStarted: async (call, _) =>
+            {
+                seen.Add("t:" + call.Id);
+                await Task.Yield();
+            });
+        Assert.Equal(["c:part0 ", "t:call0", "c:part1 ", "t:call1", "c:part2 ", "t:call2"], seen);
+        Assert.Equal("part0 part1 part2 ", turn.Content);
+        Assert.Equal([("call0", "{\"n\":0}"), ("call1", "{\"n\":1}"), ("call2", "{\"n\":2}")],
+            turn.ToolCalls.Select(call => (call.Id, call.ArgumentsJson)));
+    }
+
     // Every SSE line must be strict UTF-8, comments included, whichever way reads split
     // it; nothing of the bad line or after it reaches the run.
     [Theory]
@@ -201,6 +233,17 @@ public sealed class OpenAiSseBoundaryTests
     }
 
     private const string Done = "data: [DONE]\n\n";
+
+    // Fills the whole caller buffer with junk before each short read, so bytes the parser kept
+    // referring to inside it (instead of copying) would change under it.
+    private sealed class ScribblingStream(byte[] bytes, int chunkSize) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            buffer.Span.Fill((byte)'#');
+            return base.ReadAsync(buffer[..Math.Min(buffer.Length, chunkSize)], cancellationToken);
+        }
+    }
 
     private sealed class ShortReadStream(byte[] bytes, int chunkSize) : MemoryStream(bytes)
     {
