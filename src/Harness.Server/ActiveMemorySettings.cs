@@ -6,14 +6,14 @@ using NpgsqlTypes;
 /// <summary>
 /// Active memory settings (docs/memory.md#active-memory, design section 2). An agent sets on/off (default off), summarize
 /// with the model (default on) and past conversations (default off). A Cloak binding overrides on/off for its conversations
-/// (default off) and may override summarize; a multi-user binding, or one whose memory_search tool is switched off, can
-/// never have it on. Web conversations follow the agent.
+/// (default off) and may override summarize; a binding whose memory_search tool is switched off can never have it on, and
+/// a multi-user binding only while it allows memory lookups (MultiUserMemoryLookups). Web conversations follow the agent.
 /// </summary>
 internal static class ActiveMemorySettings
 {
     internal sealed record Agent(bool Enabled, bool Summarize, bool PastConversations);
 
-    internal sealed record Binding(bool Enabled, bool? Summarize, bool MultiUser, IReadOnlyList<string> DisabledTools);
+    internal sealed record Binding(bool Enabled, bool? Summarize, bool MultiUser, bool AllowMemoryLookups, IReadOnlyList<string> DisabledTools);
 
     internal sealed record Resolved(bool Enabled, bool Summarize, bool PastConversations);
 
@@ -22,12 +22,12 @@ internal static class ActiveMemorySettings
     internal const string SummarizeOff = "off";
 
     /// <summary>Whether a binding can have active memory at all (the UI greys both controls otherwise).</summary>
-    internal static bool Available(bool multiUser, IEnumerable<string> disabledTools) =>
-        !multiUser && !disabledTools.Contains(MemoryTools.SearchName, StringComparer.Ordinal);
+    internal static bool Available(bool multiUser, bool allowMemoryLookups, IEnumerable<string> disabledTools) =>
+        (!multiUser || allowMemoryLookups) && !disabledTools.Contains(MemoryTools.SearchName, StringComparer.Ordinal);
 
     internal static Resolved Effective(Agent agent, Binding? binding) => binding is null
         ? new(agent.Enabled, agent.Summarize, agent.PastConversations)
-        : new(binding.Enabled && Available(binding.MultiUser, binding.DisabledTools), binding.Summarize ?? agent.Summarize,
+        : new(binding.Enabled && Available(binding.MultiUser, binding.AllowMemoryLookups, binding.DisabledTools), binding.Summarize ?? agent.Summarize,
             agent.PastConversations);
 
     /// <summary>The stored binding value (NULL, 'on', 'off') as a nullable override.</summary>

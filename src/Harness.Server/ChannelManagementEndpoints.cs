@@ -1061,10 +1061,15 @@ internal static partial class ChannelManagementEndpoints
                 node_id = CASE WHEN @node_set THEN @node_id ELSE node_id END,
                 node_restricted = COALESCE(@node_restricted, node_restricted),
                 disabled_tools = COALESCE(@disabled_tools, disabled_tools),
-                -- Forced off on a binding that is (or becomes) multi-user or loses memory_search.
+                -- Forced off on a binding that is (or becomes) multi-user without memory lookups allowed, or loses memory_search.
                 active_memory = CASE
-                    WHEN (CASE WHEN @conversation_kind = 'group' THEN COALESCE(@multi_user, multi_user) ELSE FALSE END)
+                    WHEN ((CASE WHEN @conversation_kind = 'group' THEN COALESCE(@multi_user, multi_user) ELSE FALSE END)
+                            AND NOT COALESCE(@allow_memory_lookups, allow_memory_lookups))
                         OR 'memory_search' = ANY (COALESCE(@disabled_tools, disabled_tools)) THEN FALSE
+                    -- Losing the opt-in (disallowed, or no longer multi-user) clears it unless this request sets it anew.
+                    WHEN allow_memory_lookups AND NOT ((CASE WHEN @conversation_kind = 'group'
+                            THEN COALESCE(@multi_user, multi_user) ELSE FALSE END) AND COALESCE(@allow_memory_lookups, allow_memory_lookups))
+                        THEN COALESCE(@active_memory, FALSE)
                     ELSE COALESCE(@active_memory, active_memory) END,
                 active_memory_summarize = CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize
                     ELSE active_memory_summarize END,
@@ -1508,10 +1513,12 @@ internal static partial class ChannelManagementEndpoints
             }
             if (!ActiveMemorySettings.TryParseApiSummarize(request.ActiveMemorySummarize, out var activeMemorySummarize))
                 throw new ChannelManagementValidationException("Active memory summarize must be 'agent', 'on' or 'off'.");
-            // A multi-user binding, or one without memory_search, cannot have active memory (design section 2).
-            if (request.ActiveMemory is true && !ActiveMemorySettings.Available(request.MultiUser is true, disabledTools ?? []))
+            // A binding without memory_search cannot have active memory, and a multi-user one only while it allows memory
+            // lookups: the request that asks for both multi-user and active memory states that opt-in (design section 2).
+            if (request.ActiveMemory is true
+                && !ActiveMemorySettings.Available(request.MultiUser is true, request.AllowMemoryLookups is true, disabledTools ?? []))
                 throw new ChannelManagementValidationException(request.MultiUser is true
-                    ? "Active memory is unavailable on a multi-user binding."
+                    ? "Active memory is unavailable on a multi-user binding unless it allows memory lookups."
                     : "Active memory is unavailable while the binding's memory_search tool is switched off.");
             // Memory lookups are only ever off in a multi-user binding, so only one can allow them (MultiUserMemoryLookups).
             if (request.AllowMemoryLookups is true && (kind != "group" || request.MultiUser is false))
@@ -2075,7 +2082,7 @@ internal static partial class ChannelManagementEndpoints
                 COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE),
                 COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled,
                 CASE WHEN @node_set THEN @node_id END, COALESCE(@node_restricted, TRUE), COALESCE(@disabled_tools, '{}'),
-                COALESCE(@active_memory, FALSE) AND NOT COALESCE(@multi_user, FALSE)
+                COALESCE(@active_memory, FALSE) AND (NOT COALESCE(@multi_user, FALSE) OR COALESCE(@allow_memory_lookups, FALSE))
                     AND NOT ('memory_search' = ANY (COALESCE(@disabled_tools, '{}'))),
                 CASE WHEN @active_memory_summarize_set THEN @active_memory_summarize END,
                 COALESCE(@allow_memory_lookups, FALSE) AND COALESCE(@multi_user, FALSE));

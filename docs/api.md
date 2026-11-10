@@ -417,7 +417,7 @@ The `conversation-state` snapshot lists pending requests as `mcpElicitations: [{
 | `DELETE /api/agents/{agentId}/active-memory/override` | — | A new unpinned version with the latest calibrated thresholds, else the built-in ones; `409` when the profile has neither. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
 | `POST /api/agents/{agentId}/active-memory/revert` | `{ version }` | A new version with that version's thresholds and pin; `404` when the version does not exist for the current profile. | [handler](../src/Harness.Server/ActiveMemorySettings.cs) |
 
-Channel binding create and update accept `activeMemory` (boolean) and `activeMemorySummarize` (`"agent"`, `"on"`, `"off"`), both optional (omitted keeps the current values; a new binding is off and follows the agent), and binding responses return both. `activeMemory: true` with `multiUser: true` or with `memory_search` in `disabledTools` is `400`; a binding that becomes multi-user or loses `memory_search` is turned off.
+Channel binding create and update accept `activeMemory` (boolean) and `activeMemorySummarize` (`"agent"`, `"on"`, `"off"`), both optional (omitted keeps the current values; a new binding is off and follows the agent), and binding responses return both. `activeMemory: true` with `memory_search` in `disabledTools`, or with `multiUser: true` unless the same request has `allowMemoryLookups: true`, is `400`; a binding that becomes multi-user without lookups allowed or loses `memory_search` is turned off, and so is one that loses the opt-in (lookups disallowed, or no longer multi-user) unless the same request sets `activeMemory`.
 
 ### Commands and templates
 

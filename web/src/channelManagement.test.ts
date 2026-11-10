@@ -396,6 +396,7 @@ test('bindings carry active memory, which is never on for a multi-user binding o
   assert.throws(() => decodeChannelBindings([{ ...binding, multiUser: true }]), /bindings response is invalid/)
   assert.throws(() => decodeChannelBindings([{ ...binding, disabledTools: ['memory_search'] }]), /bindings response is invalid/)
   assert.equal(decodeChannelBindings([{ ...binding, multiUser: true, activeMemory: false }])[0]?.multiUser, true)
+  assert.equal(decodeChannelBindings([{ ...binding, multiUser: true, allowMemoryLookups: true }])[0]?.activeMemory, true)
   assert.equal(decodeChannelBindings([{ ...binding, disabledTools: ['memory_search'], activeMemory: false }])[0]?.activeMemory, false)
 })
 

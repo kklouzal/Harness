@@ -97,15 +97,19 @@ test('the override draft starts from the current thresholds and saves only six n
   assert.equal((parseThresholdDraft({ ...draft, strict: { ...draft.strict, minMargin: '2', minScore: '-1' } }) as { thresholds: typeof thresholds }).thresholds.strict.minMargin, 2)
 })
 
-test('a binding has active memory only when it is not multi-user and keeps memory_search', () => {
-  assert.equal(bindingActiveMemoryAvailability({ multiUser: false, disabledTools: ['exec'] }).available, true)
-  assert.match(bindingActiveMemoryAvailability({ multiUser: true, disabledTools: [] }).reason ?? '', /multi-user/)
-  assert.match(bindingActiveMemoryAvailability({ multiUser: false, disabledTools: ['memory_search'] }).reason ?? '', /memory_search/)
-  const draft = { multiUser: false, disabledTools: [] as string[], activeMemory: true, activeMemorySummarize: 'on' as const }
+test('a binding has active memory only when it keeps memory_search and, if multi-user, allows memory lookups', () => {
+  assert.equal(bindingActiveMemoryAvailability({ multiUser: false, allowMemoryLookups: false, disabledTools: ['exec'] }).available, true)
+  assert.match(bindingActiveMemoryAvailability({ multiUser: true, allowMemoryLookups: false, disabledTools: [] }).reason ?? '', /multi-user/)
+  assert.equal(bindingActiveMemoryAvailability({ multiUser: true, allowMemoryLookups: true, disabledTools: [] }).available, true)
+  assert.match(bindingActiveMemoryAvailability({ multiUser: true, allowMemoryLookups: true, disabledTools: ['memory_search'] }).reason ?? '', /memory_search/)
+  assert.match(bindingActiveMemoryAvailability({ multiUser: false, allowMemoryLookups: false, disabledTools: ['memory_search'] }).reason ?? '', /memory_search/)
+  const draft = { multiUser: false, allowMemoryLookups: false, disabledTools: [] as string[], activeMemory: true, activeMemorySummarize: 'on' as const }
   assert.deepEqual(bindingActiveMemoryFields(draft), { activeMemory: true, activeMemorySummarize: 'on' })
   assert.deepEqual(bindingActiveMemoryFields({ ...draft, multiUser: true }), { activeMemory: false, activeMemorySummarize: 'on' })
+  assert.deepEqual(bindingActiveMemoryFields({ ...draft, multiUser: true, allowMemoryLookups: true }), { activeMemory: true, activeMemorySummarize: 'on' })
   assert.deepEqual(bindingActiveMemoryFields({ ...draft, disabledTools: ['memory_search'] }), { activeMemory: false, activeMemorySummarize: 'on' })
   assert.equal(bindingActiveMemorySummary(draft), 'on · summarize on')
+  assert.equal(bindingActiveMemorySummary({ ...draft, multiUser: true, allowMemoryLookups: true }), 'on · summarize on')
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemorySummarize: 'agent' }), 'on · summarize as the agent sets')
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemory: false }), 'off')
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemory: false, multiUser: true }), 'off · unavailable on this binding')

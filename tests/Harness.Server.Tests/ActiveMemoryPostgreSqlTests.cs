@@ -247,6 +247,24 @@ public sealed class ActiveMemoryPostgreSqlTests
         Assert.NotNull(await scene.DeliverAsync("Remind me when Neo the beagle was born", bound));
         await Execute(scene.Cs, "UPDATE channel_bindings SET active_memory=FALSE, multi_user=TRUE WHERE id=@id", ("id", binding));
         Assert.Null(await scene.DeliverAsync("What is the birthday of Neo the beagle", bound));
+        // A multi-user binding that allows memory lookups may turn it on (owner decision 2026-11-10, MultiUserMemoryLookups):
+        // its runs' claim sets keep memory_search, so they get notes; without the opt-in the database refuses the setting.
+        var refused = await Assert.ThrowsAsync<PostgresException>(() => Execute(scene.Cs,
+            "UPDATE channel_bindings SET active_memory=TRUE WHERE id=@id", ("id", binding)));
+        Assert.Equal("channel_bindings_active_memory_check", refused.ConstraintName);
+        await Execute(scene.Cs, "UPDATE channel_bindings SET allow_memory_lookups=TRUE, active_memory=TRUE WHERE id=@id", ("id", binding));
+        // A fact this conversation was not given a note about yet (a repeated source is not noted again).
+        await scene.Wiki.UpsertAsync(scene.Owner, scene.Agent, "cats", "Cats", "## Mochi\nMochi the cat eats salmon twice a day.");
+        await IndexPassagesAsync(scene.Services.Store);
+        Assert.NotNull(await scene.DeliverAsync("What does Mochi the cat eat?", bound));
+        // A run claimed while lookups were blocked gets none, even after they are allowed.
+        await Execute(scene.Cs, "UPDATE channel_bindings SET allow_memory_lookups=FALSE, active_memory=FALSE WHERE id=@id", ("id", binding));
+        var (blockedClaim, blockedScope, blockedAnchor) = await scene.ClaimAsync("Neo the beagle's birthday, again?", bound);
+        Assert.Contains(MemoryTools.SearchName, blockedClaim.DisabledTools);
+        await Execute(scene.Cs, "UPDATE channel_bindings SET allow_memory_lookups=TRUE, active_memory=TRUE WHERE id=@id", ("id", binding));
+        Assert.Null(await scene.Services.ActiveMemory.DeliverAsync(
+            new(blockedClaim, blockedScope, blockedAnchor, 0, "Neo the beagle's birthday, again?", []), CancellationToken.None));
+        await Execute(scene.Cs, "UPDATE channel_bindings SET allow_memory_lookups=FALSE, active_memory=FALSE WHERE id=@id", ("id", binding));
         // A run that is a subagent's, a wake's or a cron job's never gets one.
         await Execute(scene.Cs, "UPDATE agents SET active_memory=TRUE WHERE id=@agent", ("agent", scene.Agent));
         var (claim, scope, anchor) = await scene.ClaimAsync("When is the beagle Neo's birthday?");

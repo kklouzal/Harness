@@ -36,7 +36,11 @@ Per Cloak channel binding (overrides the agent for that binding) **(owner)**:
 | Summarize with model | use agent's setting / on / off | use agent's setting |
 
 - A **multi-user** binding forces active memory off: both controls are greyed out and shown as off in the UI, and the server
-  enforces it **(owner)**.
+  enforces it **(owner)**, unless the binding **allows memory lookups** (`allow_memory_lookups`, schema 12, owner decision
+  2026-11-10; [channels](../channels.md#multi-user-channels)). Then it may turn active memory on with its own toggle (still
+  off by default); disallowing lookups, or the binding stopping being multi-user, turns it off again. A run gets notes only
+  when its claimed tool set kept `memory_search`, so a run claimed while lookups were blocked gets none. The past-conversation
+  source exclusion below is unchanged.
 - A binding whose memory tools are switched off (`ChannelToolSwitches`) also cannot use active memory (greyed the same way).
 - Web conversations follow the agent's settings.
 - Never runs for subagents, wakes, scheduled (cron) runs or background work. Steered or appended user messages get a note when

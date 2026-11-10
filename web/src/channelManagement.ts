@@ -156,7 +156,7 @@ export type ChannelBinding = NodeAssignment & {
   allowedUsers: ChannelAllowedUser[]
   /** Built-in tools an Administrator switched off for this binding; every other tool is on. */
   disabledTools: string[]
-  /** Active memory for this binding; never on for a multi-user binding or one without memory_search. */
+  /** Active memory for this binding; never on without memory_search, nor on a multi-user binding that does not allow memory lookups. */
   activeMemory: boolean
   /** Summarize with the model: the agent's setting, or this binding's override. */
   activeMemorySummarize: BindingSummarize
@@ -456,8 +456,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !timestamp(item.updatedAt) || !Array.isArray(item.allowedUsers)
         || !Array.isArray(item.disabledTools) || !item.disabledTools.every((name) => string(name, 100))
         || typeof item.activeMemory !== 'boolean' || !isOneOf(BINDING_SUMMARIZE_VALUES, item.activeMemorySummarize)
-        || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, disabledTools: item.disabledTools as string[] }).available
-        || typeof item.allowMemoryLookups !== 'boolean' || item.allowMemoryLookups && !item.multiUser) {
+        || typeof item.allowMemoryLookups !== 'boolean' || item.allowMemoryLookups && !item.multiUser
+        || item.activeMemory && !bindingActiveMemoryAvailability({ multiUser: item.multiUser, allowMemoryLookups: item.allowMemoryLookups,
+          disabledTools: item.disabledTools as string[] }).available) {
       throw new Error('Channel bindings response is invalid.')
     }
     const userIds = new Set<string>()

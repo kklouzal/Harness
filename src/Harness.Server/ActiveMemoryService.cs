@@ -430,7 +430,7 @@ internal sealed partial class ActiveMemoryService(
             SELECT a.id, a.active_memory, a.active_memory_summarize, a.active_memory_past_conversations,
                    b.id IS NOT NULL, COALESCE(b.active_memory, FALSE), b.active_memory_summarize, COALESCE(b.multi_user, FALSE),
                    COALESCE(b.disabled_tools, '{}'), COALESCE(b.channel_mode, 'text'),
-                   COALESCE(r.multi_user_channel, FALSE),
+                   COALESCE(b.allow_memory_lookups, FALSE),
                    COALESCE(r.request_id LIKE 'wake:%', FALSE) OR EXISTS (SELECT 1 FROM conversation_wakes wake
                        WHERE wake.delivered_run_id = r.id AND wake.delivery_kind = 'turn'),
                    EXISTS (SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id = r.id),
@@ -463,8 +463,10 @@ internal sealed partial class ActiveMemoryService(
         var settings = ActiveMemorySettings.Effective(
             new(reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3)),
             bound ? new(reader.GetBoolean(5), ActiveMemorySettings.ParseSummarize(reader.IsDBNull(6) ? null : reader.GetString(6)),
-                reader.GetBoolean(7), reader.GetFieldValue<string[]>(8)) : null);
-        var background = reader.GetBoolean(10) || reader.GetBoolean(11) || reader.GetBoolean(12) || reader.GetBoolean(13);
+                reader.GetBoolean(7), reader.GetBoolean(10), reader.GetFieldValue<string[]>(8)) : null);
+        // A run of a multi-user channel is not excluded here: its claim set (checked above) holds memory_search only when
+        // its binding allowed memory lookups at claim (MultiUserMemoryLookups).
+        var background = reader.GetBoolean(11) || reader.GetBoolean(12) || reader.GetBoolean(13);
         return new(settings.Enabled && !background, settings.Summarize, settings.PastConversations,
             bound && reader.GetString(9) == "voice", reader.GetBoolean(14),
             reader.IsDBNull(15) ? [] : reader.GetFieldValue<string[]>(15), agent);

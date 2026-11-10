@@ -4,7 +4,8 @@
 /// retrieve the agent's memory, so the owner's saved facts, Wiki and past conversations cannot reach the other people in
 /// the channel. It still creates memory: memory_edit stays, its messages are indexed and are Dreaming evidence, and the
 /// owner's private conversations recall them. An Administrator can allow lookups for one binding
-/// (<c>channel_bindings.allow_memory_lookups</c>, default off, multi-user bindings only).
+/// (<c>channel_bindings.allow_memory_lookups</c>, default off, multi-user bindings only); only such a binding can also turn
+/// active memory on (owner, 2026-11-10). Past-conversation recall still never uses multi-user conversations as sources.
 ///
 /// The retrieval tools join the run's switched-off tools (<see cref="ChannelToolSwitches"/>): a run takes the union at
 /// claim (<c>harness_run_tool_exclusions</c>), so the catalog leaves them out, <see cref="ChannelToolsPolicy"/> refuses
@@ -30,6 +31,17 @@ internal static class MultiUserMemoryLookups
                 CHECK (NOT allow_memory_lookups OR multi_user);
         EXCEPTION WHEN duplicate_object THEN NULL;
         END $memory_lookups$;
+        -- Active memory (schema 8's check) is allowed on a multi-user binding only while it allows memory lookups; replaced
+        -- once, so a repeated migration does not revalidate it.
+        DO $active_memory_lookups$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_bindings'::regclass
+                AND conname='channel_bindings_active_memory_check' AND pg_get_constraintdef(oid) LIKE '%allow_memory_lookups%') THEN
+                ALTER TABLE channel_bindings DROP CONSTRAINT IF EXISTS channel_bindings_active_memory_check;
+                ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_active_memory_check
+                    CHECK (NOT active_memory OR ((NOT multi_user OR allow_memory_lookups)
+                        AND NOT ('{{MemoryTools.SearchName}}' = ANY (disabled_tools))));
+            END IF;
+        END $active_memory_lookups$;
 
         -- Whether the conversation's own binding, or the binding whose sub-conversation it is, is multi-user without
         -- memory lookups allowed. A subagent child is never bound; it inherits through its parent run's set.

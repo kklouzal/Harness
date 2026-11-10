@@ -239,12 +239,14 @@ export const BINDING_SUMMARIZE_VALUES = ['agent', 'on', 'off'] as const satisfie
 export const MEMORY_SEARCH_TOOL = 'memory_search'
 
 /**
- * Whether a binding can have active memory (ActiveMemorySettings.Available): never on a multi-user binding, nor with its
- * memory_search tool switched off. `reason` is the one line the editor shows beside the greyed controls.
+ * Whether a binding can have active memory (ActiveMemorySettings.Available): on a multi-user binding only while it allows
+ * memory lookups, and never with its memory_search tool switched off. `reason` is the one line the editor shows beside
+ * the greyed controls.
  */
-export function bindingActiveMemoryAvailability(binding: { multiUser: boolean; disabledTools: readonly string[] }):
+export function bindingActiveMemoryAvailability(binding: { multiUser: boolean; allowMemoryLookups: boolean; disabledTools: readonly string[] }):
   { available: true; reason: null } | { available: false; reason: string } {
-  if (binding.multiUser) return { available: false, reason: 'Unavailable in a multi-user channel: notes are never added where several people share one conversation.' }
+  if (binding.multiUser && !binding.allowMemoryLookups)
+    return { available: false, reason: 'Unavailable in a multi-user channel unless memory lookups are allowed: notes would show what the agent remembers to everyone here.' }
   if (binding.disabledTools.includes(MEMORY_SEARCH_TOOL))
     return { available: false, reason: 'Unavailable while the memory_search tool is switched off for this binding.' }
   return { available: true, reason: null }
@@ -252,7 +254,7 @@ export function bindingActiveMemoryAvailability(binding: { multiUser: boolean; d
 
 /** What a binding save sends: an unavailable binding always saves active memory off; summarize is kept as drafted. */
 export function bindingActiveMemoryFields(draft: {
-  multiUser: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
+  multiUser: boolean; allowMemoryLookups: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
 }): { activeMemory: boolean; activeMemorySummarize: BindingSummarize } {
   return {
     activeMemory: draft.activeMemory && bindingActiveMemoryAvailability(draft).available,
@@ -262,7 +264,7 @@ export function bindingActiveMemoryFields(draft: {
 
 /** The binding summary line. */
 export function bindingActiveMemorySummary(binding: {
-  multiUser: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
+  multiUser: boolean; allowMemoryLookups: boolean; disabledTools: readonly string[]; activeMemory: boolean; activeMemorySummarize: BindingSummarize
 }): string {
   if (!bindingActiveMemoryAvailability(binding).available) return 'off · unavailable on this binding'
   if (!binding.activeMemory) return 'off'

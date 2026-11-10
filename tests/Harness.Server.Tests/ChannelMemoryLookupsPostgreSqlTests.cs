@@ -9,7 +9,7 @@ namespace Harness.Server.Tests;
 public sealed partial class ChannelManagementPostgreSqlTests
 {
     [PostgreSqlFact]
-    public async Task MemoryLookupsDefaultOffArePreservedAndOnlyAMultiUserBindingCanAllowThem()
+    public async Task MemoryLookupsDefaultOffArePreservedOnlyAMultiUserBindingCanAllowThemAndTheyGateActiveMemory()
     {
         await WithVoiceNameFixtureAsync(async fixture =>
         {
@@ -31,6 +31,34 @@ public sealed partial class ChannelManagementPostgreSqlTests
             binding = await fixture.SaveAsync(binding, body);
             Assert.True(binding.GetProperty("allowMemoryLookups").GetBoolean());
 
+            // With lookups allowed the binding may also turn active memory on (owner, 2026-11-10); omitted keeps both.
+            body["activeMemory"] = true;
+            body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+            using (var unstated = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{id}", body))
+            {
+                // Asking for active memory on a multi-user binding needs the opt-in in the same request.
+                Assert.Equal(HttpStatusCode.BadRequest, unstated.StatusCode);
+                Assert.Contains("unless it allows memory lookups", await unstated.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            }
+            body["allowMemoryLookups"] = true;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.True(binding.GetProperty("activeMemory").GetBoolean());
+            body.Remove("activeMemory");
+            body.Remove("allowMemoryLookups");
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.True(binding.GetProperty("activeMemory").GetBoolean());
+            // Taking the opt-in away turns active memory off with it.
+            body["allowMemoryLookups"] = false;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.False(binding.GetProperty("allowMemoryLookups").GetBoolean());
+            Assert.False(binding.GetProperty("activeMemory").GetBoolean());
+            // And so does the binding stopping being multi-user.
+            body["allowMemoryLookups"] = true;
+            body["activeMemory"] = true;
+            binding = await fixture.SaveAsync(binding, body);
+            Assert.True(binding.GetProperty("activeMemory").GetBoolean());
+            body.Remove("activeMemory");
+
             // Asking for it on a binding that is not multi-user is refused.
             body["multiUser"] = false;
             body["allowMemoryLookups"] = true;
@@ -45,6 +73,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             binding = await fixture.SaveAsync(binding, body);
             Assert.False(binding.GetProperty("multiUser").GetBoolean());
             Assert.False(binding.GetProperty("allowMemoryLookups").GetBoolean());
+            Assert.False(binding.GetProperty("activeMemory").GetBoolean());
             Assert.Empty(await ExclusionsAsync(id));
             body["multiUser"] = true;
             binding = await fixture.SaveAsync(binding, body);
