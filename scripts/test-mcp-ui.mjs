@@ -716,7 +716,15 @@ try {
       await form.locator('.mcp-header-row input[type="password"]').fill(HEADER_SECRET)
       await form.getByLabel('URL').fill('http://10.0.0.8:8080/mcp')
       await form.getByRole('button', { name: 'Add server' }).click()
-      await content.getByText('lan-wiki added. Test the connection to list its tools.').waitFor()
+      // Not reproduced (about 90 loaded runs with delayed frames and fetches) after one failure; if it recurs, say what the page showed.
+      await content.getByText('lan-wiki added. Test the connection to list its tools.').waitFor().catch(async error => {
+        const posts = state.bodies.filter(item => item.path === '/api/mcp/servers').map(item => ({ name: item.body?.name, url: item.body?.url,
+          headers: Object.keys(item.body?.credential?.headers ?? {}) }))
+        throw new Error(`${error.message} | posts ${JSON.stringify(posts)} | url ${await form.getByLabel('URL').inputValue().catch(() => 'gone')}`
+          + ` | field errors ${JSON.stringify(await form.locator('.field-error').allTextContents().catch(() => []))}`
+          + ` | messages ${JSON.stringify(await content.locator('[role="alert"], [role="status"]').allTextContents())}`
+          + ` | add disabled ${await form.getByRole('button', { name: 'Add server' }).isDisabled().catch(() => 'gone')}`)
+      })
       const posted = state.bodies.filter(item => item.path === '/api/mcp/servers').at(-1).body
       assert.deepEqual(posted, { name: 'lan-wiki', url: 'http://10.0.0.8:8080/mcp', transport: 'sse', authKind: 'headers', allowPrivateNetwork: true,
         trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
@@ -1505,6 +1513,8 @@ try {
         assert.match(await composer.getAttribute('aria-activedescendant'), /-0$/)
         await page.keyboard.press('Enter')
         assert.equal(await composer.inputValue(), '/github-review acme/web ')
+        // The caret is after the chosen value at once, not on a (delayed) later frame.
+        assert.equal(await composer.evaluate(element => element.selectionStart), '/github-review acme/web '.length)
         assert.equal(state.bodies.some(item => item.path.endsWith('/commands')), false, 'choosing a suggestion does not send')
         await composer.pressSequentially('focus=err')
         assert.equal(await composer.inputValue(), '/github-review acme/web focus=err')
@@ -1517,7 +1527,7 @@ try {
         assert.equal(await composer.inputValue(), '/github-review acme/web focus="error handling" ')
         assert.equal(await composer.evaluate(element => element.selectionStart), '/github-review acme/web focus="error handling" '.length)
       } finally {
-        await page.evaluate(() => window.__restoreFrames())
+        await page.evaluate(() => window.__restoreFrames?.())
       }
       await shot('desktop-chat-mcp-arguments')
       // Escape closes the help for this draft.
