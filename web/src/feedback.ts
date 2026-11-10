@@ -226,6 +226,39 @@ export const invalid = (what: string): never => { throw new Error(`The server's 
 
 const optionalText = (value: unknown): value is string | null => value === null || typeof value === 'string'
 
+export type CurationProvider = Readonly<{ id: string; name: string; model: string; leavesNetwork: boolean }>
+export type FeedbackAdminSummary = Readonly<{
+  awaitingReview: number
+  inDiscussion: number
+  ready: number
+  declined: number
+  topics: number
+  failedJobs: number
+  pendingJobs: number
+  curation: Readonly<{ configured: boolean; paused: boolean; reason: string | null; provider: CurationProvider | null }>
+}>
+
+/** An Administrator's summary (`GET /api/admin/feedback/summary`): the tab counts and whether curation can run. Here, not in
+ * feedbackCuration.ts, because the shell's awaiting-review badge reads it on every page. */
+export function decodeFeedbackAdminSummary(value: unknown): FeedbackAdminSummary {
+  if (!isRecord(value) || !isCount(value.awaitingReview) || !isCount(value.inDiscussion) || !isCount(value.ready) || !isCount(value.declined)
+    || !isCount(value.topics) || !isCount(value.failedJobs) || !isCount(value.pendingJobs) || !isRecord(value.curation))
+    return invalid('feedback summary')
+  const curation = value.curation
+  if (typeof curation.configured !== 'boolean' || typeof curation.paused !== 'boolean' || !optionalText(curation.reason)) return invalid('curation state')
+  const provider = curation.provider
+  if (!(provider === null || isRecord(provider) && isId(provider.id) && typeof provider.name === 'string' && typeof provider.model === 'string' && typeof provider.leavesNetwork === 'boolean'))
+    return invalid('curation provider')
+  return {
+    awaitingReview: value.awaitingReview, inDiscussion: value.inDiscussion, ready: value.ready, declined: value.declined, topics: value.topics,
+    failedJobs: value.failedJobs, pendingJobs: value.pendingJobs,
+    curation: {
+      configured: curation.configured, paused: curation.paused, reason: curation.reason,
+      provider: provider === null ? null : { id: provider.id as string, name: provider.name as string, model: provider.model as string, leavesNetwork: provider.leavesNetwork as boolean },
+    },
+  }
+}
+
 function decodeCurationBrief(value: unknown): FeedbackCurationBrief | null {
   if (value === null || value === undefined) return null
   if (!isRecord(value) || !optionalText(value.verdict) || !optionalText(value.summary) || !optionalText(value.jobKind) || !optionalText(value.jobState))

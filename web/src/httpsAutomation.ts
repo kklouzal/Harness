@@ -1,5 +1,6 @@
 import type { HttpsAutomationStatus, HttpsTrustStatus } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
+import { sessionResourceUrl } from './sessionTransport.ts'
 
 const invalidStatus = 'HTTPS returned invalid configuration/status metadata. Refresh status; do not repeat a configuration change automatically.'
 const nullableText = (text: unknown) => text === null || typeof text === 'string'
@@ -67,6 +68,9 @@ export const trustPhaseLabels: Record<HttpsTrustStatus['phase'], string> = {
   cleanup: 'Replacing the root: cleaning up',
   blocked: 'Replacing the root: blocked',
 }
+
+/** A root generation's certificate download (`GET /api/https/ca-certificate`). */
+export const rootCertificatePath = (generation: number): string => sessionResourceUrl(`/api/https/ca-certificate?generation=${generation}`)
 
 /** The new root's generation while a transition is under way, or null when there is none. */
 export function transitionRootGeneration(trust: Pick<HttpsTrustStatus, 'phase' | 'transitionGeneration' | 'downloadableGenerations'> | null | undefined): number | null {

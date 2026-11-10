@@ -3,7 +3,7 @@ import test from 'node:test'
 import { AcknowledgedResponseError, api, ApiError } from './appApi.ts'
 import { sessionTransport } from './sessionTransport.ts'
 import { latestRequestGuard } from './appState.ts'
-import { decodeHttpsAutomationStatus, httpsConfigurationBody, transitionRootGeneration } from './httpsAutomation.ts'
+import { decodeHttpsAutomationStatus, httpsConfigurationBody, rootCertificatePath, transitionRootGeneration } from './httpsAutomation.ts'
 
 // These requests go through the session choke point, as every /api/ request does.
 sessionTransport.bind({ sessionContext: 'context-under-test', userId: 'user-under-test' })
@@ -91,4 +91,6 @@ test('a transition’s new root comes from its generation, and a stable root has
   assert.equal(transitionRootGeneration(trust as never), null)
   assert.equal(transitionRootGeneration({ ...trust, phase: 'staging', transitionGeneration: 2, downloadableGenerations: [1, 2] } as never), 2)
   assert.equal(transitionRootGeneration({ ...trust, phase: 'cleanup', downloadableGenerations: [1, 2] } as never), 2)
+  // A download link carries the session context, since the browser sends no session header with it.
+  assert.equal(rootCertificatePath(2), '/api/https/ca-certificate?generation=2&sessionContext=context-under-test')
 })
