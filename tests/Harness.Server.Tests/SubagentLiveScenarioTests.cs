@@ -1,15 +1,17 @@
 using System.Net.Http.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// A scripted orchestration against a live TensorFold model with the real run, wake and subagent workers in process:
+/// A scripted orchestration against a live model with the real run, wake, subagent and job workers in process:
 /// the root creates two subagents in one turn and waits for all; one of them asks its parent a question and waits;
-/// the root answers; then the root resumes a finished member with a follow-up. Opt-in (a model call costs GB10 time):
-/// set HARNESS_TEST_TENSORFOLD_BASE_URL and HARNESS_TEST_TENSORFOLD_MODEL. Prints activations, tool calls and tokens
+/// the root answers; then the root resumes a finished member with a follow-up. Opt-in (model calls cost provider time):
+/// the provider is chosen by environment (<see cref="LiveProvider"/>: TensorFold, or a vLLM provider as production configures
+/// Wizards vLLM); exec runs only harmless commands (<see cref="ScenarioRuntime"/>). Prints activations, tool calls and tokens
 /// per conversation for the record (review/subagents/implementation-r1.md). The private schema keeps the workers'
 /// every-owner passes (interrupted-run recovery among them) away from other tests.
 /// </summary>
@@ -41,42 +43,44 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
     internal static async Task RunScenarioAsync(ITestOutputHelper output, string request, string? settings,
         Func<string, CancellationToken, Task> verify)
     {
-        var baseUrl = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_BASE_URL");
-        var model = Environment.GetEnvironmentVariable("HARNESS_TEST_TENSORFOLD_MODEL");
-        Assert.SkipWhen(string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(model) || PostgreSqlFactAttribute.ConnectionString is null,
-            "Set HARNESS_TEST_TENSORFOLD_BASE_URL, HARNESS_TEST_TENSORFOLD_MODEL and the test database to run the live scenario.");
+        var live = LiveProvider.Require();
         var token = TestContext.Current.CancellationToken;
         await using var schema = new PrivatePostgresSchema();
         await schema.InitializeAsync();
         var cs = schema.ConnectionString;
-        var configuration = PostgresTestSupport.Configuration(cs, $"subagent-live-{Guid.NewGuid():N}", "Live", baseUrl!, model!);
+        var configuration = live.Configuration(cs, $"subagent-live-{Guid.NewGuid():N}");
         var owner = await TestDatabase.InitializeAsync(configuration, token);
         var workspace = Directory.CreateTempSubdirectory("harness-subagent-live-").FullName;
+        var started = DateTime.UtcNow;
         try
         {
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync(token);
-                await using var provider = new NpgsqlCommand(
-                    "UPDATE providers SET type='tensorfold', request_timeout_seconds=600 WHERE model=@model", connection);
-                provider.Parameters.AddWithValue("model", model!);
-                Assert.True(await provider.ExecuteNonQueryAsync(token) >= 1);
+                await live.PrepareDatabaseAsync(connection, token);
                 if (settings is not null)
                 {
                     await using var limits = new NpgsqlCommand($"UPDATE subagent_settings SET {settings}", connection);
                     await limits.ExecuteNonQueryAsync(token);
                 }
             }
+            var runtime = new ScenarioRuntime(TestWorkspaces.Create(workspace));
             await using var factory = new DatabaseApplicationFactory(cs, owner, workspace, services =>
             {
+                services.RemoveAll<IOwnerRuntimes>();
+                services.AddSingleton<IOwnerRuntimes>(new TestOwnerRuntimes(runtime));
+                live.ConfigureServices(services);
                 services.AddHostedService<RunWorker>();
                 services.AddHostedService<ConversationWakeWorker>();
                 services.AddHostedService<SubagentWorker>();
+                services.AddHostedService<ExecJobWorker>();
             });
             using var client = factory.CreateClient();
             factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
             factory.Services.GetRequiredService<ServerRecoveryReadiness>().MarkJobsRecovered();
+            await live.RegisterAsync(client, token);
             var conversation = await PostgresTestSupport.CreateConversation(client);
+            await live.UseAsync(cs, conversation.Id, token);
             using (var admitted = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns",
                 new { content = request, requestId = "live-scenario" }, token))
                 Assert.Equal(System.Net.HttpStatusCode.Accepted, admitted.StatusCode);
@@ -102,7 +106,7 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
             await using var summary = new NpgsqlCommand("""
                 SELECT COALESCE(m.handle,'root'),count(DISTINCT r.id),COALESCE(sum(r.prompt_tokens),0),COALESCE(sum(r.completion_tokens),0),
                     COALESCE(sum(extract(epoch FROM r.completed_at-r.started_at)),0)::numeric(10,1),
-                    (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(te.provider_arguments_json::jsonb->>'action','')
+                    (SELECT string_agg(te.provider_tool_name || ':' || COALESCE(CASE WHEN te.provider_arguments_json IS JSON OBJECT THEN te.provider_arguments_json::jsonb->>'action' ELSE '?' END,'')
                         || CASE WHEN te.status='succeeded' THEN '' ELSE '!' END, ' ' ORDER BY te.sequence)
                         FROM tool_executions te WHERE te.conversation_id=c.id),
                     string_agg(DISTINCT r.status, ',')
@@ -118,6 +122,7 @@ public sealed class SubagentLiveScenarioTests(ITestOutputHelper output)
                 """, read);
             final.Parameters.AddWithValue("c", conversation.Id);
             Record(output, "Final answer: " + (await final.ExecuteScalarAsync(token) as string ?? "(none)"));
+            Record(output, $"Provider {live.Label}; wall {(DateTime.UtcNow - started).TotalSeconds:F0} s");
             await using (var failed = new NpgsqlCommand("""
                 SELECT COALESCE(m.handle,'root'),te.provider_tool_name,COALESCE(te.provider_arguments_json,''),te.status,COALESCE(te.error,'')
                 FROM tool_executions te LEFT JOIN team_members m ON m.conversation_id=te.conversation_id
