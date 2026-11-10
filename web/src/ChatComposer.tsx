@@ -98,13 +98,16 @@ export const ChatComposer = memo(function ChatComposer({
   const textarea = slashMenu.inputProps.ref
   // A chosen suggestion's caret, placed in the commit that renders its draft. A later frame would be too late: keys
   // typed in between would land at the end and the caret then jump back before them, splitting the text.
-  const pendingCaret = useRef<{ draft: string; position: number } | null>(null)
+  // It applies only to the commit right after the choice (state updates of one event commit together), and only when
+  // that commit shows the chosen draft in the same conversation; otherwise it is dropped, never kept for a later match.
+  const pendingCaret = useRef<{ conversationId: string; draft: string; position: number } | null>(null)
   useLayoutEffect(() => {
     const pending = pendingCaret.current
-    const element = textarea.current
-    if (!pending || !element || element.value !== pending.draft) return
+    if (!pending) return
     pendingCaret.current = null
-    element.setSelectionRange(pending.position, pending.position)
+    const element = textarea.current
+    if (element && pending.conversationId === selectedConversationId && element.value === pending.draft)
+      element.setSelectionRange(pending.position, pending.position)
   })
   const argumentMenu = useMcpArgumentMenu({
     catalog: commandCatalog,
@@ -116,7 +119,7 @@ export const ChatComposer = memo(function ChatComposer({
     complete: (draft, position) => {
       const conversationId = selectedConversationId
       if (!conversationId) return
-      pendingCaret.current = { draft, position }
+      pendingCaret.current = { conversationId, draft, position }
       setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
       setCaret(position)
     },
