@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useNow } from './answerDeadline.ts'
 import type { RunProviderWait } from './appTypes.ts'
 import { providerWaitNoticeText } from './providerWait.ts'
 
@@ -6,11 +6,7 @@ import { providerWaitNoticeText } from './providerWait.ts'
  * message. Only the headline is a live region: the down time and countdown tick every second (a local clock, so the
  * transcript does not rerender) and are timers that are not announced. */
 export function ProviderWaitNotice({ wait, providerName }: { wait: RunProviderWait; providerName: string }) {
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [])
+  const now = useNow()
   const text = providerWaitNoticeText(wait, providerName, now)
   return (
     <article className={`provider-activity provider-wait${wait.resuming ? ' resuming' : ''}`} aria-label="Provider outage">
