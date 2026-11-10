@@ -44,7 +44,7 @@ import {
   folderExample,
   readApprovedFolders,
   type DeviceApprovedFolders,
-} from './deviceProtections.ts'
+} from './approvedFolders.ts'
 import { rootCertificatePath } from './httpsAutomation.ts'
 import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
