@@ -164,6 +164,17 @@ public sealed class SubagentToolsTests
         Assert.True(ToolBytes(HarnessToolCatalog.ChildTools) < ToolBytes(HarnessToolCatalog.All));
     }
 
+    // Live GB10 runs repeated a send without message on the generic refusal; the refusal now shows the call to make.
+    [Theory]
+    [InlineData("{\"action\":\"send\",\"to\":\"checker-2\",\"wake\":true}")]
+    [InlineData("{\"to\":\"checker-2\",\"message\":\"  \"}")]
+    public void ASendWithoutMessageIsRefusedWithTheCallToMake(string json)
+    {
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, json, out _, out var error));
+        Assert.Equal("team send needs message, the text to deliver; nothing was sent. Call it as " +
+            "{\"action\":\"send\",\"to\":\"checker-2\",\"message\":\"...\"}.", error);
+    }
+
     [Fact]
     public void CreateTrimsInputsAndAcceptsAnEffort()
     {

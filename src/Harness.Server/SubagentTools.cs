@@ -91,12 +91,13 @@ internal static partial class SubagentTools
     // token. The sentence names the one value that matters (shared is the default). How to review and merge an isolated
     // member's branch is in its report, its reminders and the retire refusal, so it is not repeated on every call
     // (review/subagents/plan-audit-fixes.md, catalogue measurement).
-    internal static readonly HarnessToolDefinition CodingSubagentDefinition = SubagentDefinition
-        .WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" }))
-        with { Description = SubagentDefinition.Description + " isolation worktree: its own branch, for parallel edits." };
+    internal static readonly HarnessToolDefinition CodingSubagentDefinition = new(SubagentName,
+        SubagentDefinition.Description + " isolation worktree: its own branch, for parallel edits.",
+        SubagentDefinition.WithProperties(("isolation", new { type = "string" }), ("discard_unmerged", new { type = "boolean" })).InputSchema,
+        RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition TeamDefinition = new(TeamName,
-        "send: to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
+        "send message to parent, children (active ones) or handles; wakes an idle agent unless wake is " +
         "false; needs no reply. board: post message to all (to: #n replies to post n, telling its author); without " +
         "message, read new posts or thread #n. wait: final call; resumes you on a message, the next report (for any) or " +
         "all reports (for all), or after timeout minutes.",
@@ -234,7 +235,13 @@ internal static partial class SubagentTools
             case Send:
                 if (!TryAddresses(root, "to", true, true, out var to, out error)
                     || !TryText(root, "message", SubagentSchema.MaximumMessageCharacters, true, out var message, out error))
+                {
+                    // Live GB10 runs repeated a send without message several times on the generic refusal: show the call.
+                    if (to is not null && error is not null && error.StartsWith("This action requires message", StringComparison.Ordinal))
+                        error = "team send needs message, the text to deliver; nothing was sent. Call it as " +
+                            JsonSerializer.Serialize(new { action = Send, to = string.Join(",", to), message = "..." }) + ".";
                     return false;
+                }
                 if (!TryWake(root, out var wake, out error)) return false;
                 arguments = new(Send, Handles: to, Message: message, Wake: wake);
                 return true;
