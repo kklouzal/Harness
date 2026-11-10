@@ -5,19 +5,19 @@
 // real server or real devices. Run: npm run test:companion (screenshots go to $COMPANION_UI_SHOTS).
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
 import { bindingToolCatalog } from '../../scripts/companion-test-fixture.mjs'
 import { clientBootstrap, fixtureSessionContext, installSessionRoutes, installFetchEventStreams } from '../../scripts/session-test-fixture.mjs'
+import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
 const withContext = (path) => `${path}${path.includes('?') ? '&' : '?'}sessionContext=${fixtureSessionContext}`
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
+const { preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
 const shots = process.env.COMPANION_UI_SHOTS || null
 if (shots) await fs.mkdir(shots, { recursive: true })
@@ -272,10 +272,10 @@ const go = async (page, origin, view) => { await page.goto(`${origin}/#/${view}`
 const noPageOverflow = (page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)
 const shot = async (page, name) => { if (shots) await page.screenshot({ path: path.join(shots, `${name}.png`), fullPage: false }) }
 
-const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-companion-ui-'))
+const app = await webAppBuild('harness-companion-ui-'), { output } = app
 let browser, server
 try {
-  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  await app.build()
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
@@ -935,7 +935,7 @@ try {
 } finally {
   await browser?.close()
   await server?.close()
-  await fs.rm(output, { recursive: true, force: true })
+  await app.dispose()
 }
 console.log(JSON.stringify({ passed: results, failed: failures }, null, 2))
 if (failures.length) process.exitCode = 1

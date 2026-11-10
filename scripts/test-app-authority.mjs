@@ -1,11 +1,8 @@
 // Production App DOM authority gates, with localhost-only HTTP/EventSource
 // fixtures. Run: node scripts/test-app-authority.mjs (Node/package toolchain).
 // Does not call a provider or persist server data. Owns/join-cleans its temporary
-// Vite preview, browser and build directory; nonzero on assertion/cleanup failure.
+// Vite preview, browser and build directory (the gate runner's shared build is only read); nonzero on assertion/cleanup failure.
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
@@ -13,16 +10,17 @@ import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
+import { webAppBuild } from './web-build-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
+const { preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
-const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-app-authority-'))
+const app = await webAppBuild('harness-app-authority-'), { output } = app
 const failures = [], checks = []
 let browser, server
 try {
-  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  await app.build()
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
@@ -565,7 +563,7 @@ try {
 finally {
   try { await browser?.close() } catch (error) { failures.push(error) }
   try { if (server) await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) } catch (error) { failures.push(error) }
-  try { await fs.rm(output, { recursive: true, force: true }) } catch (error) { failures.push(error) }
+  try { await app.dispose() } catch (error) { failures.push(error) }
 }
 if (failures.length) throw new AggregateError(failures, 'App authority browser verification failed')
 

@@ -2,23 +2,21 @@
 // an isolated HTTP/EventSource fixture: a paused run's status row and kept partial output, the System status menu's
 // outage list, and the hand-over to resumed live deltas. Never contacts a live service. Run: npm run test:provider-wait.
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../src/appState.ts'
 import { installFetchEventStreams, installSessionRoutes } from '../../scripts/session-test-fixture.mjs'
+import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
+const { preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
-const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-provider-wait-'))
+const app = await webAppBuild('harness-provider-wait-'), { output } = app
 const failures = [], checks = []
 let browser, server
 try {
-  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  await app.build()
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
@@ -163,7 +161,7 @@ try {
   console.log(JSON.stringify({ checks, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {
   const cleanup = await Promise.allSettled([browser?.close(), server ? new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) : undefined,
-    fs.rm(output, { recursive: true, force: true })])
+    app.dispose()])
   for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
 }
 if (failures.length) throw new AggregateError(failures, 'Provider wait checks failed.')

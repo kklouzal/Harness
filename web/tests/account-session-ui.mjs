@@ -3,16 +3,15 @@
 // reconnect. It covers what crosses tabs and accounts. Never contacts a live service, and says nothing about the real
 // server. Run: npm run test:account-session.
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
+import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
 
 const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
+const { preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
 
 const instanceId = '99999999-0000-4000-8000-000000000000'
@@ -238,7 +237,7 @@ async function handle(server, route, labels) {
   return reply([])
 }
 
-const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-account-session-'))
+const app = await webAppBuild('harness-account-session-'), { output } = app
 let browser, previewServer
 const server = createServer()
 const pageErrors = []
@@ -279,7 +278,7 @@ const waitFor = async (count) => {
 const sessionKeys = (page) => page.evaluate(() => Object.keys(sessionStorage))
 
 try {
-  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  await app.build()
   previewServer = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const origin = 'http://127.0.0.1:' + previewServer.httpServer.address().port
@@ -796,7 +795,7 @@ try {
 } finally {
   await browser?.close()
   await previewServer?.close()
-  await fs.rm(output, { recursive: true, force: true })
+  await app.dispose()
 }
 
 console.log(JSON.stringify({ passed: results.length, failed: failures.length, checks: results, failures, environment: { productionBuild: true, mockedHttp: true, chromium: browser?.version?.() ?? null } }, null, 2))

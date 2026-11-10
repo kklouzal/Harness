@@ -1,24 +1,22 @@
 // Render the production App with isolated HTTP fixtures; never contact a provider.
 import assert from 'node:assert/strict'
-import fs from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
 import { fixtureStorageKey, installSessionRoutes } from './session-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY } from '../web/src/composerSession.ts'
+import { webAppBuild } from './web-build-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
-const { build, preview } = await import(require.resolve('vite'))
+const { preview } = await import(require.resolve('vite'))
 const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
-const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-provider-telemetry-'))
+const app = await webAppBuild('harness-provider-telemetry-'), { output } = app
 const failures = [], checks = []
 let browser, server
 try {
-  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  await app.build()
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
@@ -378,6 +376,6 @@ try {
 finally {
   try { await browser?.close() } catch (error) { failures.push(error) }
   try { if (server) await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) } catch (error) { failures.push(error) }
-  try { await fs.rm(output, { recursive: true, force: true }) } catch (error) { failures.push(error) }
+  try { await app.dispose() } catch (error) { failures.push(error) }
 }
 if (failures.length) throw new AggregateError(failures, 'Provider telemetry browser verification failed')
