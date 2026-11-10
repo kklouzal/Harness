@@ -10,19 +10,6 @@ COPY src/Harness.StorageContracts/Harness.StorageContracts.csproj src/Harness.St
 RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.StorageContracts/ src/Harness.StorageContracts/
-COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
-COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
-COPY src/Harness.CloakAdapter/voice-context.mjs src/Harness.CloakAdapter/voice-context.mjs
-COPY src/Harness.CloakAdapter/voice-receiver.mjs src/Harness.CloakAdapter/voice-receiver.mjs
-COPY src/Harness.CloakAdapter/directory-discovery.mjs src/Harness.CloakAdapter/directory-discovery.mjs
-COPY src/Harness.CloakAdapter/thread-recovery.mjs src/Harness.CloakAdapter/thread-recovery.mjs
-COPY src/Harness.CloakAdapter/visible-names.mjs src/Harness.CloakAdapter/visible-names.mjs
-COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
-COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
-COPY src/Harness.CloakAdapter/voice-music.mjs src/Harness.CloakAdapter/voice-music.mjs
-COPY src/Harness.CloakAdapter/voice-turn.mjs src/Harness.CloakAdapter/voice-turn.mjs
-COPY src/Harness.CloakAdapter/voice-turn-features.mjs src/Harness.CloakAdapter/voice-turn-features.mjs
-COPY src/Harness.CloakAdapter/voice-turn-worker.mjs src/Harness.CloakAdapter/voice-turn-worker.mjs
 # libharness_bash.so comes from the glibc-matched bash-parser stage below.
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore \
     -p:HarnessBuildBashParser=false

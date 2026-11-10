@@ -35,61 +35,6 @@
     <ProjectReference Include="../Harness.StorageContracts/Harness.StorageContracts.csproj" />
   </ItemGroup>
 
-  <ItemGroup>
-    <Content Include="../Harness.CloakAdapter/bridge.mjs"
-             Link="CloakAdapter/bridge.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/directory-discovery.mjs"
-             Link="CloakAdapter/directory-discovery.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/thread-recovery.mjs"
-             Link="CloakAdapter/thread-recovery.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/visible-names.mjs"
-             Link="CloakAdapter/visible-names.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-receiver.mjs"
-             Link="CloakAdapter/voice-receiver.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-context.mjs"
-             Link="CloakAdapter/voice-context.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-engine.mjs"
-             Link="CloakAdapter/voice-engine.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/media-capture.mjs"
-             Link="CloakAdapter/media-capture.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/keystore.mjs"
-             Link="CloakAdapter/keystore.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-music.mjs"
-             Link="CloakAdapter/voice-music.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-turn.mjs"
-             Link="CloakAdapter/voice-turn.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-turn-features.mjs"
-             Link="CloakAdapter/voice-turn-features.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="../Harness.CloakAdapter/voice-turn-worker.mjs"
-             Link="CloakAdapter/voice-turn-worker.mjs"
-             CopyToOutputDirectory="PreserveNewest"
-             CopyToPublishDirectory="PreserveNewest" />
-  </ItemGroup>
-
   <!--
     libharness_bash.so (tree-sitter-bash for shell deny rules) is built from pinned,
     digest-verified archives by scripts/build-bash-parser into artifacts/native/ (not

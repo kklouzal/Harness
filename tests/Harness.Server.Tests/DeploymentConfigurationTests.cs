@@ -326,6 +326,25 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void TheCloakAdapterShipsOnlyFromItsOwnStage()
+    {
+        // The image's /app/CloakAdapter comes from the cloak-adapter stage. A server-build copy made every
+        // adapter edit rerun the .NET publish (about 70 s) and put dead modules in exec-runtime and native-worker.
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var project = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Harness.Server.csproj"));
+        var serverBuild = dockerfile[..dockerfile.IndexOf(" AS bash-parser", StringComparison.Ordinal)];
+
+        Assert.DoesNotContain("Harness.CloakAdapter", serverBuild, StringComparison.Ordinal);
+        Assert.DoesNotContain("Harness.CloakAdapter", project, StringComparison.Ordinal);
+        Assert.Contains("COPY --from=cloak-adapter /cloak /app/CloakAdapter", dockerfile, StringComparison.Ordinal);
+        Assert.Matches(@"COPY src/Harness\.CloakAdapter/package\.json src/Harness\.CloakAdapter/package-lock\.json \./\nRUN npm ci ", dockerfile);
+        var modules = Directory.GetFiles(Path.Combine(RepositoryRoot, "src/Harness.CloakAdapter"), "*.mjs")
+            .Select(path => Path.GetFileName(path)).Where(name => !name.EndsWith(".test.mjs", StringComparison.Ordinal));
+        foreach (var module in modules)
+            Assert.Contains($"COPY src/Harness.CloakAdapter/{module} ./{module}", dockerfile, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void CloakPackagePinsMatchTheLockfileAndTheVoiceEngineGuard()
     {
         string Read(string file) => File.ReadAllText(Path.Combine(
