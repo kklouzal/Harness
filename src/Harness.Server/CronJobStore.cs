@@ -380,6 +380,9 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                 return ConversationDeletionStatus.Conflict;
             if (requireFinished && !reader.GetBoolean(3)) return ConversationDeletionStatus.Active;
         }
+        // The team locks before the conversation's row (SubagentStore.LockTeamsAsync): a scheduled root can lead a team.
+        await SubagentStore.LockTeamsAsync(connection, transaction, [conversationId, .. await SubagentStore.TeamsReachedAsync(
+            connection, transaction, ownerUserId, [conversationId], cancellationToken)], cancellationToken);
         var admission = await deletion.LockRootAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (admission.Status != ConversationDeletionStatus.Confirmed) return admission.Status;
         if (admission.AgentId != expectedAgentId) return ConversationDeletionStatus.Conflict;

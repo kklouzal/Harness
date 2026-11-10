@@ -391,6 +391,29 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // The parent's branch is gone (merged into the default branch and deleted) while its member still holds work: the
+    // member's branch is parked, not deleted, and branch maintenance does not fail on the missing source.
+    [PostgreSqlFact]
+    public async Task WorkWhoseSourceBranchIsGoneIsParkedAndMaintenanceGoesOn()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Done.", ("x.txt", "x\n"));
+            await f.Execute("UPDATE project_branches SET unmerged=NULL WHERE conversation_id=@c", ("c", member.Conversation));
+            var source = (await rig.Branch(f.Parent.ConversationId)).BranchName;
+            Assert.Equal("succeeded", (await rig.Service.Engine.RunAsync(rig.ProjectRoot, ["update-ref", "-d", $"refs/heads/{source}"],
+                token: f.Token)).Status);
+            await rig.Age(member.Conversation, 61);
+            await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal("abandoned", await rig.Status(member.Conversation));
+            await rig.Reconcile();
+            Assert.Equal("parked", await rig.Status(member.Conversation));
+            Assert.Equal(1, (await rig.Unmerged(member.Conversation))?.Files);
+            Assert.NotNull(await rig.Resolve($"refs/heads/{(await rig.Branch(member.Conversation)).BranchName}"));
+        });
+    }
+
     [PostgreSqlFact]
     public async Task RemindersComeAtTheMarksOnlyForUnmergedIsolatedMembersAndNearbyMarksShareOne()
     {

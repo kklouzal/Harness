@@ -78,23 +78,27 @@ internal static class PostgresTestSupport
                 retirements.Parameters.AddWithValue("ids", userIds);
                 await retirements.ExecuteNonQueryAsync();
             }
-        // A raw cascade from the user row locks rows in table order, unlike the services' lock orders; a subagent sweep or
-        // branch maintenance that another test's ReconcileAsync runs for this owner meanwhile can deadlock it. The deleted
-        // owner's rows must go, or global probes (wake peeks) in later tests find them: the deadlock victim retries.
-        for (var attempt = 1; ; attempt++)
+        // The cascade from the user row deletes its subagent teams' members, runs and branch rows: like a production deletion
+        // (SubagentStore.LockTeamsAsync) it takes their team locks first, so a sweep that another test's ReconcileAsync runs
+        // for this owner meanwhile finishes first or finds nothing.
+        await using var transaction = await connection.BeginTransactionAsync();
+        var teams = new List<Guid>();
+        await using (var exists = new NpgsqlCommand("SELECT to_regclass('team_members') IS NOT NULL", connection, transaction))
+            if ((bool)(await exists.ExecuteScalarAsync())!)
+            {
+                await using var read = new NpgsqlCommand(
+                    "SELECT DISTINCT team_conversation_id FROM team_members WHERE owner_user_id = ANY(@ids)", connection, transaction);
+                read.Parameters.AddWithValue("ids", userIds);
+                await using var reader = await read.ExecuteReaderAsync();
+                while (await reader.ReadAsync()) teams.Add(reader.GetGuid(0));
+            }
+        await SubagentStore.LockTeamsAsync(connection, transaction, teams, CancellationToken.None);
+        await using (var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection, transaction))
         {
-            await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
             command.Parameters.AddWithValue("ids", userIds);
-            try
-            {
-                await command.ExecuteNonQueryAsync();
-                return;
-            }
-            catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.DeadlockDetected && attempt < 5)
-            {
-                await Task.Delay(100 * attempt);
-            }
+            await command.ExecuteNonQueryAsync();
         }
+        await transaction.CommitAsync();
     }
 }
 

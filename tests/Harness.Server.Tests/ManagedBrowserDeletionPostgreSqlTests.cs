@@ -256,6 +256,85 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
         }
     }
 
+    // A deletion's cascade deletes its teams' members, so it takes their team locks before any row, as every team writer does
+    // (SubagentStore.LockTeamsAsync). Here a retirement sweep holds the team lock and its member's row, then key-shares the
+    // parent conversation (its wake insert). A deletion that locked the conversation first and cascaded into the member's row
+    // would deadlock with it (40P01): PostgreSQL aborts one side, the user's deletion or the sweep.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task DeletionTakesTheTeamLocksBeforeTheRowsItsCascadeReaches(bool agent)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"team-delete-{Guid.NewGuid():N}", "Team deletion owner"));
+        var runtime = new DeletionRuntime((_, _, _) => Task.FromResult(new PlaywrightScopeCloseResult(true, true, 1, true)));
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var factory = CreateFactory(cs, owner, null, runtime);
+            using var client = factory.CreateClient();
+            var parent = await PostgresTestSupport.CreateConversation(client);
+            var child = Guid.NewGuid();
+            var member = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@child,@owner,@agent,'Idle member');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,completed_at)
+                    VALUES(@parent_run,@owner,@parent,'succeeded',clock_timestamp(),clock_timestamp()),
+                          (@member,@owner,@child,'succeeded',clock_timestamp(),clock_timestamp());
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                        provider_call_id,command,status,requested_at,started_at,completed_at,exit_code)
+                    VALUES(@tool,@owner,@agent,@parent,@parent_run,1,1,'delegate','subagent','succeeded',
+                        clock_timestamp(),clock_timestamp(),clock_timestamp(),0);
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id)
+                    VALUES(@member,@owner,@parent,@parent,@child,'idle-1','Idle member',@tool);
+                    INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
+                        child_conversation_id,member_id,settled_at,reported_at)
+                    SELECT @member,@owner,@parent,@parent_run,execution_scope_id,@child,@member,clock_timestamp(),clock_timestamp()
+                    FROM runs WHERE id=@parent_run;
+                    """, connection);
+                command.Parameters.AddWithValue("child", child);
+                command.Parameters.AddWithValue("member", member);
+                command.Parameters.AddWithValue("parent_run", Guid.NewGuid());
+                command.Parameters.AddWithValue("parent", parent.Id);
+                command.Parameters.AddWithValue("agent", parent.AgentId);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("tool", Guid.NewGuid());
+                await command.ExecuteNonQueryAsync(token);
+            }
+            Task<HttpResponseMessage> deletion;
+            await using (var sweep = new NpgsqlConnection(cs))
+            {
+                await sweep.OpenAsync(token);
+                await using var transaction = await sweep.BeginTransactionAsync(token);
+                await SubagentStore.LockTeamAsync(sweep, transaction, parent.Id, token);
+                await using (var command = new NpgsqlCommand(
+                    "SET LOCAL lock_timeout='10s'; SELECT 1 FROM team_members WHERE id=@member FOR NO KEY UPDATE;", sweep, transaction))
+                {
+                    command.Parameters.AddWithValue("member", member);
+                    await command.ExecuteNonQueryAsync(token);
+                }
+                deletion = client.DeleteAsync(agent ? $"/api/agents/{parent.AgentId}" : $"/api/conversations/{parent.Id}", token);
+                await Task.Delay(500, token);
+                Assert.False(deletion.IsCompleted);
+                await using (var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@parent FOR KEY SHARE;", sweep, transaction))
+                {
+                    command.Parameters.AddWithValue("parent", parent.Id);
+                    await command.ExecuteNonQueryAsync(token);
+                }
+                await transaction.CommitAsync(token);
+            }
+            using (var deleted = await deletion.WaitAsync(TimeSpan.FromSeconds(10), token))
+                Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+            Assert.False(await ConversationExists(cs, parent.Id));
+            Assert.False(await ConversationExists(cs, child));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private static DatabaseApplicationFactory CreateFactory(string cs, CurrentUser user, string? workspace,
         DeletionRuntime runtime) => new(cs, user, workspace, services =>
         {

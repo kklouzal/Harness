@@ -113,21 +113,34 @@ internal sealed class AccountPurge(
     }
 
     // Bounded transactions, each under the account row, so a shared provider's removal or a channel change never waits for the
-    // whole account: they serialize with this one batch at a time.
+    // whole account: they serialize with this one batch at a time. The batch's subagent teams are locked before any row (the
+    // account row included: every team writer's insert key-shares it), as every team writer does (SubagentStore.LockTeamsAsync):
+    // the retirement sweep still runs for a deleting account's idle members. Returns the batch size (0: none left).
     private async Task<int> DeleteConversationBatchAsync(Guid owner, Guid agent, CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
+        var batch = new List<Guid>();
+        await using (var select = new NpgsqlCommand(
+            "SELECT id FROM conversations WHERE owner_user_id=@owner AND agent_id=@agent ORDER BY id LIMIT @batch",
+            ownerDb.Connection, ownerDb.Transaction))
+        {
+            select.Parameters.AddWithValue("owner", owner);
+            select.Parameters.AddWithValue("agent", agent);
+            select.Parameters.AddWithValue("batch", ConversationsPerTransaction);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) batch.Add(reader.GetGuid(0));
+        }
+        if (batch.Count == 0) return 0;
+        await SubagentStore.LockTeamsAsync(ownerDb.Connection, ownerDb.Transaction,
+            await SubagentStore.TeamsReachedAsync(ownerDb.Connection, ownerDb.Transaction, owner, [.. batch], cancellationToken), cancellationToken);
         await LockDeletingAccountAsync(ownerDb, owner, cancellationToken);
-        await using var delete = new NpgsqlCommand("""
-            DELETE FROM conversations WHERE owner_user_id=@owner AND id IN (
-                SELECT id FROM conversations WHERE owner_user_id=@owner AND agent_id=@agent ORDER BY id LIMIT @batch)
-            """, ownerDb.Connection, ownerDb.Transaction);
+        await using var delete = new NpgsqlCommand("DELETE FROM conversations WHERE owner_user_id=@owner AND id=ANY(@batch)",
+            ownerDb.Connection, ownerDb.Transaction);
         delete.Parameters.AddWithValue("owner", owner);
-        delete.Parameters.AddWithValue("agent", agent);
-        delete.Parameters.AddWithValue("batch", ConversationsPerTransaction);
-        var deleted = await delete.ExecuteNonQueryAsync(cancellationToken);
+        delete.Parameters.AddWithValue("batch", batch.ToArray());
+        await delete.ExecuteNonQueryAsync(cancellationToken);
         await ownerDb.CommitAsync(cancellationToken);
-        return deleted;
+        return batch.Count;
     }
 
     // Everything left that references the account, then the account. These statements name the rows other cascades would

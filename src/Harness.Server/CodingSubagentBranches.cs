@@ -117,8 +117,13 @@ internal sealed partial class CodingService
         var mergeBase = squashed ?? member.BaseCommit;
         var baseTree = await engine.TreeOfAsync(root, mergeBase, cancellationToken);
         if (baseTree == tree) return null;
-        var sourceTip = await engine.ResolveAsync(root, $"refs/heads/{member.BaseBranch}^{{commit}}", cancellationToken)
-                        ?? throw new GitOperationException($"The source branch {member.BaseBranch} is missing.");
+        if (await engine.ResolveAsync(root, $"refs/heads/{member.BaseBranch}^{{commit}}", cancellationToken) is not { } sourceTip)
+        {
+            // The source branch is gone (its conversation's branch was merged and deleted): nothing holds this work, so all of
+            // it since the last merge is unmerged. Branch maintenance then parks it for the user instead of failing on it.
+            var all = await engine.DiffStatsAsync(root, baseTree, tree, cancellationToken);
+            return new(await engine.CountCommitsAsync(root, tip, [mergeBase], cancellationToken), all.FilesChanged, all.Insertions, all.Deletions);
+        }
         var probe = await engine.CommitTreeAsync(root, tree, [mergeBase, tip], "Harness unmerged-work probe", engine.HarnessIdentity(),
             cancellationToken);
         // What the merge would change in the source branch: not the member's whole diff, which also holds what it brought in

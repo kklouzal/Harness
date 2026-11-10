@@ -205,6 +205,46 @@ internal sealed class SubagentStore(
     }
 
     /// <summary>
+    /// The team locks of a deletion (a conversation, an agent's conversations, an account's), taken before any of its row
+    /// locks: its cascade deletes the members, runs and wakes of these teams, which every team writer locks or key-shares
+    /// under the team lock. Several are taken in one order (Guid order), so two deletions never wait on each other's.
+    /// </summary>
+    internal static async Task LockTeamsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, IEnumerable<Guid> teams,
+        CancellationToken token)
+    {
+        foreach (var team in teams.Distinct().Order()) await LockTeamAsync(connection, transaction, team, token);
+    }
+
+    /// <summary>
+    /// The teams with a live member that deleting <paramref name="conversations"/> (and every conversation of
+    /// <paramref name="agent"/>) reaches: those led by one of them, or with a member whose own or parent conversation is one. A team whose members are all retired has no writer
+    /// that holds a row the cascade deletes while it waits for the deletion (a merge claim updates one coding row and
+    /// commits; parking locks a branch row, which no conversation cascade reaches), and a new live member needs a run.
+    /// </summary>
+    internal static async Task<IReadOnlyList<Guid>> TeamsReachedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid[] conversations, CancellationToken token, Guid? agent = null)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH deleted AS (
+                SELECT unnest(@conversations::uuid[]) AS id
+                UNION SELECT id FROM conversations WHERE agent_id=@agent AND owner_user_id=@owner)
+            SELECT DISTINCT reached.team_conversation_id FROM team_members reached
+            WHERE reached.owner_user_id=@owner
+              AND (reached.team_conversation_id IN (SELECT id FROM deleted) OR reached.conversation_id IN (SELECT id FROM deleted)
+                OR reached.parent_conversation_id IN (SELECT id FROM deleted))
+              AND EXISTS(SELECT 1 FROM team_members live WHERE live.team_conversation_id=reached.team_conversation_id
+                AND live.owner_user_id=@owner AND live.retired_at IS NULL);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversations", conversations);
+        command.Parameters.Add(new NpgsqlParameter("agent", NpgsqlDbType.Uuid) { Value = (object?)agent ?? DBNull.Value });
+        var teams = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(token);
+        while (await reader.ReadAsync(token)) teams.Add(reader.GetGuid(0));
+        return teams;
+    }
+
+    /// <summary>
     /// For a run about to be queued in <paramref name="conversation"/>: false when it is a member's conversation whose
     /// parent has no free active-children slot or whose team has no free active-members slot (the start waits; a settling
     /// activation signals the scheduler). Takes the team lock, so concurrent admissions cannot exceed either limit. True

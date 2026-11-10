@@ -1426,6 +1426,10 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
+        // The team locks of the agent's subagent teams before its rows (SubagentStore.LockTeamsAsync): the cascade deletes
+        // their members, which the retirement sweep and the scheduler lock under the team lock.
+        var teams = await SubagentStore.TeamsReachedAsync(connection, transaction, currentIdentity.User.Id, [], cancellationToken, agentId);
+        await SubagentStore.LockTeamsAsync(connection, transaction, teams, cancellationToken);
         await using (var command = new NpgsqlCommand(lockAgentSql, connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -1440,6 +1444,10 @@ internal static class FeatureEndpoints
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) conversations.Add(reader.GetGuid(0));
         }
+        // A member created (by a run that ended) after the teams were read: its team lock would now come after rows.
+        if ((await SubagentStore.TeamsReachedAsync(connection, transaction, currentIdentity.User.Id, [.. conversations], cancellationToken))
+            .Except(teams).Any())
+            return Results.Conflict(new { error = "The agent's subagent teams changed during deletion. Delete again." });
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -2414,6 +2422,9 @@ internal static class FeatureEndpoints
                     error = "Cannot delete a conversation while it is active for a channel binding. Start a fresh channel conversation or remove the binding first."
                 });
         }
+        // The team locks before the conversation's row (SubagentStore.LockTeamsAsync): the cascade deletes its team's members.
+        await SubagentStore.LockTeamsAsync(connection, transaction, [conversationId, .. await SubagentStore.TeamsReachedAsync(
+            connection, transaction, currentIdentity.User.Id, [conversationId], cancellationToken)], cancellationToken);
         var admission = await deletion.LockRootAsync(
             connection, transaction, currentIdentity.User.Id, conversationId, cancellationToken);
         if (admission.Status == ConversationDeletionStatus.NotFound) return Results.NotFound();

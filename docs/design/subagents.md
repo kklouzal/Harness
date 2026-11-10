@@ -29,7 +29,7 @@ its conversation, so a trigger can always tell a member conversation (`team_memb
 
 ## Flow
 
-1. **Create** (parent's run lock, then the team lock, an advisory transaction lock keyed by the team): checks the per-run
+1. **Create** (the team lock, an advisory transaction lock keyed by the team, then the parent's run lock): checks the per-run
    creation limit and the effort, takes the next free handle, and inserts the conversation (provider and model of the
    parent run; effort chosen or inherited), the member, the task message, its delivery and an `agent_message` wake. No run.
 2. **Activation.** The wake scheduler starts every member run. `AutonomousWakeSql` lets an idle member's wake start a run
@@ -174,7 +174,8 @@ when a merge leaves nothing unmerged, or with its parent conversation. The membe
 
 **Storage and lifecycle.** Member worktrees live where every worktree of the project lives
 (`projects/<project>/worktrees/<member>`), on the workspace disk or the project's remote share, and every git step passes
-the project storage gate. Deleting the parent conversation, its agent or the account deletes the member conversations; their
+the project storage gate. Deleting the parent conversation, its agent or the account deletes the member conversations (taking
+the affected teams' locks first, in one order, like every team writer: `SubagentStore.LockTeamsAsync`); their
 branch records then follow the ordinary rule (a branch whose conversation is gone is abandoned, archived and deleted by
 `reconcile`; a parked branch goes with its parent conversation). Restarts lose nothing: every mark is durable, a crash
 mid-merge leaves `squash` in progress for continue or abort, and the sweep and maintenance resume where they were.
