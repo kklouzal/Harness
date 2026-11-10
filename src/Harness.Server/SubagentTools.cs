@@ -122,20 +122,32 @@ internal static partial class SubagentTools
         {
             var root = document.RootElement;
             var action = root.TryGetProperty("action", out var actionValue) && actionValue.ValueKind == JsonValueKind.String
-                ? actionValue.GetString() : null;
+                ? actionValue.GetString() : InferredAction(name, root);
             // A property of another action is refused, not ignored: it shows a misunderstanding worth correcting.
             if (action is not null && ActionProperties.TryGetValue(action, out var applicable))
                 foreach (var property in root.EnumerateObject())
                     if (property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null
                         && !applicable.Contains(property.Name, StringComparer.Ordinal))
                     {
-                        error = $"{property.Name} does not apply to {name} {action}.";
+                        error = $"{property.Name} does not apply to {name} {action}, which takes {string.Join(", ", applicable)}.";
                         return false;
                     }
             return name == SubagentName
                 ? TryParseSubagent(root, action, out arguments, out error)
                 : TryParseTeam(root, action, out arguments, out error);
         }
+    }
+
+    // A call without an action whose other properties belong to exactly one action means that action (a model often leaves
+    // it out): running it saves the retry, a full provider call. Anything else still needs the action.
+    private static string? InferredAction(string name, JsonElement root)
+    {
+        var present = root.EnumerateObject().Where(property => property.Name != "action" && property.Value.ValueKind != JsonValueKind.Null)
+            .Select(property => property.Name).ToArray();
+        if (present.Length == 0) return null;
+        string[] candidates = name == SubagentName ? [Create, Status] : [Send, Wait];
+        var matches = candidates.Where(action => present.All(property => ActionProperties[action].Contains(property, StringComparer.Ordinal))).ToArray();
+        return matches.Length == 1 ? matches[0] : null;
     }
 
     private static bool TryParseSubagent(JsonElement root, string? action, out Arguments? arguments, out string? error)

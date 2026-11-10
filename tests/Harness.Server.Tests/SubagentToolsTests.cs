@@ -132,6 +132,7 @@ public sealed class SubagentToolsTests
     [InlineData("{\"\\uD800\":\"x\"}")]
     [InlineData("{}")]
     [InlineData("{\"action\":\"spawn\"}")]
+    [InlineData("{\"action\":null}")]
     public void AllToolsRejectMalformedOrActionlessArguments(string json)
     {
         foreach (var tool in SubagentTools.ToolDefinitions)
@@ -173,6 +174,27 @@ public sealed class SubagentToolsTests
     [InlineData("{\"action\":\"wait\",\"to\":\"parent\"}")]
     [InlineData("{\"action\":\"send\",\"to\":\"parent\",\"message\":\"x\",\"timeout\":5}")]
     public void TeamRejectsInvalidArguments(string json) => Reject(SubagentTools.TeamName, json);
+
+    // A model often leaves the action out; when the other properties belong to one action only, that action runs.
+    [Theory]
+    [InlineData("subagent", "{\"title\":\"Capital\",\"prompt\":\"Name it.\"}", "create")]
+    [InlineData("subagent", "{\"handles\":\"capital-1\"}", "status")]
+    [InlineData("team", "{\"to\":\"parent\",\"message\":\"Which?\"}", "send")]
+    [InlineData("team", "{\"for\":\"all\"}", "wait")]
+    public void AnOmittedActionIsInferredOnlyWhenUnambiguous(string tool, string json, string action)
+    {
+        Assert.True(SubagentTools.TryParseArguments(tool, json, out var args, out var error), error);
+        Assert.Equal(action, args!.Action);
+        Reject(SubagentTools.TeamName, "{\"to\":\"all\"}"); // A send without its message.
+        Reject(SubagentTools.SubagentName, "{\"title\":\"Capital\",\"handles\":\"capital-1\"}"); // Two actions' properties.
+    }
+
+    [Fact]
+    public void AnOffActionPropertyNamesWhatTheActionTakes()
+    {
+        Assert.False(SubagentTools.TryParseArguments(SubagentTools.TeamName, "{\"action\":\"wait\",\"to\":\"all\"}", out _, out var error));
+        Assert.Equal("to does not apply to team wait, which takes for, timeout.", error);
+    }
 
     [Fact]
     public void HandlesAreParsedOnceLowercasedAndBounded()
