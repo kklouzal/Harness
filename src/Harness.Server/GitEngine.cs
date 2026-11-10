@@ -191,6 +191,10 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal Task CreateRefAsync(ExecRootDescriptor root, string reference, string commit, CancellationToken token) =>
         RequireAsync(root, ["update-ref", reference, commit, ZeroSha], token: token);
 
+    /// <summary>Points <paramref name="reference"/> at <paramref name="commit"/>, whatever it held (a Harness-owned ref).</summary>
+    internal Task SetRefAsync(ExecRootDescriptor root, string reference, string commit, CancellationToken token) =>
+        RequireAsync(root, ["update-ref", reference, commit], token: token);
+
     /// <summary>Compare-and-swap of a branch or ref from <paramref name="expected"/> to <paramref name="commit"/>.</summary>
     internal Task MoveRefAsync(ExecRootDescriptor root, string reference, string commit, string expected, CancellationToken token) =>
         RequireAsync(root, ["update-ref", reference, commit, expected], token: token);

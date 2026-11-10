@@ -185,18 +185,42 @@ internal sealed partial class CodingService
         if (await engine.ResolveAsync(root, $"refs/heads/{member.BaseBranch}^{{commit}}", cancellationToken) is not { } sourceTip
             || await engine.MergeBaseAsync(root, "HEAD", sourceTip, cancellationToken) is not { } integrated)
             return;
-        var recorded = await SquashedCommitAsync(member.OwnerUserId, member.ConversationId, cancellationToken) ?? member.BaseCommit;
+        var squashed = await SquashedCommitAsync(member.OwnerUserId, member.ConversationId, cancellationToken);
+        var recorded = squashed ?? member.BaseCommit;
         if (integrated == recorded || await engine.IsAncestorAsync(root, integrated, recorded, cancellationToken)) return;
-        // The ref keeps the state reachable whatever the source branch does later (a rewind, a deletion), as after a merge.
-        await engine.RunAsync(root, ["update-ref", SubagentWorktrees.SquashRef(member.ConversationId), integrated], token: cancellationToken);
+        // Compare-and-set on the state read, and never while the parent merges from the member (SyncAsync refuses a sync then;
+        // a merge records its own state when it completes): a merge that completed meanwhile keeps its state. A merge cannot
+        // start while the member runs, and a sync runs only in the member's run.
+        await using (var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken))
+        await using (var command = new NpgsqlCommand($"""
+            UPDATE project_branches b SET squashed_commit=@integrated
+            WHERE b.conversation_id=@member AND b.owner_user_id=@owner AND b.squashed_commit IS NOT DISTINCT FROM @squashed
+              AND NOT {SubagentWorktrees.MergingSql("b")};
+            """, ownerDb.Connection))
+        {
+            command.Parameters.AddWithValue("integrated", integrated);
+            command.Parameters.AddWithValue("member", member.ConversationId);
+            command.Parameters.AddWithValue("owner", member.OwnerUserId);
+            command.Parameters.Add(new NpgsqlParameter("squashed", NpgsqlDbType.Text) { Value = (object?)squashed ?? DBNull.Value });
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1) return;
+        }
+        // Then the ref that keeps the recorded state reachable whatever the source branch does later (a rewind, a deletion). The
+        // previous state is released only once the row no longer names it; until the ref moves, the source branch holds this one.
+        await engine.SetRefAsync(root, SubagentWorktrees.SquashRef(member.ConversationId), integrated, cancellationToken);
+    }
+
+    // A merge from this member (a parent's git_sync source, in conflicts) is in progress.
+    private async Task<bool> IsBeingMergedAsync(CodingBranch member, CancellationToken cancellationToken)
+    {
+        if (member.SourceConversationId is null) return false;
         await using var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "UPDATE project_branches SET squashed_commit=@integrated WHERE conversation_id=@member AND owner_user_id=@owner",
-            ownerDb.Connection);
-        command.Parameters.AddWithValue("integrated", integrated);
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS(SELECT 1 FROM project_branches b WHERE b.conversation_id=@member AND b.owner_user_id=@owner
+                AND {SubagentWorktrees.MergingSql("b")});
+            """, ownerDb.Connection);
         command.Parameters.AddWithValue("member", member.ConversationId);
         command.Parameters.AddWithValue("owner", member.OwnerUserId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     private async Task<string?> SquashedCommitAsync(Guid ownerUserId, Guid memberConversationId, CancellationToken cancellationToken)
@@ -410,7 +434,7 @@ internal sealed partial class CodingService
     private async Task RecordMergedAsync(ExecRootDescriptor root, CodingBranch member, string? squash, CancellationToken cancellationToken)
     {
         if (squash is null) return;
-        await engine.RunAsync(root, ["update-ref", SubagentWorktrees.SquashRef(member.ConversationId), squash], token: cancellationToken);
+        await engine.SetRefAsync(root, SubagentWorktrees.SquashRef(member.ConversationId), squash, cancellationToken);
         await using (var ownerDb = await Store.ScopeAsync(member.OwnerUserId, cancellationToken))
         await using (var command = new NpgsqlCommand("""
             UPDATE project_branches SET squashed_commit=@squash,reminded_at=NULL WHERE conversation_id=@member AND owner_user_id=@owner;

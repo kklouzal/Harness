@@ -627,4 +627,40 @@ public sealed partial class SubagentStoreTests
             Assert.Equal(resolved, await rig.File(f.Parent.ConversationId, "numbers.py"));
         });
     }
+
+    // While the parent's merge of a member sits in conflicts, the member (resumed by a message) cannot sync: the merge records
+    // the member's merged state when it completes, which a sync's base would otherwise leave behind (D13 r5 F1: the parent's
+    // changes then came back as the member's work). After the merge ends, the member syncs and its state moves forward.
+    [PostgreSqlFact]
+    public async Task AMemberCannotSyncWhileItsParentMergesItAndSyncsAfterward()
+    {
+        await WithWorktrees(async (f, rig) =>
+        {
+            await rig.CommitParent("Base", ("numbers.py", "LIMIT = 10\n"));
+            var (member, _) = await rig.CreateIsolated();
+            await rig.Work(member, "Own work.", ("numbers.py", "LIMIT = 15\n"));
+            await rig.CommitParent("Parent work", ("numbers.py", "LIMIT = 20\n"));
+            Assert.Equal("conflicts", (await rig.Merge(member.Handle)).Status);
+            var resumed = await rig.Resume(member, "Bring my branch in.");
+            await f.Running(resumed);
+            var refused = await Assert.ThrowsAsync<CodingConflictException>(() => rig.Sync(member.Conversation, "start"));
+            Assert.Contains("Your parent is merging your branch", refused.Message, StringComparison.Ordinal);
+            Assert.IsType<DBNull>(await f.Scalar("SELECT squashed_commit FROM project_branches WHERE conversation_id=@c", ("c", member.Conversation)));
+            await f.Complete(resumed, "Waiting for the merge.");
+            await rig.Write(f.Parent.ConversationId, ("numbers.py", "LIMIT = 20\n"));
+            Assert.Equal("completed", (await rig.Sync(f.Parent.ConversationId, "continue")).Status);
+            var merged = (string)(await f.Scalar("SELECT squashed_commit FROM project_branches WHERE conversation_id=@c", ("c", member.Conversation)))!;
+            Assert.Equal(merged, await rig.Resolve(SubagentWorktrees.SquashRef(member.Conversation)));
+            // The merge is over: the member syncs, and its state moves to the parent commit it now contains, ref included.
+            var again = await rig.Resume(member, "Sync now.");
+            await f.Running(again);
+            Assert.Equal("conflicts", (await rig.Sync(member.Conversation, "start")).Status);
+            await rig.Write(member.Conversation, ("numbers.py", "LIMIT = 20\nSTEP = 5\n"));
+            Assert.Equal("completed", (await rig.Sync(member.Conversation, "continue")).Status);
+            var parentTip = await rig.Resolve($"refs/heads/{(await rig.Branch(f.Parent.ConversationId)).BranchName}");
+            Assert.Equal(parentTip, await f.Scalar("SELECT squashed_commit FROM project_branches WHERE conversation_id=@c", ("c", member.Conversation)));
+            Assert.Equal(parentTip, await rig.Resolve(SubagentWorktrees.SquashRef(member.Conversation)));
+        });
+    }
 }
+
