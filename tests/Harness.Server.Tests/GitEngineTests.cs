@@ -83,8 +83,8 @@ internal sealed class EngineFixture : IDisposable
     internal async Task<string> InitializeAsync(CancellationToken token)
     {
         await Engine.InitializeRepositoryAsync(Project, "main", token);
-        Directory.CreateDirectory(Path.Combine(Repository, "info"));
-        await File.WriteAllTextAsync(Path.Combine(Repository, "info", "exclude"), string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n", token);
+        // The file project creation writes (CodingService.WriteRepositoryExclude).
+        CodingService.WriteRepositoryExclude(Root, ProjectId);
         return await Engine.CreateInitialCommitAsync(Project, "main", "Initialize test", token);
     }
 
@@ -176,8 +176,7 @@ public sealed class GitEngineTests : IDisposable
     {
         SkipWithoutGit();
         await _fixture.Engine.InitializeRepositoryAsync(_fixture.Project, "trunk", Token);
-        await File.WriteAllTextAsync(Path.Combine(_fixture.Repository, "info", "exclude"),
-            string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n", Token);
+        CodingService.WriteRepositoryExclude(_fixture.Root, _fixture.ProjectId);
         var import = Guid.NewGuid();
         await _fixture.Engine.AddOrphanWorktreeAsync(_fixture.Project, import, "trunk", Token);
         var tree = _fixture.Worktree(import);
@@ -217,6 +216,70 @@ public sealed class GitEngineTests : IDisposable
         var stats = await _fixture.Engine.DiffStatsAsync(build, emptyTree, changed.TreeSha, Token);
         Assert.Equal(new GitDiffStats(1, 1, 0), stats);
         Assert.Equal(changed.TreeSha, (await _fixture.Engine.CaptureTreeAsync(build, worktree, Token)).TreeSha);
+    }
+
+    [Fact]
+    public async Task CaptureLeavesOutDefaultExcludedBuildOutputButKeepsTrackedFilesAndProjectReinclusions()
+    {
+        SkipWithoutGit();
+        var initial = await _fixture.InitializeAsync(Token);
+        var conversation = await _fixture.AddConversationAsync("harness/excludes-1234abcd", initial, Token);
+        var build = _fixture.Build(conversation);
+        var worktree = _fixture.Worktree(conversation);
+        // A file the project already tracks under an excluded name stays tracked, and its edits are captured.
+        Directory.CreateDirectory(Path.Combine(worktree, "vendor", "__pycache__"));
+        await File.WriteAllTextAsync(Path.Combine(worktree, "vendor", "__pycache__", "keep.cpython-312.pyc"), "v1\n", Token);
+        await _fixture.Git(build, Token, "add", "-f", "vendor/__pycache__/keep.cpython-312.pyc");
+        await _fixture.Git(build, Token, "commit", "-q", "-m", "vendored cache");
+        await File.WriteAllTextAsync(Path.Combine(worktree, "vendor", "__pycache__", "keep.cpython-312.pyc"), "v2\n", Token);
+
+        // What a test run and an install leave in a project without ignore rules (seen in live runs).
+        await File.WriteAllTextAsync(Path.Combine(worktree, "app.py"), "print(1)\n", Token);
+        foreach (var generated in new[]
+                 {
+                     "app/__pycache__/app.cpython-312.pyc", "stray.pyc", "legacy.pyo", ".pytest_cache/v/cache/lastfailed",
+                     ".mypy_cache/3.12/app.data.json", ".ruff_cache/0.6.0/1", ".venv/pyvenv.cfg",
+                     "node_modules/left-pad/index.js", ".DS_Store", "docs/Thumbs.db"
+                 })
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(worktree, generated))!);
+            await File.WriteAllTextAsync(Path.Combine(worktree, generated), "generated\n", Token);
+        }
+        var captured = await _fixture.Engine.CaptureTreeAsync(build, worktree, Token);
+        Assert.Equal("app.py\nvendor/__pycache__/keep.cpython-312.pyc",
+            await _fixture.Git(build, Token, "ls-tree", "-r", "--name-only", captured.TreeSha));
+        Assert.Equal("v2", await _fixture.Git(build, Token, "cat-file", "blob", captured.TreeSha + ":vendor/__pycache__/keep.cpython-312.pyc"));
+        // The agent's own git applies the same rules: status lists no build output either.
+        var (status, _) = await _fixture.Engine.StatusAsync(build, 20, Token);
+        Assert.Equal(["app.py", "vendor/__pycache__/keep.cpython-312.pyc"], status.Select(entry => entry.Path).Order(StringComparer.Ordinal));
+
+        // The project's .gitignore outranks the defaults: a ! pattern includes node_modules again.
+        await File.WriteAllTextAsync(Path.Combine(worktree, ".gitignore"), "!node_modules/\n", Token);
+        captured = await _fixture.Engine.CaptureTreeAsync(build, worktree, Token);
+        Assert.Equal(".gitignore\napp.py\nnode_modules/left-pad/index.js\nvendor/__pycache__/keep.cpython-312.pyc",
+            await _fixture.Git(build, Token, "ls-tree", "-r", "--name-only", captured.TreeSha));
+    }
+
+    [Fact]
+    public async Task RepositoryExcludeIsBroughtUpToDateAndLeftAloneWhenCurrent()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Workspace descriptors need Linux.");
+        var info = Path.Combine(_fixture.Repository, "info");
+        Directory.CreateDirectory(info);
+        var exclude = Path.Combine(info, "exclude");
+        // A project created before the default excludes has only the runtime directories.
+        await File.WriteAllTextAsync(exclude, "# Harness runtime directories (not project content)\n/.home/\n", Token);
+        CodingService.WriteRepositoryExclude(_fixture.Root, _fixture.ProjectId);
+        Assert.Equal(GitEngine.RepositoryExclude, await File.ReadAllTextAsync(exclude, Token));
+        Assert.Contains("\n__pycache__/\n", GitEngine.RepositoryExclude, StringComparison.Ordinal);
+        Assert.Contains("\n/.home/\n", GitEngine.RepositoryExclude, StringComparison.Ordinal);
+
+        // Current content is not rewritten (same inode, same timestamp).
+        var stamp = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        File.SetLastWriteTimeUtc(exclude, stamp);
+        CodingService.WriteRepositoryExclude(_fixture.Root, _fixture.ProjectId);
+        Assert.Equal(stamp, File.GetLastWriteTimeUtc(exclude));
+        Assert.Empty(Directory.GetFiles(info, ".exclude-*"));
     }
 
     [Fact]

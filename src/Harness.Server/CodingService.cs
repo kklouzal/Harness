@@ -240,7 +240,7 @@ internal sealed partial class CodingService(
             if (language is not null) await Store.SetLanguageSettingsAsync(ownerUserId, project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
             if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
-            WriteRepositoryExclude(ownerUserId, project.Id);
+            WriteRepositoryExclude(workspaces.OwnerRoot(ownerUserId), project.Id);
             string main;
             ProjectImport.Result? imported = null;
             IReadOnlyList<string> omitted = [];
@@ -363,12 +363,29 @@ internal sealed partial class CodingService(
         projects?.DeleteTree(projectId.ToString("D"));
     }
 
-    // D1.4/D3: runtime directories are repository-excluded, versioned .harness content is not.
-    private void WriteRepositoryExclude(Guid ownerUserId, Guid projectId)
+    /// <summary>
+    /// Brings <c>repo.git/info/exclude</c> to <see cref="GitEngine.RepositoryExclude"/> before a run's captures, so a
+    /// project created before the current list gets it too. The file is read first and replaced only when it differs.
+    /// </summary>
+    internal async Task EnsureRepositoryExcludeAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.OwnerRoot(ownerUserId),
+        await engine.RequireProjectTreeAsync(ownerUserId, projectId, cancellationToken);
+        WriteRepositoryExclude(workspaces.OwnerRoot(ownerUserId), projectId);
+    }
+
+    // D1.4/D3: runtime directories and the default excludes are repository-excluded, versioned .harness content is not.
+    internal static void WriteRepositoryExclude(string ownerRoot, Guid projectId)
+    {
+        using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(ownerRoot,
             [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.RepositoryDirectory]);
         using var directory = info.EnsureDirectory("info", "repository info");
+        var content = Encoding.UTF8.GetBytes(GitEngine.RepositoryExclude);
+        if (directory.Inspect("exclude") is { Kind: WorkspaceFileSystem.EntryKind.RegularFile } entry && entry.Size == content.Length)
+        {
+            var current = new byte[content.Length];
+            using (var stream = directory.OpenFileForRead("exclude")) stream.ReadExactly(current);
+            if (current.AsSpan().SequenceEqual(content)) return;
+        }
         // repo.git/info is granted to no sandbox (only Harness-chosen git runs there), so a temporary beside the
         // destination cannot be substituted.
         var temporary = $".exclude-{Guid.NewGuid():N}";
@@ -376,8 +393,7 @@ internal sealed partial class CodingService(
         {
             using (var stream = directory.CreateNewFile(temporary))
             {
-                stream.Write(Encoding.UTF8.GetBytes(
-                    "# Harness runtime directories (not project content)\n" + string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n"));
+                stream.Write(content);
                 stream.Flush(flushToDisk: true);
             }
             directory.Replace(temporary, "exclude");

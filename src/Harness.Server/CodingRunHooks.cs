@@ -26,6 +26,8 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
         if (branch is null) return;
         await Service.EnsureNotRenamingAsync(branch, cancellationToken);
         if (branch.WorktreeState != "present") await Service.EnsureWorktreeAsync(branch, cancellationToken);
+        // Before anything this run captures (snapshots, turn commit), as a project created before the list was current.
+        await Service.EnsureRepositoryExcludeAsync(ownerUserId, branch.ProjectId, cancellationToken);
     }
 
     internal async Task<CodingRunSession?> OpenAsync(RunWorker.RunClaim claim, ExecutionRoot root, CancellationToken cancellationToken)
