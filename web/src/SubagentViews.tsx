@@ -27,7 +27,7 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
+  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, tokenCountLabel, type MainStatus, type Subagent,
   type SubagentStatus,
 } from './subagents.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -38,7 +38,12 @@ import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 
-type ListEntry = { key: string; title: string; status: MainStatus; rate: number | null; main: boolean }
+type ListEntry = {
+  key: string; title: string; handle: string | null; status: MainStatus; rate: number | null; main: boolean
+  tokens: { input: number; output: number } | null; retiresAt: string | null
+}
+
+const retirementTime = (value: string) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 
 /**
  * The conversation's entries under the composer: Main, then its listed subagents newest first. A toolbar of
@@ -54,8 +59,9 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
   select: (subagent: Subagent | null) => void
 }) {
   const entries = useMemo((): ListEntry[] => [
-    { key: 'main', title: 'Main', status: main.status, rate: main.rate, main: true },
-    ...subagents.map(item => ({ key: item.id, title: item.title, status: item.status, rate: item.outputTokensPerSecond, main: false })),
+    { key: 'main', title: 'Main', handle: null, status: main.status, rate: main.rate, main: true, tokens: null, retiresAt: null },
+    ...subagents.map(item => ({ key: item.id, title: item.title, handle: item.handle, status: item.status, rate: item.outputTokensPerSecond,
+      main: false, tokens: { input: item.promptTokens, output: item.completionTokens }, retiresAt: item.retiresAt })),
   ], [main.rate, main.status, subagents])
   const selectedKey = selectedConversationId === null ? 'main'
     : subagents.find(item => item.conversationId === selectedConversationId)?.id ?? null
@@ -90,8 +96,13 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             tabIndex={entry.key === tabKey ? 0 : -1}
             type="button"
           >
-            <span className="subagent-entry-title">{entry.title}</span>
-            <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}</span>
+            <span className="subagent-entry-title" title={entry.handle ? `${entry.handle}: ${entry.title}` : undefined}>
+              {entry.handle && <span className="subagent-handle">{entry.handle}</span>}{entry.title}</span>
+            <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}
+              {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}</span>
+            {entry.tokens ? <span className="subagent-usage" title="Provider tokens of all its activations: input / output">
+              {tokenCountLabel(entry.tokens.input)} / {tokenCountLabel(entry.tokens.output)} tok</span>
+              : <span aria-hidden="true" className="subagent-usage" />}
             <span className="subagent-rate" title="Output rate of the latest provider call (derived output phase average)">
               {entry.rate === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">output rate unknown</span></>
                 : tokensPerSecondLabel(entry.rate)}
@@ -132,7 +143,7 @@ function SubagentBanner({ title, status, pausedFor, error, coding, back }: {
 /** Shown in the composer's place: a child conversation never takes user input (the server refuses it). */
 export function SubagentReadOnlyNote() {
   return <p className="subagent-read-only" role="note">
-    Subagents take no messages. Their final report returns to the main conversation; continue the work there.
+    Subagents take no messages from you. The main agent talks with them and relays; ask it, and it can continue a subagent.
   </p>
 }
 
@@ -457,8 +468,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   const latestRun = runs.at(-1) ?? null
   const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
     liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
-  const status = details.status ?? childRunStatus(latestRun, latestRun !== null
-    && toolExecutions.some(tool => tool.runId === latestRun.id && presentedQuestionIds.has(tool.id)))
+  const status = details.status ?? childRunStatus(latestRun)
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive: false, providerProgress,
     otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
       || pausedRun !== null

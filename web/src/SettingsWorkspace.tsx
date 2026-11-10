@@ -66,7 +66,7 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
   },
   runtime: {
     title: 'Runtime',
-    description: 'Context allocation and native command limits.',
+    description: 'Context allocation, native command limits and subagent limits.',
   },
   'web-search': {
     title: 'Web Search',

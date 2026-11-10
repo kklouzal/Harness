@@ -3,6 +3,7 @@ import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { LanguagePackSettings } from './LanguagePackSettings.tsx'
+import { SubagentSettingsForm } from './SubagentSettingsForm.tsx'
 import { McpServerRegistry, type McpRegistryView } from './McpServerSettings.tsx'
 import { RulesSettings } from './RulesSettings.tsx'
 import { CommandTemplateSettings } from './CommandTemplateSettings.tsx'
@@ -243,7 +244,7 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
           clearProjectFilter={settings.clearRulesProjectFilter} projectFilter={settings.rulesProjectFilter} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}
-        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <RuntimeSettingsForm settings={settings} />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <><RuntimeSettingsForm settings={settings} /><SubagentSettingsForm /></>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'storage' && <StorageGovernanceCard settings={settings} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'feedback' && <FeedbackAdmin />}
       </WorkspaceBody>

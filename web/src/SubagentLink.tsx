@@ -45,7 +45,7 @@ export function SubagentLink({ label, links, selector }: {
       {state.kind === 'choices' && <ul aria-label={label} ref={choices}>
         {state.items.map(item => <li key={item.id}>
           <button className="secondary-button" onClick={() => links.open(item)} type="button">
-            {item.title} <span className={`subagent-status ${item.status}`}>{subagentStatusLabel(item.status)}</span>
+            <span className="subagent-handle">{item.handle}</span>{item.title} <span className={`subagent-status ${item.status}`}>{subagentStatusLabel(item.status)}</span>
           </button>
         </li>)}
       </ul>}

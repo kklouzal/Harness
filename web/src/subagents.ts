@@ -1,25 +1,33 @@
-// A conversation's subagents, carried by its conversation-state snapshot (`subagents`, SubagentStore.ReadListAsync on
-// the server; docs/execution.md "Subagents" defines which children are listed). The Chat page lists them under the
-// composer with Main first and shows a selected child's transcript read-only (SubagentViews.tsx).
+// A conversation's team of subagents, carried by its conversation-state snapshot (`subagents`, SubagentStore.ReadListAsync
+// on the server; docs/execution.md "Subagents"): every member not yet retired. The Chat page lists them under the composer
+// with Main first and shows a selected member's transcript read-only (SubagentViews.tsx), also after it retired.
 import { isRecord, isOneOf } from './jsonValues.ts'
 import type { Run } from './appTypes.ts'
 
-export const subagentStatuses = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'] as const
+export const subagentStatuses = ['queued', 'running', 'waiting', 'finished', 'failed', 'cancelled', 'retired'] as const
 export type SubagentStatus = typeof subagentStatuses[number]
 /** Main's status adds idle (no run yet); its waiting means no parent run is active while a child still works. */
 export type MainStatus = SubagentStatus | 'idle'
 
 export type Subagent = {
-  /** The delegation's ID, which is also the child's run ID. */
+  /** The member's ID. */
   id: string
-  /** The child conversation: its transcript and live stream. */
+  /** The member's conversation: its transcript and live stream. */
   conversationId: string
+  /** Its name in the team, as the agents address it and its reports name it (e.g. parser-audit-2). */
+  handle: string
   title: string
   status: SubagentStatus
   createdAt: string
+  /** Its first activation's start, and its latest activation's end. */
   startedAt: string | null
   completedAt: string | null
-  /** Derived output phase average of the child's latest provider call; null when unknown. */
+  /** When an ended member retires if nothing wakes it first; null while it is active or retired. */
+  retiresAt: string | null
+  /** Provider tokens of all its activations. */
+  promptTokens: number
+  completionTokens: number
+  /** Derived output phase average of its latest provider call; null when unknown. */
   outputTokensPerSecond: number | null
   error: string | null
 }
@@ -35,30 +43,36 @@ const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 const isNullableTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+/** The server's handle shape (SubagentTools.IsHandle): a lowercase slug ending in the team's number. */
+const HANDLE = /^[a-z][a-z0-9-]{0,22}[0-9]$/
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 // The title column bounds Unicode characters (code points, as subagent_create validates them), not UTF-16 units.
 const codePoints = (value: string): number => [...value].length
 
 function isSubagent(value: unknown, parentConversationId: string): value is Subagent {
   return isRecord(value) && isId(value.id) && isId(value.conversationId) && value.conversationId !== parentConversationId
+    && typeof value.handle === 'string' && HANDLE.test(value.handle)
     && typeof value.title === 'string' && value.title.length > 0 && codePoints(value.title) <= MAX_TITLE_CHARACTERS
     && isOneOf(subagentStatuses, value.status) && isTimestamp(value.createdAt)
-    && isNullableTimestamp(value.startedAt) && isNullableTimestamp(value.completedAt)
+    && isNullableTimestamp(value.startedAt) && isNullableTimestamp(value.completedAt) && isNullableTimestamp(value.retiresAt)
+    && isCount(value.promptTokens) && isCount(value.completionTokens)
     && (value.outputTokensPerSecond === null
       || (typeof value.outputTokensPerSecond === 'number' && Number.isFinite(value.outputTokensPerSecond) && value.outputTokensPerSecond >= 0))
     && (value.error === null || (typeof value.error === 'string' && value.error.length <= MAX_ERROR_CHARACTERS))
 }
 
-/** At most the server's bound of valid children, each delegation and child conversation once. */
+/** At most the server's bound of valid members, each member, conversation and handle once. */
 function isSubagentItems(items: unknown, parentConversationId: string): items is Subagent[] {
   return Array.isArray(items) && items.length <= MAX_LISTED_SUBAGENTS && items.every(item => isSubagent(item, parentConversationId))
     && new Set(items.map(item => item.id)).size === items.length
     && new Set(items.map(item => item.conversationId)).size === items.length
+    && new Set(items.map(item => item.handle)).size === items.length
 }
 
-/** The snapshot's `subagents` section: bounded, newest first, each child once. */
+/** The snapshot's `subagents` section: bounded, newest first, each member once, none retired. */
 export function isSubagentList(value: unknown, parentConversationId: string): value is SubagentList {
   if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
-    || value.items.length === 0) return false
+    || value.items.length === 0 || value.items.some(item => item.status === 'retired')) return false
   const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))
 }
@@ -73,11 +87,12 @@ export function mainStatus(latestRun: Pick<Run, 'status'> | null, activeRun: Pic
   subagents: readonly Pick<Subagent, 'status'>[]): MainStatus {
   if (activeRun) return activeRun.status === 'queued' ? 'queued' : 'running'
   if (subagents.some(item => isActiveSubagent(item.status))) return 'waiting'
-  return childRunStatus(latestRun, false) ?? 'idle'
+  return childRunStatus(latestRun) ?? 'idle'
 }
 
 const statusLabels: Record<MainStatus, string> = {
-  idle: 'Idle', queued: 'Queued', running: 'Running', waiting: 'Waiting', completed: 'Completed', failed: 'Failed', cancelled: 'Cancelled',
+  idle: 'Idle', queued: 'Queued', running: 'Running', waiting: 'Waiting', finished: 'Finished', failed: 'Failed', cancelled: 'Cancelled',
+  retired: 'Retired',
 }
 export const subagentStatusLabel = (status: MainStatus): string => statusLabels[status]
 
@@ -85,7 +100,7 @@ export const subagentStatusLabel = (status: MainStatus): string => statusLabels[
 export function subagentStatusDescription(status: MainStatus, main: boolean): string | undefined {
   if (status !== 'waiting') return undefined
   return main ? 'Waiting for subagent reports; they resume the main conversation automatically.'
-    : 'Finished by asking the main conversation a question; the main conversation decides how to continue.'
+    : 'Asked the main conversation a question and waits for its reply.'
 }
 
 /** The children one transcript row refers to (GET /api/conversations/{id}/subagents): any status, newest first. */
@@ -95,25 +110,31 @@ export function decodeLinkedSubagents(value: unknown, parentConversationId: stri
   return value.items
 }
 
-/** The subagent controls whose succeeded rows refer to children (SubagentStore.ReadLinkedAsync). */
-const subagentToolNames = ['subagent_create', 'subagent_status', 'subagent_cancel', 'subagent_wait'] as const
+/** The team tools whose succeeded rows refer to members (SubagentStore.ReadLinkedAsync), and those of older transcripts. */
+const subagentToolNames = ['subagent', 'team', 'subagent_create', 'subagent_status', 'subagent_cancel', 'subagent_wait'] as const
 export const isSubagentTool = (name: string | null): name is typeof subagentToolNames[number] => isOneOf(subagentToolNames, name)
 
-/** The delegations whose reports a parent message carries: Harness writes each as
- * "[Harness subagent result]\nSubagent: <id>" (SubagentStore.ReconcileAsync); several can share a wake turn. */
+/** The members whose reports a parent message carries: Harness writes each as "[Harness subagent result]\nSubagent: <handle>"
+ * (SubagentStore.ReconcileAsync; older reports name a UUID); several can share a wake turn. */
 export function subagentReportIds(content: string): string[] {
-  const ids = [...content.matchAll(/\[Harness subagent result\]\r?\nSubagent: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)]
+  const ids = [...content.matchAll(
+    /\[Harness subagent result\]\r?\nSubagent: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[a-z][a-z0-9-]{0,22}[0-9])$/gim)]
     .map(match => match[1]!.toLowerCase())
   return [...new Set(ids)]
+}
+
+/** A compact token count for the team list: 950, 12.3k, 1.25M. */
+export function tokenCountLabel(value: number): string {
+  if (value < 1_000) return String(value)
+  if (value < 1_000_000) return `${Number((value / 1_000).toFixed(1))}k`
+  return `${Number((value / 1_000_000).toFixed(2))}M`
 }
 
 /** A child conversation's title without the "[Subagent] " prefix its creation gives it. */
 export const subagentConversationTitle = (title: string): string => title.replace(/^\[Subagent\] /, '')
 
-/** A child's status from its own run when the parent no longer lists it: the run's outcome, waiting when it
- * ended by asking the parent a question (its last succeeded tool is a projected question). */
-export function childRunStatus(run: Pick<Run, 'status'> | null, askedQuestion: boolean): SubagentStatus | null {
+/** A member's status from its own latest run when no list or lookup supplied one: the run's outcome. */
+export function childRunStatus(run: Pick<Run, 'status'> | null): SubagentStatus | null {
   if (!run) return null
-  if (run.status === 'succeeded') return askedQuestion ? 'waiting' : 'completed'
-  return run.status
+  return run.status === 'succeeded' ? 'finished' : run.status
 }

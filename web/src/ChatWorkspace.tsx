@@ -3158,7 +3158,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return {
       resolve: async (selector) => 'toolExecutionId' in selector
         ? read(`toolExecutionId=${encodeURIComponent(selector.toolExecutionId)}`)
-        : (await Promise.all(selector.subagentIds.map(id => read(`subagentId=${encodeURIComponent(id)}`)))).flat(),
+        : (await Promise.all(selector.subagentIds.map(id => read(`subagent=${encodeURIComponent(id)}`)))).flat(),
       open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
     }
   }, [selectSubagent, selectedConversationId, selectedConversationIdRef])

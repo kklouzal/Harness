@@ -210,6 +210,7 @@ function planQuestion(state, conversationId, agentId) {
 // Subagents of a conversation (the snapshot's `subagents`, SubagentStore.ReadListAsync): a running child with a
 // transcript and live tail, a queued one and a finished one, and the parent's own running turn with its latest call's rate.
 const subagentIds = { running: uuid(611), queued: uuid(612), finished: uuid(613) }
+const handles = { running: 'parser-audit-1', queued: 'docs-sweep-3', finished: 'lexer-tests-2' }
 const childConversations = { running: uuid(621), queued: uuid(622), finished: uuid(623) }
 const runOf = (id, conversationId, status, minutes, rate = null) => ({ id, ownerUserId: 'fixture-user', conversationId, status,
   createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes), completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
@@ -219,25 +220,27 @@ const runOf = (id, conversationId, status, minutes, rate = null) => ({ id, owner
     queueTimeMilliseconds: null, inputProcessingMilliseconds: null, generationMilliseconds: 10_000, meanInterTokenLatencyMilliseconds: null,
     inputTokensPerSecond: null, outputTokensPerSecond: null, overallOutputTokensPerSecond: null, derivedOutputTokensPerSecond: Math.round(rate * 10) * 1000 / 10_000 },
   providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null })
-const listed = (key, title, status, minutes, rate) => ({ id: subagentIds[key], conversationId: childConversations[key], title, status,
-  createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes), completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
-  outputTokensPerSecond: rate, error: null })
+const listed = (key, title, status, minutes, rate) => ({ id: subagentIds[key], conversationId: childConversations[key], handle: handles[key], title,
+  status, createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes),
+  completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
+  retiresAt: ['finished', 'failed', 'cancelled'].includes(status) ? stamp(minutes + 61) : null,
+  promptTokens: status === 'queued' ? 0 : 12_300, completionTokens: status === 'queued' ? 0 : 950, outputTokensPerSecond: rate, error: null })
 function addSubagents(state, conversationId, agentId) {
   const parentRun = uuid(631), creationTool = uuid(634)
   // The parent delegated "Lexer tests" (its subagent_create row) and received its report as a wake turn's input.
   state.transcripts[conversationId] = {
     messages: [{ id: uuid(632), conversationId, runId: parentRun, runSequence: 0, role: 'user', content: 'Audit the parser in parallel.', createdAt: stamp(20) },
       { id: uuid(635), conversationId, runId: null, runSequence: null, role: 'user',
-        content: `[Harness subagent result]\nSubagent: ${subagentIds.finished}\nStatus: succeeded\n\nAll lexer tests pass.`, createdAt: stamp(22) }],
+        content: `[Harness subagent result]\nSubagent: ${handles.finished}\nStatus: finished\n\nAll lexer tests pass.`, createdAt: stamp(22) }],
     runs: [runOf(parentRun, conversationId, 'running', 20, 55.5)],
     toolExecutions: [{ id: creationTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: parentRun, sequence: 1, runSequence: 1,
-      providerCallId: 'call-delegate', providerTurnId: uuid(636), providerToolName: 'subagent_create', command: 'subagent_create', status: 'succeeded',
+      providerCallId: 'call-delegate', providerTurnId: uuid(636), providerToolName: 'subagent', command: 'subagent', status: 'succeeded',
       stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: stamp(21), startedAt: stamp(21), completedAt: stamp(21), question: null }] }
   state.subagents[conversationId] = { items: [listed('queued', 'Docs sweep', 'queued', 24, null),
-    listed('running', 'Parser audit', 'running', 23, 42.3), listed('finished', 'Lexer tests', 'completed', 21, 61)], truncated: false }
+    listed('running', 'Parser audit', 'running', 23, 42.3), listed('finished', 'Lexer tests', 'finished', 21, 61)], truncated: false }
   // Every child, listed or not, for the transcript links (GET .../subagents); the agent list names each child's parent.
   state.allSubagents[conversationId] = [...state.subagents[conversationId].items]
-  state.subagentLinks[creationTool] = [listed('finished', 'Lexer tests', 'completed', 21, 61)]
+  state.subagentLinks[creationTool] = [listed('finished', 'Lexer tests', 'finished', 21, 61)]
   state.agentConversations[agentId].push(conversation(childConversations.running, agentId, '[Subagent] Parser audit', null, conversationId),
     conversation(childConversations.finished, agentId, '[Subagent] Lexer tests', null, conversationId),
     conversation(childConversations.queued, agentId, '[Subagent] Docs sweep', null, conversationId))
@@ -628,9 +631,10 @@ async function route(state, request) {
     if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
     if (tail === 'reasoning-messages') return json([])
     if (tail === 'subagents') {
-      const tool = url.searchParams.get('toolExecutionId'), subagent = url.searchParams.get('subagentId')
+      const tool = url.searchParams.get('toolExecutionId'), subagent = url.searchParams.get('subagent')
       if ((tool === null) === (subagent === null)) return json({ error: 'Give exactly one selector.' }, 400)
-      return json({ items: tool !== null ? state.subagentLinks[tool] ?? [] : (state.allSubagents[id] ?? []).filter(item => item.id === subagent) })
+      return json({ items: tool !== null ? state.subagentLinks[tool] ?? []
+        : (state.allSubagents[id] ?? []).filter(item => item.id === subagent || item.handle === subagent) })
     }
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
@@ -1937,7 +1941,8 @@ try {
     `/conversations/${conversationId}/events`)
   const streamOpen = (page, conversationId) => page.evaluate((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
     `/conversations/${conversationId}/events`)
-  const entry = (page, name) => page.locator('.subagent-entries').getByRole('button', { name: new RegExp(`^${name}`) })
+  // An entry's name is its handle and title, then status, usage and rate; Main has no handle.
+  const entry = (page, name) => page.locator('.subagent-entries').getByRole('button', { name: new RegExp(`^(?:[a-z0-9-]+)?${name}`) })
   {
     const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addSubagents(s, plain, agentA) })
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
@@ -1955,10 +1960,14 @@ try {
         return Boolean(form && section && form.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING)
       }), true, 'the list follows the composer')
       const rows = await list.locator('.subagent-entry').evaluateAll(items => items.map(item => [item.querySelector('.subagent-entry-title').textContent,
-        item.querySelector('.subagent-status').textContent, item.querySelector('.subagent-rate').textContent, item.classList.contains('finished'),
+        item.querySelector('.subagent-status').textContent.replace(/ · retires \d\d:\d\d.*$/, ' · retires'),
+        item.querySelector('.subagent-usage').textContent, item.querySelector('.subagent-rate').textContent, item.classList.contains('finished'),
         item.getAttribute('aria-current')]))
-      assert.deepEqual(rows, [['Main', 'Running', '55.5 tok/s', false, 'true'], ['Docs sweep', 'Queued', '—output rate unknown', false, null],
-        ['Parser audit', 'Running', '42.3 tok/s', false, null], ['Lexer tests', 'Completed', '61 tok/s', true, null]])
+      // The team list: handle, state, retirement time of an ended member, and its provider tokens.
+      assert.deepEqual(rows, [['Main', 'Running', '', '55.5 tok/s', false, 'true'],
+        ['docs-sweep-3Docs sweep', 'Queued', '0 / 0 tok', '—output rate unknown', false, null],
+        ['parser-audit-1Parser audit', 'Running', '12.3k / 950 tok', '42.3 tok/s', false, null],
+        ['lexer-tests-2Lexer tests', 'Finished · retires', '12.3k / 950 tok', '61 tok/s', true, null]])
       assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 2 active')
       assert.equal(await list.getByRole('toolbar', { name: 'Main and subagents' }).count(), 1)
       // Finished entries are dimmed with a muted (AA) text colour, never lowered opacity.
@@ -1972,9 +1981,9 @@ try {
       await entry(page, 'Main').focus()
       assert.deepEqual(await list.locator('.subagent-entry').evaluateAll(items => items.map(item => item.tabIndex)), [0, -1, -1, -1])
       await page.keyboard.press('ArrowDown')
-      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Docs sweep')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'docs-sweep-3Docs sweep')
       await page.keyboard.press('End')
-      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Lexer tests')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'lexer-tests-2Lexer tests')
       await page.keyboard.press('Home')
       assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Main')
       await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowRight')
@@ -1988,7 +1997,7 @@ try {
       assert.equal(await entry(page, 'Parser audit').getAttribute('aria-current'), 'true')
       assert.equal(await entry(page, 'Main').getAttribute('aria-current'), null)
       assert.equal(await page.locator('.message-form').count(), 0, 'the composer is replaced')
-      await page.getByRole('note').filter({ hasText: 'Subagents take no messages.' }).waitFor()
+      await page.getByRole('note').filter({ hasText: 'Subagents take no messages from you.' }).waitFor()
       await subagentEvents(page, childConversations.running)
       assert.equal(await streamOpen(page, plain), true, 'the parent stream stays open for the list')
       await emitState(childConversations.running, agentA)
@@ -2014,9 +2023,10 @@ try {
     })
     await check('subagents: the parent snapshot updates the shown child’s status and rate without extra reads', async () => {
       const requestsBefore = state.requests.length
-      state.subagents[plain].items[1] = { ...state.subagents[plain].items[1], status: 'completed', completedAt: stamp(26), outputTokensPerSecond: 70 }
+      state.subagents[plain].items[1] = { ...state.subagents[plain].items[1], status: 'finished', completedAt: stamp(26), retiresAt: stamp(86),
+        outputTokensPerSecond: 70 }
       await emitState(plain, agentA)
-      await page.getByRole('region', { name: 'Subagent view' }).getByText('Completed').waitFor()
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Finished').waitFor()
       assert.equal(await entry(page, 'Parser audit').locator('.subagent-rate').textContent(), '70 tok/s')
       assert.equal(await entry(page, 'Parser audit').evaluate(element => element.classList.contains('finished')), true)
       await page.waitForTimeout(300)
@@ -2046,24 +2056,26 @@ try {
       await entry(page, 'Main').click()
       await page.locator('.message-form').waitFor()
     })
-    await check('subagents: finished children stay dimmed until the parent’s next turn starts, then the list clears', async () => {
+    await check('subagents: finished members stay listed, dimmed, until they retire; retired ones leave the list', async () => {
       state.transcripts[plain].runs = [{ ...state.transcripts[plain].runs[0], status: 'succeeded', completedAt: stamp(27) }]
-      state.subagents[plain] = { items: state.subagents[plain].items.map(item => ({ ...item, status: 'completed', completedAt: stamp(27) })), truncated: false }
+      state.subagents[plain] = { items: state.subagents[plain].items.map(item => ({ ...item, status: 'finished', completedAt: stamp(27),
+        retiresAt: stamp(87) })), truncated: false }
       await emitState(plain, agentA)
       await page.locator('.subagent-entry.finished', { hasText: 'Docs sweep' }).waitFor()
-      assert.equal(await entry(page, 'Main').locator('.subagent-status').textContent(), 'Completed')
-      // The server lists no finished child of an earlier turn once the next one starts (docs/execution.md).
-      state.transcripts[plain].runs.push(runOf(uuid(633), plain, 'running', 28, null))
+      assert.equal(await entry(page, 'Main').locator('.subagent-status').textContent(), 'Finished')
+      // The server lists no retired member (docs/execution.md#subagents); its transcript stays reachable from links.
       delete state.subagents[plain]
+      state.allSubagents[plain] = state.allSubagents[plain].map(item => item.handle === handles.finished
+        ? { ...item, status: 'retired', retiresAt: null } : item)
       await emitState(plain, agentA)
       await list.waitFor({ state: 'detached' })
     })
-    await check('subagents: Open subagent on its report and on its delegation row opens a finished child no longer listed', async () => {
+    await check('subagents: Open subagent on its report and on its delegation row opens a retired member read-only', async () => {
       const report = page.locator('.messages article[data-role="user"]', { hasText: '[Harness subagent result]' })
       await report.getByRole('button', { name: 'Open subagent' }).click()
       const banner = page.getByRole('region', { name: 'Subagent view' })
       await banner.waitFor()
-      assert.match(await banner.textContent(), /Viewing subagent:\s*Lexer testsCompleted/)
+      assert.match(await banner.textContent(), /Viewing subagent:\s*Lexer testsRetired/)
       assert.equal(await page.locator('.message-form').count(), 0)
       await subagentEvents(page, childConversations.finished)
       // The list returns with Main only; no entry is current for a child it no longer lists.

@@ -973,9 +973,12 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   )
 })
 
+// A team row links members only when it sent to some (a wait names none); its receipt is its output when loaded.
 const isLinkedSubagentTool = (tool: ToolExecution) => tool.status === 'succeeded' && isSubagentTool(tool.providerToolName)
-const subagentLinkLabel = (name: string | null) => name === 'subagent_create' ? 'Open subagent'
-  : name === 'subagent_wait' ? 'Open awaited subagents' : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
+  && (tool.providerToolName !== 'team' || tool.stdout === undefined || tool.stdout.includes('"sent"'))
+const subagentLinkLabel = (name: string | null) => name === 'subagent' || name === 'subagent_create' ? 'Open subagent'
+  : name === 'team' ? 'Open messaged subagents' : name === 'subagent_wait' ? 'Open awaited subagents'
+    : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
 
 export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`
