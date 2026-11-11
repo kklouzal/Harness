@@ -128,6 +128,8 @@ type SettingsWorkspaceProps = {
   refreshProviderOutages: () => void
   providerPlugins: ProviderPluginDescriptor[]
   providersLoading: boolean
+  /** The latest read of the provider list failed: an empty list is unknown, not empty. */
+  providersReadFailed: boolean
   setProvidersLoading: Dispatch<SetStateAction<boolean>>
   providerLoadGenerationRef: RefObject<number>
   loadProviders: (signal?: AbortSignal) => Promise<boolean>
@@ -189,7 +191,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
 export type SettingsController = ReturnType<typeof useSettingsController>
 
 function useSettingsController({
-  active, controls, agents, providers, unavailableDefaultRoles, providerOutages, refreshProviderOutages, providerPlugins, providersLoading, setProvidersLoading,
+  active, controls, agents, providers, unavailableDefaultRoles, providerOutages, refreshProviderOutages, providerPlugins, providersLoading, providersReadFailed, setProvidersLoading,
   providerLoadGenerationRef, loadProviders, providerError, setProviderError, providerStatus: shellProviderStatus, runtimeSettings,
   settingsSection, setSettingsSection, settingsRegistry, setSettingsRegistry, selectedSettingsProviderId,
   setSelectedSettingsProviderId, selectedSettingsProviderIdRef,
@@ -788,6 +790,7 @@ function useSettingsController({
     unavailableDefaultRoles,
     providerOutages: Array.isArray(providerOutages) ? providerOutages : [],
     providersLoading,
+    providersReadFailed,
     refreshRegistryProviderStatus,
     registryProviderStatus,
     registryStatusLoading,

@@ -278,6 +278,8 @@ export function App({ session }: { session: AccountSession }) {
   // Each list has its own read generation; only Settings shows a loading state, for the shared catalog it manages.
   const providerLoadGenerationRef = useRef(0)
   const [sharedProvidersLoading, setSharedProvidersLoading] = useState(false)
+  // The latest read of the shared catalog failed: Settings then does not call the (unknown) list empty.
+  const [sharedProvidersReadFailed, setSharedProvidersReadFailed] = useState(false)
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
@@ -498,7 +500,8 @@ export function App({ session }: { session: AccountSession }) {
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
     decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins),
     setProviders: (catalog) => { setSharedProviders(catalog.providers); setUnavailableDefaultRoles(catalog.unavailableDefaultRoles) },
-    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError,
+    setProvidersReadFailed: setSharedProvidersReadFailed, setSelectedSettingsProviderId, api,
   })
   const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
@@ -1013,8 +1016,12 @@ export function App({ session }: { session: AccountSession }) {
     } else selectView(target)
   })
   // Account → Providers changed what this account can chat with (a default, a configuration, a sign-in): the pickers
-  // read the visible list again, and the list's change rereads the system status (the effect below).
-  const accountProvidersChanged = useStableCallback(() => { void loadVisibleProviders() })
+  // read the visible list again, and the system status is read again too. Not through the list's change (the effect
+  // below): that follows the list's content, which a sign-in or Check now does not change although the status does.
+  const accountProvidersChanged = useStableCallback(() => {
+    void loadVisibleProviders()
+    refreshProviderStatus()
+  })
   // What a conversation still needs before it can start (no provider, none chosen, no agent); null once it can.
   const chatSetup = useMemo(() => chatSetupNeed({
     noChatProvider: providerStatus === null ? null : providerStatus.notConfigured === true,
@@ -1188,6 +1195,7 @@ export function App({ session }: { session: AccountSession }) {
         attention={attentionNeeded}
         providerOutages={providerOutages}
         providerStatus={providerStatus}
+        providers={providers}
         setup={chatSetup}
         administrator={administrator}
         openSetup={openSetup}
@@ -1329,6 +1337,7 @@ export function App({ session }: { session: AccountSession }) {
           providerOutages={providerOutages}
           refreshProviderOutages={refreshProviderOutages}
           providersLoading={sharedProvidersLoading}
+          providersReadFailed={sharedProvidersReadFailed}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}
           selectedSettingsProviderId={selectedSettingsProviderId}

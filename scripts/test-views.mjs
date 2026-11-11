@@ -1233,7 +1233,7 @@ try {
     { id: '55555555-5555-4555-8555-555555555502', status: 'succeeded', scheduledFor: '2026-09-30T16:00:00Z', startedAt: '2026-09-30T16:00:02Z', completedAt: '2026-09-30T16:01:00Z', error: null, timedOut: false,
       delivery: 'nothing', deliveryDetail: 'The run had nothing to report.', deliveredAt: '2026-09-30T16:01:02Z' },
     { id: '55555555-5555-4555-8555-555555555501', status: 'failed', scheduledFor: '2026-09-29T16:00:00Z', startedAt: '2026-09-29T16:00:02Z', completedAt: '2026-09-29T16:00:09Z', error: 'Provider call failed.', timedOut: false,
-      delivery: 'unavailable', deliveryDetail: 'The channel message was not sent: the reply was older than the reply age limit.', deliveredAt: '2026-09-29T16:00:10Z' }]
+      delivery: 'unavailable', deliveryDetail: 'The channel message was not sent. The reply was older than the reply age limit.', deliveredAt: '2026-09-29T16:00:10Z' }]
   const cronConversation = cronRuns.jobs[0].conversationId
   const cronRunId = cronRuns.jobs[0].lastRun.id
   const cronSnapshot = { conversationId: cronConversation, agentId, messages: [
@@ -1473,7 +1473,7 @@ try {
         assert.deepEqual(await runs.getByRole('listitem').locator('small').allTextContents(), [
           'Shown in the conversation that created this job.',
           'Not delivered: the run had nothing to report.',
-          'Provider call failed. · Could not be delivered: the channel message was not sent: the reply was older than the reply age limit.'])
+          'Provider call failed. · Could not be delivered: the channel message was not sent. The reply was older than the reply age limit.'])
         await shot('cron-desktop-run-list')
         await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
       })

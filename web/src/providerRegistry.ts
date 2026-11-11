@@ -1050,6 +1050,12 @@ export function statusDescribesProvider(status: ProviderStatus | null, provider:
   return status !== null && provider !== null && status.providerId === provider.id && status.model === provider.model
 }
 
+/** The default provider's name for the status menu, from the account's visible list by the status's id; the type the
+ * status reports ("TensorFold") only while the list does not have it (not read yet, or an older server without the id). */
+export function providerStatusName(status: ProviderStatus, providers: readonly { id: string; name: string }[]): string {
+  return (status.providerId === null ? undefined : providers.find((provider) => provider.id === status.providerId)?.name) ?? status.provider
+}
+
 /** One registered provider's health (GET /api/providers/{id}/status); the
  * response must name the provider that was asked about. */
 export function decodeRegistryProviderStatus(value: unknown, providerId: string): RegistryProviderStatus {

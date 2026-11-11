@@ -850,3 +850,14 @@ export const channelFailureSummary = (failure: ChannelFailure): string => failur
   ? `A message could not be processed${failure.reason ? ` (${failure.reason.replaceAll('_', ' ')})` : ''}`
   : failure.status === 'indeterminate' ? 'A reply may not have been delivered (no confirmation)'
     : failure.status === 'rejected' ? 'A reply was refused by the channel' : 'A reply could not be sent'
+
+/**
+ * Where a saved binding is, for its detail. Visible names only, never IDs (the owner's rule): Cloak sends no server or
+ * channel names for a saved binding, so the text says so and names the binding as Harness knows it; the IDs stay in the
+ * binding's Edit form, the one place an Administrator needs them.
+ */
+export function bindingPlaceText(binding: Pick<ChannelBinding, 'displayName' | 'conversationKind' | 'nativeThreadId'>): string {
+  const what = binding.conversationKind === 'direct' ? 'the direct-message channel’s name'
+    : binding.nativeThreadId ? 'the server, channel and thread names' : 'the server and channel names'
+  return `“${binding.displayName}” in Harness; Cloak does not send ${what} here (Edit shows the IDs)`
+}
