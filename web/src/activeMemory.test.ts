@@ -151,6 +151,7 @@ test('a tried message explains its outcome with the numbers that decided it', ()
   assert.match(previewExplanation({ ...decoded, outcome: 'injected', stage: 'summary_rejected' }), /summary was not usable/)
   assert.match(previewExplanation({ ...decoded, outcome: 'trivial' }), /too short/)
   assert.match(previewExplanation({ ...decoded, outcome: 'unavailable', stage: 'embedding' }), /embedding provider did not answer/)
+  assert.match(previewExplanation({ ...decoded, outcome: 'unavailable', stage: 'error' }), /^No note: Something failed while looking in memory\. A live message would get no note either/)
   assert.match(previewExplanation({ ...decoded, outcome: 'model_none' }), /judged none of them relevant/)
   assert.equal(previewExplanation({ ...decoded, outcome: 'some_new_outcome' }), 'No note (some new outcome).')
   for (const broken of [{ ...preview, mode: 'fast' }, { ...preview, candidates: [{ ...preview.candidates[0], score: 'high' }] },

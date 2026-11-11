@@ -200,6 +200,7 @@ export function decodeActiveMemoryPreview(value: unknown): ActiveMemoryPreview {
 
 const unavailableStages: Record<string, string> = {
   embedding: 'The embedding provider did not answer in time, so nothing could be searched.',
+  error: 'Something failed while looking in memory. A live message would get no note either; the server log names the failure.',
   search: 'The memory search did not finish in time.',
   rerank: 'The reranker failed and the embedding-only models have no thresholds.',
   summary_unavailable: 'The compaction model did not write a note in time, and the best match alone does not pass the stricter no-summary thresholds.',

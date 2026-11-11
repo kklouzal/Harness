@@ -361,12 +361,19 @@ public sealed class ActiveMemoryPostgreSqlTests
         scene.Services.Embedding.Failure = new HttpRequestException("down");
         var unavailable = await PreviewAsync("Which city was Neo the beagle born in?");
         Assert.Equal((ActiveMemoryOutcomes.Unavailable, "embedding"), (unavailable.Outcome, unavailable.Stage));
+        // A failure the live path does not classify still degrades there (the message gets no note, outcome
+        // "unavailable"); the preview reports that same outcome instead of failing the request.
+        scene.Services.Embedding.Failure = new InvalidOperationException("unclassified provider failure");
+        Assert.Null(await scene.DeliverAsync("What breed is Neo the beagle?"));
+        Assert.Equal(ActiveMemoryOutcomes.Unavailable, await scene.OutcomeAsync());
+        var degraded = await PreviewAsync("What breed is Neo the beagle?");
+        Assert.Equal((ActiveMemoryOutcomes.Unavailable, "error", null), (degraded.Outcome, degraded.Stage, degraded.Note));
         scene.Services.Embedding.Failure = null;
         await Execute(scene.Cs, "DELETE FROM active_memory_thresholds WHERE agent_id=@agent", ("agent", scene.Agent));
         Assert.Equal(ActiveMemoryOutcomes.Uncalibrated, (await PreviewAsync("When was Neo the beagle born?")).Outcome);
 
-        // Only the one live delivery above left a record.
-        Assert.Equal(1L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes"));
+        // Only the two live deliveries above left a record: no preview did.
+        Assert.Equal(2L, await Scalar<long>(scene.Cs, "SELECT count(*) FROM active_memory_notes"));
     }
 
     [PostgreSqlFact]

@@ -19,6 +19,28 @@ internal sealed partial class ActiveMemoryService
         CancellationToken cancellationToken)
     {
         var started = clock.GetTimestamp();
+        try
+        {
+            return await PreviewCoreAsync(owner, agent, message, summarize, pastConversations, started, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            // As live (DeliverAsync): whatever fails, the message gets no note and the decision is "unavailable".
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Active memory preview failed for agent {AgentId} ({ExceptionType}); reported as unavailable",
+                    agent, exception.GetType().Name);
+            return new(ActiveMemoryOutcomes.Unavailable, null, summarize ? "summarize" : "strict", false, null, "error", null, null, null, null, [],
+                (int)Math.Min(int.MaxValue, clock.GetElapsedTime(started).TotalMilliseconds));
+        }
+    }
+
+    private async Task<Preview> PreviewCoreAsync(Guid owner, Guid agent, string message, bool summarize, bool pastConversations,
+        long started, CancellationToken cancellationToken)
+    {
         var mode = summarize ? "summarize" : "strict";
         Preview Without(string outcome, string? stage = null) => new(outcome, null, mode, false, null, stage, null, null, null, null, [],
             (int)clock.GetElapsedTime(started).TotalMilliseconds);
