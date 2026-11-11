@@ -45,9 +45,7 @@ export function groupCheckpoints(checkpoints: readonly CodingCheckpoint[]): Chec
 export function checkpointGroupTitle(group: CheckpointGroup, activeRunId: string | null): string {
   if (group.turn?.label) return group.turn.label
   const only = group.items.length === 1 ? group.items[0]! : null
-  if (only?.kind === 'base') return 'Branch start'
-  if (only?.kind === 'milestone') return only.label ?? 'Milestone'
-  if (only?.kind === 'sync') return `Synced with the base branch`
+  if (only && only.kind !== 'snapshot' && only.kind !== 'turn') return checkpointLabel(only, group)
   if (group.runId !== null && group.runId === activeRunId) return 'Current turn (in progress)'
   return group.turn ? 'Turn commit' : 'Turn without a commit'
 }
@@ -58,12 +56,24 @@ export function checkpointLabel(checkpoint: CodingCheckpoint, group: CheckpointG
     case 'base': return 'Branch start'
     case 'turn': return 'Turn commit'
     case 'milestone': return checkpoint.label ? `Milestone: ${checkpoint.label}` : 'Milestone'
-    case 'sync': return 'Synced with the base branch'
+    // The server's label names the branch ("Synced with main") or the subagent a squash merged.
+    case 'sync': return checkpoint.label ?? 'Synced with the base branch'
     case 'snapshot': {
       const steps = group.items.filter(item => item.kind === 'snapshot')
       return `Step ${steps.length - steps.indexOf(checkpoint)}`
     }
   }
+}
+
+/**
+ * Why a checkpoint cannot rewind the conversation, or null when it can: the transcript rewinds to a turn, and the
+ * branch start, the user's own sync and a milestone the user saved belong to none (the server refuses the same).
+ */
+export function conversationRewindUnavailable(checkpoint: Pick<CodingCheckpoint, 'kind' | 'runId'>): string | null {
+  if (checkpoint.kind === 'base') return 'The branch start belongs to no turn, so only its files can be restored.'
+  if (checkpoint.runId !== null) return null
+  return checkpoint.kind === 'sync' ? 'This sync was made outside any turn, so only its files can be restored.'
+    : 'This milestone was saved outside any turn, so only its files can be restored.'
 }
 
 export const changeSummary = (item: { filesChanged: number; insertions: number; deletions: number }) =>
@@ -162,6 +172,39 @@ export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingChec
 /** The request the coding bar's "Sync with <base>" writes into the message box for the agent. */
 export const syncRequestText = (base: string) =>
   `Bring the latest ${base} into this branch with git_sync and resolve any conflicts, then tell me what changed.`
+
+/** The user's own "Sync with <base>" (POST .../coding/sync) as the coding bar shows it until it is dismissed. */
+export type SyncOutcome =
+  | { status: 'busy' }
+  | { status: 'synced' | 'up_to_date' }
+  /** The rebase was undone by the server: `conflicts` are the paths it stopped on (at most 200). */
+  | { status: 'conflicts'; conflicts: string[] }
+  /** Any other refusal, in the server's words. */
+  | { status: 'failed'; message: string }
+
+/** Why the bar's sync cannot run now (the server would refuse it), as the button's title; null when it can. */
+export function syncDisabledReason(state: { runActive: boolean; plan: boolean; offline: boolean }, base: string): string | null {
+  if (state.offline) return `Syncing needs the repository, which is on the offline share.`
+  if (state.runActive) return `Sync with ${base} once the current turn finishes.`
+  if (state.plan) return `Plan mode changes no files: switch to Build to bring in ${base}.`
+  return null
+}
+
+/** How many conflicted paths the bar lists before it counts the rest. */
+export const SYNC_CONFLICTS_SHOWN = 8
+
+/** The sentence of a finished sync's notice. */
+export function syncOutcomeText(outcome: Exclude<SyncOutcome, { status: 'busy' }>, base: string): string {
+  switch (outcome.status) {
+    case 'synced': return `Synced: this branch now contains the latest ${base}.`
+    case 'up_to_date': return `Already up to date with ${base}.`
+    case 'conflicts': {
+      const count = outcome.conflicts.length
+      return `Sync with ${base} stopped: ${count === 0 ? 'some files conflict' : count === 1 ? '1 file conflicts' : `${count} files conflict`} with the latest ${base}. Nothing was changed.`
+    }
+    case 'failed': return outcome.message
+  }
+}
 
 /** A prepared request joins the draft: after any text already written, on a line of its own; never written twice. */
 export const withPreparedMessage = (draft: string, text: string) =>

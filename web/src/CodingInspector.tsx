@@ -8,7 +8,7 @@ import {
   type ProblemsActivity, type ProblemsFilter, type ProjectProblems, type RewindScope,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, archivedWorktreeDetail, changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
+  ARCHIVED_WORKTREE_TITLE, archivedWorktreeDetail, changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, conversationRewindUnavailable, diffBlocks, groupCheckpoints, joinPath, orderEntries,
   rewindSummary, type CheckpointGroup, type ProjectStorageView,
 } from './codingModel.ts'
 import {
@@ -592,6 +592,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
 }) {
   const detailsId = useId()
   const label = title ?? checkpointLabel(checkpoint, group)
+  const filesOnly = conversationRewindUnavailable(checkpoint)
   return <li className="checkpoint-item" data-open={open || undefined}>
     <button aria-controls={detailsId} aria-expanded={open} className={`checkpoint-row${title ? ' lone' : ''}`} onClick={toggle} type="button">
       <span aria-hidden="true" className={`checkpoint-dot small ${kindTone[checkpoint.kind]}`} />
@@ -605,7 +606,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        {checkpoint.kind !== 'base' && <button className="primary-button" disabled={runActive || blocked || !checkpoint.available}
+        {filesOnly === null && <button className="primary-button" disabled={runActive || blocked || !checkpoint.available}
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
         <button className="secondary-button" disabled={runActive || blocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
           type="button">Rewind files only</button>
@@ -613,7 +614,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
           <Icon name="branch" />Fork new conversation</button>
       </div>
       {!checkpoint.available && <p className="muted">This snapshot was pruned by retention; it can no longer be restored.</p>}
-      {checkpoint.kind === 'base' && <p className="muted">The branch start belongs to no turn, so only its files can be restored.</p>}
+      {filesOnly !== null && <p className="muted">{filesOnly}</p>}
       {checkpoint.kind !== 'base' && checkpoint.available && !blocked && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}
     </div>}
   </li>
@@ -646,6 +647,7 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
 }) {
   const [scope, setScope] = useState(initialScope)
   const busy = action?.kind === 'rewind' && action.busy
+  const filesOnly = conversationRewindUnavailable(checkpoint)
   const choice = (value: RewindScope, title: string, text: string) => <label className="choice-card">
     <input checked={scope === value} data-autofocus={scope === value ? true : undefined} disabled={busy} name="rewind-scope"
       onChange={() => setScope(value)} type="radio" />
@@ -660,11 +662,12 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
     </>}>
     <fieldset className="choice-group" disabled={busy}>
       <legend>What to rewind</legend>
-      {checkpoint.kind !== 'base' && choice('files_and_conversation', 'Files and conversation',
+      {filesOnly === null && choice('files_and_conversation', 'Files and conversation',
         'Restores the files this conversation changed after this point. The later messages stay visible until you send your next message; then they are hidden from the transcript and from the model. Until then, Redo undoes the rewind.')}
       {choice('files', 'Files only',
         'Restores the files and keeps the whole transcript. A note in the transcript tells the agent that the files changed underneath it.')}
     </fieldset>
+    {filesOnly !== null && <p className="muted dialog-note">{filesOnly}</p>}
     <p className="muted dialog-note">A safety point is saved first, so Redo always works. Only files this conversation changed are restored;
       rewinding across a turn commit resets the branch to that commit and keeps the previous tip for Redo.
       {pullRequestOpen && ' The open pull request is force-updated (with a lease) the next time the branch is pushed.'}</p>

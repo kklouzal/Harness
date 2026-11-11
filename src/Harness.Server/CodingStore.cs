@@ -133,8 +133,12 @@ internal static partial class CodingSchema
             ref_deleted_at timestamptz,
             created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             UNIQUE (conversation_id, sequence),
-            CHECK ((kind = 'base') = (run_id IS NULL)),
-            CHECK (kind <> 'snapshot' OR ref_name IS NOT NULL)
+            -- The branch start has no run; a step and a turn commit have one; a sync or milestone has the run whose
+            -- tool made it, or none when the user made it (schema 18, RunlessCheckpointsSql). The second check keeps
+            -- the name PostgreSQL gave it while the unnamed run check of schemas up to 17 stood before it.
+            CONSTRAINT coding_checkpoints_run_check
+                CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL)),
+            CONSTRAINT coding_checkpoints_check1 CHECK (kind <> 'snapshot' OR ref_name IS NOT NULL)
         );
         CREATE INDEX IF NOT EXISTS coding_checkpoints_run_idx ON coding_checkpoints(run_id) WHERE run_id IS NOT NULL;
 
@@ -264,6 +268,23 @@ internal static partial class CodingSchema
             FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS coding_terminals_conversation_idx ON coding_terminals(conversation_id, created_at);
+        """;
+
+    /// <summary>
+    /// Schema 18: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
+    /// Replaces the check of schemas up to 17, found by its definition because it was never named; a database that
+    /// already has the new check (a fresh one, or a second run) is left as it is.
+    /// </summary>
+    internal const string RunlessCheckpointsSql = """
+        DO $runless_checkpoints$ DECLARE run_check text; BEGIN
+            SELECT conname INTO run_check FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c'
+                AND pg_get_constraintdef(oid) = 'CHECK (((kind = ''base''::text) = (run_id IS NULL)))';
+            IF run_check IS NOT NULL THEN
+                EXECUTE format('ALTER TABLE coding_checkpoints DROP CONSTRAINT %I', run_check);
+                ALTER TABLE coding_checkpoints ADD CONSTRAINT coding_checkpoints_run_check
+                    CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL));
+            END IF;
+        END $runless_checkpoints$;
         """;
 
     /// <summary>
@@ -1248,8 +1269,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// The checkpoint holding the files as they were when <paramref name="runId"/> started (edit and
     /// resend): the newest of the latest checkpoint recorded before that turn (a turn of this
-    /// conversation ordered before it, the branch creation, or a subagent's checkpoint recorded before
-    /// it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
+    /// conversation ordered before it, the branch creation, or a subagent's or the user's own checkpoint
+    /// (a sync or milestone without a run) recorded before it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
     /// Read inside the caller's locked transaction.
     /// </summary>
     internal static async Task<Guid?> EditRestorePointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -1260,7 +1281,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             recorded AS (
                 SELECT k.id, k.created_at FROM coding_checkpoints k, target
                 WHERE k.conversation_id = @conversation
-                  AND (k.run_id IS NULL
+                  AND (k.kind = 'base' OR (k.run_id IS NULL AND k.created_at < target.created_at)
                        OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
                            AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
                        OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
@@ -1454,7 +1475,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid conversationId, CodingCheckpoint checkpoint, CancellationToken cancellationToken)
     {
         if (checkpoint.RunId is not { } run)
-            return "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.";
+            return checkpoint.Kind == CodingCheckpointKind.Base
+                ? "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation."
+                : $"This {(checkpoint.Kind == CodingCheckpointKind.Sync ? "sync" : "milestone")} was made outside any turn, so only its files can be restored; rewind files only, or choose a turn's checkpoint.";
         await using var command = new NpgsqlCommand("""
             SELECT r.status, r.transcript_hidden_by IS NOT NULL, r.visible_through_sequence
             FROM runs r WHERE r.id = @run AND r.conversation_id = @conversation;
