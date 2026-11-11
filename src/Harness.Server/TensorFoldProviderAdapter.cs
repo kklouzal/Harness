@@ -8,7 +8,9 @@ internal sealed class TensorFoldProviderAdapter(
         ProviderTypes.TensorFold, "TensorFold",
         Capabilities & ~ProviderCapabilities.Embeddings,
         ConfigurationFields.Where(field => field.Projection is not (ProviderConfigurationProjection.EmbeddingDimensions
-            or ProviderConfigurationProjection.UseFor)).ToArray());
+            or ProviderConfigurationProjection.UseFor))
+            .Select(field => field.Projection == ProviderConfigurationProjection.BaseUrl ? field with { HelpText = TensorFoldBaseUrlHelp } : field)
+            .ToArray());
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     // TensorFold has its own native metadata/counting/budget/telemetry contracts.

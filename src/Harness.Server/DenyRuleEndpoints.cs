@@ -34,7 +34,7 @@ internal static class DenyRuleEndpoints
         {
             DenyRuleMutationStatus.Succeeded => Results.Created($"/api/rules/{result.Rule!.Id}", ToResponse(result.Rule)),
             DenyRuleMutationStatus.LimitReached => Results.Conflict(new { error = $"At most {DenyRuleStore.MaxRulesPerOwner} rules can be saved. Delete unused rules first." }),
-            _ => Results.NotFound()
+            _ => MissingTarget(result.Status) ?? Results.NotFound()
         };
     }
 
@@ -50,7 +50,7 @@ internal static class DenyRuleEndpoints
         {
             DenyRuleMutationStatus.Succeeded => Results.Ok(ToResponse(result.Rule!)),
             DenyRuleMutationStatus.Conflict => Results.Conflict(new { error = "The rule changed since it was loaded. Refresh and try again." }),
-            _ => Results.NotFound()
+            _ => MissingTarget(result.Status) ?? Results.NotFound(new { error = RuleGone })
         };
     }
 
@@ -63,9 +63,19 @@ internal static class DenyRuleEndpoints
         {
             DenyRuleMutationStatus.Succeeded => Results.NoContent(),
             DenyRuleMutationStatus.Conflict => Results.Conflict(new { error = "The rule changed since it was loaded. Refresh before deleting it." }),
-            _ => Results.NotFound()
+            _ => Results.NotFound(new { error = RuleGone })
         };
     }
+
+    private const string RuleGone = "This rule no longer exists. Reload the rules.";
+
+    // A rule saved for an agent or project that does not exist (a mistyped project ID, an agent deleted meanwhile).
+    private static IResult? MissingTarget(DenyRuleMutationStatus status) => status switch
+    {
+        DenyRuleMutationStatus.AgentNotFound => Results.NotFound(new { error = "The agent this rule names no longer exists. Choose another agent." }),
+        DenyRuleMutationStatus.ProjectNotFound => Results.NotFound(new { error = "No project of yours has this ID. Check the ID, or open the rules from the project's own settings so it is filled in." }),
+        _ => null
+    };
 
     /// <summary>
     /// Checks a command, tool or path against the rules that would apply to the given agent
@@ -93,7 +103,7 @@ internal static class DenyRuleEndpoints
             return Results.BadRequest(new { error = "access applies only to a path." });
         var owner = currentIdentity.User.Id;
         if (request.AgentId is { } agentId && !await store.AgentExistsAsync(owner, agentId, cancellationToken))
-            return Results.NotFound();
+            return Results.NotFound(new { error = "The agent to test as no longer exists. Choose another agent." });
         var rules = await DenyRuleToolPolicy.LoadRuleSetAsync(store, owner, request.AgentId, request.ProjectId, null, cancellationToken);
         var workspace = request.AgentId is { } agent ? workspaces.EnsureAgentWorkspace(owner, agent) : null;
         // The call that would carry the subject, so tool rules on it are reported too.

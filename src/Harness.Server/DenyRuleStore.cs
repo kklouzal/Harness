@@ -15,6 +15,9 @@ internal enum DenyRuleMutationStatus
     NotFound,
     Conflict,
     LimitReached,
+    // The rule's own target is gone, which the caller can fix by choosing another; NotFound is the rule itself.
+    AgentNotFound,
+    ProjectNotFound,
 }
 
 internal sealed record DenyRuleMutation(DenyRuleMutationStatus Status, DenyRule? Rule = null);
@@ -220,9 +223,9 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             return new(DenyRuleMutationStatus.NotFound);
         if (input.Scope == DenyRuleScope.Global) await LockInstanceAsync(connection, transaction, cancellationToken);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
-            return new(DenyRuleMutationStatus.NotFound);
+            return new(DenyRuleMutationStatus.AgentNotFound);
         if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
-            return new(DenyRuleMutationStatus.NotFound);
+            return new(DenyRuleMutationStatus.ProjectNotFound);
         // A global rule is shared configuration, which only the instance context writes.
         if (input.Scope == DenyRuleScope.Global) await ownerDb.UseInstanceContextAsync(cancellationToken);
         await using (var count = new NpgsqlCommand("SELECT count(*) FROM deny_rules WHERE owner_user_id IS NOT DISTINCT FROM @owner", connection, transaction))
@@ -262,9 +265,9 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken, forUpdate: true);
         if (current is null) return new(DenyRuleMutationStatus.NotFound);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
-            return new(DenyRuleMutationStatus.NotFound);
+            return new(DenyRuleMutationStatus.AgentNotFound);
         if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
-            return new(DenyRuleMutationStatus.NotFound);
+            return new(DenyRuleMutationStatus.ProjectNotFound);
         if (current.Revision != expectedRevision) return new(DenyRuleMutationStatus.Conflict, current);
         var moved = current.Scope != input.Scope || current.ProjectId != input.ProjectId || current.AgentId != input.AgentId;
         var wasShared = current.Scope == DenyRuleScope.Global;

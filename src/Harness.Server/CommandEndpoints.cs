@@ -325,11 +325,15 @@ internal static class CommandEndpoints
         return status switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.Ok(Template(updated!)),
-            CommandTemplateStore.WriteStatus.NotFound => Results.NotFound(),
+            CommandTemplateStore.WriteStatus.NotFound => TemplateGone(),
             CommandTemplateStore.WriteStatus.Stale => StaleRevision(),
             _ => NameConflict(request.Name!)
         };
     }
+
+    // A bare 404 reaches the Settings page as "404 Not Found"; say what happened and what to do.
+    private static IResult TemplateGone() =>
+        Results.NotFound(new { error = "This template no longer exists: it was deleted elsewhere. Reload the templates." });
 
     private static async Task<IResult> DeleteTemplateAsync(
         Guid templateId,
@@ -343,7 +347,7 @@ internal static class CommandEndpoints
         return await store.DeleteAsync(templateId, expected, cancellationToken) switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.NoContent(),
-            CommandTemplateStore.WriteStatus.NotFound => Results.NotFound(),
+            CommandTemplateStore.WriteStatus.NotFound => TemplateGone(),
             _ => StaleRevision()
         };
     }

@@ -275,8 +275,9 @@ internal static class ProviderDeletion
         var eligible = replacementId is not null && replacementId != providerId
             && reader.GetBoolean(6) && plugins.TryGet(reader.GetString(7), out var plugin)
             && plugin.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(9) ? null : reader.GetString(9)));
+        // The only role a personal provider can hold is its owner's Chat preference, which Account → Providers changes.
         var blocker = roles.Length > 0
-            ? $"Choose a different default provider for these roles before removal: {string.Join(", ", roles)}."
+            ? "This provider is your default for new chats. Choose another default under Account → Providers, then remove it."
             : active ? "This provider or its conversations have queued or running work. Finish or cancel that work before removal."
             : count > 0 && !eligible ? "Choose an enabled default chat provider before removing this provider's conversation selections."
             : null;
@@ -483,11 +484,14 @@ internal sealed class ProviderRetirementProcessor(
     private async Task<Retirement?> ReadAsync(Guid providerId, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        // The replacement approved at the fence counts only while it can still take conversations: enabled, not itself
+        // being removed, and with a Use for that serves them. Otherwise the selections wait for a new approval.
+        await using var command = new NpgsqlCommand($"""
             SELECT r.replacement_provider_id, r.replacement_model
             FROM provider_retirements r
             JOIN providers replacement ON replacement.id=r.replacement_provider_id
             WHERE r.provider_id=@id AND replacement.owner_user_id IS NULL AND replacement.enabled AND replacement.retiring_at IS NULL
+              AND {ProviderUsage.ServesConversationsSql("replacement")}
             UNION ALL
             SELECT NULL, NULL FROM provider_retirements r WHERE r.provider_id=@id
             LIMIT 1

@@ -1128,7 +1128,16 @@ public sealed class ProviderRegistryTests
                     document.RootElement.GetProperty("providerId").GetGuid());
             }
 
-            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)));
+            // The refusal names the roles the provider holds and where to move them.
+            using (var disableDefault = await client.PutAsJsonAsync($"/api/providers/{second.Id}", Mutation(second, enabled: false)))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, disableDefault.StatusCode);
+                using var body = JsonDocument.Parse(await disableDefault.Content.ReadAsStringAsync());
+                var refusal = body.RootElement.GetProperty("error").GetString()!;
+                Assert.Contains("This provider is the default for ", refusal);
+                Assert.Contains("goal observation", refusal);
+                Assert.Contains("Settings → Connections → Default providers before disabling it.", refusal);
+            }
             await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{second.Id}"));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{Guid.NewGuid()}"));
             await AssertStatusAsync(HttpStatusCode.NotFound, client.DeleteAsync($"/api/providers/{foreign.Id}"));
@@ -1192,12 +1201,36 @@ public sealed class ProviderRegistryTests
         // Reranking is offered where the type reranks (llama.cpp), and nowhere else.
         Assert.Equal(ProviderUseFor.Reranking, Normalize(llama, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error)!.UseFor);
         Assert.Null(Normalize(VllmProviderAdapter.PluginDescriptor, """{"baseUrl":"https://r.invalid","useFor":"reranking"}""", out error));
-        Assert.Equal("Provider configuration field 'Use for' is invalid.", error);
+        Assert.Equal("Provider configuration field 'Use for' is invalid: choose one of conversations, embeddings, both.", error);
         foreach (var invalid in new[] { "\"chat\"", "\"Both\"", "true", "1" })
         {
             Assert.Null(Normalize(llama, $$"""{"baseUrl":"https://i.invalid","useFor":{{invalid}}}""", out error));
-            Assert.Equal("Provider configuration field 'Use for' is invalid.", error);
+            Assert.Equal("Provider configuration field 'Use for' is invalid: choose one of conversations, embeddings, both, reranking.", error);
         }
+        // Every refused value says what its field accepts.
+        Assert.Null(Normalize(llama, """{"baseUrl":"https://d.invalid","embeddingDimensions":0}""", out error));
+        Assert.Equal("Provider configuration field 'Embedding dimensions' is invalid: enter a whole number from 1 to 4096.", error);
+        Assert.Null(Normalize(llama, """{"baseUrl":"ftp://d.invalid"}""", out error));
+        Assert.Equal("Provider configuration field 'Base URL' is invalid: enter an absolute http or https URL of at most 2000 characters without credentials, query or fragment.", error);
+        Assert.Null(Normalize(llama, """{"baseUrl":"https://d.invalid","thinkingKeyword":" padded"}""", out error));
+        Assert.Equal("Provider configuration field 'Thinking control override' is invalid: enter 1 to 64 characters without leading or trailing spaces.", error);
+        Assert.Null(Normalize(llama, """{"baseUrl":"https://d.invalid","thinkingTopLevel":"yes"}""", out error));
+        Assert.Equal("Provider configuration field 'Send thinking override at request top level' is invalid: send true or false.", error);
+
+        // The help under each field says what to enter: the address form each type takes, and what each Use for choice means.
+        static string Help(ProviderPluginDescriptor descriptor, string key) =>
+            descriptor.ConfigurationFields.Single(field => field.Key == key).HelpText!;
+        foreach (var descriptor in new[] { llama, VllmProviderAdapter.PluginDescriptor })
+        {
+            Assert.Contains("without /v1, for example http://", Help(descriptor, "baseUrl"), StringComparison.Ordinal);
+            foreach (var choice in new[] { "Conversations: ", "Embeddings: ", "Both: " })
+                Assert.Contains(choice, Help(descriptor, "useFor"), StringComparison.Ordinal);
+        }
+        Assert.Contains("with or without /v1", Help(TensorFoldProviderAdapter.PluginDescriptor, "baseUrl"), StringComparison.Ordinal);
+        Assert.Contains("Reranking: ", Help(llama, "useFor"), StringComparison.Ordinal);
+        Assert.DoesNotContain("Reranking", Help(VllmProviderAdapter.PluginDescriptor, "useFor"), StringComparison.Ordinal);
+        foreach (var descriptor in new[] { llama, VllmProviderAdapter.PluginDescriptor, TensorFoldProviderAdapter.PluginDescriptor })
+            ProviderConfiguration.ValidateDescriptor(descriptor);
         // A type that serves only one family has no setting, so the field is unknown there.
         Assert.Null(Normalize(TensorFoldProviderAdapter.PluginDescriptor, """{"baseUrl":"https://t.invalid","useFor":"both"}""", out error));
         Assert.Equal("Provider configuration field 'useFor' is not supported by this plugin.", error);
@@ -1374,6 +1407,64 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task APersonalChatPreferenceThatBecameUnavailable_IsReportedByAccountProviders_UntilItIsChangedAgain()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "stale-preference");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            using var createdResponse = await client.PostAsJsonAsync("/api/providers",
+                Configured("Preferred", "llama.cpp", new { baseUrl = "https://preferred.invalid", useFor = "conversations" }));
+            Assert.True(createdResponse.StatusCode == HttpStatusCode.Created, await createdResponse.Content.ReadAsStringAsync());
+            var preferred = (await createdResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+
+            async Task<JsonElement> DefaultChatAsync()
+            {
+                using var account = JsonDocument.Parse(await client.GetStringAsync("/api/account/providers"));
+                return account.RootElement.GetProperty("defaultChat").Clone();
+            }
+
+            // A usable preference is one of the options and nothing is reported.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-chat/{preferred.Id}", null));
+            var usable = await DefaultChatAsync();
+            Assert.Equal(preferred.Id, usable.GetProperty("personalProviderId").GetGuid());
+            Assert.Contains(usable.GetProperty("options").EnumerateArray(), option => option.GetProperty("id").GetGuid() == preferred.Id);
+            Assert.Equal(JsonValueKind.Null, usable.GetProperty("personalUnavailable").ValueKind);
+
+            // An Administrator may disable a shared service that is only somebody's preference. New conversations still
+            // take it, so the page is told which provider that is: it is no longer an option the select could show.
+            foreach (var change in new object[]
+                     {
+                         Configured(preferred with { Enabled = false }, new { baseUrl = "https://preferred.invalid", useFor = "conversations" }),
+                         Configured(preferred, new { baseUrl = "https://preferred.invalid", useFor = "embeddings" })
+                     })
+            {
+                await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{preferred.Id}", change));
+                var stale = await DefaultChatAsync();
+                Assert.Equal(preferred.Id, stale.GetProperty("personalProviderId").GetGuid());
+                Assert.DoesNotContain(stale.GetProperty("options").EnumerateArray(), option => option.GetProperty("id").GetGuid() == preferred.Id);
+                var unavailable = stale.GetProperty("personalUnavailable");
+                Assert.Equal(preferred.Id, unavailable.GetProperty("id").GetGuid());
+                Assert.Equal("Preferred", unavailable.GetProperty("name").GetString());
+                Assert.Equal(preferred.Model, unavailable.GetProperty("model").GetString());
+                Assert.Equal("instance", unavailable.GetProperty("scope").GetString());
+            }
+
+            // Clearing the preference leaves the state.
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-chat"));
+            var cleared = await DefaultChatAsync();
+            Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalProviderId").ValueKind);
+            Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalUnavailable").ValueKind);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task UseForBackfill_StartsExistingRowsFromTheirSelections_WithoutChangingEmbeddingFingerprints()
     {
         // A schema of its own: the shared ones migrate once, and this reruns the migration job.
@@ -1527,7 +1618,7 @@ public sealed class ProviderRegistryTests
                 using var response = await client.PutAsync($"/api/providers/default-{purpose}/{image.Id}", null);
                 Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
                 Assert.Equal(
-                    "{\"error\":\"Provider type cannot execute the selected default purpose.\"}",
+                    "{\"error\":\"This provider cannot hold that default: its type, or its Use for setting, does not include the purpose. Change Use for on the provider, or choose another provider.\"}",
                     await response.Content.ReadAsStringAsync());
             }
 

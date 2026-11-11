@@ -438,6 +438,13 @@ public sealed class ProviderScopePostgreSqlTests
         var retirements = factory.Services.GetRequiredService<ProviderRetirementProcessor>();
         Assert.False((await retirements.ProcessAsync(fixture.Provider, Token)).Completed);
         await ExecuteAsync("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE conversation_id=@id", ("id", fixture.ActiveConversation));
+        // An approved replacement that no longer serves conversations takes nothing: the selection waits, with the fix named.
+        await ExecuteAsync("UPDATE providers SET configuration=configuration || jsonb_build_object('useFor', 'embeddings') WHERE id=@id", ("id", replacement));
+        var withoutReplacement = await retirements.ProcessAsync(fixture.Provider, Token);
+        Assert.False(withoutReplacement.Completed);
+        Assert.Contains("Choose an enabled default chat provider", withoutReplacement.Blocker, StringComparison.Ordinal);
+        Assert.Equal(fixture.Provider, await ScalarAsync<Guid>("SELECT provider_id FROM conversations WHERE id=@id", ("id", fixture.ActiveConversation)));
+        await ExecuteAsync("UPDATE providers SET configuration=configuration || jsonb_build_object('useFor', 'conversations') WHERE id=@id", ("id", replacement));
         Assert.True((await retirements.ProcessAsync(fixture.Provider, Token)).Completed);
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM providers WHERE id=@id", ("id", fixture.Provider)));
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_retirements WHERE provider_id=@id", ("id", fixture.Provider)));

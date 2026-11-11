@@ -140,7 +140,23 @@ public sealed class DenyRuleApiPostgreSqlTests
                 Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
             using (var foreignAgent = await otherClient.PostAsJsonAsync("/api/rules", new
             { scope = "agent", agentId, kind = "tool", effect = "deny", pattern = "exec" }, TestContext.Current.CancellationToken))
+            {
+                // A missing target says which one and what to do; another owner's agent reads exactly as an absent one.
                 Assert.Equal(HttpStatusCode.NotFound, foreignAgent.StatusCode);
+                Assert.Contains("agent", (await Json(foreignAgent)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using (var missingProject = await client.PostAsJsonAsync("/api/rules", new
+            { scope = "project", projectId = Guid.NewGuid(), kind = "tool", effect = "deny", pattern = "exec" }, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, missingProject.StatusCode);
+                Assert.Contains("No project of yours has this ID", (await Json(missingProject)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using (var movedToMissingProject = await client.PutAsJsonAsync($"/api/rules/{id}", new
+            { scope = "project", projectId = Guid.NewGuid(), kind = "tool", effect = "deny", pattern = "exec", expectedRevision = 1 }, TestContext.Current.CancellationToken))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, movedToMissingProject.StatusCode);
+                Assert.Contains("No project of yours has this ID", (await Json(movedToMissingProject)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
             using (var foreignDelete = await otherClient.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NotFound, foreignDelete.StatusCode);
 
@@ -206,7 +222,10 @@ public sealed class DenyRuleApiPostgreSqlTests
             using (var deleted = await client.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
                 Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
             using (var gone = await client.DeleteAsync($"/api/rules/{id}", TestContext.Current.CancellationToken))
+            {
                 Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+                Assert.Contains("no longer exists", (await Json(gone)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
 
             // Deleting the agent removes its rules with it.
             using var agentRule = await client.PostAsJsonAsync("/api/rules", new

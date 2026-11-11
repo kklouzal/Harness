@@ -404,10 +404,72 @@ public sealed class ProviderStatusEndpointTests
             0);
         var started = DateTime.UtcNow;
 
-        Assert.Equal(ProviderHealthState.Unavailable,
-            await probe.GetStatusAsync(provider, CancellationToken.None));
+        var status = await probe.GetStatusAsync(provider, CancellationToken.None);
+        Assert.Equal(ProviderHealthState.Unavailable, status.State);
+        Assert.Equal("The server did not answer its health check within 0.1 s. It may be starting, overloaded or unreachable at this address.", status.Detail);
 
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+    }
+
+    public static TheoryData<int, string> RefusedHealthChecks => new()
+    {
+        { 401, "It requires authentication: check the provider's credential in Settings → Providers." },
+        { 404, "The address answers but has no health route: check the Base URL (the server address without /v1) and that the provider type matches the server." },
+        { 503, "The server is up but not ready; its model may still be loading." },
+        { 500, "Check the server's own log." },
+    };
+
+    [Theory]
+    [MemberData(nameof(RefusedHealthChecks))]
+    public async Task ProviderStatus_SaysWhyAnUnavailableProviderIsUnavailable_WithoutRepeatingTheServer(int code, string advice)
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage((HttpStatusCode)code) { Content = new StringContent("sensitive body") });
+        await using var factory = new ProviderFactory(handler);
+        using var client = factory.CreateClient();
+
+        var text = await client.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(text);
+
+        Assert.Equal("unavailable", body.RootElement.GetProperty("status").GetString());
+        Assert.Equal($"The server answered its health check (GET /health) with HTTP {code}. {advice}", body.RootElement.GetProperty("detail").GetString());
+        Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProviderStatus_NamesTheTransportFailure_AndHasNoDetailWhenReachable()
+    {
+        var failures = new (HttpRequestError Error, string Reason)[]
+        {
+            (HttpRequestError.NameResolutionError, "its host name did not resolve"),
+            (HttpRequestError.ConnectionError, "the connection was refused or timed out"),
+            (HttpRequestError.SecureConnectionError, "the TLS connection failed; check the https address and the server's certificate"),
+        };
+        foreach (var (error, reason) in failures)
+        {
+            var failing = new StubHandler(_ => throw new HttpRequestException(error, "sensitive provider.invalid text"));
+            await using var factory = new ProviderFactory(failing);
+            using var client = factory.CreateClient();
+            var text = await client.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken);
+            using var body = JsonDocument.Parse(text);
+            Assert.Equal("unavailable", body.RootElement.GetProperty("status").GetString());
+            Assert.Equal($"The server could not be reached: {reason}. Check that it is running and the Base URL in Settings → Providers.",
+                body.RootElement.GetProperty("detail").GetString());
+            Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+        }
+
+        var unusable = await new ProviderStatusProbe(new StubHttpClientFactory(new StubHandler(_ =>
+                throw new ProviderCredentialUnavailableException("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers."))))
+            .GetStatusAsync(new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"), "m", TimeSpan.FromSeconds(30), true, 0),
+                TestContext.Current.CancellationToken);
+        Assert.Equal("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server.", unusable.Detail);
+
+        var healthy = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+        await using var reachable = new ProviderFactory(healthy);
+        using var reachableClient = reachable.CreateClient();
+        using var ok = JsonDocument.Parse(await reachableClient.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken));
+        Assert.Equal("reachable", ok.RootElement.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, ok.RootElement.GetProperty("detail").ValueKind);
     }
 
     [Fact]
