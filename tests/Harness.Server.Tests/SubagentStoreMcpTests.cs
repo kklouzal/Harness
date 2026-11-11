@@ -101,6 +101,11 @@ public sealed partial class SubagentStoreTests
                 Assert.Equal((false, 0), (without.Own, without.Offered));
                 Assert.DoesNotContain("subagent-own__echo", without.Snapshot, StringComparison.Ordinal);
                 await store.SaveAccountCredentialAsync(owner, id, (await store.GetConfigAsync(id, f.Token))!.Revision, null, "owner-token-0001", f.Token);
+                // Its own session lists the tool exactly as the registry has it (recorded here as a connection would).
+                var definition = McpCanonicalJson.Sha256(new McpAdvertisedTool("echo", null, "Echo.",
+                    JsonSerializer.SerializeToElement(new { type = "object", properties = new { text = new { type = "string" } } }), null, null).Definition());
+                await store.RecordAccountListingAsync(id, owner, await store.AccountGenerationAsync(id, owner, f.Token),
+                    new(new Dictionary<string, string> { ["echo"] = definition }, new Dictionary<string, string>(), null), f.Token);
                 var with = await ChildAsync();
                 Assert.Equal((true, 1), (with.Own, with.Offered));
                 Assert.Contains("subagent-own__echo", with.Snapshot, StringComparison.Ordinal);

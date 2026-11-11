@@ -29,6 +29,14 @@ public sealed class SchemaVersionTwentyThreePostgreSqlTests
                   AND cs.enabled AND t.removed_at IS NULL AND t.schema_error IS NULL AND t.approved_at IS NOT NULL
                 ORDER BY t.harness_name LIMIT 256) selected
         $body$;
+        CREATE OR REPLACE FUNCTION harness_mcp_run_instructions(p_owner uuid, p_conversation uuid) RETURNS jsonb
+            LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(jsonb_agg(jsonb_build_object('server_id',s.id,'name',s.name,'instructions',s.instructions)
+                    ORDER BY s.name), '[]'::jsonb)
+            FROM mcp_servers s
+            WHERE s.instructions IS NOT NULL
+              AND s.id IN (SELECT (tool->>'server_id')::uuid FROM jsonb_array_elements(harness_mcp_run_tools(p_owner, p_conversation)) tool)
+        $body$;
         DROP FUNCTION harness_mcp_account_credential_count(uuid);
         DROP FUNCTION harness_mcp_clear_account_credentials(uuid);
         DROP TABLE mcp_account_credentials;
@@ -80,6 +88,7 @@ public sealed class SchemaVersionTwentyThreePostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE proname IN ('harness_mcp_account_credential_count','harness_mcp_clear_account_credentials') AND pronamespace=current_schema()::regnamespace"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_attribute WHERE attrelid='mcp_servers'::regclass AND attname='credential_mode' AND NOT attisdropped"));
         Assert.Equal("[]", await ScalarAsync<string>(cs, "SELECT harness_mcp_run_tools(@owner, @conversation)::text", ("owner", owner), ("conversation", Guid.NewGuid())));
+        Assert.Equal("[]", await ScalarAsync<string>(cs, "SELECT harness_mcp_run_instructions(@owner, @conversation)::text", ("owner", owner), ("conversation", Guid.NewGuid())));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {
             await connection.OpenAsync(token);

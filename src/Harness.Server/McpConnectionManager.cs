@@ -54,6 +54,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         internal DateTimeOffset? RetryAt;
         internal int RefreshQueued;
         internal int DiscoveryQueued;
+        internal int OwnListingQueued;
         internal McpStaticCredential? Credential;
         // Values redacted from this connection's diagnostics (static credential or OAuth secrets, and
         // for a consuming owner the server's address, which only Administrators see).
@@ -305,6 +306,67 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             await store.RecordConnectionAsync(server.Id, server.Revision, McpStatus.Connected, null,
                 session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: approve, token, session.Features);
         else if (!server.PerAccount) QueueDiscovery(server);
+        else await RecordOwnListingAsync(server, entry, session, token);
+    }
+
+    // A per-account server may advertise differently to each credential, and the registry holds what one Administrator's
+    // saw. Each owner's own session therefore says what that owner is offered: its listing is recorded as hashes with the
+    // owner's credential (McpAccountListing), and only what matches the registry's definition reaches the owner's views
+    // and runs. Nothing here reaches the registry or another owner. A listing that fails leaves the last one: the
+    // session still serves what the owner was offered, and the next connection lists again.
+    private async Task RecordOwnListingAsync(McpServerConfig server, Entry entry, IMcpSession session, CancellationToken token)
+    {
+        if (entry.Consumer is not { } owner) return;
+        try
+        {
+            using var listing = ListingDeadline(server, token);
+            var tools = await session.ListToolsAsync(listing.Token);
+            IReadOnlyList<McpAdvertisedPrompt> prompts = session.Features.Prompts
+                ? (await ListAllAsync(cursor => session.ListPromptsAsync(cursor, listing.Token), McpStore.MaxPromptsPerServer)).Items : [];
+            await store.RecordAccountListingAsync(server.Id, owner, entry.AccountGeneration,
+                McpAccountListing.Of(server.Name, tools, prompts, session.Instructions), listing.Token);
+        }
+        catch (Exception failure) when (failure is not OutOfMemoryException && (failure is not OperationCanceledException || !token.IsCancellationRequested))
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("MCP server {ServerId}: an account's own listing could not be read ({ErrorType}); its last listing is kept",
+                    server.Id, failure.GetType().Name);
+        }
+    }
+
+    /// <summary>
+    /// Asks for a new listing on one owner's own session of a per-account server, in the background: after an
+    /// Administrator published a newer registry listing than that owner's session has seen. It connects with the
+    /// owner's own credential when no session is open (which lists), and otherwise lists on the open session.
+    /// </summary>
+    internal void QueueOwnListing(Guid serverId, Guid owner)
+    {
+        if (Volatile.Read(ref disposed) != 0) return;
+        var entry = entries.GetOrAdd((owner, serverId), key => new Entry(key.Consumer));
+        if (Interlocked.Exchange(ref entry.OwnListingQueued, 1) == 1) return;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (await store.GetConfigAsync(serverId, CancellationToken.None) is not { PerAccount: true, Enabled: true } server) return;
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds * 2));
+                var before = entry.Session;
+                var (session, live) = await AcquireAsync(server, owner, timeout.Token);
+                // A session that was already open has not listed since it connected.
+                if (ReferenceEquals(before, session)) await RecordOwnListingAsync(server, live, session, timeout.Token);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                if (logger.IsEnabled(LogLevel.Debug))
+                    logger.LogDebug("An account's own listing of MCP server {ServerId} failed ({ErrorType})", serverId, exception.GetType().Name);
+            }
+            finally
+            {
+                // Not again at once: the views that ask are read often, and a server that refuses would be asked each time.
+                await Task.Delay(TimeSpan.FromSeconds(30), CancellationToken.None);
+                Interlocked.Exchange(ref entry.OwnListingQueued, 0);
+            }
+        });
     }
 
     // A consuming session is what shows the server is in use: discovery opens beside it, once per configuration.
@@ -815,6 +877,11 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 await DiscoverAsync(server, session, listing.Token);
                 await store.RecordConnectionAsync(server.Id, server.Revision, McpStatus.Connected, null,
                     session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: true, token, session.Features);
+                // What this Administrator's own credential just listed is also their own account's listing.
+                IReadOnlyList<McpAdvertisedPrompt> prompts = session.Features.Prompts
+                    ? (await ListAllAsync(cursor => session.ListPromptsAsync(cursor, listing.Token), McpStore.MaxPromptsPerServer)).Items : [];
+                await store.RecordAccountListingAsync(server.Id, administrator, await store.AccountGenerationAsync(server.Id, administrator, listing.Token),
+                    McpAccountListing.Of(server.Name, tools, prompts, session.Instructions), listing.Token);
                 return outcome;
             }
             finally { await DisposeQuietlyAsync(session); }

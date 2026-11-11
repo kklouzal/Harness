@@ -450,7 +450,8 @@ public sealed class McpPerAccountPostgreSqlTests
             Assert.False((await connections.CallAsync(config, owner.Id, "echo", Echo, null, null, Token)).IsError);
             AssertOnly(reference, "Bearer " + token);
         }
-        // The Administrator's test made one connection and closed it.
+        // Each account's own session was opened when its credential was saved (it lists what that account is offered),
+        // and the Administrator's test made one more connection and closed it: the calls below open none.
         var opened = Initializations();
 
         // Cached sessions: one per account, and a call right after another account's reuses nothing of it.
@@ -458,7 +459,7 @@ public sealed class McpPerAccountPostgreSqlTests
         await CallsAsAsync(bob, "bob-token-0001");
         await CallsAsAsync(alice, "alice-token-0001");
         await CallsAsAsync(bob, "bob-token-0001");
-        Assert.Equal(opened + 2, Initializations());
+        Assert.Equal(opened, Initializations());
 
         // No discovery session opens beside the accounts' sessions and nobody listens for list changes: a changed tool
         // list causes no request with anyone's credential and reaches the registry only through an Administrator's Refresh.
@@ -466,7 +467,7 @@ public sealed class McpPerAccountPostgreSqlTests
         await reference.NotifyToolsChangedAsync();
         await Task.Delay(TimeSpan.FromMilliseconds(750), Token);
         Assert.Empty(Received(reference));
-        Assert.Equal(opened + 2, Initializations());
+        Assert.Equal(opened, Initializations());
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_server_tools WHERE server_id=@id AND tool_name='added'", ("id", id)));
 
         // Prompts, resources and completions run on the account's own session (McpPromptCommands, McpResourceService).
@@ -486,7 +487,7 @@ public sealed class McpPerAccountPostgreSqlTests
                 Assert.True(await connections.RequestAsync(config, owner.Id, request, timeout, Token));
                 AssertOnly(reference, "Bearer " + token);
             }
-        Assert.Equal(opened + 2, Initializations());
+        Assert.Equal(opened, Initializations());
         Received(reference);
         foreach (var request in requests)
             Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() => connections.RequestAsync(config, carol.Id, request, timeout, Token))).Code);
@@ -515,11 +516,11 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Empty(Received(reference));
         Assert.Equal(1L, await RowsOfAsync(alice));
         await CallsAsAsync(bob, "bob-token-0001");
-        Assert.Equal(opened + 2, Initializations());
+        Assert.Equal(opened, Initializations());
         // Enabled again, it connects anew with its own.
         await ExecuteAsync("UPDATE users SET state='active' WHERE id=@id", ("id", alice.Id));
         await CallsAsAsync(alice, "alice-token-0001");
-        Assert.Equal(opened + 3, Initializations());
+        Assert.Equal(opened + 1, Initializations());
 
         // Deleted: settlement closes the session, and the account's row goes with the account.
         await ExecuteAsync("UPDATE users SET state='deleting' WHERE id=@id", ("id", bob.Id));
@@ -752,6 +753,112 @@ public sealed class McpPerAccountPostgreSqlTests
         await store.SaveAccountCredentialAsync(alice.Id, id, config.Revision, null, "alice-token-0003", Token);
         await CallsAsAsync(alice, "alice-token-0003");
         await CallsAsAsync(bob, "bob-token-0001");
+    }
+
+    // A per-account server may advertise differently to each credential, and the registry holds what the testing
+    // Administrator's credential saw. Each account is shown and offered only what its own credential lists with exactly
+    // that definition: never a tool, a description or a prompt that only another account's credential can see, and
+    // nothing at all before it has a credential.
+    [PostgreSqlFact]
+    public async Task AnAccountIsOfferedOnlyWhatItsOwnCredentialListsNeverWhatOnlyAnAdministratorsDoes()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var (alice, bob, carol) = (await AccountAsync("pa-alice", AccountRoles.User), await AccountAsync("pa-bob", AccountRoles.User),
+            await AccountAsync("pa-carol", AccountRoles.User));
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, instructions: "Shared notes.", prompts: true);
+        await using var factory = Host(admin, alice, bob, carol);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        using var bobClient = ClientOf(factory, bob);
+        using var carolClient = ClientOf(factory, carol);
+        var id = await ServerAsync(adminClient, reference.Url, "tenant", "bearer");
+        var store = factory.Services.GetRequiredService<McpStore>();
+
+        // The Administrator's credential sees a tool and a prompt of its own beside the common ones.
+        reference.Tools = [McpReferenceServer.Tool("echo", description: "Echo for everyone."), McpReferenceServer.Tool("admin_only", description: "Reads the Administrator's private ledger.")];
+        reference.Prompts = [McpReferenceServer.Prompt("greet"), McpReferenceServer.Prompt("ledger")];
+        await SaveTokenAsync(adminClient, id, "admin-token-0001");
+        Assert.Equal(JsonValueKind.Null, (await TestAsync(adminClient, id)).GetProperty("error").ValueKind);
+        // Alice's credential sees the common ones only; Bob's sees echo described differently, and the other tool.
+        reference.Tools = [McpReferenceServer.Tool("echo", description: "Echo for everyone.")];
+        reference.Prompts = [McpReferenceServer.Prompt("greet")];
+        await SaveTokenAsync(aliceClient, id, "alice-token-0001");
+        reference.Tools = [McpReferenceServer.Tool("echo", description: "Echo, Bob's own variant."), McpReferenceServer.Tool("admin_only", description: "Reads the Administrator's private ledger.")];
+        await SaveTokenAsync(bobClient, id, "bob-token-0001");
+
+        var conversations = new Dictionary<Guid, Guid>();
+        foreach (var (account, client) in new[] { (admin, adminClient), (alice, aliceClient), (bob, bobClient), (carol, carolClient) })
+        {
+            conversations[account.Id] = (await PostgresTestSupport.CreateConversation(client)).Id;
+            await ExecuteAsync("""
+                INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled) VALUES(@c, @owner, @server, TRUE)
+                    ON CONFLICT (conversation_id, server_id) DO UPDATE SET enabled=TRUE;
+                INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                    SELECT @c, @owner, @server, name, TRUE FROM unnest(ARRAY['echo','admin_only']) name
+                    ON CONFLICT (conversation_id, server_id, tool_name) DO UPDATE SET enabled=TRUE;
+                """, ("c", conversations[account.Id]), ("owner", account.Id), ("server", id));
+        }
+        async Task<(string[] Shown, string Body, string Run, string[] Prompts, string Instructions)> SeenByAsync(CurrentUser account, HttpClient client)
+        {
+            var conversation = conversations[account.Id];
+            var body = await (await client.GetAsync($"/api/conversations/{conversation}/mcp", Token)).Content.ReadAsStringAsync(Token);
+            var server = JsonDocument.Parse(body).RootElement.GetProperty("servers").EnumerateArray().Single(item => item.GetProperty("serverId").GetGuid() == id);
+            return ([.. server.GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("name").GetString()!).Order()], body,
+                await RunToolsAsync(account, conversation),
+                [.. (await store.ListConversationPromptsAsync(account.Id, conversation, Token)).Select(item => item.Prompt.Name).Order()],
+                await ScalarAsync<string>("SELECT harness_mcp_run_instructions(@owner, @c)::text", ("owner", account.Id), ("c", conversation)));
+        }
+
+        // Every tool the selection names is checked for each account, so only the listing decides what is offered.
+        var seenByAdmin = await SeenByAsync(admin, adminClient);
+        Assert.Equal(["admin_only", "echo"], seenByAdmin.Shown);
+        Assert.Contains("tenant__admin_only", seenByAdmin.Run, StringComparison.Ordinal);
+        Assert.Equal(["greet", "ledger"], seenByAdmin.Prompts);
+
+        var seenByAlice = await SeenByAsync(alice, aliceClient);
+        Assert.Equal(["echo"], seenByAlice.Shown);
+        Assert.Contains("tenant__echo", seenByAlice.Run, StringComparison.Ordinal);
+        Assert.Equal(["greet"], seenByAlice.Prompts);
+        Assert.Contains("Shared notes.", seenByAlice.Instructions, StringComparison.Ordinal);
+        foreach (var hidden in new[] { "admin_only", "private ledger" })
+            Assert.DoesNotContain(hidden, seenByAlice.Body + seenByAlice.Run, StringComparison.Ordinal);
+
+        // Bob's credential lists echo with another definition: the registry's (the Administrator's) is not his, so it is
+        // withheld rather than shown with words his credential never saw. The tool he does list as approved is his.
+        var seenByBob = await SeenByAsync(bob, bobClient);
+        Assert.Equal(["admin_only"], seenByBob.Shown);
+        Assert.DoesNotContain("tenant__echo", seenByBob.Run, StringComparison.Ordinal);
+        Assert.DoesNotContain("Echo for everyone", seenByBob.Body, StringComparison.Ordinal);
+        Assert.Contains("tenant__admin_only", seenByBob.Run, StringComparison.Ordinal);
+
+        // Without a credential: nothing of the server's listing at all.
+        var seenByCarol = await SeenByAsync(carol, carolClient);
+        Assert.Empty(seenByCarol.Shown);
+        Assert.Equal("[]", seenByCarol.Run);
+        Assert.Empty(seenByCarol.Prompts);
+        Assert.Equal("[]", seenByCarol.Instructions);
+        foreach (var hidden in new[] { "admin_only", "private ledger", "Echo for everyone", "Shared notes" })
+            Assert.DoesNotContain(hidden, seenByCarol.Body, StringComparison.Ordinal);
+
+        // Instructions reach an account only when its own session was given the same text.
+        await ExecuteAsync("UPDATE mcp_account_credentials SET advertised=jsonb_set(advertised, '{instructions}', '\"other\"') WHERE server_id=@id AND owner_user_id=@owner",
+            ("id", id), ("owner", alice.Id));
+        Assert.Equal("[]", (await SeenByAsync(alice, aliceClient)).Instructions);
+
+        // A tool the Administrator publishes later reaches an account once its own session has listed it: reading the
+        // conversation's view asks for that listing in the background.
+        reference.Tools = [McpReferenceServer.Tool("echo", description: "Echo for everyone."), McpReferenceServer.Tool("later", description: "Added later.")];
+        var refreshed = await JsonAsync(await adminClient.PostAsJsonAsync($"/api/mcp/servers/{id}/refresh",
+            new { expectedRevision = (await ServerViewAsync(adminClient, id)).GetProperty("revision").GetInt64() }), HttpStatusCode.OK);
+        Assert.Contains(refreshed.GetProperty("tools").EnumerateArray(), tool => tool.GetProperty("name").GetString() == "later");
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+        while (!(await SeenByAsync(alice, aliceClient)).Shown.Contains("later"))
+        {
+            Assert.True(DateTime.UtcNow < deadline, "Alice's own listing was not refreshed after the Administrator's publication.");
+            await Task.Delay(100, Token);
+        }
+        // The Administrator's own tool is gone from the server now; Bob has not listed since and keeps what he was offered.
+        Assert.DoesNotContain("admin_only", (await SeenByAsync(alice, aliceClient)).Body, StringComparison.Ordinal);
     }
 
     [PostgreSqlFact]

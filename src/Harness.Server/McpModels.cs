@@ -79,8 +79,54 @@ internal sealed record McpServerRow(McpServerConfig Config, JsonElement? ServerI
 /// An account's own credential for a per-account server, as that account's views show it: presence, header names
 /// and, for OAuth, the issuer, granted scope and expiry. Never a value.
 /// </summary>
+/// <param name="Listing">What the account's own session listed, by hash; null until it has listed.</param>
+/// <param name="ListedAt">When that listing was recorded.</param>
 internal sealed record McpAccountCredentialSummary(Guid ServerId, string Kind, IReadOnlyList<string> HeaderNames, bool HasToken,
-    string? OAuthIssuer, string? OAuthScope, DateTime? OAuthExpiresAt, DateTime UpdatedAt);
+    string? OAuthIssuer, string? OAuthScope, DateTime? OAuthExpiresAt, DateTime UpdatedAt, McpAccountListing? Listing = null,
+    DateTime? ListedAt = null);
+
+/// <summary>
+/// What one account's own session of a per-account server listed, as hashes (docs/mcp.md#per-account-credentials): a tool's
+/// pinned-definition hash, a prompt's hash and the hash of the server's instructions. The registry's listing is one
+/// Administrator's; an account is offered only what its own listing has with exactly the registry's definition.
+/// </summary>
+internal sealed record McpAccountListing(IReadOnlyDictionary<string, string> Tools, IReadOnlyDictionary<string, string> Prompts, string? Instructions)
+{
+    internal static string Hash(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    /// <summary>A prompt as the registry stores it (bounded title, description and arguments).</summary>
+    internal static string PromptHash(string? title, string? description, IReadOnlyList<McpPromptArgument> arguments) =>
+        Hash(JsonSerializer.Serialize(new[] { title, description, McpPromptDefinitions.WriteArguments(arguments) }));
+
+    /// <summary>The server's instructions as the registry stores them; null when it gives none.</summary>
+    internal static string? InstructionsHash(string? instructions) => McpStore.BoundInstructions(instructions) is { } bounded ? Hash(bounded) : null;
+
+    internal static McpAccountListing Of(string serverName, IReadOnlyList<McpAdvertisedTool> tools, IReadOnlyList<McpAdvertisedPrompt> prompts, string? instructions) => new(
+        tools.Where(tool => tool.Persistable()).Take(McpStore.MaxToolsPerServer).GroupBy(tool => tool.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => McpCanonicalJson.Sha256(group.First().Definition()), StringComparer.Ordinal),
+        prompts.Take(McpStore.MaxPromptsPerServer).GroupBy(prompt => prompt.Name, StringComparer.Ordinal).ToDictionary(group => group.Key, group =>
+        {
+            var prepared = McpPromptDefinitions.Prepare(serverName, group.First());
+            return PromptHash(prepared.Title, prepared.Description, prepared.Arguments);
+        }, StringComparer.Ordinal),
+        InstructionsHash(instructions));
+
+    internal string Serialize() => JsonSerializer.Serialize(new { tools = Tools, prompts = Prompts, instructions = Instructions });
+
+    internal static McpAccountListing? Parse(string? json)
+    {
+        if (json is null) return null;
+        using var document = JsonDocument.Parse(json);
+        static Dictionary<string, string> Map(JsonElement root, string name) =>
+            root.TryGetProperty(name, out var map) && map.ValueKind == JsonValueKind.Object
+                ? map.EnumerateObject().Where(item => item.Value.ValueKind == JsonValueKind.String)
+                    .ToDictionary(item => item.Name, item => item.Value.GetString()!, StringComparer.Ordinal)
+                : new(StringComparer.Ordinal);
+        var root = document.RootElement;
+        return new(Map(root, "tools"), Map(root, "prompts"),
+            root.TryGetProperty("instructions", out var instructions) && instructions.ValueKind == JsonValueKind.String ? instructions.GetString() : null);
+    }
+}
 
 /// <summary>What a server advertised in its capabilities at the last connection (docs/mcp.md#prompts, #resources).</summary>
 internal sealed record McpServerFeatures(bool Prompts, bool Resources, bool Completions)

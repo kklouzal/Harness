@@ -54,7 +54,8 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
 
     private async Task<McpSelectionStore.View> ViewAsync(CommandRoute route, CancellationToken token) =>
         await Selections.GetAsync(route.OwnerUserId, route.ConversationId, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
-        ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
+            is { } view ? McpEndpoints.Relisting(view, Connections, route.OwnerUserId)
+            : throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> ListAsync(CommandRoute route, CommandSurface surface, CancellationToken token)
     {

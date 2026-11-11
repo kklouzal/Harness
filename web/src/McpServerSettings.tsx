@@ -498,6 +498,8 @@ function McpPerAccountSection({ server, accounts }: { server: McpServer; account
       meta={<span className="status-chip" data-testid="mcp-account-count">{accounts.count === 1 ? '1 account has' : `${accounts.count} accounts have`} {noun}</span>} />
     <p className="muted">Every account {server.authKind === 'oauth' ? 'signs in' : 'enters its credential'} under <strong>Account → MCP servers</strong>. Until an
       account has, the server shows it as needing its sign-in and its tools are not offered to that account’s agents. Who has is not shown here.</p>
+    <p className="muted">The tools and prompts listed here are what <strong>your</strong> credential sees. Each account is offered only those its own
+      credential lists with the same definition, so what one account’s credential alone can see is never shown to another.</p>
     <p className={accounts.own ? 'muted' : 'storage-warning'}>{accounts.own
       ? `You have ${noun} for your own account; Test connection and Refresh tools use it.`
       : `You have not ${noun} for your own account yet, so Test connection and Refresh tools cannot list this server’s tools.`}</p>

@@ -255,6 +255,13 @@ internal static class McpSchema
             PRIMARY KEY (server_id, owner_user_id)
         );
         CREATE INDEX IF NOT EXISTS mcp_account_credentials_owner_idx ON mcp_account_credentials(owner_user_id);
+        -- What this account's own session listed, by hash: {"tools":{name:sha256},"prompts":{name:sha256},"instructions":sha256|null}.
+        -- A per-account server may advertise differently per credential, so an account is offered a tool, a prompt or the
+        -- server's instructions only where its own listing has exactly the definition the registry holds; null until
+        -- its session has listed.
+        ALTER TABLE mcp_account_credentials ADD COLUMN IF NOT EXISTS advertised jsonb
+            CHECK (advertised IS NULL OR jsonb_typeof(advertised) = 'object');
+        ALTER TABLE mcp_account_credentials ADD COLUMN IF NOT EXISTS advertised_at timestamptz;
         CREATE OR REPLACE FUNCTION harness_mcp_account_credential_count(p_server uuid) RETURNS integer
             LANGUAGE sql STABLE SECURITY DEFINER AS
             $fn$ SELECT count(*)::integer FROM mcp_account_credentials WHERE server_id = p_server $fn$;
@@ -315,9 +322,12 @@ internal static class McpSchema
                 JOIN mcp_servers s ON s.id=t.server_id AND s.enabled AND s.retired_at IS NULL
                 WHERE cs.conversation_id=harness_mcp_selection_conversation(p_conversation) AND cs.owner_user_id=p_owner
                   AND cs.enabled AND t.removed_at IS NULL AND t.schema_error IS NULL AND t.approved_at IS NOT NULL
-                  -- A per-account server offers its tools only to an account that has entered its own credential.
+                  -- A per-account server offers a tool only to an account whose own credential lists it with exactly the
+                  -- approved definition (the registry's listing came from one Administrator's credential, and a server may
+                  -- advertise differently to each). Harness's own resource tools need only the credential.
                   AND (s.credential_mode='shared' OR EXISTS(SELECT 1 FROM mcp_account_credentials a
-                      WHERE a.server_id=s.id AND a.owner_user_id=p_owner))
+                      WHERE a.server_id=s.id AND a.owner_user_id=p_owner
+                        AND (t.kind<>'tool' OR a.advertised->'tools'->>t.tool_name = t.definition_sha256)))
                 ORDER BY t.harness_name LIMIT 256) selected
         $body$;
 
@@ -329,6 +339,10 @@ internal static class McpSchema
             FROM mcp_servers s
             WHERE s.instructions IS NOT NULL
               AND s.id IN (SELECT (tool->>'server_id')::uuid FROM jsonb_array_elements(harness_mcp_run_tools(p_owner, p_conversation)) tool)
+              -- A per-account server's instructions reach an account only when its own session was given the same text.
+              AND (s.credential_mode='shared' OR EXISTS(SELECT 1 FROM mcp_account_credentials a
+                  WHERE a.server_id=s.id AND a.owner_user_id=p_owner
+                    AND a.advertised->>'instructions' = encode(sha256(convert_to(s.instructions, 'UTF8')), 'hex')))
         $body$;
 
         -- Deferred to commit, when a subagent child's team_members row exists, so every creation
