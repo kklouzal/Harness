@@ -107,6 +107,12 @@ internal sealed class ManualConversationCompactionService : BackgroundService
         reports[key] = (new(outcome.Status, TextBounds.BoundDiagnostic(outcome.Reason, 1000)), now);
     }
 
+    /// <summary>The admitted compaction of this conversation, while the supervisor still holds it; a waiter only observes it.</summary>
+    internal Task<ConversationCompactionOutcome>? Operation(Guid owner, Guid conversation)
+    {
+        lock (gate) return operations.GetValueOrDefault((owner, conversation));
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var lifetime = new OwnedCancellationSignal(stoppingToken);

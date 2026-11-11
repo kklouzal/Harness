@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 public sealed partial class ChannelTransportPostgreSqlTests
 {
     private static async Task VerifyVoicePlacementAsync(ClipStep[] steps, string[] expected, string? stopDuring = null,
-        string runStatus = "succeeded")
+        string runStatus = "succeeded", string? failSynthesisOf = null)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
@@ -53,16 +53,35 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
             });
             stops = new ChannelVoicePlaybackStops((_, _) => Task.CompletedTask);
-            var tts = new SpeechTextProvider();
+            var tts = new SpeechTextProvider { FailOn = failSynthesisOf };
             var speechProvider = new ProviderConfig(Guid.NewGuid(), null, "Speech", tts.Descriptor.Type, null, "voice",
                 TimeSpan.FromSeconds(10), true, 0);
             var worker = new ChannelVoiceOutboxWorker(voice, new ChannelVoiceOutboxWakeSignal(), player,
                 new ProviderSpeechService(new SpeechRegistry(speechProvider), new ProviderAdapterCatalog([tts])), settings,
                 new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance, stops: stops);
 
+            if (failSynthesisOf is not null)
+            {
+                // The first segment's synthesis fails: nothing was heard, so the reply is skipped (not unknown) and the
+                // account says why. A later segment's failure leaves a partly spoken reply, which stays indeterminate.
+                var first = expected.Length == 0;
+                if (first) await worker.DeliverAsync(item, CancellationToken.None);
+                else await Assert.ThrowsAsync<ProviderUnavailableException>(() => worker.DeliverAsync(item, CancellationToken.None));
+                Assert.Equal(expected, player.Played);
+                Assert.Equal(["Speech provider is down."], player.SpeechReports);
+                Assert.Equal(first ? "skipped" : "playing",
+                    await ScalarAsync<string>(connectionString, "SELECT status FROM channel_voice_outbox WHERE id=@id", item.Id));
+                if (first)
+                    Assert.Equal("Text-to-speech failed before any of this reply was played: Speech provider is down.",
+                        await ScalarAsync<string>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id));
+                return;
+            }
             await worker.DeliverAsync(item, CancellationToken.None);
 
             Assert.Equal(expected, player.Played);
+            // A reply that was spoken clears the account's warning; one that only played clips says nothing about speech.
+            Assert.Equal(expected.Any(played => played.StartsWith("speech:", StringComparison.Ordinal)) && stopDuring is null
+                ? [null] : Array.Empty<string?>(), player.SpeechReports);
             Assert.Equal("played", await ScalarAsync<string>(connectionString, "SELECT status FROM channel_voice_outbox WHERE id=@id", item.Id));
             var error = await ScalarAsync<object>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id);
             if (stopDuring is null) Assert.IsType<DBNull>(error);
@@ -162,6 +181,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed class RecordingVoicePlayer(CloakSpoolOwnership spools, Func<string, Task> onPlay) : IChannelVoicePlayer
     {
         internal List<string> Played { get; } = [];
+        internal List<string?> SpeechReports { get; } = [];
+
+        public Task ReportVoiceSpeechAsync(Guid accountId, string? failure)
+        {
+            SpeechReports.Add(failure);
+            return Task.CompletedTask;
+        }
 
         public Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(Guid accountId, string audioPath, CancellationToken cancellationToken) =>
             Task.FromResult<CloakSpoolOwnership.Lease?>(spools.Reserve(accountId, audioPath, ".audio", "N"));
@@ -190,12 +216,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed class SpeechTextProvider : IProviderPlugin, IProviderTextToSpeechCapability
     {
         internal List<string> Requests { get; } = [];
+        internal string? FailOn { get; init; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new("test-voice-speech", "Test voice speech", ProviderCapabilities.TextToSpeech, []);
 
         public async Task<ProviderSpeechAudio> SynthesizeAsync(ProviderConfig provider, ProviderTextToSpeechRequest request,
             Stream destination, CancellationToken cancellationToken)
         {
+            if (request.Text == FailOn) throw new ProviderUnavailableException("Speech provider is down.");
             Requests.Add(request.Text);
             await destination.WriteAsync(Encoding.UTF8.GetBytes("speech:" + request.Text), cancellationToken);
             return new("audio/wav");
@@ -247,6 +275,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
             [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The song")],
             ["speech:The bard lifts her lute.", "clip:lute", "speech:The song", "speech:Harness could not complete that request."],
             runStatus: "failed");
+
+        // A missing or failing text-to-speech provider: the room hears nothing, so the reply is skipped and the account warns.
+        [PostgreSqlFact]
+        public Task AReplyWhoseFirstSpeechCannotBeSynthesizedIsSkippedAndReported() => VerifyVoicePlacementAsync(
+            [SpokenText("It is sunny.")], [], failSynthesisOf: "It is sunny.");
+
+        [PostgreSqlFact]
+        public Task ASynthesisFailureAfterTheReplyStartedIsReportedAndLeftToTheWorker() => VerifyVoicePlacementAsync(
+            [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The room falls silent.")],
+            ["speech:The bard lifts her lute.", "clip:lute"], failSynthesisOf: "The room falls silent.");
 
         // A text channel sends the clip as its own message ahead of the text it is published with; other files stay with the text.
         [PostgreSqlFact]

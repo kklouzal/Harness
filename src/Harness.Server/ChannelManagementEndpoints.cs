@@ -28,6 +28,7 @@ internal static partial class ChannelManagementEndpoints
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-bindings", ListBindingsAsync).RequireAdministrator();
+        ChannelInsightEndpoints.Map(endpoints);
         endpoints.MapGet("/api/channel-bindings/tools", () => Results.Ok(new
         {
             tools = ChannelToolSwitches.Catalog.Select(entry => new { name = entry.Name, group = entry.Group, label = entry.Label })
@@ -72,16 +73,16 @@ internal static partial class ChannelManagementEndpoints
                       AND i.status IN ('received','processing')),
                    (SELECT count(*)::integer FROM channel_inbound_events i
                     WHERE i.owner_user_id=@owner_user_id AND i.account_id=a.id
-                      AND i.status='failed'),
+                      AND i.status='failed' AND i.failure_dismissed_at IS NULL),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status IN ('queued','sending')),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status IN ('rejected','failed')),
+                      AND o.status IN ('rejected','failed') AND o.failure_dismissed_at IS NULL),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status='indeterminate'),
+                      AND o.status='indeterminate' AND o.failure_dismissed_at IS NULL),
                    (SELECT count(*)::integer FROM channel_topology_events t
                     WHERE t.account_id=a.id
                       AND t.status IN ('received','processing')),
@@ -1060,7 +1061,7 @@ internal static partial class ChannelManagementEndpoints
                 native_thread_id = @native_thread_id,
                 routing_mode = @routing_mode,
                 channel_mode = @channel_mode,
-                require_agent_name = CASE WHEN @channel_mode = 'voice'
+                require_agent_name = CASE WHEN @conversation_kind = 'group'
                     THEN COALESCE(@require_agent_name, require_agent_name)
                     ELSE FALSE END,
                 multi_user = CASE WHEN @conversation_kind = 'group'
@@ -1659,8 +1660,8 @@ internal static partial class ChannelManagementEndpoints
 
     private static (NormalizedBinding Input, IResult? Error) ValidateResolvedBindingOptions(
         NormalizedBinding input) =>
-        (input, input.RequireAgentName is true && input.ChannelMode != "voice"
-            ? Invalid("Require agent name is available only for voice channels.")
+        (input, input.RequireAgentName is true && input.ConversationKind != "group"
+            ? Invalid("Responding only when the agent is addressed is available only for server channels.")
             : input.VoiceCoalescing is true && input.ChannelMode != "voice"
             ? Invalid("Combining rapid voice messages is available only for voice channels.")
             : input.VoiceStopPhrases is not null && input.ChannelMode != "voice"

@@ -817,3 +817,35 @@ export function normalizeVoiceStopPhrases(entries: readonly string[], agentName:
   if (named >= 0) throw new Error(`Stop word ${named + 1} must not contain the agent\u2019s name.`)
   return phrases
 }
+
+/** One failed piece of work behind the Channels page's counts (GET /api/channel-accounts/{id}/failures). No message text. */
+export type ChannelFailure = {
+  id: string
+  direction: 'inbound' | 'outbound'
+  status: string
+  reason: string | null
+  detail: string | null
+  at: string
+  bindingName: string | null
+}
+
+export function decodeChannelFailures(value: unknown): { failures: ChannelFailure[]; limit: number } {
+  const body = object(value)
+  if (!body || !Array.isArray(body.failures) || body.failures.length > 500 || !integer(body.limit))
+    throw new Error('Channel failures are invalid.')
+  return { limit: body.limit, failures: body.failures.map((entry): ChannelFailure => {
+    const item = object(entry)
+    if (!item || !string(item.id, 100) || (item.direction !== 'inbound' && item.direction !== 'outbound') || !string(item.status, 50)
+        || !nullableString(item.reason, 100) || !(item.detail === null || typeof item.detail === 'string' && item.detail.length <= 1_000)
+        || !timestamp(item.at) || !nullableString(item.bindingName, 200))
+      throw new Error('Channel failures are invalid.')
+    return { id: item.id, direction: item.direction, status: item.status, reason: item.reason, detail: item.detail || null, at: item.at,
+      bindingName: item.bindingName }
+  }) }
+}
+
+/** What happened, in words: a message Harness could not process, or a reply Cloak refused, that failed, or whose delivery is unknown. */
+export const channelFailureSummary = (failure: ChannelFailure): string => failure.direction === 'inbound'
+  ? `A message could not be processed${failure.reason ? ` (${failure.reason.replaceAll('_', ' ')})` : ''}`
+  : failure.status === 'indeterminate' ? 'A reply may not have been delivered (no confirmation)'
+    : failure.status === 'rejected' ? 'A reply was refused by the channel' : 'A reply could not be sent'

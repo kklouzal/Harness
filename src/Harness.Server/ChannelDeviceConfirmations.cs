@@ -101,7 +101,7 @@ internal static class ChannelDeviceConfirmations
     }
 
     internal static ChannelMcpElicitations.Answer Stale() => ChannelMcpElicitations.Reply("ignored", "stale_device_confirmation",
-        "That confirmation is no longer pending. Please use the current conversation instead.", ChannelPresentationTone.Warning, "Device confirmation");
+        "That confirmation is no longer pending: it was already answered, or it expired or was cancelled.", ChannelPresentationTone.Warning, "Device confirmation");
 
     /// <summary>
     /// Sends a channel answer, after <paramref name="discardAttachments"/>, in one transaction with the event's finish and its

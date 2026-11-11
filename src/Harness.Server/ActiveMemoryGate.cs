@@ -49,6 +49,10 @@ internal static partial class ActiveMemoryText
     internal static string Query(string message)
     {
         ArgumentNullException.ThrowIfNull(message);
+        // A channel turn that carries earlier unaddressed messages as context (ChannelAddressedTurns): the query is the
+        // message addressed to the agent, never what other people said before it.
+        if (message.LastIndexOf(ChannelAddressedTurns.Footer, StringComparison.Ordinal) is >= 0 and var footer)
+            message = message[(footer + ChannelAddressedTurns.Footer.Length)..];
         var builder = new StringBuilder(Math.Min(message.Length, MaximumQueryLength + 64));
         foreach (var raw in message.Split('\n'))
         {

@@ -2475,7 +2475,7 @@ try {
         assert.equal((await rejected).status(), 409)
         await page.locator('.workspace-feedback.error').filter({ hasText: 'Binding revision conflict.' }).waitFor()
         await page.locator('.binding-access-panel').getByRole('alert').filter({ hasText: 'Access update was not confirmed.' }).waitFor()
-        assert.equal(await search.getByRole('status').filter({ hasText: 'Selected member native-bob.' }).count(), 0)
+        assert.equal(await search.getByRole('status').filter({ hasText: 'Added Bob.' }).count(), 0)
         await page.waitForTimeout(150)
         assert.equal(channels.accessWrites.length, writes + 1)
         assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).allowedUsers.some(user => user.nativeUserId === 'native-bob'), false)

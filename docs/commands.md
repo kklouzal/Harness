@@ -10,7 +10,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/stop`, `/cancel` | control | Cancels the conversation's queued or running response. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
 | `/model [exact-model-id]` | control | Lists the provider's models, or selects one exactly and resets thinking to the provider default. Refused while work is queued or running. |
 | `/think [level\|default]` | control | Lists or selects the current model's thinking level; `default` clears the saved level. |
-| `/status` | control | Conversation, provider, model, thinking and run state. |
+| `/status` | control | Conversation, provider, model, thinking and run state (with a provider pause), how many background commands are still running (the ones a channel `/new` waits for), a pending compaction, and a coding conversation's branch and mode. |
 | `/help` | control | The commands available in this conversation, including its templates. |
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). On the web, a compaction that ends without a summary (nothing eligible, not needed, could not run, failed) is reported in a notice with the reason. |
 | `/btw <question>` | control | Answers a side question from the conversation's current context without adding anything to it ([below](#side-questions)). |
@@ -112,7 +112,7 @@ Interpolation is not run while the conversation is busy (an active or queued run
 Harness selects the provider model per conversation, and a model or agent change starts a new context window (dropping prompt caches and native threads), so templates do not switch for one turn and back:
 
 - `model` switches the conversation's model, exactly like `/model` (thinking returns to the provider default), atomically with admitting the turn: a refused admission leaves the selection unchanged, and a selection changed meanwhile refuses the command. The model must be in the current provider's catalog. The switch persists; use `/model` to change back.
-- A conversation belongs to one agent. A template whose `agent` names another agent, or that sets `subagent: true`, runs in a **new conversation** of that agent (or the same agent) with this conversation's provider and the template's model, leaving the current conversation's context untouched. Harness subagents are delegations owned by an active parent run, so a command cannot start one; the new conversation gives the same isolation, and the web opens it. Channel bindings show one conversation, so such templates are refused there with a reply.
+- A conversation belongs to one agent. A template whose `agent` names another agent, or that sets `subagent: true`, runs in a **new conversation** of that agent (or the same agent) with this conversation's provider and the template's model, leaving the current conversation's context untouched. Harness subagents are delegations owned by an active parent run, so a command cannot start one; the new conversation gives the same isolation, and the web opens it. Channel bindings show one conversation, so such templates are refused there with a reply, and a channel's `/help` leaves `subagent: true` templates out.
 
 ## Surfaces
 

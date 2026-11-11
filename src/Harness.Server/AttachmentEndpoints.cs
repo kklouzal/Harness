@@ -45,6 +45,9 @@ internal sealed record AttachmentMetadata(
 internal static class AttachmentLimits
 {
     internal const int MaxFilesPerTurn = 6;
+    // What a channel adapter may report on one message (Cloak's own per-message count). A message with more than
+    // MaxFilesPerTurn is a valid event that Harness answers with the limit; one over this is a protocol violation.
+    internal const int MaxChannelAttachmentReferences = 8;
     // A file never sent to a model as media (companion specification 16.3).
     internal const long MaxFileBytes = 25 * 1024 * 1024;
     // Model media may be stored up to the deployment ceiling; the selected model's limit applies when it is viewed.

@@ -324,7 +324,7 @@ internal static class ChannelMessageMutationContract
             || !Valid(value.NativeConversationId, 500)
             || value.Kind == "edit" && !Valid(value.Content, 20_000)
             || value.Kind == "delete" && (value.Content is not null || attachments.Count > 0)
-            || attachments.Count > AttachmentLimits.MaxFilesPerTurn)
+            || attachments.Count > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException(
                 "Channel adapter returned an invalid message mutation.");
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -544,6 +544,27 @@ internal sealed record ChannelInboundEnvelope(
     string? CommandName = null,
     string? NativeUserName = null);
 
+/// <summary>
+/// What an adapter refused before it could deliver it (an over-long command argument, more files than a message may
+/// carry) arrives as a command event under a reserved name whose argument is only the reason, so nothing the person
+/// wrote is stored. Core answers it after the route has authorized the sender, and never resolves it as a command.
+/// </summary>
+internal static class ChannelRejections
+{
+    internal const string CommandName = "harness-rejected";
+
+    internal static (string Disposition, string Reply) Describe(string? reason)
+    {
+        if (reason == "too_many_files")
+            return ("attachment_limit", $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.");
+        const string argument = "argument_too_long:";
+        if (reason is not null && reason.StartsWith(argument, StringComparison.Ordinal) && CommandNames.IsValid(reason[argument.Length..]))
+            return ("command_argument_too_long",
+                $"The text after /{reason[argument.Length..]} is too long for a channel command (at most {ChannelCommandArgument.MaximumLength} characters). Shorten it, or send it as an ordinary message.");
+        return ("message_rejected", "Harness could not accept that message.");
+    }
+}
+
 internal static class ChannelCommandArgument
 {
     // Native command options are short; turn commands with long text arrive as messages.
@@ -672,7 +693,7 @@ internal static class ChannelInboundContract
         ChannelNativeAddress address)
     {
         if (values is null or { Count: 0 }) return Array.Empty<ChannelAttachmentReference>();
-        if (kind != "message" || values.Count > AttachmentLimits.MaxFilesPerTurn)
+        if (kind != "message" || values.Count > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException("Channel adapter returned invalid attachments.");
         var result = new List<ChannelAttachmentReference>(values.Count);
         var ids = new HashSet<string>(StringComparer.Ordinal);

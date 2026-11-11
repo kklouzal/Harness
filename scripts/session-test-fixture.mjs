@@ -42,6 +42,8 @@ export async function installSessionRoutes(page, { auth = authState, bootstrap =
   // Not offered here, so scripts keep one document per navigation; account-session-ui covers the real entry.
   await page.route('**/api/client/upgrade', (route) => route.fulfill({ status: 404, json: {} }))
   await page.route('**/api/auth/activity', (route) => route.fulfill({ status: 204 }))
+  // Chat asks which conversations a channel binding writes to (channelConversations.ts); none here.
+  await page.route('**/api/channel-bindings/conversations', (route) => route.fulfill({ json: { conversations: [] } }))
   // An Administrator's shell polls the count of feedback awaiting review for its badges (FeedbackDialog.tsx); none here.
   await page.route('**/api/admin/feedback/summary', (route) => route.fulfill({ json: { awaitingReview: 0, inDiscussion: 0, ready: 0, declined: 0,
     topics: 0, failedJobs: 0, pendingJobs: 0, curation: { configured: false, paused: false, reason: 'Curation not configured.', provider: null } } }))

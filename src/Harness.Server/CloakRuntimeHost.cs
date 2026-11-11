@@ -362,7 +362,7 @@ internal static class CloakInboundMapper
             || attachments.ValueKind == JsonValueKind.Null)
             return Array.Empty<ChannelAttachmentReference>();
         if (attachments.ValueKind != JsonValueKind.Array
-            || attachments.GetArrayLength() > AttachmentLimits.MaxFilesPerTurn)
+            || attachments.GetArrayLength() > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException(
                 "Cloak bridge returned invalid attachments.");
         return attachments.EnumerateArray().Select(attachment =>
@@ -458,7 +458,7 @@ internal static class CloakMessageMutationMapper
             || attachments.ValueKind == JsonValueKind.Null)
             return Array.Empty<ChannelMessageMutationAttachment>();
         if (attachments.ValueKind != JsonValueKind.Array
-            || attachments.GetArrayLength() > AttachmentLimits.MaxFilesPerTurn)
+            || attachments.GetArrayLength() > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException(
                 "Cloak bridge returned invalid edited-message attachments.");
         return attachments.EnumerateArray().Select(attachment =>
@@ -529,38 +529,63 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, string> _durableErrors = [];
     private readonly Dictionary<Guid, string> _transportErrors = [];
     private readonly Dictionary<Guid, string> _voiceIngressWarnings = [];
+    private readonly Dictionary<Guid, string> _voiceSpeechWarnings = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
     internal void Signal() => wakeSignal.Signal();
 
-    internal async Task ReportVoiceIngressAsync(ChannelAccountContext account, bool succeeded)
+    /// <summary>
+    /// What an Administrator reads (Settings → Channels) after an utterance could not be transcribed or admitted; cleared by
+    /// the next utterance that is. <paramref name="reason"/> is the failure's own message, when there is one.
+    /// </summary>
+    internal Task ReportVoiceIngressAsync(ChannelAccountContext account, bool succeeded, string? reason = null) =>
+        ReportVoiceWarningAsync(_voiceIngressWarnings, account.Id, account, succeeded ? null
+            : $"A voice utterance could not be transcribed or admitted{VoiceWarningReason(reason)} It was dropped and is not replayed. If this repeats, check the default speech-to-text provider in Settings → Providers.");
+
+    /// <summary>
+    /// The same for a reply that could not be spoken (<paramref name="failure"/>), cleared by the next reply that plays
+    /// (null). Without it a missing or failing text-to-speech provider leaves the bot silent with nothing shown anywhere.
+    /// </summary>
+    public Task ReportVoiceSpeechAsync(Guid accountId, string? failure) =>
+        ReportVoiceWarningAsync(_voiceSpeechWarnings, accountId, null, failure is null ? null
+            : $"A voice reply could not be spoken{VoiceWarningReason(failure)} Its text is in the conversation's transcript. If this repeats, check the default text-to-speech provider in Settings → Providers.");
+
+    private static string VoiceWarningReason(string? reason)
+    {
+        reason = reason is null ? "" : CloakBridgeLauncher.Bound(reason.ReplaceLineEndings(" ").Trim(), 300);
+        return reason.Length == 0 ? "." : $": {reason}{(reason[^1] is '.' or '!' or '?' ? "" : ".")}";
+    }
+
+    // account is the context the report was made under, when the reporter holds one: a replacement runtime's
+    // warning is never set or cleared by its predecessor's late result.
+    private async Task ReportVoiceWarningAsync(Dictionary<Guid, string> warnings, Guid accountId,
+        ChannelAccountContext? account, string? warning)
     {
         await _gate.WaitAsync();
         try
         {
-            if (!_running.TryGetValue(account.Id, out var current) || current.Stopping
-                || !ReferenceEquals(current.Context, account)) return;
-            if (succeeded)
+            if (!_running.TryGetValue(accountId, out var current) || current.Stopping
+                || account is not null && !ReferenceEquals(current.Context, account)) return;
+            if (warning is null)
             {
-                if (!_voiceIngressWarnings.Remove(account.Id, out var warning)) return;
+                if (!warnings.Remove(accountId, out var previous)) return;
                 try
                 {
-                    await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+                    await WriteRuntimeWarningAsync(_connectionString, current.Context, RuntimeWarningLocked(accountId), CancellationToken.None);
                 }
                 catch
                 {
                     // Keep this transition pending if storage failed. The next
-                    // successful utterance must retry clearing the durable warning.
-                    _voiceIngressWarnings[account.Id] = warning;
+                    // success must retry clearing the durable warning.
+                    warnings[accountId] = previous;
                     throw;
                 }
             }
             else
             {
-                _voiceIngressWarnings[account.Id] =
-                    "A Cloak voice utterance could not complete transcription or admission reporting; inspect its receipt/transcript before retrying. It will not be replayed automatically.";
-                await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+                warnings[accountId] = warning;
+                await WriteRuntimeWarningAsync(_connectionString, current.Context, RuntimeWarningLocked(accountId), CancellationToken.None);
             }
         }
         finally { _gate.Release(); }
@@ -657,6 +682,7 @@ internal sealed class CloakRuntimeHost(
             _durableErrors.Remove(accountId);
             _transportErrors.Remove(accountId);
             _voiceIngressWarnings.Remove(accountId);
+            _voiceSpeechWarnings.Remove(accountId);
         }
         finally { _gate.Release(); }
         // Native playback owns transferred leases. Join it before awaiting those
@@ -1137,6 +1163,7 @@ internal sealed class CloakRuntimeHost(
                         _durableErrors.Remove(id);
                         _transportErrors.Remove(id);
                         _voiceIngressWarnings.Remove(id);
+                        _voiceSpeechWarnings.Remove(id);
                     }
                 }
             }
@@ -1261,6 +1288,7 @@ internal sealed class CloakRuntimeHost(
             _durableErrors.Remove(account.Context.Id);
             _transportErrors.Remove(account.Context.Id);
             _voiceIngressWarnings.Remove(account.Context.Id);
+            _voiceSpeechWarnings.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
         await WriteStatusAsync(
@@ -2352,6 +2380,8 @@ internal sealed class CloakRuntimeHost(
             return transportError;
         if (_voiceIngressWarnings.TryGetValue(accountId, out var voiceWarning))
             return voiceWarning;
+        if (_voiceSpeechWarnings.TryGetValue(accountId, out var speechWarning))
+            return speechWarning;
         if (_recoveryWarnings.TryGetValue(accountId, out var recoveryWarning))
             return recoveryWarning;
         if (_permissionWarnings.TryGetValue(accountId, out var permissionWarnings)

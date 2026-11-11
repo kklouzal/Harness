@@ -39,11 +39,12 @@ internal sealed class BuiltInCommands(
             new("level", "Exact thinking level; use default to reset", "[level|default]"),
             Availability: NotSubagentChild, HelpSummary: "show or select the thinking level"),
         new("status", "Show the current Harness conversation status", CommandKind.Control, StatusAsync,
-            HelpSummary: "show the current binding state"),
+            HelpSummary: "show this conversation's status"),
         new("help", "Show available Harness commands", CommandKind.Control, HelpAsync,
             HelpSummary: "show this message"),
+        // LongRunning: a channel waits for the compaction it started, so its reply says how it ended (CompactAsync).
         new("compact", "Summarize older conversation history now", CommandKind.Control, CompactAsync,
-            Availability: NotSubagentChild, HelpSummary: "summarize older history now"),
+            Availability: NotSubagentChild, HelpSummary: "summarize older history now", LongRunning: true),
         new("init", "Create or improve AGENTS.md for this workspace", CommandKind.Turn, InitAsync,
             new("focus", "Optional focus or constraints for AGENTS.md", "[focus]"),
             Availability: NotSubagentChild, HelpSummary: "create or improve the workspace AGENTS.md"),
@@ -60,17 +61,45 @@ internal sealed class BuiltInCommands(
     {
         var route = invocation.RequiredRoute;
         string? runStatus;
+        long backgroundCommands;
+        DateTime? providerWaitSince;
+        bool compacting;
+        string? codingMode, branch;
         await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, route.OwnerUserId, cancellationToken))
         {
+            // The unfinished background commands are the ones /new waits for (ChannelConversationControl.HasActiveWorkAsync).
             await using var command = new NpgsqlCommand("""
-                SELECT status FROM runs
-                WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-                  AND status IN ('queued','running')
-                ORDER BY created_at, id LIMIT 1;
+                SELECT (SELECT status FROM runs
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                          AND status IN ('queued','running')
+                        ORDER BY created_at, id LIMIT 1),
+                       (SELECT count(*) FROM exec_jobs
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                          AND (status IN ('queued','running')
+                              OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
+                       -- A run paused because its provider does not respond (providers.md#provider-outages).
+                       (SELECT min(provider_wait_since) FROM runs
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                          AND status IN ('queued','running')
+                          AND provider_wait_since IS NOT NULL AND provider_wait_resume_at IS NULL),
+                       -- New messages wait while a compaction is pending (ConversationTurnAdmissionService).
+                       EXISTS (SELECT 1 FROM conversation_compactions
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id AND status='pending'),
+                       (SELECT mode FROM coding_conversations
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id),
+                       (SELECT branch_name FROM project_branches
+                        WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id);
                 """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);
             command.Parameters.AddWithValue("conversation_id", route.ConversationId);
-            runStatus = (string?)await command.ExecuteScalarAsync(cancellationToken);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            runStatus = reader.IsDBNull(0) ? null : reader.GetString(0);
+            backgroundCommands = reader.GetInt64(1);
+            providerWaitSince = reader.IsDBNull(2) ? null : reader.GetDateTime(2);
+            compacting = reader.GetBoolean(3);
+            codingMode = reader.IsDBNull(4) ? null : reader.GetString(4);
+            branch = reader.IsDBNull(5) ? null : reader.GetString(5);
         }
         return CommandResult.Completed("command_status",
             "Harness status\n" +
@@ -78,7 +107,13 @@ internal sealed class BuiltInCommands(
             $"Provider: {route.Provider.Name}\n" +
             $"Model: {route.SelectedModel}\n" +
             $"Thinking: {DisplayReasoning(route.ReasoningEffort)}\n" +
-            $"Run: {runStatus ?? "idle"}");
+            $"Run: {runStatus ?? "idle"}" +
+            (providerWaitSince is { } since
+                ? $" (paused: {route.Provider.Name} has not responded since {since.ToUniversalTime():HH:mm} UTC; it continues by itself)" : "") +
+            (backgroundCommands > 0 ? $"\nBackground commands: {backgroundCommands} running" : "") +
+            (compacting ? "\nCompaction: summarizing older history; new messages wait until it is done" : "") +
+            (branch is null ? "" : $"\nBranch: {branch}") +
+            (codingMode is null ? "" : $"\nMode: {codingMode}"));
     }
 
     private async Task<CommandResult> ModelAsync(CommandInvocation invocation, CancellationToken cancellationToken)
@@ -147,7 +182,7 @@ internal sealed class BuiltInCommands(
         if (reasoning is null && !isDefault)
             return CommandResult.Completed("command_thinking_rejected",
                 $"Unsupported thinking level \"{requested}\". Available: " +
-                $"{(supported.Count == 0 ? "default" : DisplayValues(supported.Append("default")))}.");
+                $"{(supported.Count == 0 ? "default only" : DisplayValues(supported.Append("default")))}.");
 
         return await UpdateSelectionAsync(invocation, discovered, discovered.SelectedModel, reasoning, cancellationToken) switch
         {
@@ -225,7 +260,7 @@ internal sealed class BuiltInCommands(
                             ? $" It works on the new branch {branch}, started from the project's default branch; the previous branch and its pull request are unchanged."
                             : "")),
                 ChannelConversationRotationStatus.Busy => CommandResult.Failed("conversation_busy",
-                    "The current Harness conversation is still running. Try /new again when it finishes."),
+                    "The current Harness conversation is still working: a response is running or a background command has not finished. Try /new again when it is done."),
                 ChannelConversationRotationStatus.ProviderUnavailable => CommandResult.Failed("provider_unavailable",
                     "A fresh Harness conversation could not be started because this conversation's chat provider is disabled. The binding's owner can choose another provider for the binding under Channels."),
                 ChannelConversationRotationStatus.SubconversationRequired => CommandResult.Failed("invalid_subconversation",
@@ -256,11 +291,43 @@ internal sealed class BuiltInCommands(
             "Started a new Harness conversation.", CreatedConversationId: created);
     }
 
+    // Below the two-minute channel inbox lease a long-running control command must stay under.
+    internal static readonly TimeSpan ChannelCompactionWait = TimeSpan.FromSeconds(90);
+
     private async Task<CommandResult> CompactAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {
         var route = invocation.RequiredRoute;
-        return await ManualCompactionStart.StartAsync(_connectionString, manualCompaction,
-                route.OwnerUserId, route.ConversationId, cancellationToken) switch
+        var started = await ManualCompactionStart.StartAsync(_connectionString, manualCompaction,
+            route.OwnerUserId, route.ConversationId, cancellationToken);
+        // The web shows a compaction's progress and result itself. A channel has only this reply, so it waits (bounded
+        // below the inbox lease) and says how the compaction ended; one still running is visible in /status.
+        if (started == ManualCompactionStartStatus.Accepted && invocation.Surface == CommandSurface.Channel
+            && manualCompaction.Operation(route.OwnerUserId, route.ConversationId) is { } operation)
+        {
+            using var waited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            var first = await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, waited.Token));
+            waited.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            if (first != operation)
+                return CommandResult.Completed("command_compaction_started",
+                    "Compacting older conversation history; it is taking a while. New messages wait until it is done, and /status shows when that is.");
+            ConversationCompactionOutcome outcome;
+            try { outcome = await operation; }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            { return CommandResult.Failed("command_compaction_failed", "Compaction failed; the conversation is unchanged."); }
+            return outcome.Status switch
+            {
+                "compacted" => CommandResult.Completed("command_compaction_finished",
+                    outcome is { UsageBefore: { } before, UsageAfter: { } after, UsageUnit: var unit }
+                        ? $"Compacted older conversation history: context use went from {before:N0} to {after:N0} {(unit == "utf8_bytes" ? "bytes" : "tokens")}."
+                        : "Compacted older conversation history."),
+                "failed" => CommandResult.Failed("command_compaction_failed",
+                    $"Compaction failed; the conversation is unchanged. {TextBounds.Ellipsize(outcome.Reason, 300)}"),
+                _ => CommandResult.Completed("command_compaction_not_needed",
+                    $"Nothing was compacted. {TextBounds.Ellipsize(outcome.Reason, 300)}")
+            };
+        }
+        return started switch
         {
             ManualCompactionStartStatus.Accepted => CommandResult.Completed("command_compaction_started",
                 "Compacting older conversation history in the background."),
@@ -374,10 +441,15 @@ internal sealed class BuiltInCommands(
     private static string DisplayReasoning(string? value) =>
         value is null ? "provider default" : $"\"{value}\"";
 
+    // A reply lists this many models; the rest are counted, so the list never reads as complete when it is not.
+    private const int DisplayedValues = 20;
+
     private static string DisplayValues(IEnumerable<string> values)
     {
-        var listed = values.Take(20).Select(value => $"\"{value}\"").ToArray();
-        return listed.Length == 0 ? "none" : string.Join(", ", listed);
+        var all = values.ToArray();
+        if (all.Length == 0) return "none";
+        var listed = string.Join(", ", all.Take(DisplayedValues).Select(value => $"\"{value}\""));
+        return all.Length > DisplayedValues ? $"{listed}, and {all.Length - DisplayedValues} more" : listed;
     }
 
     private enum SelectionUpdateStatus { Updated, Denied, Busy, Changed }

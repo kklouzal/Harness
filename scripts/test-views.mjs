@@ -392,6 +392,19 @@ try {
       assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path.endsWith('/authentication')).length, 0)
     })
+    await check('a voice binding says what would leave the room silent, and can be started fresh', async () => {
+      // The fixture's provider is default for neither speech role.
+      await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Providers.' }).waitFor()
+      // Nobody can say /new in a call: the web offers it for a voice binding too.
+      await page.getByRole('button', { name: 'Start fresh conversation for Voice room', exact: true }).waitFor()
+      // The saved binding's details carry no heading card with the form's how-to, and no raw conversation ID.
+      assert.equal(await page.getByText('Fixture routing.', { exact: true }).count(), 0)
+      assert.equal(await page.getByText('conversation-1', { exact: true }).count(), 0)
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+      await page.getByText('Fixture routing.', { exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Edit binding', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
     await check('saved enabled status and edit state use the configured agent name', async () => {
       await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
       await edit()
@@ -423,15 +436,24 @@ try {
       await surface.getByRole('button', { name: 'Channel bindings', exact: true }).click()
       await page.getByLabel('Display name', { exact: true }).fill('Voice room')
     })
-    await check('switching to text clears the gate and omits its voice-only control and status', async () => {
+    await check('the requirement is one setting of a server channel: text shows it as mentioned-or-named and keeps it', async () => {
+      const addressed = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
       await option.check()
       await page.getByLabel('Channel format', { exact: true }).selectOption('text')
       assert.equal(await option.count(), 0)
+      assert.equal(await addressed.isChecked(), true)
+      assert.match(await page.locator('#channel-binding-addressed-help').textContent(), /mentions the bot, replies to one of its messages, or contains the agent’s name \(“Fixture agent”\).*context with the next message/)
       await save()
       assert.equal(nameTriggerSaves.at(-1).channelMode, 'text')
-      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, true)
       assert.equal(nameTriggerSaves.at(-1).expectedRevision, 2)
       assert.equal(await page.getByText('Voice trigger', { exact: true }).count(), 0)
+      await page.getByText('Only messages that mention the bot or name Fixture agent', { exact: true }).waitFor()
+      await edit()
+      await addressed.uncheck()
+      await save()
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      await page.getByText('Every message from allowed users', { exact: true }).waitFor()
       await edit()
       assert.equal(await option.count(), 0)
       await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
@@ -848,7 +870,8 @@ try {
       const retyped = rapidSaves.at(-1)
       assert.equal(retyped.nativeConversationId, 'typed-text')
       assert.equal(Object.hasOwn(retyped, 'voiceCoalescing'), false)
-      assert.equal(Object.hasOwn(retyped, 'requireAgentName'), false)
+      // The name requirement is a server channel's setting in either format, so it is sent as the form showed it.
+      assert.equal(typeof retyped.requireAgentName, 'boolean')
       assert.equal(Object.hasOwn(retyped, 'channelMode'), false)
       assert.equal(retyped.projectId, null)
     })

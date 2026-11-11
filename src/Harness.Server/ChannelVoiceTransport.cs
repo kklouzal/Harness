@@ -448,7 +448,7 @@ internal sealed class ChannelVoiceIngressWorker(
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             await RecordUtteranceAsync(item, "failed", null);
-            try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false); }
+            try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false, exception.Message); }
             catch (Exception persistence)
             { throw new AggregateException("Cloak voice admission failed and its owned warning could not be recorded.", exception, persistence); }
             if (logger.IsEnabled(LogLevel.Warning))
@@ -773,6 +773,9 @@ internal interface IChannelVoicePlayer
     /// <summary>Plays the spool and completes when it has played; awaitQuiet holds it until the room is quiet.</summary>
     Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target, CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken, bool awaitQuiet = false);
+
+    /// <summary>Sets the account's warning that a reply could not be spoken (its failure), or clears it (null).</summary>
+    Task ReportVoiceSpeechAsync(Guid accountId, string? failure);
 }
 
 internal sealed class ChannelVoiceOutboxWorker(
@@ -936,8 +939,22 @@ internal sealed class ChannelVoiceOutboxWorker(
                     if (chunk is not null)
                     {
                         var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                        await WriteOwnedAudioAsync(spool, async (destination, token) =>
-                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), preparation.Token);
+                        try
+                        {
+                            await WriteOwnedAudioAsync(spool, async (destination, token) =>
+                                await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), preparation.Token);
+                        }
+                        catch (Exception exception) when (exception is not OperationCanceledException && !preparation.IsCancellationRequested)
+                        {
+                            // The provider is missing or failed: say so where the Administrator looks, since the room only
+                            // hears silence. Before the first segment nothing was heard, so the reply is skipped, not unknown.
+                            await ReportSpeechAsync(item, exception.Message);
+                            if (!first) throw;
+                            reply.Outcome = "skipped_synthesis_failed";
+                            await store.CompleteAsync(item, "skipped",
+                                $"Text-to-speech failed before any of this reply was played: {exception.Message}", lifetime.Token);
+                            return;
+                        }
                         reply.SynthesisMs += (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
                     }
                     else
@@ -998,10 +1015,22 @@ internal sealed class ChannelVoiceOutboxWorker(
             }
             await store.CompleteAsync(item, "played", null, cancellationToken);
             reply.Outcome = "played";
+            if (reply.ChunksPlayed > 0) await ReportSpeechAsync(item, null);
         }
         finally
         {
             if (stop is not null) stops!.End(item.AccountId, stop);
+        }
+    }
+
+    // Presentation only: a warning that cannot be recorded never changes the delivery.
+    private async Task ReportSpeechAsync(ChannelVoiceOutboxItem item, string? failure)
+    {
+        try { await cloak.ReportVoiceSpeechAsync(item.AccountId, failure); }
+        catch (Exception exception)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "The voice speech warning of account {AccountId} could not be recorded", item.AccountId);
         }
     }
 

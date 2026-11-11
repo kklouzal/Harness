@@ -724,6 +724,13 @@ internal sealed class ChannelInboxWorker(
         if (receipt.Kind == "command")
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
+            // The adapter refused what this person sent; the route above has authorized them, so they are told why.
+            if (receipt.CommandName == ChannelRejections.CommandName)
+            {
+                var (disposition, reply) = ChannelRejections.Describe(receipt.Content);
+                await FailWithResponseAsync(receipt, disposition, reply, cancellationToken);
+                return;
+            }
             var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
             if (!outcome.Authorized)
             {
@@ -762,6 +769,14 @@ internal sealed class ChannelInboxWorker(
             }
         }
 
+        // A message nobody addressed to the agent is recorded without fetching its files (ChannelAddressedTurns).
+        if (receipt.Attachments.Count > 0
+            && await ChannelAddressedTurns.WouldSkipAsync(store.ConnectionString, receipt, prepared.ConversationId!.Value, cancellationToken))
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken);
+            return;
+        }
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
                 receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value, cancellationToken),
                 "Harness could not securely download one or more attached files.", cancellationToken) is not { } staged)
@@ -901,10 +916,12 @@ internal sealed class ChannelInboxWorker(
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
                    b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name,
-                   b.voice_coalescing
+                   b.voice_coalescing, rt.bot_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id
+            LEFT JOIN channel_account_runtime rt
+              ON rt.account_id = a.id
             INNER JOIN channel_allowed_users u
               ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
             LEFT JOIN channel_allowed_users ru
@@ -991,6 +1008,7 @@ internal sealed class ChannelInboxWorker(
         bool requireAgentName;
         bool multiUser;
         bool voiceCoalescing;
+        string? botId;
         await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -1014,6 +1032,7 @@ internal sealed class ChannelInboxWorker(
             agentId = reader.GetGuid(3);
             multiUser = reader.GetBoolean(4);
             voiceCoalescing = reader.GetBoolean(7);
+            botId = reader.IsDBNull(8) ? null : reader.GetString(8);
             // Decided on first projection and stored with the admitted turn below, so a
             // replay, a later steering or edit, and a binding toggle all keep these labels.
             senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName, receipt.NativeUserName,
@@ -1023,7 +1042,9 @@ internal sealed class ChannelInboxWorker(
                     reader.IsDBNull(6) ? null : reader.GetString(6));
         }
         string? agentName = null;
-        if (receipt.ChannelMode == "voice" && requireAgentName)
+        // A group text binding with the requirement answers only what addresses the agent (ChannelAddressedTurns).
+        var addressedOnly = requireAgentName && receipt.ChannelMode == "text" && receipt.ConversationKind == "group";
+        if (requireAgentName && (receipt.ChannelMode == "voice" || addressedOnly))
         {
             // Binding -> agent -> conversation is also the deletion/rotation lock order.
             // A rename does not acquire the owner lock, so retain its row through
@@ -1038,7 +1059,13 @@ internal sealed class ChannelInboxWorker(
             agentName = (string?)await agent.ExecuteScalarAsync(cancellationToken);
             if (agentName is null)
                 return new(ConversationTurnAdmissionStatus.NotFound);
-            if (!ChannelAgentNameMatcher.IsPresent(receipt.Content!, agentName))
+            // A turn command and an answer (a question's control, or any message while a question is pending in the
+            // conversation, which admission takes as its answer) always pass.
+            if (addressedOnly
+                    ? commandTurn is null && receipt.QuestionId is null
+                        && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
+                        && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
+                    : !ChannelAgentNameMatcher.IsPresent(receipt.Content!, agentName))
                 return new(ConversationTurnAdmissionStatus.AgentNameNotPresent);
         }
         // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
@@ -1048,13 +1075,18 @@ internal sealed class ChannelInboxWorker(
             return await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
                 new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName),
                 senderLabel, cancellationToken);
+        var projected = ProjectContent(receipt with
+        {
+            // Files left out at staging are named after the text, so the model knows they were sent.
+            Content = (commandTurn?.Content ?? receipt.Content!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
+        }, senderLabel, replyLabel);
+        // The messages nobody addressed to the agent since its last turn come with the one that does, as context.
+        var carriesContext = addressedOnly && commandTurn is null && receipt.QuestionId is null;
+        if (carriesContext)
+            projected = ChannelAddressedTurns.Compose(await ChannelAddressedTurns.ReadAsync(connection, transaction, receipt,
+                bindingId, conversationId, createdAt, cancellationToken), projected);
         var outcome = await turnAdmission.AdmitInTransactionAsync(
-            connection, transaction, receipt.OwnerUserId, conversationId,
-            ProjectContent(receipt with
-            {
-                // Files left out at staging are named after the text, so the model knows they were sent.
-                Content = (commandTurn?.Content ?? receipt.Content!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
-            }, senderLabel, replyLabel),
+            connection, transaction, receipt.OwnerUserId, conversationId, projected,
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
             cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model, channelSourceEventId: receipt.Id);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
@@ -1069,8 +1101,22 @@ internal sealed class ChannelInboxWorker(
             return outcome;
         await AdmitEventAsync(connection, transaction, receipt.Id, bindingId, conversationId, outcome.RunId!.Value,
             senderLabel, replyLabel, cancellationToken);
+        if (carriesContext)
+            await ChannelAddressedTurns.MarkCarriedAsync(connection, transaction, receipt, bindingId, conversationId, createdAt,
+                cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return outcome;
+    }
+
+    private static async Task<bool> HasPendingQuestionAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM pending_user_questions WHERE owner_user_id=@owner AND conversation_id=@conversation)",
+            connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversation);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     // Marks the claimed event admitted to its run, which it becomes the channel origin of.
@@ -1763,7 +1809,7 @@ internal sealed class ChannelOutboxStore(
                        e.native_thread_id,
                        CASE WHEN e.conversation_kind='direct'
                             THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, 'Harness could not complete that request.',
+                       e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
                        true, COALESCE(r.completed_at, r.created_at),
                        COALESCE(r.completed_at, r.created_at)
                 FROM runs r
@@ -1965,6 +2011,7 @@ internal sealed class ChannelOutboxStore(
             "help" => "Harness commands",
             "stop" or "cancel" => "Harness cancellation",
             "new" => "Harness conversation",
+            ChannelRejections.CommandName => "Harness",
             { } name => "Harness /" + name,
             null => "Harness"
         };

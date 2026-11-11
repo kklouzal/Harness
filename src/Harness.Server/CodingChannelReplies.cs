@@ -56,7 +56,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
         var root = ExecRootDescriptor.Project(ownerUserId, turn.AgentId, turn.ProjectId);
         var lines = new List<string>
         {
-            $"Changed {turn.FilesChanged} file(s), +{turn.Insertions}/-{turn.Deletions}, on {turn.BranchName} (commit {turn.Commit[..12]})."
+            $"Changed {turn.FilesChanged} {(turn.FilesChanged == 1 ? "file" : "files")}, +{turn.Insertions}/-{turn.Deletions}, on {turn.BranchName} (commit {turn.Commit[..12]})."
         };
         try
         {

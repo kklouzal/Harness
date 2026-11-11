@@ -18,7 +18,7 @@ internal sealed record ChannelStagedAttachments(IReadOnlyList<Guid> Ids, IReadOn
 
     /// <summary>
     /// The note the turn ends with when files were left out (null otherwise), so the model knows
-    /// the user sent them: <c>[Not attached: "clip.mp4" (30.2 MiB), because it is larger than the 25 MiB per-file limit.]</c>.
+    /// the user sent them: <c>[Not attached: "notes.zip" (30.2 MiB), because it is larger than the per-file limit (…).]</c>.
     /// Derived from the files' names and sizes only, so a retried event projects the same text.
     /// </summary>
     internal string? Note => Skipped.Count == 0 ? null : string.Join("\n", Skipped.Select(item =>
@@ -58,6 +58,9 @@ internal sealed class ChannelAttachmentIngressService(
         CancellationToken cancellationToken)
     {
         if (receipt.Attachments.Count == 0) return ChannelStagedAttachments.None;
+        // Decided before anything is downloaded: the sender is told the limit instead of getting six of the files.
+        if (receipt.Attachments.Count > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelAttachmentLimitException("Channel attachments exceed the per-turn file limit.");
         // An edited message may reuse a native file ID with changed display or
         // media metadata. Remove any conflicting unclaimed copy before the
         // unique native-source key is reused.

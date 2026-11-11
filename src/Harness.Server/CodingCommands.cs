@@ -62,11 +62,11 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         {
             var busy = string.Join(" and ", new[]
             {
-                exception.Jobs.Count > 0 ? $"{exception.Jobs.Count} background command(s)" : null,
-                exception.Terminals.Count > 0 ? $"{exception.Terminals.Count} terminal(s)" : null
+                exception.Jobs.Count > 0 ? $"{exception.Jobs.Count} background {(exception.Jobs.Count == 1 ? "command" : "commands")}" : null,
+                exception.Terminals.Count > 0 ? $"{exception.Terminals.Count} {(exception.Terminals.Count == 1 ? "terminal" : "terminals")}" : null
             }.Where(part => part is not null));
             return CommandResult.Failed("coding_mode_busy",
-                $"{busy} are running with write access. Use /plan cancel to stop them and switch.");
+                $"{busy} {(exception.Jobs.Count + exception.Terminals.Count == 1 ? "is" : "are")} running with write access. Use /plan cancel to stop them and switch.");
         }
         catch (CodingConflictException exception) { return CommandResult.Failed("coding_busy", exception.Message); }
         catch (Exception exception) when (exception is KeyNotFoundException or ArgumentException or GitOperationException
@@ -100,7 +100,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         {
             var outcome = await Service.UndoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
             return CommandResult.Completed("coding_rewound",
-                $"Restored {outcome.RestoredPaths} file(s) to checkpoint {outcome.Checkpoint.Sequence}." +
+                $"Restored {outcome.RestoredPaths} {(outcome.RestoredPaths == 1 ? "file" : "files")} to checkpoint {outcome.Checkpoint.Sequence}." +
                 (outcome.Rewind.Scope == "files_and_conversation"
                     ? " The later messages are hidden when you send the next message; /redo undoes this until then."
                     : " The conversation is unchanged; /redo undoes this until the next message."), conversationChanged: true);
@@ -121,7 +121,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
             var text = new StringBuilder("Recent checkpoints (newest first):\n");
             foreach (var checkpoint in checkpoints)
                 text.Append($"{checkpoint.Sequence}. {CodingCheckpoint.KindName(checkpoint.Kind)} {checkpoint.CommitSha[..10]} ")
-                    .Append($"+{checkpoint.Insertions}/-{checkpoint.Deletions} in {checkpoint.FilesChanged} file(s)")
+                    .Append($"+{checkpoint.Insertions}/-{checkpoint.Deletions} in {checkpoint.FilesChanged} {(checkpoint.FilesChanged == 1 ? "file" : "files")}")
                     .Append(checkpoint.Label is null ? "" : $" — {checkpoint.Label}").Append('\n');
             return CommandResult.Completed("coding_checkpoints", checkpoints.Count == 0 ? "No checkpoints yet." : text.ToString().TrimEnd());
         });
