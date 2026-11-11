@@ -162,3 +162,30 @@ pub fn write_json<T: Serialize>(path: &std::path::Path, value: &T) -> Result<(),
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| Failure::io("state", e))?;
     write_private(path, &bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Settings shows these, so each state reads differently and none falls back to the enum's name.
+    #[test]
+    fn every_registration_state_has_its_own_label_in_the_devices_pages_words() {
+        let labels = [
+            (RegistrationState::Unconfigured, "Not registered"),
+            (RegistrationState::EnrollmentPending, "Registering"),
+            (RegistrationState::Active, "Registered"),
+            (RegistrationState::Removed, "Removed"),
+        ];
+        for (state, expected) in labels {
+            // A new variant fails to compile here until it is given a label above.
+            match state {
+                RegistrationState::Unconfigured | RegistrationState::EnrollmentPending | RegistrationState::Active | RegistrationState::Removed => {}
+            }
+            assert_eq!(state.label(), expected);
+            assert!(!state.label().is_empty());
+            assert!(!state.label().to_lowercase().contains("enroll"), "{state:?}");
+        }
+        let distinct: std::collections::HashSet<_> = labels.iter().map(|(state, _)| state.label()).collect();
+        assert_eq!(distinct.len(), labels.len());
+    }
+}
