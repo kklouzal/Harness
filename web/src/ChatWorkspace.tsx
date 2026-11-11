@@ -147,6 +147,7 @@ import type {
   ConversationState,
   ExecutionScopes,
   Message,
+  PendingSteering,
   ReasoningMessage,
   Run,
   ToolExecution,
@@ -181,6 +182,8 @@ import {
   type RequestGuard,
 } from './appState.ts'
 import { TurnTimer } from './TurnTimer.tsx'
+import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
+import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
@@ -231,6 +234,12 @@ export type ChatWorkspaceHandle = {
   setContextEstimate(value: null): void
   /** Called only for a successful complete directory receipt, never empty UI state. */
   confirmConversationDirectory(agentId: string, conversations: readonly { id: string }[]): void
+  /** Conversations of the listed agent that were deleted elsewhere (another tab or device, a command): they leave
+   * the list with their drafts, and when the shown one is among them the chat moves on as after its own Delete. */
+  conversationsDeletedElsewhere(agentId: string, conversationIds: readonly string[]): void
+  /** Coding conversations of these projects were created, renamed or deleted elsewhere: a project whose own
+   * conversation list is loaded reads it again. */
+  projectConversationsChangedElsewhere(projectIds: readonly string[]): void
   discardPendingAttachments(conversationId: string): void
 }
 
@@ -439,9 +448,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
-  // A steering message Harness accepted for the active run's next tool step.
-  // Shown only while that run is still the active one.
-  const [pendingSteering, setPendingSteering] = useState<{ runId: string; preview: string } | null>(null)
+  // Steering Harness accepted for the active run's next tool step, shown only while that run is still the active
+  // one. The conversation's live state lists it (so a reload and other tabs show it too); the local copy only bridges
+  // from an accepted request to the next live state (pendingSteering.ts).
+  const [pendingSteering, setPendingSteering] = useState<LocalPendingSteering | null>(null)
+  const [listedPendingSteering, setListedPendingSteering] = useState<PendingSteering | null>(null)
+  // The server's clock minus this page's, from the conversation stream (serverClock.ts); it is the page's, not one
+  // conversation's, so it is kept across conversations.
+  const [serverClockOffset, setServerClockOffset] = useState<number | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
   // Slash commands: listings shared by the composer menu and submission, the
   // conversations with a command submission in flight, and the latest result.
@@ -566,6 +580,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
   const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
+  // The phone sheet that holds the selection controls: opening moves focus into it, closing returns it to the button.
+  const [conversationSettingsOpen, setConversationSettingsOpen] = useState(false)
+  const conversationSettingsRef = useRef<HTMLDivElement>(null)
+  const conversationSettingsToggleRef = useRef<HTMLButtonElement>(null)
+  const closeConversationSettings = () => {
+    setConversationSettingsOpen(false)
+    conversationSettingsToggleRef.current?.focus()
+  }
+  useEffect(() => {
+    if (conversationSettingsOpen) conversationSettingsRef.current?.querySelector<HTMLElement>('select:not(:disabled), button')?.focus()
+  }, [conversationSettingsOpen])
+  useEffect(() => setConversationSettingsOpen(false), [selectedConversationId])
   // Why the Thinking menu offers nothing, said in the menu and its tooltip.
   const thinkingUnavailableLabel = conversationModelCatalogLoading ? 'Loading…'
     : !selectedConversationModel ? 'Unavailable (model not in the catalog)' : 'Provider default (no levels reported)'
@@ -597,6 +623,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
   // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
   const pausedRun = activeRun?.providerWait ? activeRun : null
+  const steeringNotice = pendingSteeringNotice(listedPendingSteering, pendingSteering, activeRun?.id ?? null, pausedRun !== null)
   const visiblePartialAssistant = liveOrKeptPartial(partialAssistant, visiblePartialText(partialAssistant, messages, runs),
     pausedRun?.id ?? null, pausedRun?.providerWait?.partialContent ?? null)
   const reasoningRunMessages = useMemo(
@@ -1091,6 +1118,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // receipt, execution contexts and staged uploads wait for them).
     setSettledConversationId(null)
     setMaintenanceFailures([])
+    setListedPendingSteering(null)
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -1204,6 +1232,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
+      setListedPendingSteering(snapshot.pendingSteering ?? null)
+      setPendingSteering(null)
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -1376,6 +1406,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('server-time', (event) => {
+          const now = decodeServerTime((event as MessageEvent).data)
+          if (now !== null) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
+        })
         events.addEventListener('conversation-history-invalidated', (event) => {
           let value: unknown
           try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
@@ -3155,6 +3189,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setHasOlderHistory(false)
     olderHistoryRef.current = null
     setMaintenanceFailures([])
+    setListedPendingSteering(null)
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -3178,6 +3213,22 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const batch = pendingAttachmentBatchRef.current
     if (batch?.agentId === agentId && !items.some(item => item.id === batch.conversationId)) discardAttachmentBatch()
   })
+  const stableProjectConversationsChangedElsewhere = useStableCallback((projectIds: readonly string[]) => {
+    for (const projectId of projectIds)
+      if (codingProjects.conversations[projectId]) codingProjects.reloadConversations(projectId)
+  })
+  const stableConversationsDeletedElsewhere = useStableCallback((agentId: string, ids: readonly string[]) => {
+    if (selectedAgentIdRef.current !== agentId) return
+    const shown = selectedConversationIdRef.current
+    // The neighbour is chosen among the conversations that remain.
+    const next = shown !== null && ids.includes(shown)
+      ? adjacentConversationIdAfterDelete(conversations.filter((item) => item.id === shown || !ids.includes(item.id)), shown)
+      : undefined
+    const projects = new Set(conversations.flatMap((item) => item.projectId !== null && ids.includes(item.id) ? [item.projectId] : []))
+    forgetDeletedConversations(ids.map((conversationId) => ({ agentId, conversationId })))
+    if (next !== undefined) showAfterDeletedConversation(next)
+    stableProjectConversationsChangedElsewhere([...projects])
+  })
   const stableDiscardPendingAttachments = useStableCallback((conversationId: string) => {
     if (pendingAttachmentBatchRef.current?.conversationId === conversationId) discardAttachmentBatch()
   })
@@ -3185,11 +3236,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     reloadConversation: stableReloadConversation,
     resetConversationState: stableResetConversationState,
     confirmConversationDirectory: stableConfirmConversationDirectory,
+    conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
+    projectConversationsChangedElsewhere: stableProjectConversationsChangedElsewhere,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
     showSubagent: (parentConversationId: string, conversationId: string) =>
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
-  }), [stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
+  }), [stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3504,12 +3557,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           title={<span className="conversation-title-with-timer">
             <span>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
-              && <TurnTimer key={timerRun.id} run={timerRun} />}
+              && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
           titleId="messages-title"
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
+            {/* Narrow screens: the four selection controls sit in a sheet behind this one button (styles.css); on wider
+                screens the button is hidden and the wrapper below lays its controls out in the toolbar as before. */}
+            <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
+              className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
+              title="Provider, model, thinking and node of this conversation" type="button">
+              <Icon name="sliders" /><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+            </button>
+            {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
+            <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
+              id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
+              // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
+              onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
+              ref={conversationSettingsRef} role="group">
+            <div className="conversation-settings-heading"><strong>Conversation settings</strong>
+              <button onClick={closeConversationSettings} type="button">Done</button></div>
             <label className="conversation-selection-field" htmlFor="conversation-provider">
               <span>Provider</span>
               <select
@@ -3575,6 +3643,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               </select>
             </label>
             <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
+            </div>
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               locked={Boolean(activeRun) || queuedTurns.length > 0} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button"
@@ -3681,6 +3750,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
+              serverClockOffset={serverClockOffset}
               toolCallStarts={visibleToolCallStarts}
             />
             <JumpToLatest following={chatHistory.following} jump={chatHistory.forceBottom} />
@@ -3692,11 +3762,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
-        {selectedConversation && pendingSteering && activeRun?.id === pendingSteering.runId && (
-          <p className="provider-switch-note" role="status">
-            Steering “{pendingSteering.preview}” reaches this run {pausedRun ? 'at its next tool step after the provider answers again' : 'after its current tool step'}; if the run finishes first, it becomes the next turn.
-          </p>
-        )}
+        {selectedConversation && steeringNotice && <p className="provider-switch-note" role="status">{steeringNotice}</p>}
         {selectedConversation && earlierQuestion && <div className="earlier-question">
           <UserQuestionCard
             action={buildQuestionAction}

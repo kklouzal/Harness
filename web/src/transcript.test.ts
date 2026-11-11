@@ -208,14 +208,20 @@ test('boundaries sharing one anchor stay chronological and follow the last item 
 test('a wake turn input written by Harness is a notice, not the user’s message', async () => {
   const { harnessNoticeLabel } = await import('./transcript.ts')
   const opening = (content: string) => ({ role: 'user', runSequence: 0, content })
-  assert.equal(harnessNoticeLabel(opening('[Harness timer elapsed]\nWake reason: check the build')), 'Timer elapsed')
-  assert.equal(harnessNoticeLabel(opening('[Harness background job completed]\nJob: 1')), 'Background job finished')
-  assert.equal(harnessNoticeLabel(opening('[Harness subagent result]\nSubagent: scout')), 'Subagent result')
-  assert.equal(harnessNoticeLabel(opening('[Harness team wait] Timed out after 5 min.')), 'Team wait ended')
-  // The user's own text, a command turn and anything that merely mentions a header stay the user's.
-  assert.equal(harnessNoticeLabel(opening('Plan a trip')), null)
-  assert.equal(harnessNoticeLabel(opening('[Harness command /review · x.md]\nReview')), null)
-  assert.equal(harnessNoticeLabel(opening('What does [Harness timer elapsed] mean?')), null)
-  assert.equal(harnessNoticeLabel({ role: 'assistant', runSequence: 0, content: '[Harness timer elapsed]' }), null)
-  assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 3, content: '[Harness timer elapsed]' }), null)
+  const wake = { wake: true }
+  // The run says the turn is Harness's own; the header only names the notice.
+  assert.equal(harnessNoticeLabel(opening('[Harness timer elapsed]\nWake reason: check the build'), wake), 'Timer elapsed')
+  assert.equal(harnessNoticeLabel(opening('[Harness background job completed]\nJob: 1'), wake), 'Background job finished')
+  assert.equal(harnessNoticeLabel(opening('[Harness subagent result]\nSubagent: scout'), wake), 'Subagent result')
+  assert.equal(harnessNoticeLabel(opening('[Harness team wait] Timed out after 5 min.'), wake), 'Team wait ended')
+  assert.equal(harnessNoticeLabel(opening('[Harness something this page has never heard of]\nDetails'), wake), 'Harness notice')
+  // A person who types a message that opens with such a header wrote it: their turn is no wake, so it stays theirs
+  // (a USER bubble with Edit), as does any other text of theirs.
+  for (const run of [{}, { wake: false }, null, undefined]) {
+    assert.equal(harnessNoticeLabel(opening('[Harness timer elapsed]\nI typed this myself'), run), null)
+    assert.equal(harnessNoticeLabel(opening('Plan a trip'), run), null)
+  }
+  // Only the opening user message of the wake turn is the notice.
+  assert.equal(harnessNoticeLabel({ role: 'assistant', runSequence: 0, content: '[Harness timer elapsed]' }, wake), null)
+  assert.equal(harnessNoticeLabel({ role: 'user', runSequence: 3, content: '[Harness timer elapsed]' }, wake), null)
 })

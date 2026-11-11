@@ -28,6 +28,46 @@ internal static class RunSteeringStore
 {
     internal const string Addition = "\n\n[User steering follow-up]\n";
 
+    /// <summary>What the conversation snapshot shows of steering that was accepted and not yet delivered: the run it
+    /// waits on, how many requests wait, and the newest of them (at most <see cref="PendingShown"/>, in acceptance
+    /// order), each with the start of its text.</summary>
+    internal sealed record PendingSteering(Guid RunId, int Count, IReadOnlyList<PendingSteeringRequest> Requests);
+
+    internal sealed record PendingSteeringRequest(Guid Id, string RequestId, string Preview, DateTime AcceptedAt);
+
+    internal const int PendingShown = 8;
+    internal const int PendingPreviewCharacters = 200;
+
+    /// <summary>The pending boundary requests of the conversation's active run; null when none waits. A request whose
+    /// run has ended is no longer pending here: that transition's commit made it the next turn.</summary>
+    internal static async Task<PendingSteering?> ReadPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT s.id, s.run_id, s.request_id, left(s.content, {PendingPreviewCharacters}), s.created_at, count(*) OVER ()
+            FROM run_steering_requests s
+            JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')
+            WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
+              AND s.disposition='boundary' AND s.delivery_status='pending'
+            ORDER BY s.created_at DESC, s.id DESC LIMIT {PendingShown};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var requests = new List<PendingSteeringRequest>();
+        Guid run = default;
+        var count = 0;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            run = reader.GetGuid(1);
+            count = checked((int)reader.GetInt64(5));
+            requests.Add(new(reader.GetGuid(0), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
+        }
+        if (requests.Count == 0) return null;
+        requests.Reverse();
+        return new(run, count, requests);
+    }
+
     internal const string SchemaSql = """
         ALTER TABLE run_steering_requests ADD COLUMN IF NOT EXISTS promoted_run_id uuid;
         DO $run_steering$ BEGIN

@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 17;
+    internal const int SchemaVersion = 18;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3821,6 +3821,10 @@ internal sealed class DatabaseInitializer(
         // (ChannelAddressedTurns.SchemaSql), after schema 16's step.
         await using (var addressedTurns = new NpgsqlCommand(ChannelAddressedTurns.SchemaSql, connection, transaction))
             await addressedTurns.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 18, one step after schema 17's: a conversation's creation time and the conversation list notices
+        // (ConversationDirectory.SchemaSql), and the message text index (ConversationMessageSearch.SchemaSql).
+        await using (var schemaEighteen = new NpgsqlCommand(ConversationDirectory.SchemaSql + ConversationMessageSearch.SchemaSql, connection, transaction))
+            await schemaEighteen.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

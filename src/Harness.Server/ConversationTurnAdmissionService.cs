@@ -178,7 +178,10 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null,
         PendingConversationRewind? editRewind = null,
-        Guid? channelSourceEventId = null)
+        Guid? channelSourceEventId = null,
+        // The turn replaces one of the ordinary context's own turns (ConversationTurnEditService): with or without
+        // editRewind, it continues that context and is never asked to choose one.
+        bool editedTurn = false)
     {
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
@@ -186,6 +189,8 @@ internal sealed class ConversationTurnAdmissionService(
         // a pending one is; it never answers a question or resumes another context.
         if (editRewind is not null && (expectedQuestionId is not null || resumeRunId is not null || !editRewind.HidesTarget))
             throw new ArgumentException("An edited turn's rewind hides its target and admits an ordinary turn.", nameof(editRewind));
+        if (editedTurn && (expectedQuestionId is not null || resumeRunId is not null))
+            throw new ArgumentException("An edited turn admits an ordinary turn.", nameof(editedTurn));
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
             || attachments.Any(id => id == Guid.Empty)
@@ -341,8 +346,10 @@ internal sealed class ConversationTurnAdmissionService(
             scope.Parameters.Add("resume", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
             await using var reader = await scope.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)
-                // An edited turn names its context itself: the ordinary one its target belongs to.
-                || (expectedQuestionId is null && resumeRunId is null && editRewind is null && reader.GetBoolean(2)))
+                // An edited turn names its context itself: the ordinary one its target belongs to. That holds for a
+                // coding conversation's edit too, whose rewind is already recorded (pending) and whose files are
+                // already restored when this runs: it must not be refused for a choice it has no way to give.
+                || (expectedQuestionId is null && resumeRunId is null && editRewind is null && !editedTurn && reader.GetBoolean(2)))
                 return new(ConversationTurnAdmissionStatus.ScopeSelectionRequired);
             executionScopeId = reader.GetGuid(0);
         }

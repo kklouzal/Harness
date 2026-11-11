@@ -331,6 +331,9 @@ try {
       assert.deepEqual(answers().slice(-3), [[onceCard, { decision: 'once' }], [conversationCard, { decision: 'conversation' }], [denyCard, { decision: 'decline' }]])
       await publish()
       await page.locator('.device-confirmation-card').first().waitFor({ state: 'detached' })
+      // The settled card held focus when it left: focus goes to the message box, not to the page body.
+      await page.waitForFunction(() => document.activeElement?.id === 'message', null, { timeout: 5000 })
+        .catch(async () => assert.fail('focus after the settled cards left: ' + await page.evaluate(() => document.activeElement?.tagName + '#' + document.activeElement?.id)))
     })
     await check('a protected-path card offers only Approve once and Deny; a card answered elsewhere reports the server’s refusal', async () => {
       state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc',

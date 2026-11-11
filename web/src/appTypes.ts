@@ -282,8 +282,11 @@ export type Conversation = {
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
-  /** When its newest turn started, from the agent's conversation list; absent on other reads and before any turn. */
+  /** When it was last active (its newest turn's start, else its creation), from the agent's conversation list and
+   * the create response; absent on other reads, and for a conversation without a turn that predates creation times. */
   lastActivityAt?: string | null
+  /** When it was created, from the same reads; absent for a conversation that predates creation times. */
+  createdAt?: string | null
 }
 
 /** Canonical context choices for one owned conversation, read independently
@@ -359,6 +362,17 @@ export type Run = {
   providerReasoningEffort: string | null
   /** Present only while the run is paused for its provider (docs/providers.md#provider-outages); it stays `running`. */
   providerWait?: RunProviderWait
+  /** True only for a turn Harness started itself (a timer, a background job's notice, a subagent's report): its
+   * opening user message is Harness's notice, not something a person typed. */
+  wake?: boolean
+}
+
+/** Steering accepted for the active run and not delivered yet, as the conversation's live state lists it: how many
+ * requests wait and the newest of them (at most eight, in acceptance order), each with the start of its text. */
+export type PendingSteering = {
+  runId: string
+  count: number
+  requests: { id: string; requestId: string; preview: string; acceptedAt: string }[]
 }
 
 /** A run paused for its provider: the outage's schedule and the reply received before the disconnect. */
@@ -658,6 +672,8 @@ export type ConversationState = {
   toolExecutions: ToolExecution[]
   execJobs: ExecJob[]
   maintenanceFailures?: MaintenanceFailure[]
+  /** Steering accepted for the active run and not yet delivered; absent when none waits. */
+  pendingSteering?: PendingSteering
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null

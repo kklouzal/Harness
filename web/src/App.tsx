@@ -64,6 +64,7 @@ import {
   type ChatModeSelections,
 } from './chatSelection.ts'
 import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
+import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory } from './conversationDirectory.ts'
 import type {
   Agent,
   Conversation,
@@ -568,17 +569,52 @@ export function App({ session }: { session: AccountSession }) {
         parsed.kind.startsWith('needs_input') ? 15_000 : 8_000)
       } catch { /* Ignore an invalid transient event. */ }
     }
+    // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel): the list
+    // on screen follows without the reload that would reset the selection and the composer.
+    const directory = createDirectoryRefresher(async (authoritative, isCurrent) => {
+      const agentId = selectedAgentIdRef.current
+      if (!agentId) return
+      const listGeneration = conversationListGenerationRef.current
+      // A failed background read changes nothing; the next change or reconnect reads again.
+      const items = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`,
+        { signal: controller.signal }), agentId)
+      if (!isCurrent() || controller.signal.aborted || selectedAgentIdRef.current !== agentId
+          || conversationListGenerationRef.current !== listGeneration) return
+      const keep = selectedConversationIdRef.current
+      const { removed, changedProjects } = mergeConversationDirectory(conversationsRef.current, items, { authoritative, keep })
+      setConversations((current) => mergeConversationDirectory(current, items, { authoritative, keep }).conversations)
+      if (removed.length > 0) chatRef.current?.conversationsDeletedElsewhere(agentId, removed)
+      if (changedProjects.length > 0) chatRef.current?.projectConversationsChangedElsewhere(changedProjects)
+    })
+    const consumeConversations = (event: Event) => {
+      const change = decodeConversationDirectoryChange((event as MessageEvent).data)
+      if (!change || controller.signal.aborted) return
+      const step = conversationDirectoryStep(change, selectedAgentIdRef.current)
+      if (step.kind === 'reread') directory.request(step.authoritative)
+      else if (step.kind === 'remove') {
+        // A read in flight may still list the deleted conversation.
+        directory.supersede()
+        chatRef.current?.conversationsDeletedElsewhere(selectedAgentIdRef.current!, [step.conversationId])
+      }
+    }
+    let opened = false
     const stop = openReconnectingEventSource(
       sessionEventSource('/api/notifications/events/v2'),
       (events) => {
         events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
+        events.addEventListener('conversations-changed', consumeConversations)
       },
-      () => undefined,
+      () => {
+        // Changes made while the stream was down were not announced: reread once it is back.
+        if (opened) directory.request(true)
+        opened = true
+      },
       () => undefined,
     )
     return () => {
       controller.abort()
+      directory.stop()
       stop()
     }
   }, [])

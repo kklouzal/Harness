@@ -363,6 +363,8 @@ type ValidConversationState = {
   goalLedger: SnapshotConversationGoalLedger | null
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
+  /** Absent when no steering waits on the active run (and from a server that does not list it). */
+  pendingSteering?: import('./appTypes.ts').PendingSteering
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -617,6 +619,7 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
   isNullableString(run.providerReasoningEffort) &&
   (run.stopReason === undefined || run.stopReason === null || run.stopReason === 'step_limit') &&
   (run.providerWait === undefined || isRunProviderWait(run.providerWait)) &&
+  (run.wake === undefined || typeof run.wake === 'boolean') &&
   ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
     (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
      typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
@@ -750,6 +753,15 @@ export function isConversationLiveCoverage(value: unknown): value is import('./a
     value.historyComplete === (value.messagesComplete && value.reasoningComplete && value.runsComplete && value.toolsComplete && value.compactionsComplete)
 }
 
+/** `pendingSteering` of the live state (RunSteeringStore.ReadPendingAsync): 1 to 8 requests, never more than counted. */
+const isPendingSteering = (value: unknown): value is import('./appTypes.ts').PendingSteering => isRecord(value) &&
+  isId(value.runId) && typeof value.count === 'number' && Number.isSafeInteger(value.count) &&
+  Array.isArray(value.requests) && value.requests.length >= 1 && value.requests.length <= 8 &&
+  value.count >= value.requests.length &&
+  value.requests.every((request) => isRecord(request) && isId(request.id) && isId(request.requestId) &&
+    // 200 characters as the database counts them: up to 400 UTF-16 units.
+    typeof request.preview === 'string' && request.preview.length <= 400 && isTimestamp(request.acceptedAt))
+
 export function isConversationState(
   value: unknown,
   conversationId: string,
@@ -764,7 +776,8 @@ export function isConversationState(
       ('coding' in value && !isCodingSnapshot(value.coding)) ||
       ('subagents' in value && !isSubagentList(value.subagents, conversationId)) ||
       ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations)) ||
-      ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations))) return false
+      ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations)) ||
+      ('pendingSteering' in value && !isPendingSteering(value.pendingSteering))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

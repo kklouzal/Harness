@@ -1795,6 +1795,39 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.False(File.Exists(file));
             Assert.Equal(branch.BaseCommit, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
             Assert.Equal(4L, await ScalarAsync("SELECT count(*) FROM runs WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL"));
+
+            // An edit names its own (ordinary) context here too: after a later run of another context (a scheduled
+            // occurrence) the edit, whose files are restored before its admission, is not refused for a context
+            // choice it has no way to give.
+            Guid rewritten;
+            using (var runs = await harness.Client.GetAsync($"/api/conversations/{conversation}/runs", Token))
+                rewritten = (await Json(runs)).EnumerateArray().Last().GetProperty("id").GetGuid();
+            await File.WriteAllTextAsync(file, "rewritten\n", Token);
+            Assert.NotNull(await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, rewritten, Token));
+            await FinishRunAsync(harness, rewritten);
+            var isolated = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var occurrence = new NpgsqlCommand($"""
+                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                    SELECT '{isolated:D}', owner_user_id, id, 'isolated', '{isolated:D}' FROM conversations WHERE id=@conversation;
+                    INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,created_at)
+                    SELECT '{isolated:D}', owner_user_id, id, '{isolated:D}', 'succeeded', clock_timestamp()+interval '1 hour'
+                    FROM conversations WHERE id=@conversation;
+                    """, connection);
+                occurrence.Parameters.AddWithValue("conversation", conversation);
+                await occurrence.ExecuteNonQueryAsync(Token);
+            }
+            using (var unscoped = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/turns", new { content = "Which context?" }, Token))
+                Assert.Contains("scope_selection_required", await unscoped.Content.ReadAsStringAsync(Token));
+            var (afterOccurrence, scoped) = await EditAsync(rewritten, "Write other notes", "edit-after-occurrence");
+            Assert.True(afterOccurrence == HttpStatusCode.Accepted, scoped.ToString());
+            Assert.False(File.Exists(file));
+            Assert.Equal("ordinary", await ScalarAsync($"""
+                SELECT scope.kind FROM runs r JOIN execution_scopes scope ON scope.id=r.execution_scope_id
+                WHERE r.id='{scoped.GetProperty("run").GetProperty("id").GetGuid():D}'
+                """));
         }
 
         [PostgreSqlFact]

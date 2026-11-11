@@ -939,11 +939,54 @@ public sealed class FeatureEndpointTests
             using var tooMany = await client.GetAsync("/api/conversations/search?q=a&limit=51");
             Assert.Equal(HttpStatusCode.BadRequest, tooMany.StatusCode);
 
-            // The agent's list says when each conversation was last active; a conversation without a turn has no time.
+            // Message text: every word must occur, each as a prefix; newest first, with the conversation and a snippet;
+            // never another account's messages.
+            async Task<JsonElement> SearchMessages(string query)
+            {
+                using var response = await client.GetAsync("/api/conversations/message-search?q=" + Uri.EscapeDataString(query));
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return document.RootElement.Clone();
+            }
+            var words = Assert.Single((await SearchMessages("pla it")).EnumerateArray());
+            Assert.Equal(trip.Id, words.GetProperty("conversationId").GetGuid());
+            Assert.Equal("Trip to Lisbon", words.GetProperty("title").GetString());
+            Assert.Equal("Planner", words.GetProperty("agentName").GetString());
+            Assert.Equal("user", words.GetProperty("role").GetString());
+            Assert.Contains("Plan it", words.GetProperty("snippet").GetString(), StringComparison.Ordinal);
+            Assert.Equal(run.Message.Id, words.GetProperty("messageId").GetGuid());
+            Assert.Empty((await SearchMessages("plan nothing")).EnumerateArray());
+            Assert.Empty((await SearchMessages("carefully")).EnumerateArray());
+            // Punctuation and query syntax are separators, never operators.
+            Assert.Empty((await SearchMessages("!!! & | :*")).EnumerateArray());
+            Assert.Single((await SearchMessages("plan:* | 'it'")).EnumerateArray());
+            using var noText = await client.GetAsync("/api/conversations/message-search?q=");
+            Assert.Equal(HttpStatusCode.BadRequest, noText.StatusCode);
+
+            // The agent's list says when each conversation was created and last active: its newest turn, else its
+            // creation. Only a conversation from before schema 18 that has no turn has no time at all.
+            var legacy = await Create(planner.Id, "Legacy done");
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var undate = new NpgsqlCommand("UPDATE conversations SET created_at=NULL WHERE id=@id", connection);
+                undate.Parameters.AddWithValue("id", legacy.Id);
+                Assert.Equal(1, await undate.ExecuteNonQueryAsync());
+            }
             using var list = JsonDocument.Parse(await client.GetStringAsync($"/api/agents/{planner.Id}/conversations"));
             var listed = list.RootElement.EnumerateArray().ToDictionary(item => item.GetProperty("id").GetGuid());
-            Assert.Equal(JsonValueKind.String, listed[trip.Id].GetProperty("lastActivityAt").ValueKind);
-            Assert.False(listed[percent.Id].TryGetProperty("lastActivityAt", out _));
+            Assert.True(listed[trip.Id].GetProperty("lastActivityAt").GetDateTimeOffset() > listed[trip.Id].GetProperty("createdAt").GetDateTimeOffset());
+            Assert.Equal(listed[percent.Id].GetProperty("createdAt").GetDateTimeOffset(), listed[percent.Id].GetProperty("lastActivityAt").GetDateTimeOffset());
+            Assert.True(listed[percent.Id].GetProperty("createdAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-10));
+            Assert.False(listed[legacy.Id].TryGetProperty("lastActivityAt", out _));
+            Assert.False(listed[legacy.Id].TryGetProperty("createdAt", out _));
+            // Search orders the same way: newest activity first, a dated conversation without a turn by its creation,
+            // an undated one last.
+            var done = await Search("done");
+            Assert.Equal([percent.Id, legacy.Id], done.EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            Assert.Equal(JsonValueKind.String, done[0].GetProperty("createdAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, done[1].GetProperty("lastActivityAt").ValueKind);
+            Assert.Equal(JsonValueKind.Null, done[1].GetProperty("createdAt").ValueKind);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id, other.Id); }
     }

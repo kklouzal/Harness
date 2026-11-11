@@ -378,7 +378,7 @@ try {
         agents = agents.filter((agent) => agent.id !== agentMatch[1])
         return route.fulfill({ status: 204 })
       }
-      if (p === `/api/agents/${agentA}/conversations`) return json([conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')]
+      if (p === `/api/agents/${agentA}/conversations`) return json((state.agentAConversations ?? [conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
         .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value))
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
       if (p === `/api/agents/${agentC}/conversations`) return json([])
@@ -3218,6 +3218,105 @@ try {
       // Once ready, the next read waits the longer interval.
       await page.clock.runFor(30_000)
       assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  // What another tab, device, command or channel changes reaches this page through its two streams, without a
+  // reload: the list (conversations-changed), the wake marker and pending steering (live state), the server's clock.
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    const notifications = '/api/notifications/events/v2'
+    // Each change is [conversationId, change, agentId?]; several are sent in one task, as a burst arrives.
+    const changed = (...changes) => page.evaluate(([match, events]) => { for (const data of events) window.__emit(match, 'conversations-changed', data) },
+      [notifications, changes.map(([conversationId, change, agentId = agentA]) => ({ agentId, conversationId, change }))])
+    const listReads = () => state.requests.filter((request) => request.path === `/api/agents/${agentA}/conversations`).length
+    const railTitles = () => page.evaluate((titles) => [...document.querySelectorAll('button > strong')]
+      .map((title) => title.textContent.trim()).filter((title) => titles.includes(title)),
+    ['Made on the phone', 'Renamed elsewhere', 'Empty conversation', 'Alpha conversation'])
+    await check('a conversation renamed, created or deleted elsewhere changes the rail and keeps the selection and the draft', async () => {
+      await page.locator('#message').fill('An unsent draft')
+      const rows = await page.locator('[data-transcript-key]').count()
+      const reads = listReads()
+      const phone = uuid(14)
+      state.agentAConversations = [{ ...conversation(alpha, agentA, 'Renamed elsewhere'), selectedModel: 'other-model' },
+        conversation(empty, agentA, 'Empty conversation'),
+        { ...conversation(phone, agentA, 'Made on the phone'), lastActivityAt: stamp(50), createdAt: stamp(50) }]
+      // Another agent's change is not this list's.
+      await changed([beta, 'changed', agentB], [alpha, 'changed'], [phone, 'created'])
+      await page.getByRole('button', { name: 'Made on the phone' }).waitFor()
+      await page.getByRole('button', { name: 'Renamed elsewhere' }).first().waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Alpha conversation' }).count(), 0)
+      // The two changes arrived together: one read. The selection, its transcript and the draft are as they were.
+      assert.equal(listReads(), reads + 1)
+      assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
+      // The conversation made elsewhere is dated, so it leads; the ones without a time follow.
+      assert.equal((await railTitles())[0], 'Made on the phone', JSON.stringify(await railTitles()))
+
+      // Deleted elsewhere: a conversation that is not shown just leaves the list (no read) ...
+      await changed([empty, 'deleted'])
+      await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Empty conversation'))
+      assert.equal(listReads(), reads + 1)
+      assert.equal(await page.locator('#message').inputValue(), 'An unsent draft')
+      assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      // ... a missed change is caught up by one authoritative read (the row the server no longer lists goes) ...
+      state.agentAConversations = [conversation(alpha, agentA, 'Renamed elsewhere'), conversation(empty, agentA, 'Empty conversation')]
+      await page.evaluate((match) => window.__emit(match, 'conversations-changed', { change: 'resync' }), notifications)
+      await page.getByRole('button', { name: 'Empty conversation' }).waitFor()
+      await page.waitForFunction(() => ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Made on the phone'))
+      assert.equal(await page.locator('[data-transcript-key]').count(), rows)
+      // ... and the shown one moves the chat to its neighbour, as its own Delete does.
+      await changed([alpha, 'deleted'])
+      await page.getByText('No messages yet').first().waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Renamed elsewhere' }).count(), 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('the live state marks Harness\'s own turn, lists steering that waits, and the timer runs on the server\'s clock', async () => {
+      const wake = { ...run(uuid(310), alpha, 'succeeded', 20), wake: true }, typed = run(uuid(311), alpha, 'succeeded', 30)
+      const active = run(uuid(312), alpha, 'running', 40)
+      const opening = (n, runId, s, content) => ({ id: uuid(n), conversationId: alpha, runId, runSequence: 0, role: 'user', content, createdAt: stamp(s) })
+      const notice = '[Harness timer elapsed]\nWake reason: check the build'
+      const settled = snapshot(alpha, { runs: [...runs[alpha], wake, typed],
+        messages: [...messages[alpha], opening(320, wake.id, 20, notice), opening(321, typed.id, 30, notice)] })
+      const state1 = snapshot(alpha, {
+        runs: [...settled.runs, active],
+        messages: [...settled.messages, opening(322, active.id, 40, 'Keep working')],
+        pendingSteering: { runId: active.id, count: 2, requests: [
+          { id: uuid(330), requestId: 'steer-a', preview: 'Also check the tests', acceptedAt: stamp(41) },
+          { id: uuid(331), requestId: 'steer-b', preview: 'And update the docs', acceptedAt: stamp(42) }] },
+      })
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: settled })
+      // The same words: Harness's turn is a notice without Edit, the person's is their message with Edit.
+      const harness = page.locator(`[data-transcript-key="message:${uuid(320)}"] article`), person = page.locator(`[data-transcript-key="message:${uuid(321)}"] article`)
+      await harness.waitFor()
+      assert.equal(await harness.getAttribute('data-origin'), 'harness')
+      assert.match(await harness.locator('.message-label strong').textContent(), /Harness · Timer elapsed/)
+      assert.equal(await harness.locator('.message-edit').count(), 0)
+      assert.equal(await person.getAttribute('data-origin'), null)
+      assert.match(await person.locator('.message-label strong').textContent(), /^user$/i)
+      assert.equal(await person.locator('.message-edit').count(), 1)
+      // Steering accepted in another tab (or before a reload) is shown from the state.
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: state1 })
+      await page.getByText('2 steering messages (newest: “And update the docs”) reach this run after its current tool step; if the run finishes first, they become the next turn.').waitFor()
+      // The page's clock is weeks ahead of the fixture's timestamps: against the server's clock the turn has run 65 s.
+      const timer = page.locator('.turn-timer')
+      assert.doesNotMatch(await timer.textContent(), /^0:01:/)
+      await page.evaluate(({ alpha, now }) => window.__emit(alpha, 'server-time', { now }), { alpha, now: stamp(105) })
+      await page.waitForFunction(() => /^0:01:0[5-9]$/.test(document.querySelector('.turn-timer')?.textContent ?? ''))
+      // Delivered: the next state lists nothing.
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: { ...state1, pendingSteering: undefined } })
+      await page.waitForFunction(() => !document.body.textContent.includes('steering messages'))
       assert.deepEqual(state.errors, [])
     })
     await context.close()

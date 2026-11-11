@@ -106,16 +106,19 @@ test('a subagent child is never a default and opens inside its parent, in the pa
   assert.equal(subagentNavigation([child], child), null, 'no parent listed: nothing to open')
 })
 
-test('without an explicit choice Chat opens the conversation with the newest turn', () => {
+test('without an explicit choice Chat opens the conversation that was active last', () => {
   const list = [
     { id: 'a', projectId: null, lastActivityAt: '2026-11-01T10:00:00Z' },
+    // A legacy conversation without a turn has no time: it is never preferred over a dated one.
     { id: 'b', projectId: null },
     { id: 'c', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z' },
     { id: 'coding', projectId: 'p', lastActivityAt: '2026-11-10T10:00:00Z' },
     { id: 'child', projectId: null, parentConversationId: 'a', lastActivityAt: '2026-11-10T11:00:00Z' },
   ]
   assert.equal(defaultModeConversationId(list, 'conversation'), 'c')
-  // None has a turn yet: the first listed, as before.
+  // A conversation created after the newest turn (no turn of its own yet) is the one last active.
+  assert.equal(defaultModeConversationId([...list, { id: 'new', projectId: null, lastActivityAt: '2026-11-09T12:00:00Z', createdAt: '2026-11-09T12:00:00Z' }], 'conversation'), 'new')
+  // None has a time: the first listed, as before.
   assert.equal(defaultModeConversationId([{ id: 'x', projectId: null }, { id: 'y', projectId: null }], 'conversation'), 'x')
   assert.equal(defaultModeConversationId(list, 'coding'), null)
 })

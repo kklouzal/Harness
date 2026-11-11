@@ -19,6 +19,8 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
+import { toolResultSummary } from './toolResultSummary.ts'
+import { viewRouteHash } from './viewRoute.ts'
 import { Icon } from './icons.tsx'
 import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
@@ -731,6 +733,10 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
     : loaded?.status === 'loaded' ? loaded.value : null
   const diff = useMemo(() => output?.stdout ? fileToolDiff(tool.providerToolName, output.stdout) : null,
     [output?.stdout, tool.providerToolName])
+  // A memory tool's result in words; the raw result stays below it.
+  const summary = useMemo(() => tool.status === 'succeeded' && output?.stdout
+    ? toolResultSummary(tool.providerToolName, tool.command, output.stdout) : null,
+  [output?.stdout, tool.command, tool.providerToolName, tool.status])
   const stdoutPre = (stdout: string) => <KeyboardScrollable as="pre" contentKey={stdout.length} label={stdoutLabel}>
     <strong>{stdoutLabel}</strong>{'\n'}{stdout}</KeyboardScrollable>
 
@@ -742,7 +748,13 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
         {diff && <FileDiffView diff={diff} />}
-        {output?.stdout && (diff
+        {summary && <div className="tool-result-summary">
+          <p>{summary.headline}</p>
+          {summary.items.length > 0 && <ul>{summary.items.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+          {summary.note && <p className="tool-phase-note">{summary.note}</p>}
+          <a href={viewRouteHash('memory-wiki')}>Open Memory Wiki</a> <small>(Memory status there shows the request queue and what curation did)</small>
+        </div>}
+        {output?.stdout && (diff || summary
           ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
           : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}

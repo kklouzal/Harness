@@ -1,5 +1,4 @@
 using System.Text.Json;
-using Npgsql;
 
 /// <summary>
 /// Run cancellations committed inside another writer's transaction. A source correction retires a learned skill from a
@@ -13,55 +12,13 @@ using Npgsql;
 /// </summary>
 internal sealed class RunCancellationListener(
     IConfiguration configuration, DatabaseInitializationReadiness readiness, RunCancellationCoordinator cancellations,
-    AssistantDeltaBroadcaster broadcaster, ILogger<RunCancellationListener> logger) : BackgroundService
+    AssistantDeltaBroadcaster broadcaster, ILogger<RunCancellationListener> logger)
+    : CommittedNoticeListener(configuration, readiness, logger, Channel, "trigger-committed run cancellations")
 {
     internal const string Channel = "harness_run_cancelled";
-    // An idle wait this long probes the connection, so one that broke silently is replaced.
-    internal static readonly TimeSpan ProbeInterval = TimeSpan.FromSeconds(60);
-    private static readonly TimeSpan ReconnectDelay = TimeSpan.FromSeconds(5);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private readonly string _connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
-    private readonly TaskCompletionSource _listening = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Completes once the first <c>LISTEN</c> is in effect.</summary>
-    internal Task Listening => _listening.Task;
-
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        try
-        {
-            await readiness.WaitAsync(stoppingToken);
-            while (true)
-            {
-                try { await ListenAsync(stoppingToken); }
-                catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
-                {
-                    if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception, "Listening for trigger-committed run cancellations failed; reconnecting.");
-                }
-                await Task.Delay(ReconnectDelay, stoppingToken);
-            }
-        }
-        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
-    }
-
-    private async Task ListenAsync(CancellationToken cancellationToken)
-    {
-        // Instance context: the notices carry identifiers only, and the connection reads no owner's rows.
-        await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        connection.Notification += (_, notice) => Apply(notice.Payload);
-        await using (var listen = new NpgsqlCommand($"LISTEN {Channel}", connection))
-            await listen.ExecuteNonQueryAsync(cancellationToken);
-        _listening.TrySetResult();
-        while (true)
-        {
-            if (await connection.WaitAsync(ProbeInterval, cancellationToken)) continue;
-            await using var probe = new NpgsqlCommand("SELECT 1", connection);
-            await probe.ExecuteScalarAsync(cancellationToken);
-        }
-    }
-
-    private void Apply(string payload)
+    protected override void Apply(string payload)
     {
         Cancellation? cancellation = null;
         try { cancellation = JsonSerializer.Deserialize<Cancellation>(payload, Json); }
@@ -69,8 +26,8 @@ internal sealed class RunCancellationListener(
         if (cancellation is not { Run: var run, Owner: var owner, Conversation: var conversation }
             || run == Guid.Empty || owner == Guid.Empty || conversation == Guid.Empty)
         {
-            if (logger.IsEnabled(LogLevel.Error))
-                logger.LogError("Ignored a malformed run cancellation notice of {Length} characters.", payload.Length);
+            if (Logger.IsEnabled(LogLevel.Error))
+                Logger.LogError("Ignored a malformed run cancellation notice of {Length} characters.", payload.Length);
             return;
         }
         if (cancellation.Started) cancellations.Cancel(run);

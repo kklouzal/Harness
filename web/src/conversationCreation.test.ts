@@ -74,28 +74,47 @@ test('an untitled conversation is titled by its first message', async () => {
   assert.equal(autoConversationTitle('   \n\t'), null)
 })
 
-test('the rail lists conversations by their newest turn, new ones first', async () => {
-  const { orderConversationsByActivity } = await import('./conversationCreation.ts')
+test('the rail lists conversations by when they were last active, newest first, and undated ones last', async () => {
+  const { conversationActivityTime, orderConversationsByActivity } = await import('./conversationCreation.ts')
   const list = [
-    { id: 'a', title: 'Alpha', lastActivityAt: '2026-11-01T10:00:00Z' },
+    { id: 'a', title: 'Alpha', lastActivityAt: '2026-11-01T10:00:00Z', createdAt: '2026-10-01T10:00:00Z' },
     { id: 'b', title: 'Beta', lastActivityAt: '2026-11-09T10:00:00Z' },
+    // Legacy conversations without a turn: the server knows no time for them.
     { id: 'c', title: 'New conversation' },
-    { id: 'd', title: 'Delta', lastActivityAt: null },
+    { id: 'd', title: 'Delta', lastActivityAt: null, createdAt: null },
     { id: 'e', title: 'Echo', lastActivityAt: '2026-11-09T10:00:00Z' },
+    // Just created, no turn yet: the server dates it by its creation, which is the newest time here.
+    { id: 'f', title: 'New conversation', lastActivityAt: '2026-11-10T08:00:00Z', createdAt: '2026-11-10T08:00:00Z' },
+    // A row that carries only its creation (no activity field) is dated by it.
+    { id: 'g', title: 'Created only', createdAt: '2026-11-05T10:00:00Z' },
   ]
-  // Without a turn first, in listed order; equal times keep the listed order too.
-  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['c', 'd', 'b', 'e', 'a'])
-  assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e'])
+  // The new one leads; equal times keep the listed order; the undated ones are last, in listed order.
+  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['f', 'b', 'e', 'g', 'a', 'c', 'd'])
+  assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  assert.equal(conversationActivityTime(list[0]), Date.parse('2026-11-01T10:00:00Z'))
+  assert.equal(conversationActivityTime(list[6]), Date.parse('2026-11-05T10:00:00Z'))
+  assert.equal(conversationActivityTime(list[2]), null)
+  assert.equal(conversationActivityTime({ lastActivityAt: 'not a time' }), null)
 })
 
 test('conversation search builds its request and decodes hits', async () => {
   const { conversationSearchPath, decodeConversationSearch } = await import('./conversationCreation.ts')
   assert.equal(conversationSearchPath('  trip & plan '), '/api/conversations/search?q=trip%20%26%20plan&limit=20')
-  assert.deepEqual(decodeConversationSearch([{ id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z' },
+  assert.deepEqual(decodeConversationSearch([{ id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z', createdAt: '2026-11-08T10:00:00Z' },
     { id: 'd', agentId: 'b', agentName: 'Coder', title: 'Fix', projectId: 'p' }]), [
-    { id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z' },
-    { id: 'd', agentId: 'b', agentName: 'Coder', title: 'Fix', projectId: 'p', lastActivityAt: null },
+    { id: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, lastActivityAt: '2026-11-09T10:00:00Z', createdAt: '2026-11-08T10:00:00Z' },
+    { id: 'd', agentId: 'b', agentName: 'Coder', title: 'Fix', projectId: 'p', lastActivityAt: null, createdAt: null },
   ])
   for (const invalid of [null, {}, [{}], [{ id: 'c', agentId: 'a', agentName: 'Nova', title: '' }], [{ id: 'c', agentId: 'a', agentName: 'Nova', title: 'T', projectId: 5 }]])
     assert.throws(() => decodeConversationSearch(invalid), /invalid data/)
+})
+
+test('message search builds its request and decodes hits', async () => {
+  const { decodeMessageSearch, messageSearchPath } = await import('./conversationCreation.ts')
+  assert.equal(messageSearchPath(' hotel alfama '), '/api/conversations/message-search?q=hotel%20alfama&limit=20')
+  const hit = { conversationId: 'c', agentId: 'a', agentName: 'Nova', title: 'Trip', projectId: null, messageId: 'm', role: 'assistant',
+    createdAt: '2026-11-09T10:00:00Z', snippet: 'Stayed at Hotel Alfama' }
+  assert.deepEqual(decodeMessageSearch([hit]), [hit])
+  for (const invalid of [null, [{ ...hit, messageId: '' }], [{ ...hit, createdAt: 'soon' }], [{ ...hit, snippet: 5 }], [{ ...hit, agentName: undefined }]])
+    assert.throws(() => decodeMessageSearch(invalid), /invalid data/)
 })

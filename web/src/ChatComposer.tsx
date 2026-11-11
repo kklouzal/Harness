@@ -113,6 +113,14 @@ export const ChatComposer = memo(function ChatComposer({
     if (element && pending.conversationId === selectedConversationId && element.value === pending.draft)
       element.setSelectionRange(pending.position, pending.position)
   })
+  // The box grows with its text through CSS `field-sizing: content`. Browsers without it (Firefox, older Safari) would
+  // keep two rows however long the message: there the height follows the content here, under the same CSS maximum.
+  useLayoutEffect(() => {
+    const element = textarea.current
+    if (!element || typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content')) return
+    element.style.height = 'auto'
+    element.style.height = `${element.scrollHeight}px`
+  }, [messageContent, textarea])
   const argumentMenu = useMcpArgumentMenu({
     catalog: commandCatalog,
     conversationId: selectedConversationId,

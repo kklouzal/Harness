@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
-import { conversationSearchPath, decodeConversationSearch, type ConversationSearchHit } from './conversationCreation.ts'
+import { conversationSearchPath, decodeConversationSearch, decodeMessageSearch, messageSearchPath, type ConversationSearchHit, type MessageSearchHit } from './conversationCreation.ts'
+import { formatDateTime } from './dateTime.ts'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
@@ -224,34 +225,48 @@ export const ConversationRail = memo(function ConversationRail({
  */
 function ConversationSearch({ open, selectedConversationId }: { open: (agentId: string, conversationId: string) => void; selectedConversationId: string | null }) {
   const [query, setQuery] = useState('')
-  const [found, setFound] = useState<{ query: string; hits: ConversationSearchHit[] | null; error: string | null } | null>(null)
+  type Found = { query: string; titles: ConversationSearchHit[] | null; messages: MessageSearchHit[] | null; error: string | null }
+  const [found, setFound] = useState<Found | null>(null)
   const text = query.trim()
   useEffect(() => {
     if (!text) { setFound(null); return }
     const controller = new AbortController()
-    // A short pause, so a typed word is one request.
+    // A short pause, so a typed word is one pair of requests (titles and message text).
     const timer = window.setTimeout(() => {
-      // Decoding is its own step, so an answer that is not a result list is reported like any other failure.
-      api<unknown>(conversationSearchPath(text), { signal: controller.signal }).then(decodeConversationSearch).then(
-        (hits) => { if (!controller.signal.aborted) setFound({ query: text, hits, error: null }) },
-        (reason: unknown) => {
-          if (!controller.signal.aborted) setFound({ query: text, hits: null, error: reason instanceof Error ? reason.message : 'The search could not be run.' })
+      const read = <T,>(path: string, decode: (value: unknown) => T) => api<unknown>(path, { signal: controller.signal }).then(decode)
+      Promise.allSettled([read(conversationSearchPath(text), decodeConversationSearch), read(messageSearchPath(text), decodeMessageSearch)])
+        .then(([titles, messages]) => {
+          if (controller.signal.aborted) return
+          const failure = [titles, messages].find((result): result is PromiseRejectedResult => result.status === 'rejected')
+          setFound({ query: text, titles: titles.status === 'fulfilled' ? titles.value : null,
+            messages: messages.status === 'fulfilled' ? messages.value : null,
+            error: failure ? failure.reason instanceof Error ? failure.reason.message : 'The search could not be run.' : null })
         })
     }, 250)
     return () => { window.clearTimeout(timer); controller.abort() }
   }, [text])
   const current = found?.query === text ? found : null
+  const choose = (agentId: string, conversationId: string) => { open(agentId, conversationId); setQuery('') }
+  const nothing = current !== null && current.error === null && current.titles?.length === 0 && current.messages?.length === 0
   return <div className="conversation-search">
-    <input aria-label="Search conversations of all agents by title" maxLength={100} onChange={(event) => setQuery(event.target.value)}
+    <input aria-label="Search titles and messages of all agents' conversations" maxLength={100} onChange={(event) => setQuery(event.target.value)}
       onKeyDown={(event) => { if (event.key === 'Escape' && query) { event.preventDefault(); setQuery('') } }}
       placeholder="Search conversations" type="search" value={query} />
     {text && <div aria-label="Search results" className={workspaceClasses.list} role="group">
       {!current && <p className="muted" role="status">Searching…</p>}
       {current?.error && <p className="muted" role="alert">{current.error}</p>}
-      {current?.hits?.length === 0 && <p className="muted" role="status">No conversation title contains “{text}”.</p>}
-      {current?.hits?.map((hit) => <button aria-current={hit.id === selectedConversationId ? 'true' : undefined} className={workspaceClasses.row}
-        key={hit.id} onClick={() => { open(hit.agentId, hit.id); setQuery('') }} type="button">
+      {nothing && <p className="muted" role="status">No title or message contains “{text}”.</p>}
+      {current?.titles && current.titles.length > 0 && <p className="context-label">Titles</p>}
+      {current?.titles?.map((hit) => <button aria-current={hit.id === selectedConversationId ? 'true' : undefined} className={workspaceClasses.row}
+        key={hit.id} onClick={() => choose(hit.agentId, hit.id)} type="button">
         <span className="agent-list-copy"><strong>{hit.title}</strong><small>{hit.agentName}{hit.projectId ? ' · coding' : ''}</small></span>
+      </button>)}
+      {current?.messages && current.messages.length > 0 && <p className="context-label">Messages</p>}
+      {current?.messages?.map((hit) => <button className={`${workspaceClasses.row} conversation-search-message`} key={hit.messageId}
+        onClick={() => choose(hit.agentId, hit.conversationId)} title={`${hit.role === 'user' ? 'You' : hit.agentName}, ${formatDateTime(hit.createdAt)}`} type="button">
+        <span className="agent-list-copy"><strong>{hit.title}</strong>
+          <small>{hit.agentName}{hit.projectId ? ' · coding' : ''} · {hit.role === 'user' ? 'you' : 'reply'} · {formatDateTime(hit.createdAt)}</small>
+          <small className="conversation-search-snippet">{hit.snippet}</small></span>
       </button>)}
     </div>}
   </div>

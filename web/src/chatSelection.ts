@@ -1,3 +1,4 @@
+import { orderConversationsByActivity } from './conversationCreation.ts'
 import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
 
 // The Chat page's two modes keep separate selections. A conversation belongs to exactly one
@@ -5,7 +6,7 @@ import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
 // the shown conversation always belongs to the shown mode, and switching modes restores the
 // other mode's last selection or that mode's empty state.
 
-export type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null; lastActivityAt?: string | null }
+export type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null; lastActivityAt?: string | null; createdAt?: string | null }
 
 /** Each mode's last settled selection; null until the mode has shown one. */
 export type ChatModeSelections = Readonly<Record<ChatMode, ChatSelection | null>>
@@ -19,18 +20,14 @@ export function otherChatMode(mode: ChatMode): ChatMode {
 }
 
 /** The conversation a mode opens without an explicit choice (an agent change, or a restore whose
- * conversation is gone): Chat mode's ordinary conversation with the newest turn (the one the user most likely came
- * back for), or the first listed when none has a turn yet; none in Coding mode, whose conversations are chosen in
- * their project. */
+ * conversation is gone): Chat mode's ordinary conversation that was active last (its newest turn, else its creation:
+ * the one the user most likely came back for, and the rail's first), or the first listed when none has a time; none
+ * in Coding mode, whose conversations are chosen in their project. */
 export function defaultModeConversationId(conversations: readonly ModeConversation[], mode: ChatMode): string | null {
   if (mode === 'coding') return null
   const ordinary = conversations.filter((conversation) => conversationMode(conversation) === 'conversation'
     && !conversation.parentConversationId)
-  let newest: ModeConversation | null = null
-  for (const conversation of ordinary)
-    if (conversation.lastActivityAt && (!newest || Date.parse(conversation.lastActivityAt) > Date.parse(newest.lastActivityAt!)))
-      newest = conversation
-  return (newest ?? ordinary[0])?.id ?? null
+  return (orderConversationsByActivity(ordinary)[0])?.id ?? null
 }
 
 /** A subagent child is shown only inside its parent: navigating to it (a link, notification or restored selection)

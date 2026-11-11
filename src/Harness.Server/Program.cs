@@ -357,6 +357,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationServ
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceConfirmationService>());
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<RunCancellationListener>();
+builder.Services.AddHostedService<ConversationDirectoryListener>();
 builder.Services.AddHostedService<SubagentWorker>();
 builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();

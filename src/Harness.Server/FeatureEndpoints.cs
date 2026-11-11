@@ -23,6 +23,7 @@ internal static class FeatureEndpoints
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
         app.MapGet("/api/conversations/search", SearchConversationsAsync);
+        app.MapConversationMessageSearch();
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
@@ -1354,7 +1355,7 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM agents
                 WHERE id = @agent_id AND owner_user_id = @owner_user_id
@@ -1362,7 +1363,7 @@ internal static class FeatureEndpoints
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
                    c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
-                   (SELECT max(r.created_at) FROM runs r WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id)
+                   {ConversationDirectory.LastActivitySql}, c.created_at
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN team_members t ON t.conversation_id = c.id
@@ -1388,8 +1389,12 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            // The list alone carries the newest turn's time: the rail orders by it.
-            conversations.Add(ReadConversationResponse(reader) with { LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10) });
+            // The list alone carries these times: the rail orders by the newest turn, else by creation.
+            conversations.Add(ReadConversationResponse(reader) with
+            {
+                LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10),
+                CreatedAt = reader.IsDBNull(11) ? null : reader.GetDateTime(11),
+            });
         }
 
         return Results.Ok(conversations);
@@ -1399,7 +1404,7 @@ internal static class FeatureEndpoints
     internal const int MaxConversationSearchResults = 50;
 
     internal sealed record ConversationSearchResult(
-        Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt);
+        Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt, DateTime? CreatedAt);
 
     // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title contains the text
     // (case-insensitive, the text taken literally), most recently active first. The same conversations the rails list:
@@ -1413,14 +1418,12 @@ internal static class FeatureEndpoints
             return Results.BadRequest(new { error = $"q must contain 1 to {MaxConversationSearchLength} characters." });
         if (limit is < 1 or > MaxConversationSearchResults)
             return Results.BadRequest(new { error = $"limit must be between 1 and {MaxConversationSearchResults}." });
-        const string sql = """
-            SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, activity.last_activity_at
+        const string sql = $"""
+            SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, activity.last_activity_at, c.created_at
             FROM conversations c
             INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
             LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
-            LEFT JOIN LATERAL (
-                SELECT max(r.created_at) AS last_activity_at FROM runs r
-                WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id) activity ON true
+            LEFT JOIN LATERAL (SELECT {ConversationDirectory.LastActivitySql} AS last_activity_at) activity ON true
             WHERE c.owner_user_id=@owner
               AND c.title ILIKE '%' || @pattern || '%' ESCAPE '\'
               AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
@@ -1438,7 +1441,8 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             results.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
-                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
+                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetDateTime(6)));
         return Results.Ok(results);
     }
 
@@ -1580,7 +1584,7 @@ internal static class FeatureEndpoints
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
-                selected_model, reasoning_effort, NULL::uuid, NULL::uuid;
+                selected_model, reasoning_effort, NULL::uuid, NULL::uuid, created_at;
             """;
 
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
@@ -1598,7 +1602,9 @@ internal static class FeatureEndpoints
                 return Results.NotFound();
             }
 
-            return Results.Json(ReadConversationResponse(reader), statusCode: StatusCodes.Status201Created);
+            // Dated like a listed row, so the page that created it orders it at once.
+            return Results.Json(ReadConversationResponse(reader) with { LastActivityAt = reader.GetDateTime(10), CreatedAt = reader.GetDateTime(10) },
+                statusCode: StatusCodes.Status201Created);
         }
         catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.NotNullViolation && exception.ColumnName == "provider_id")
         {
@@ -2670,6 +2676,7 @@ internal static class FeatureEndpoints
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {RunResponse.WakeSql("runs")},
                    {RunResponse.ProviderWaitSql}
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
@@ -2804,12 +2811,13 @@ internal static class FeatureEndpoints
         ConversationTurnAdmissionOutcome outcome,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at,
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
-                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error, r.stop_reason
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error, r.stop_reason,
+                   {RunResponse.WakeSql("r")}
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -2844,10 +2852,11 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = $"""
+        var sql = $"""
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {RunResponse.WakeSql("runs")},
                    {RunResponse.ProviderWaitSql}
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
@@ -3095,10 +3104,11 @@ internal static class FeatureEndpoints
         AssistantDeltaBroadcaster deltaBroadcaster,
         CancellationToken cancellationToken)
     {
-        const string existingSql = """
+        var existingSql = $"""
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {RunResponse.WakeSql("runs")}
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -3514,9 +3524,12 @@ internal static class FeatureEndpoints
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId,
         Guid? ParentConversationId,
-        // When the conversation's newest turn started; only GET /api/agents/{id}/conversations sets it (null there: no turn yet).
+        // When the conversation's newest turn started, else when it was created, and when it was created; only
+        // GET /api/agents/{id}/conversations sets them (null there: created before schema 18, and for the first, no turn yet).
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-        DateTime? LastActivityAt = null);
+        DateTime? LastActivityAt = null,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        DateTime? CreatedAt = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(
