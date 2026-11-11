@@ -2856,6 +2856,10 @@ try {
       await page.getByRole('region', { name: 'Subagent view' }).getByText(/works in its own worktree on/).waitFor()
       await page.getByRole('region', { name: 'Subagent view' }).locator('code', { hasText: branch }).waitFor()
       await shot('subagents-desktop-isolated')
+      // Beside the open inspector the column is narrow: the view options stay a row of their own above the team list.
+      const toggles = await page.locator('.subagent-transcript-footer .composer-view-toggles').boundingBox()
+      const teamList = await page.locator('.subagent-list').boundingBox()
+      assert.ok(toggles.y + toggles.height <= teamList.y + 1, `view options end at ${toggles.y + toggles.height}, the team list starts at ${teamList.y}`)
       await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: 'Back to Main' }).click()
       await page.locator('.message-form').waitFor()
       state.subagents[c1].items[2] = { ...state.subagents[c1].items[2], unmerged: null }

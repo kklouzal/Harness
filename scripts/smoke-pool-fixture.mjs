@@ -2,7 +2,9 @@
 // context and fixture state, so running it beside another changes neither's isolation; the smokes are latency-bound
 // (page loads, network round trips, timers), so sections overlap their waits. HARNESS_SMOKE_CONCURRENCY sets the bound
 // (default 3; 1 runs the sections one after another, in order).
+// HARNESS_SMOKE_SECTIONS (development only: "21,23") runs just those sections, numbered from 1 in the order they are added.
 const configured = process.env.HARNESS_SMOKE_CONCURRENCY ?? '3'
+const only = process.env.HARNESS_SMOKE_SECTIONS ? new Set(process.env.HARNESS_SMOKE_SECTIONS.split(',').map(Number)) : null
 export const smokeConcurrency = Number(configured)
 if (!Number.isInteger(smokeConcurrency) || smokeConcurrency < 1) throw new Error(`HARNESS_SMOKE_CONCURRENCY must be a positive integer, not ${configured}`)
 
@@ -13,7 +15,7 @@ if (!Number.isInteger(smokeConcurrency) || smokeConcurrency < 1) throw new Error
  */
 export function sectionPool(limit = smokeConcurrency) {
   const tasks = []
-  let waiting = [], active = 0, exclusiveActive = false
+  let waiting = [], active = 0, exclusiveActive = false, added = 0
   const start = async (task, exclusive) => {
     while (exclusiveActive || active >= limit || (exclusive && active > 0)) await new Promise((resolve) => waiting.push(resolve))
     active++
@@ -26,7 +28,10 @@ export function sectionPool(limit = smokeConcurrency) {
     }
   }
   return {
-    add(task, { exclusive = false } = {}) { tasks.push(start(task, exclusive)) },
+    add(task, { exclusive = false } = {}) {
+      added++
+      if (only === null || only.has(added)) tasks.push(start(task, exclusive))
+    },
     async settle() {
       const outcomes = await Promise.allSettled(tasks)
       const failed = outcomes.find((outcome) => outcome.status === 'rejected')

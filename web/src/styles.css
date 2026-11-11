@@ -1635,7 +1635,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 @media (min-width: 721px) {
   @container (max-width: 690px) {
     .message-form > .composer-actions { flex-wrap: wrap; justify-content: flex-end; max-width: 18rem; }
-    .composer-view-toggles { display: flex; flex: 1 0 100%; justify-content: flex-end; }
+    /* Scoped to the composer: a subagent transcript's footer is a column, where this basis would be a height. */
+    .message-form .composer-view-toggles { display: flex; flex: 1 0 100%; justify-content: flex-end; }
   }
 }
 .context-injection { margin: var(--space-2) 0; border: 1px dashed var(--color-border-strong); border-radius: var(--radius-control); background: var(--color-surface); font-size: var(--text-xs); }
