@@ -332,15 +332,15 @@ internal sealed class ChannelVoiceIngressWorker(
         }
     }
 
-    // An allowed speaker's "<agent name> stop" stops the bot's audio and is otherwise dropped: no room context, no
+    // An allowed speaker's "<agent name> <stop word>" (the binding's list, read with its authority) stops the bot's audio and is otherwise dropped: no room context, no
     // inbound event, no run, and the log line carries no transcript text (docs/channels.md#voice-stop-word).
     private async Task<bool> StopWordAsync(ChannelVoiceIngressItem item, ChannelVoiceContextAuthority authority, string text,
         CancellationToken cancellationToken)
     {
         if (stops is null || _connectionString is null || authority.Route is not { } route
-            || !ChannelVoiceStopWord.MayBeCommand(text)) return false;
+            || authority.StopPhrases is not { } phrases || !ChannelVoiceStopWord.MayBeCommand(text, phrases)) return false;
         var agentName = await ChannelVoiceStopNames.AgentNameAsync(_connectionString, route.OwnerUserId, route.BindingId, cancellationToken);
-        if (agentName is null || !ChannelVoiceStopWord.IsCommand(text, agentName)) return false;
+        if (agentName is null || !ChannelVoiceStopWord.IsCommand(text, agentName, phrases)) return false;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
         var replying = await stops.StopAsync(item.Account.Id, cancellationToken);
         if (logger.IsEnabled(LogLevel.Information))

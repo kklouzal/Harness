@@ -15,7 +15,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionFifteenPostgreSqlTests
 {
-    internal const string RestoreSchemaFourteenSql = """
+    internal const string RestoreSchemaFourteenSql = SchemaVersionSixteenPostgreSqlTests.RestoreSchemaFifteenSql + """
         UPDATE harness_schema_version SET version = 14;
         DO $restore_member_job_notices$ DECLARE f record; definition text; BEGIN
             FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace
