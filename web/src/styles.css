@@ -1277,7 +1277,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
   .jump-to-latest button { right: var(--space-1); width: 2.5rem; min-height: 2.5rem; padding: 0; justify-content: center; font-size: var(--text-md); }
   .jump-to-latest button > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
-.messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; }
+/* Jump to latest is pinned over the transcript's bottom edge (the bottom padding, 0.5rem and a button of up to 2.5rem):
+   a control brought into view by keyboard focus stops above that strip, so the button never covers what has focus. */
+.messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; scroll-padding-block-end: calc(var(--space-5) + 3.5rem); }
 .messages > div > .muted, .messages > .muted { margin: var(--space-6) 0; color: var(--color-muted); text-align: center; font-size: var(--text-sm); }
 .history-loader { display: grid; justify-items: center; gap: var(--space-2); padding: var(--space-2) 0 var(--space-4); text-align: center; }
 .history-loader button { min-height: var(--control-height-sm); border-radius: var(--radius-pill); color: var(--color-muted-strong); font-size: var(--text-xs); }
