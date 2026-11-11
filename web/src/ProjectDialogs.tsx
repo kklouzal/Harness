@@ -165,7 +165,9 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
             <input maxLength={MAX_IMPORT_PATH_LENGTH} onChange={event => set({ importPath: event.target.value })}
               placeholder="Whole workspace" spellCheck={false} value={draft.importPath} /></label>
           <small className="dialog-grid-wide">A path relative to the workspace, such as <code>projects/site</code>. Links are copied as links;
-            runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes) and nested repositories are skipped.</small>
+            runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes), dependency and cache folders
+            (<code>node_modules</code>, <code>.venv</code>, <code>__pycache__</code>) and nested repositories are skipped. Files your <code>.gitignore</code> ignores
+            and files over 5 MiB are not part of the first commit.</small>
         </div>}
         <StorageChoiceFields draft={draft.storage} errors={shownErrors} leave={field => setTouched(current => new Set([...current, field]))}
           set={setStorage} />
@@ -411,7 +413,7 @@ function importSummary(result: ProjectCreated): string {
   const skipped = report.skippedRuntime + report.skippedRepositories + report.skippedSpecial
   return `Project “${result.project.name}” created: copied ${report.files.toLocaleString()} ${report.files === 1 ? 'file' : 'files'}`
     + ` (${compactByteCount(report.bytes)})${report.symbolicLinks ? ` and ${report.symbolicLinks} links` : ''}`
-    + (skipped ? `; skipped ${skipped} runtime, repository or special ${skipped === 1 ? 'entry' : 'entries'}.` : '.')
+    + (skipped ? `; skipped ${skipped} runtime, dependency, repository or special ${skipped === 1 ? 'entry' : 'entries'}.` : '.')
 }
 
 // New coding conversation ----------------------------------------------------------------------

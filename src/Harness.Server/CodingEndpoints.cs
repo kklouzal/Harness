@@ -383,7 +383,9 @@ internal static class CodingEndpoints
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return ProjectNotFound();
-        var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: false, cancellationToken))
+        // Retention retires a merged branch's refs after 30 days, not its conversation: the transcript is still the
+        // user's (and still counts for the project's deletion), so the row stays listed as long as the conversation exists.
+        var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: true, cancellationToken))
             .Where(branch => branch.ConversationExists && !branch.IsMember).ToArray();
         IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
         if (project.State == "ready" && branches.Length > 0)

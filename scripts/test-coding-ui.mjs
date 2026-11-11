@@ -1188,6 +1188,20 @@ try {
       await bar.getByRole('button', { name: 'Build', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
     })
+    await check('a branch behind its base offers Sync with main, which writes the request for the agent into the message box', async () => {
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      await sync.waitFor()
+      const box = page.locator('.message-form textarea')
+      await box.fill('Also run the tests.')
+      await sync.click()
+      const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
+      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
+      assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
+      await sync.click()
+      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`, 'a second press writes nothing more')
+      assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
+      await box.fill('')
+    })
     await check('Changes lists files with stats and expands a unified diff; Uncommitted reads against head', async () => {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await inspector.getByText('3 files changed').waitFor()

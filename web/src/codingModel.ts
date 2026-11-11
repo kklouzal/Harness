@@ -120,6 +120,14 @@ export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingChec
   }
 }
 
+/** The request the coding bar's "Sync with <base>" writes into the message box for the agent. */
+export const syncRequestText = (base: string) =>
+  `Bring the latest ${base} into this branch with git_sync and resolve any conflicts, then tell me what changed.`
+
+/** A prepared request joins the draft: after any text already written, on a line of its own; never written twice. */
+export const withPreparedMessage = (draft: string, text: string) =>
+  draft.includes(text) ? draft : draft.trim() === '' ? text : `${draft.replace(/\s+$/, '')}\n\n${text}`
+
 export const aheadBehindLabel = (ahead: number, behind: number, base: string) =>
   `${ahead} ${ahead === 1 ? 'commit' : 'commits'} ahead of ${base}, ${behind} behind`
 

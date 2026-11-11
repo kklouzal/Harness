@@ -37,7 +37,8 @@ export type LanguagePack = {
   notes: string
   /** The language server's idle grace in seconds (installed version's manifest when installed), or null for the runtime default. */
   idleSeconds: number | null
-  installed: { version: string; installedAt: string; current: boolean } | null
+  /** `installedAt` null: the pack is published, but its install was not recorded (a step after the publish failed). */
+  installed: { version: string; installedAt: string | null; current: boolean } | null
   operation: LanguagePackOperation | null
   lastError: { message: string; at: string } | null
 }
@@ -178,7 +179,7 @@ function readPack(value: unknown, path: string): LanguagePack {
     idleSeconds: p.idleSeconds === null ? null : positive(p.idleSeconds, `${path}.idleSeconds`),
     installed: installed && {
       version: name(installed.version, `${path}.installed.version`),
-      installedAt: timestamp(installed.installedAt, `${path}.installed.installedAt`),
+      installedAt: installed.installedAt === null ? null : timestamp(installed.installedAt, `${path}.installed.installedAt`),
       current: flag(installed.current, `${path}.installed.current`),
     },
     operation: readOperation(p.operation, `${path}.operation`),

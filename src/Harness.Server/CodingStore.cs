@@ -1003,7 +1003,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 AND r.status IN ('queued', 'running')) AS running) work
             CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM pending_user_questions q WHERE q.conversation_id = b.conversation_id
                 AND q.owner_user_id = b.owner_user_id) AS pending) question
-            WHERE b.project_id = @project AND b.owner_user_id = @owner AND b.retired_at IS NULL AND (work.running OR question.pending);
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND (work.running OR question.pending);
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("project", projectId);
         command.Parameters.AddWithValue("owner", ownerUserId);

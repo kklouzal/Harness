@@ -189,7 +189,7 @@ import { ConversationManageControls, ConversationRail } from './ConversationRail
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary, treeWait } from './codingModel.ts'
+import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
@@ -3093,6 +3093,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       fork: { checkpoint, conversationTitle: selectedConversation?.title ?? 'this conversation' } })
   })
   const openCodingBarSettings = useStableCallback((tab: ProjectSettingsTab) => { if (codingProject) openProjectSettings(codingProject, tab) })
+  const prepareCodingMessage = useStableCallback((text: string) => {
+    const conversationId = selectedConversationIdRef.current
+    if (!conversationId) return
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, withPreparedMessage(composerDraft(current, conversationId), text)))
+    document.querySelector<HTMLTextAreaElement>('.message-form textarea')?.focus()
+  })
   const toggleCodingInspector = useStableCallback(() => setCodingInspector(current => ({ ...current, open: !current.open })))
   const setCodingInspectorTab = useStableCallback((tab: CodingInspectorTab) => setCodingInspector(current => ({ ...current, tab })))
   const [revealedProjectId, setRevealedProjectId] = useState<string | null>(null)
@@ -3392,6 +3398,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           modeSwitch={codingSession.modeSwitch}
           openPullRequest={codingSession.openPullRequest}
           openSettings={openCodingBarSettings}
+          prepareMessage={prepareCodingMessage}
           project={codingProject}
           pullRequest={codingSession.pullRequest?.value ?? null}
           pullRequestAction={codingSession.action?.kind === 'pull-request' ? codingSession.action : null}

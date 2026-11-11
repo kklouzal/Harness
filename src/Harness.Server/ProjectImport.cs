@@ -97,7 +97,7 @@ internal static class ProjectImport
         {
             state.CancellationToken.ThrowIfCancellationRequested();
             if (++state.Entries > MaximumEntries)
-                throw new ImportException($"The import source has more than {MaximumEntries} entries.");
+                throw new ImportException($"The import source has more than {MaximumEntries} entries. Import a subfolder, or remove build output and dependency folders from it first.");
             if (name == ".git")
             {
                 state.Repositories++;
@@ -115,6 +115,13 @@ internal static class ProjectImport
             switch (info.Kind)
             {
                 case WorkspaceFileSystem.EntryKind.Directory:
+                    // Dependency and cache trees the repository's default excludes keep out of every commit are never
+                    // part of the project: copying them only spent the bounds (and refused workspaces for them).
+                    if (DefaultExcludedDirectories.Contains(name) && !Reincluded(source, name))
+                    {
+                        state.Runtime++;
+                        break;
+                    }
                     using (var child = source.OpenExistingDirectory(name))
                     using (var target = destination.EnsureDirectory(name, "import"))
                     {
@@ -139,11 +146,27 @@ internal static class ProjectImport
         }
     }
 
+    // The default excludes that name whole directories (GitEngine.DefaultExcludedPatterns: "node_modules/", ".venv/", …).
+    private static readonly HashSet<string> DefaultExcludedDirectories = GitEngine.DefaultExcludedPatterns
+        .Where(pattern => pattern.EndsWith('/')).Select(pattern => pattern[..^1]).ToHashSet(StringComparer.Ordinal);
+
+    // A .gitignore outranks the default excludes: a "!" line naming the directory beside it (vendored dependencies)
+    // keeps it in the project, so it is copied.
+    private static bool Reincluded(WorkspaceFileSystem.DirectoryHandle directory, string name)
+    {
+        if (directory.Inspect(".gitignore").Kind != WorkspaceFileSystem.EntryKind.RegularFile) return false;
+        using var input = directory.OpenFileForRead(".gitignore");
+        using var reader = new StreamReader(input);
+        var buffer = new char[64 * 1024];
+        var text = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
+        return text.Split('\n').Any(line => line.StartsWith('!') && line.Contains(name, StringComparison.Ordinal));
+    }
+
     private static void CopyFile(WorkspaceFileSystem.DirectoryHandle source, WorkspaceFileSystem.DirectoryHandle destination,
         string name, long size, CopyState state)
     {
         if (size > MaximumBytes - state.Bytes)
-            throw new ImportException($"The import source holds more than {MaximumBytes / (1024 * 1024 * 1024)} GiB.");
+            throw new ImportException($"The import source holds more than {MaximumBytes / (1024 * 1024 * 1024)} GiB. Import a subfolder, or remove build output and large data from it first.");
         using var input = source.OpenFileForRead(name);
         using var output = destination.CreateNewFile(name, 81_920);
         var buffer = new byte[81_920];
@@ -154,7 +177,7 @@ internal static class ProjectImport
             state.CancellationToken.ThrowIfCancellationRequested();
             copied += read;
             if (copied > MaximumBytes - state.Bytes)
-                throw new ImportException($"The import source holds more than {MaximumBytes / (1024 * 1024 * 1024)} GiB.");
+                throw new ImportException($"The import source holds more than {MaximumBytes / (1024 * 1024 * 1024)} GiB. Import a subfolder, or remove build output and large data from it first.");
             output.Write(buffer, 0, read);
         }
         output.Flush();

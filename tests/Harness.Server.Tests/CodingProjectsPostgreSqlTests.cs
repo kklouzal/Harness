@@ -236,6 +236,13 @@ public sealed class CodingProjectsPostgreSqlTests
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", ".home", "secret"), "x\n", Token);
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", ".harness", "exec-output", "log"), "x\n", Token);
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", ".harness", "commands", "review.md"), "Review $ARGUMENTS\n", Token);
+            // A dependency tree the default excludes keep out of every commit is not copied (it only spent the bounds);
+            // one a .gitignore beside it includes again (vendored) is.
+            Directory.CreateDirectory(Path.Combine(workspace, "app", "node_modules", "dep"));
+            Directory.CreateDirectory(Path.Combine(workspace, "app", "vendor", "node_modules"));
+            await File.WriteAllTextAsync(Path.Combine(workspace, "app", "node_modules", "dep", "index.js"), "x\n", Token);
+            await File.WriteAllTextAsync(Path.Combine(workspace, "app", "vendor", ".gitignore"), "!node_modules/\n", Token);
+            await File.WriteAllTextAsync(Path.Combine(workspace, "app", "vendor", "node_modules", "keep.js"), "x\n", Token);
             File.CreateSymbolicLink(Path.Combine(workspace, "app", "link"), "../../outside/secret");
             File.CreateSymbolicLink(Path.Combine(workspace, "linked"), Path.Combine(workspace, "app"));
             using (var refusedLink = await harness.Client.PostAsJsonAsync("/api/projects",
@@ -250,7 +257,9 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(1, importBody.GetProperty("import").GetProperty("skippedRepositories").GetInt64());
             var root = ExecRootDescriptor.Project(harness.Owner.Id, agent, importedId);
             var files = await GitAsync(harness, root, "ls-tree", "-r", "--name-only", "refs/heads/main");
-            Assert.Equal([".harness/commands/review.md", "link", "src/main.c"], files.Split('\n'));
+            Assert.Equal([".harness/commands/review.md", "link", "src/main.c", "vendor/.gitignore", "vendor/node_modules/keep.js"], files.Split('\n'));
+            Assert.Equal(4, importBody.GetProperty("import").GetProperty("files").GetInt64());
+            Assert.Equal(3, importBody.GetProperty("import").GetProperty("skippedRuntime").GetInt64());
             Assert.Equal("120000", (await GitAsync(harness, root, "ls-tree", "refs/heads/main", "link")).Split(' ')[0]);
             Assert.Equal("../../outside/secret", await GitAsync(harness, root, "cat-file", "blob", "refs/heads/main:link"));
             Assert.Empty(Directory.EnumerateDirectories(Path.Combine(harness.OwnerRoot, "projects", importedId.ToString("D"), "worktrees")));
@@ -1280,6 +1289,31 @@ public sealed class CodingProjectsPostgreSqlTests
             using (var mode = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan" }, Token))
                 Assert.Equal(HttpStatusCode.Conflict, mode.StatusCode);
             _ = project;
+        }
+
+        [PostgreSqlFact]
+        public async Task AMergedConversationWhoseRefsRetentionRetiredStaysListedWhileItExists()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-retired-listed");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var retire = new NpgsqlCommand(
+                    "UPDATE project_branches SET status = 'merged', worktree_state = 'removed', retired_at = clock_timestamp() WHERE conversation_id = @conversation;",
+                    connection);
+                retire.Parameters.AddWithValue("conversation", conversation);
+                Assert.Equal(1, await retire.ExecuteNonQueryAsync(Token));
+            }
+            // Its transcript still exists and still blocks the project's deletion, so the rail must still show it.
+            var rows = await GetJsonAsync(harness, $"/api/projects/{project}/conversations");
+            var row = Assert.Single(rows.EnumerateArray());
+            Assert.Equal(conversation, row.GetProperty("conversationId").GetGuid());
+            Assert.Equal("merged", row.GetProperty("status").GetString());
+            using var refused = await harness.Client.DeleteAsync($"/api/projects/{project}", Token);
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
         }
 
         [PostgreSqlFact]

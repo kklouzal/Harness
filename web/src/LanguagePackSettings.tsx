@@ -186,7 +186,7 @@ function LanguagePackCard({ pack, busy, installable, defaultIdleSeconds, onChang
     {pack.lastError && <p className="error" role="alert">{pack.lastError.message} ({when(pack.lastError.at)})</p>}
     <dl className="language-pack-facts">
       <div><dt>Offered version</dt><dd>v{pack.version}</dd></div>
-      <div><dt>Installed</dt><dd>{pack.installed ? `v${pack.installed.version} · ${when(pack.installed.installedAt)}` : 'No'}</dd></div>
+      <div><dt>Installed</dt><dd>{pack.installed ? `v${pack.installed.version} · ${pack.installed.installedAt ? when(pack.installed.installedAt) : 'date not recorded'}` : 'No'}</dd></div>
       <div><dt>File types</dt><dd>{pack.fileTypes.length > 0 ? pack.fileTypes.join(', ') : 'None'}</dd></div>
       <div><dt>Language server</dt><dd>{capabilities || 'None'}</dd></div>
       <div><dt>Idle sessions stop after</dt><dd>{languagePackIdleGrace(pack, defaultIdleSeconds)}</dd></div>

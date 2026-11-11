@@ -209,3 +209,9 @@ test('a session names its agent and what it serves, never a bare ID for a listed
   assert.equal(languagePackSessionAgent({ agentId: 'agent-9', root: 'agent' }, agents), 'Agent agent-9 · workspace')
   assert.throws(() => readLanguagePackRuntime({ ...runtime, sessions: [{ ...runtime.sessions[0], root: 'project' }] }), /sessions\[0\]\.root/)
 })
+
+test('a published pack whose install was not recorded is still installed (and so removable)', () => {
+  const published = { ...catalog().packs[0], installed: { version: '2026.10.1', installedAt: null, current: true } }
+  assert.deepEqual(readLanguagePack(published).installed, { version: '2026.10.1', installedAt: null, current: true })
+  assert.throws(() => readLanguagePack({ ...published, installed: { version: '2026.10.1', installedAt: 'soon', current: true } }), /installedAt/)
+})
