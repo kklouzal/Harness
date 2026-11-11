@@ -1545,7 +1545,9 @@ try {
         assert.equal(await page.locator('#cron-prompt').count(), 0)
       })
     })
-  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') })]
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
+    cronJob(6, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'channel', title: 'Build room', available: false }, instanceTimeZone: 'America/Phoenix',
+      lastRun: cronRun('succeeded', { delivery: 'unavailable', deliveryDetail: 'The channel that created this job is disabled, removed or bound elsewhere.', deliveredAt: '2026-10-01T16:03:02Z' }) })]
   await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
     async ({ page, check, shot }) => {
       await check('the editor, its run controls and the run history fit a phone without sideways scrolling', async () => {
@@ -1563,6 +1565,25 @@ try {
         await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
         await page.getByText('The nightly build is green.').waitFor()
         await shot('cron-phone-history')
+        assert.equal(await overflow(), 0)
+      })
+      await check('a calendar job with an unreachable channel fits a phone: days, Pause, and why results stay in Run history', async () => {
+        const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+        await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+        await page.getByRole('complementary', { name: 'Cron jobs' }).getByRole('button', { name: /Scheduled prompt 6/ }).click()
+        await page.getByRole('button', { name: 'Pause', exact: true }).scrollIntoViewIfNeeded()
+        assert.equal(await overflow(), 0)
+        const days = page.getByRole('group', { name: 'Days' })
+        await days.scrollIntoViewIfNeeded()
+        assert.equal(await days.getByRole('checkbox').count(), 7)
+        // Every day toggle is inside the viewport's width.
+        assert.deepEqual(await days.getByRole('checkbox').evaluateAll((boxes) => boxes.filter((box) => box.getBoundingClientRect().right > window.innerWidth).length), 0)
+        await shot('cron-phone-calendar')
+        await page.getByText('That channel can no longer be reached', { exact: false }).scrollIntoViewIfNeeded()
+        await page.getByRole('checkbox', { name: 'Send results to the channel “Build room”' }).waitFor()
+        await page.getByText(/^Could not be delivered: the channel that created this job is disabled/).first().waitFor()
+        await shot('cron-phone-results')
         assert.equal(await overflow(), 0)
       })
     }, { eventStreams: true, viewport: { width: 390, height: 844 } })
