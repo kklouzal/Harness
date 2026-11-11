@@ -208,12 +208,13 @@ public sealed class ChannelMultiUserTests
         Assert.Equal("Agent prompt.\n\n" + VoiceChannel.PromptBlock,
             CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null, voiceChannel: true));
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
-        // Byte-pinned: the wording was benchmarked on gemma4 (review/feature-audit-20261111/tools.md, round 2).
-        Assert.Equal("[Harness voice channel]\nThis is a voice channel. Everything you write is read aloud by text-to-speech, and what people " +
-            "say reaches you as transcribed speech that may contain recognition errors. Answer in plain spoken sentences, usually one to " +
-            "four. Say steps and items in sentences (first, then, after that), and say code or commands in words. Never write asterisks, " +
-            "bullets, numbered lists, headings, tables, code blocks, emoji or links: they are read out as noise. If the full answer is " +
-            "long, give the short version and offer to go on.\n[/Harness voice channel]", VoiceChannel.PromptBlock);
+        // Byte-pinned: the wording was benchmarked on gemma4 as complete turns (review/feature-audit-20261111/tools.md,
+        // "Round 2, continued"); any other wording needs that measurement again.
+        Assert.Equal("[Harness voice channel]\nThis is a voice channel: everything you write is read aloud by text-to-speech. Write " +
+            "the way a person talks, in plain sentences. Never write asterisks, bullets, numbered lists, headings, tables, code " +
+            "blocks, emoji or links: they are read out as noise. Say steps and items in sentences (first, then, after that), and " +
+            "say code or commands in words. Keep answers short, and offer to go on if there is more.\n[/Harness voice channel]",
+            VoiceChannel.PromptBlock);
         var block = MultiUserChannel.PromptBlock;
         Assert.Equal("""
             [Harness multi-user channel]
