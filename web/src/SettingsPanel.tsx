@@ -225,7 +225,7 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
 }
 
 function ProviderFormCard({ settings }: { settings: SettingsController }) {
-  const { closeProviderForm, discoverProviderModels, providerDiscoveryConnectionStatus, providerForm,
+  const { closeProviderFormAsking: closeProviderForm, discoverProviderModels, providerDiscoveryConnectionStatus, providerForm,
     providerFormMode, providerFormPlugin, providerModelCatalog, providerModelCatalogLoading, providerMutation,
     providerPlugins, saveProvider, selectedProviderFormModel, setProviderDiscoveryConnectionStatus,
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
   canEditRule, emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleAgents, readRuleEvaluation, readRuleProjects,
@@ -30,6 +31,9 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   const [notice, setNotice] = useState<string | null>(null)
   const [editing, setEditing] = useState<DenyRule | 'new' | null>(null)
   const [draft, setDraft] = useState<RuleDraft>(emptyRuleDraft)
+  // What the open editor started from: an untouched editor holds nothing to lose.
+  const [draftBaseline, setDraftBaseline] = useState<RuleDraft>(emptyRuleDraft)
+  useReportUnsavedChanges('rules', editing !== null && JSON.stringify(draft) !== JSON.stringify(draftBaseline))
   const [formError, setFormError] = useState<string | null>(null)
   const [test, setTest] = useState<EvaluationDraft>({ subject: 'command', text: '', access: 'read', agentId: '' })
   const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)
@@ -84,9 +88,11 @@ export function RulesSettings({ agents: givenAgents, request = api, projectFilte
   function openEditor(rule: DenyRule | 'new') {
     setFormError(null); setNotice(null)
     setEditing(rule)
-    setDraft(rule === 'new'
-      ? projectFilter ? { ...emptyRuleDraft(), scope: 'project', projectId: projectFilter.id } : emptyRuleDraft(data?.canEditGlobal ?? true)
-      : ruleDraft(rule))
+    const opened = rule === 'new'
+      ? projectFilter ? { ...emptyRuleDraft(), scope: 'project' as const, projectId: projectFilter.id } : emptyRuleDraft(data?.canEditGlobal ?? true)
+      : ruleDraft(rule)
+    setDraft(opened)
+    setDraftBaseline(opened)
   }
 
   async function save() {

@@ -86,6 +86,12 @@ try {
     assert.equal(isConversationState(value, conversationId), true, 'Every emitted fixture uses the actual strict conversation-state decoder')
     assert.ok(await page.evaluate(value => window.__emitConversation(value), value) > 0, 'A live conversation source handled this emission')
   }
+  // Closing a provider form that holds edits asks first (Settings' unsaved-changes question); these checks discard.
+  const closeProviderForm = async () => {
+    await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+    const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true })
+    if (await discard.isVisible().catch(() => false)) await discard.click()
+  }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
     compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
@@ -354,7 +360,7 @@ try {
   assert.equal(await page.locator('#provider-model').inputValue(), 'new-catalog-model')
   assert.equal(await page.getByRole('button', { name: 'Discover models', exact: true }).isEnabled(), true)
   checks.push('Same-type changed endpoint and newer discovery fence stale catalog/model/loading completion')
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
 
   // Authentication: a stored credential is shown as configured (basic: with its username), never with a value.
   const SECRET = 'synthetic-provider-secret'
@@ -416,7 +422,7 @@ try {
   await providerForm.getByRole('button', { name: 'Save provider', exact: true }).click()
   await auth.locator('#provider-credential-error').filter({ hasText: 'Harness sets the Host header itself; it cannot be configured.' }).waitFor()
   assert.equal(providerWrites.length, 2)
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
   // A new HTTP provider starts without a credential; Basic asks for both values. Its /v1 rule is TensorFold's.
   await page.getByRole('button', { name: /Add provider/ }).click()
   assert.equal(await auth.locator('#provider-credential-kind').inputValue(), 'none')
@@ -425,7 +431,7 @@ try {
   assert.equal(await auth.locator('#provider-credential-password').getAttribute('type'), 'password')
   await auth.locator('#provider-credential-password').fill(SECRET)
   assert.doesNotMatch(await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })), new RegExp(SECRET))
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
   assert.equal(requestUrls.filter(url => url.includes(SECRET)).length, 0)
   checks.push('Provider Authentication shows a stored credential as configured without values, forces Replace or Remove for another origin, sends providerId and the credential draft with discovery, saves keep/replace/remove exactly, clears typed secrets and never puts them in URLs or browser storage')
   await page.getByRole('button', { name: /^Connections/ }).click()
