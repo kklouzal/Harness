@@ -51,7 +51,7 @@ internal sealed class ProviderStatusProbe
 
     // Shared with the other adapters whose health check is one request (OpenAiSpeechTransport).
     internal static ProviderHealthStatus CredentialUnreadable(ProviderCredentialUnavailableException unusable) =>
-        new(ProviderHealthState.Unavailable, Bounded($"{unusable.Message} Nothing was sent to the server."));
+        new(ProviderHealthState.Unavailable, Bounded($"{unusable.StatusDetail} Nothing was sent to the server."));
 
     internal static ProviderHealthStatus Unreached(HttpRequestException unreached)
     {
