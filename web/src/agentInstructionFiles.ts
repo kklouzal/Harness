@@ -63,5 +63,5 @@ export function instructionSizeText(file: InstructionFile): string {
   if (file.sizeBytes === 0) return 'Empty file'
   return file.omittedBytes === 0
     ? `${bytes(file.sizeBytes)}, delivered whole`
-    : `${bytes(file.sizeBytes)}: the first ${bytes(file.sizeBytes - file.omittedBytes)} are delivered; the agent is told ${bytes(file.omittedBytes)} were left out and can read them with file_read`
+    : `${bytes(file.sizeBytes)}: the first ${bytes(file.sizeBytes - file.omittedBytes)} are delivered; the agent is told ${bytes(file.omittedBytes)} were left out and can read the rest itself`
 }

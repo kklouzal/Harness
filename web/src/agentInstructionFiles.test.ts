@@ -42,7 +42,7 @@ test('each file says who receives it and how much of it is delivered', () => {
     file({ name: 'SUBAGENTS.md', conversations: false, sizeBytes: 0, content: '' })])).files
   assert.equal(instructionAudience(root), 'Conversations (subagent members get SUBAGENTS.md instead)')
   assert.equal(instructionSizeText(root),
-    '40,000 bytes: the first 32,768 bytes are delivered; the agent is told 7,232 bytes were left out and can read them with file_read')
+    '40,000 bytes: the first 32,768 bytes are delivered; the agent is told 7,232 bytes were left out and can read the rest itself')
   assert.equal(instructionAudience(member), 'Subagent members only')
   assert.equal(instructionSizeText(member), 'Empty file')
   assert.equal(instructionSizeText(decodeInstructionFiles(view([file({ sizeBytes: 1, content: 'x' })])).files[0]), '1 byte, delivered whole')
