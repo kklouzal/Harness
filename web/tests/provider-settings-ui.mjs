@@ -266,7 +266,8 @@ try {
     await openSettings(page)
     await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
     const save = page.getByRole('button', { name: 'Save runtime settings', exact: true })
-    const discard = page.getByRole('button', { name: 'Discard changes', exact: true })
+    // The subagent limits form on the same page has its own Discard changes.
+    const discard = save.locator('xpath=..').getByRole('button', { name: 'Discard changes', exact: true })
     const days = page.locator('#settings-device-capture-retention-days')
     await check('runtime settings save only a change, and Discard changes restores the saved values', async () => {
       await days.waitFor()

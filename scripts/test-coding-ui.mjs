@@ -616,7 +616,7 @@ async function route(state, request) {
         patch: 'diff --git a/src/lexer.ts b/src/lexer.ts\nindex 1111111..2222222 100644\n--- a/src/lexer.ts\n+++ b/src/lexer.ts\n@@ -1 +1,3 @@\n export const lexer = 1\n+export const tokens = 2\n+export const done = true\n' })
       if (action === '/merge') {
         state.parkedMerges.push(member)
-        if (parked.handle === 'lexer-tests-2') return json({ error: 'Merging lexer-tests-2 conflicts with this conversation\u2019s branch in 1 file(s); nothing was changed. Ask the agent to merge it (git_sync start source: lexer-tests-2) and resolve the conflicts.',
+        if (parked.handle === 'lexer-tests-2') return json({ error: 'Merging lexer-tests-2 conflicts with this conversation\u2019s branch in 1 file; nothing was changed. Ask the agent to merge it (git_sync start source: lexer-tests-2) and resolve the conflicts.',
           code: 'merge_conflicts', conflicts: ['src/lexer.ts'] }, 409)
         state.parked[id] = state.parked[id].filter(item => item !== parked)
         return json({ status: 'merged', commit: sha('e'), filesChanged: 3, insertions: 40, deletions: 5 })

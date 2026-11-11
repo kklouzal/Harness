@@ -27,7 +27,7 @@ public sealed class IdentityEndpointTests
             using var response = await client.GetAsync("/api/me");
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-            Assert.Equal(["displayName", "id", "recoveryEmailConfirmed", "role", "username"],
+            Assert.Equal(["displayName", "id", "recoveryEmail", "recoveryEmailConfirmed", "role", "username"],
                 document.RootElement.EnumerateObject().Select(property => property.Name).Order());
             Assert.Equal(user.Id, document.RootElement.GetProperty("id").GetGuid());
             Assert.Equal("Me User", document.RootElement.GetProperty("displayName").GetString());
