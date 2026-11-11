@@ -607,7 +607,8 @@ internal static class CodingEndpoints
 
     /// <summary>
     /// The user's "Sync with base": <c>{ status: synced | up_to_date, ahead, behind }</c>, or <c>409 sync_conflicts</c>
-    /// with the conflicted paths (at most 200) after the rebase was undone.
+    /// with the conflicted paths (at most 200) after the rebase was undone. A rebase that fails for another reason is a
+    /// plain <c>409</c> with git's diagnostic (<see cref="CodingService.SyncWithBaseAsync"/> undid it first).
     /// </summary>
     private static Task<IResult> SyncAsync(Guid conversationId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>

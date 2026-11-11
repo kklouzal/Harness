@@ -1379,32 +1379,58 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// commit or, for a run an applied rewind cut, the newest checkpoint of the part that rewind kept (runs a rewind
     /// hid have none: their checkpoint rows stay, but they are no longer part of the conversation). The target is
     /// the state before the current one: with an open files-and-conversation rewind the current state is its
-    /// checkpoint, otherwise the newest state. <c>Target</c> null: only the branch creation precedes the current
+    /// checkpoint (for one whose files went to the user's own sync or milestone, the state that checkpoint follows),
+    /// otherwise the newest state. <c>Target</c> null: only the branch creation precedes the current
     /// state. <c>Any</c> false: no turn has a state at all. <c>Rewound</c>: a files-and-conversation rewind is open.
+    /// <c>Files</c>: the user's own sync or milestone (a checkpoint without a run) that holds the files as they were
+    /// when the undone turn started (<see cref="EditRestorePointAsync"/>), when that is one recorded after the
+    /// target; the files and branch go there instead of to the target, so undoing a turn keeps what the user
+    /// committed or rebased before it.
     /// </summary>
-    internal async Task<(Guid? Target, bool Any, bool Rewound)> FindUndoTargetAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<(Guid? Target, bool Any, bool Rewound, Guid? Files)> FindUndoTargetAsync(Guid ownerUserId, Guid conversationId,
+        CancellationToken cancellationToken)
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT k.sequence FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
+        (int Sequence, Guid? Run)? pending;
+        var states = new List<(int Sequence, Guid Id, Guid Run)>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT k.sequence, k.run_id FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
             WHERE w.conversation_id = @conversation AND w.state = 'pending';
-            SELECT DISTINCT ON (r.id) k.sequence, k.id
+            SELECT DISTINCT ON (r.id) k.sequence, k.id, r.id
             FROM coding_checkpoints k JOIN runs r ON r.id = k.run_id AND r.conversation_id = k.conversation_id
             WHERE k.conversation_id = @conversation AND k.ref_deleted_at IS NULL AND r.transcript_hidden_by IS NULL
               AND CASE WHEN r.visible_through_sequence IS NULL THEN k.kind = 'turn'
                   ELSE k.kind <> 'turn' AND k.run_sequence <= r.visible_through_sequence END
             ORDER BY r.id, k.sequence DESC;
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        int? pending = await reader.ReadAsync(cancellationToken) ? reader.GetInt32(0) : null;
-        await reader.NextResultAsync(cancellationToken);
-        var states = new List<(int Sequence, Guid Id)>();
-        while (await reader.ReadAsync(cancellationToken)) states.Add((reader.GetInt32(0), reader.GetGuid(1)));
+            """, ownerDb.Connection, ownerDb.Transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            pending = await reader.ReadAsync(cancellationToken) ? (reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetGuid(1)) : null;
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) states.Add((reader.GetInt32(0), reader.GetGuid(1), reader.GetGuid(2)));
+        }
         states.Sort((left, right) => right.Sequence.CompareTo(left.Sequence));
-        // With an open rewind the current state is its checkpoint; otherwise it is the newest state.
-        var earlier = pending is { } current ? states.Where(state => state.Sequence < current).ToList() : states.Skip(1).ToList();
-        return (earlier.Count > 0 ? earlier[0].Id : null, states.Count > 0, pending is not null);
+        // With an open rewind the current state is its checkpoint, or the state its run-less checkpoint follows;
+        // otherwise it is the newest state. The undone turn is the current state's.
+        var reachable = pending is { } open ? states.Where(state => state.Sequence < open.Sequence).ToList() : states;
+        var atState = pending is not { Run: not null };
+        var earlier = atState ? reachable.Skip(1).ToList() : reachable;
+        var undone = atState ? reachable.Count > 0 ? reachable[0].Run : (Guid?)null : pending!.Value.Run;
+        Guid? target = earlier.Count > 0 ? earlier[0].Id : null;
+        Guid? files = null;
+        if (undone is { } run
+            && await EditRestorePointAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, run, cancellationToken) is { } point)
+        {
+            await using var own = new NpgsqlCommand("""
+                SELECT id FROM coding_checkpoints
+                WHERE id = @point AND run_id IS NULL AND kind IN ('sync', 'milestone') AND ref_deleted_at IS NULL AND sequence > @after;
+                """, ownerDb.Connection, ownerDb.Transaction);
+            own.Parameters.AddWithValue("point", point);
+            own.Parameters.AddWithValue("after", earlier.Count > 0 ? earlier[0].Sequence : 0);
+            files = await own.ExecuteScalarAsync(cancellationToken) is Guid id ? id : null;
+        }
+        return (target, states.Count > 0, pending is not null, files);
     }
 
     /// <summary>Branch-commit checkpoints at or before <paramref name="sequence"/>, newest first.</summary>
@@ -1515,15 +1541,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// Records a completed file restore; older open rewinds of the conversation are superseded. A
     /// files-and-conversation rewind rewinds the transcript to the checkpoint's run, or, with
-    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too.
+    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too, or, with
+    /// <paramref name="transcript"/> (/undo over the user's own sync or milestone), to that checkpoint's run while
+    /// the files went to <paramref name="checkpoint"/>.
     /// </summary>
     internal static async Task<CodingRewind> InsertRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken, Guid? editedRunId = null)
+        CancellationToken cancellationToken, Guid? editedRunId = null, CodingCheckpoint? transcript = null)
     {
         if (editedRunId is not null && scope != "files_and_conversation")
             throw new ArgumentException("An edited turn rewinds files and conversation.", nameof(editedRunId));
+        if (transcript is not null && (scope != "files_and_conversation" || editedRunId is not null))
+            throw new ArgumentException("A separate transcript target belongs to a files-and-conversation rewind without an edited turn.", nameof(transcript));
+        var visibleAt = transcript ?? checkpoint;
         await using (var supersede = new NpgsqlCommand("""
             UPDATE coding_rewinds SET state = 'superseded', settled_at = clock_timestamp()
             WHERE conversation_id = @conversation AND state IN ('pending', 'restored');
@@ -1546,14 +1577,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("origin", origin);
         command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid)
         {
-            Value = (object?)editedRunId ?? (object?)checkpoint.RunId ?? DBNull.Value
+            Value = (object?)editedRunId ?? (object?)visibleAt.RunId ?? DBNull.Value
         });
         // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
         // transcript through the group it follows (always a tool-group boundary).
         command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
         {
-            Value = editedRunId is not null || checkpoint.Kind == CodingCheckpointKind.Turn
-                ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
+            Value = editedRunId is not null || visibleAt.Kind == CodingCheckpointKind.Turn
+                ? DBNull.Value : (object?)visibleAt.RunSequence ?? DBNull.Value
         });
         command.Parameters.AddWithValue("hides_target", editedRunId is not null);
         command.Parameters.AddWithValue("safety_ref", safetyRef);

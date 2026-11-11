@@ -2116,7 +2116,7 @@ public sealed class CodingProjectsPostgreSqlTests
         }
 
         [PostgreSqlFact]
-        public async Task TheUsersSyncRebasesOntoTheBaseRecordsACheckpointWithoutARunAndUndoStepsOverIt()
+        public async Task TheUsersSyncRebasesOntoTheBaseRecordsACheckpointWithoutARunAndUndoKeepsIt()
         {
             SkipWithoutGit();
             await using var harness = await StartAsync("coding-user-sync");
@@ -2162,13 +2162,218 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(checkpoint.Id, (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!.Id);
 
             // The sync belongs to no turn: the conversation cannot rewind to it (its files can), and after another turn
-            // /undo steps over it to the turn before.
+            // /undo rewinds the transcript to the turn before it while the files and branch stay rebased.
             AssertRefused(HttpStatusCode.BadRequest, "This sync was made outside any turn, so only its files can be restored",
                 await rig.PostAsync("rewind", new { checkpointId = checkpoint.Id, scope = "files_and_conversation" }));
             await rig.TurnAsync("three");
             var undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
-            Assert.Equal((turn2.Id, "files_and_conversation"), (undo.Checkpoint.Id, undo.Rewind.Scope));
+            Assert.Equal((checkpoint.Id, "files_and_conversation", turn2.RunId), (undo.Checkpoint.Id, undo.Rewind.Scope, undo.Rewind.TargetRunId));
             Assert.Equal("two\n", await File.ReadAllTextAsync(rig.File, Token));
+            Assert.Equal(head, await rig.HeadAsync());
+        }
+
+        // A file git neither tracks nor captures (above the large-file bound, so the worktree counts as clean) stands where
+        // the base branch adds one: the rebase fails without conflicts. The answer is a refusal with git's words, nothing
+        // moved, and the sync works once the file is out of the way.
+        [PostgreSqlFact]
+        public async Task TheUsersSyncThatFailsWithoutConflictsIsRefusedChangesNothingAndCanBeRepeated()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-user-sync-failure");
+            var rig = await RigAsync(harness);
+            var turn = await rig.TurnAsync("one");
+            await rig.AdvanceMainAsync("big.bin", "from main\n");
+            var before = (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+            var blocking = Path.Combine(rig.Worktree.ServerPath, "big.bin");
+            await using (var large = File.Create(blocking)) large.SetLength(GitEngine.LargeFileBytes + 1);
+
+            var (status, body) = await rig.PostAsync("coding/sync");
+            Assert.Equal(HttpStatusCode.Conflict, status);
+            Assert.False(body.TryGetProperty("code", out _));
+            var error = body.GetProperty("error").GetString();
+            Assert.Contains("Syncing with main failed and nothing was changed", error, StringComparison.Ordinal);
+            Assert.Contains("big.bin", error, StringComparison.Ordinal);
+            Assert.Contains("move or delete them and sync again", error, StringComparison.Ordinal);
+            Assert.Equal(turn.CommitSha, await rig.HeadAsync());
+            Assert.Equal("one\n", await File.ReadAllTextAsync(rig.File, Token));
+            Assert.Equal(GitEngine.LargeFileBytes + 1, new FileInfo(blocking).Length);
+            // Index and tracked files are HEAD's, no rebase is in progress and the worktree is on its branch (the guard's
+            // only finding is this test's own move of main).
+            Assert.Equal("", await GitAsync(harness, rig.Worktree.Root, "status", "--porcelain", "--untracked-files=no"));
+            Assert.False(GitEngine.SyncInProgress(rig.Worktree.ServerAdministration, merge: false));
+            Assert.Equal(["main_rewritten"], (await harness.Service.CheckInvariantsAsync(rig.Worktree, Token)).Select(violation => violation.Code));
+            Assert.Null((await harness.Store.GetBranchAsync(harness.Owner.Id, rig.Conversation, Token))!.SyncOperation);
+            Assert.Equal(before.Id, (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!.Id);
+
+            // The claim is released: with the file gone the same sync succeeds.
+            File.Delete(blocking);
+            (status, body) = await rig.PostAsync("coding/sync");
+            Assert.Equal((HttpStatusCode.OK, "synced"), (status, body.GetProperty("status").GetString()));
+            Assert.Equal("from main\n", await File.ReadAllTextAsync(blocking, Token));
+            Assert.Equal("one\n", await File.ReadAllTextAsync(rig.File, Token));
+        }
+
+        // T1, the user's own milestone or sync, T2, /undo: the files and branch are the milestone's or the sync's (how they
+        // were when T2 started), not T1's, and the transcript is rewound to T1 as without it.
+        [PostgreSqlTheory]
+        [InlineData("milestone")]
+        [InlineData("sync")]
+        public async Task UndoKeepsTheUsersMilestoneOrSyncMadeBeforeTheUndoneTurn(string kind)
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-undo-own-" + kind);
+            var rig = await RigAsync(harness);
+            var turn1 = await rig.TurnAsync("one");
+            var other = Path.Combine(rig.Worktree.ServerPath, "other.txt");
+            if (kind == "milestone")
+            {
+                await File.WriteAllTextAsync(other, "mine\n", Token);
+                Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("checkpoints", new { label = "Mine" })).Status);
+            }
+            else
+            {
+                await rig.AdvanceMainAsync("other.txt", "mine\n");
+                Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("coding/sync")).Status);
+            }
+            var own = (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+            Assert.Equal((kind, null, await rig.HeadAsync()), (CodingCheckpoint.KindName(own.Kind), own.RunId, own.CommitSha));
+            // Its ref is a checkpoint ref like every other, which is what retention deletes by prefix.
+            Assert.Equal(GitEngine.CheckpointRef(rig.Conversation, own.Id), own.RefName);
+            Assert.Contains(own.RefName, await harness.Service.Engine.ListRefsAsync(rig.Worktree.Branch.ProjectRoot,
+                $"refs/harness/checkpoints/{rig.Conversation:D}/", Token));
+            var turn2 = await rig.TurnAsync("two");
+            await File.WriteAllTextAsync(other, "by turn two\n", Token);
+            Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("checkpoints", new { label = "After two" })).Status);
+            var after = await rig.HeadAsync();
+
+            async Task AssertAtOwnAsync()
+            {
+                Assert.Equal(own.CommitSha, await rig.HeadAsync());
+                Assert.Equal("one\n", await File.ReadAllTextAsync(rig.File, Token));
+                Assert.Equal("mine\n", await File.ReadAllTextAsync(other, Token));
+                var open = await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token);
+                Assert.Equal((own.Id, "files_and_conversation"), (open?.CheckpointId, open?.Scope));
+            }
+            var undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((own.Id, "files_and_conversation", turn1.RunId, own.CommitSha),
+                (undo.Checkpoint.Id, undo.Rewind.Scope, undo.Rewind.TargetRunId, undo.ResetTo));
+            await AssertAtOwnAsync();
+
+            // Nothing earlier: only the branch start precedes turn one, and a files-only restore would drop the open rewind.
+            var nothing = await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token));
+            Assert.Contains("Nothing earlier to undo", nothing.Message, StringComparison.Ordinal);
+            await AssertAtOwnAsync();
+
+            // Redo returns turn two and what followed it; undo again is the same step.
+            await harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal(after, await rig.HeadAsync());
+            Assert.Equal(("two\n", "by turn two\n"), (await File.ReadAllTextAsync(rig.File, Token), await File.ReadAllTextAsync(other, Token)));
+            Assert.Null(await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token));
+            await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            await AssertAtOwnAsync();
+
+            // The next message hides exactly turn two; the files stay.
+            await AdmitTurnAsync(harness, rig.Conversation, "three");
+            Assert.Equal([turn2.RunId!.Value], await HiddenRunsAsync(harness, rig.Conversation));
+            Assert.Equal(own.CommitSha, await rig.HeadAsync());
+            Assert.Equal("mine\n", await File.ReadAllTextAsync(other, Token));
+        }
+
+        // Stepping: with a milestone before each of two turns, each /undo lands on the milestone before the turn it undoes,
+        // /redo returns one step, and a milestone before the first turn is kept by a files-only restore.
+        [PostgreSqlFact]
+        public async Task SteppedUndoAndRedoLandOnTheMilestoneBeforeEachUndoneTurn()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-undo-own-steps");
+            var rig = await RigAsync(harness);
+            var other = Path.Combine(rig.Worktree.ServerPath, "other.txt");
+            async Task<CodingCheckpoint> MilestoneAsync(string content)
+            {
+                await File.WriteAllTextAsync(other, content + "\n", Token);
+                Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("checkpoints", new { label = content })).Status);
+                return (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+            }
+            async Task AssertAtAsync(CodingCheckpoint milestone, string notes, string mine)
+            {
+                Assert.Equal(milestone.CommitSha, await rig.HeadAsync());
+                Assert.Equal((notes + "\n", mine + "\n"), (await File.ReadAllTextAsync(rig.File, Token), await File.ReadAllTextAsync(other, Token)));
+                Assert.Equal(milestone.Id, (await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token))?.CheckpointId);
+            }
+            await MilestoneAsync("before one");
+            var turn1 = await rig.TurnAsync("one");
+            var second = await MilestoneAsync("before two");
+            var turn2 = await rig.TurnAsync("two");
+            var third = await MilestoneAsync("before three");
+            var turn3 = await rig.TurnAsync("three");
+
+            var undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((third.Id, turn2.RunId), (undo.Checkpoint.Id, undo.Rewind.TargetRunId));
+            await AssertAtAsync(third, "two", "before three");
+            undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((second.Id, turn1.RunId), (undo.Checkpoint.Id, undo.Rewind.TargetRunId));
+            await AssertAtAsync(second, "one", "before two");
+            await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token));
+
+            // One redo: the first undo is open again, files and transcript both at turn two; undo from there repeats the step.
+            await harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token);
+            await AssertAtAsync(third, "two", "before three");
+            await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            await AssertAtAsync(second, "one", "before two");
+            await harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token);
+            await harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal(turn3.CommitSha, await rig.HeadAsync());
+            Assert.Null(await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token));
+
+            // Undo twice and send: turns two and three are hidden, turn one stays, and the files are the second milestone's.
+            await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            var four = await rig.TurnAsync("four");
+            Assert.Equal(new[] { turn2.RunId!.Value, turn3.RunId!.Value }.Order(), (await HiddenRunsAsync(harness, rig.Conversation)).Order());
+            Assert.Equal("before two\n", await File.ReadAllTextAsync(other, Token));
+
+            // Undo of turn four returns to the same milestone (the rewind before it restored the files to it); then only the
+            // branch start precedes turn one, and the open rewind refuses a further step.
+            undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((second.Id, turn1.RunId), (undo.Checkpoint.Id, undo.Rewind.TargetRunId));
+            await AssertAtAsync(second, "one", "before two");
+            await harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal(four.CommitSha, await rig.HeadAsync());
+        }
+
+        // Only the branch start precedes the first turn: /undo restores files only, to the user's milestone made before
+        // that turn when there is one, instead of to the branch start.
+        [PostgreSqlFact]
+        public async Task UndoOfTheFirstTurnRestoresFilesToTheMilestoneBeforeIt()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-undo-own-first");
+            var rig = await RigAsync(harness);
+            var other = Path.Combine(rig.Worktree.ServerPath, "other.txt");
+            await File.WriteAllTextAsync(other, "mine\n", Token);
+            Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("checkpoints", new { label = "Mine" })).Status);
+            var own = (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+            await rig.TurnAsync("one");
+
+            var undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((own.Id, "files", own.CommitSha), (undo.Checkpoint.Id, undo.Rewind.Scope, undo.ResetTo));
+            Assert.Equal(own.CommitSha, await rig.HeadAsync());
+            Assert.Equal("mine\n", await File.ReadAllTextAsync(other, Token));
+            Assert.False(File.Exists(rig.File));
+            Assert.Empty(await HiddenRunsAsync(harness, rig.Conversation));
+        }
+
+        private static async Task<List<Guid>> HiddenRunsAsync(Harness harness, Guid conversation)
+        {
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var hidden = new NpgsqlCommand(
+                "SELECT id FROM runs WHERE conversation_id = @conversation AND transcript_hidden_by IS NOT NULL;", connection);
+            hidden.Parameters.AddWithValue("conversation", conversation);
+            var runs = new List<Guid>();
+            await using var reader = await hidden.ExecuteReaderAsync(Token);
+            while (await reader.ReadAsync(Token)) runs.Add(reader.GetGuid(0));
+            return runs;
         }
 
         [PostgreSqlFact]
