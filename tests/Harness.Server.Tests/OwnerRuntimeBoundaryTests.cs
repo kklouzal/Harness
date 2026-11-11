@@ -556,7 +556,13 @@ public sealed class OwnerRuntimeBoundaryTests : IDisposable
             using var runtime = await client.GetAsync("/api/runtime", Token);
             Assert.Equal(HttpStatusCode.OK, runtime.StatusCode);
             using (var body = JsonDocument.Parse(await runtime.Content.ReadAsStringAsync(Token)))
+            {
                 Assert.Equal("stopped", body.RootElement.GetProperty("execution_status").GetString());
+                // The owner's environment state is reported with whether an operator must act.
+                var environment = body.RootElement.GetProperty("environment");
+                Assert.False(string.IsNullOrEmpty(environment.GetProperty("state").GetString()));
+                Assert.Equal(JsonValueKind.False, environment.GetProperty("operator_action_required").ValueKind);
+            }
             using var packs = await client.GetAsync("/api/language-packs/runtime", Token);
             Assert.Equal(HttpStatusCode.OK, packs.StatusCode);
             using (var body = JsonDocument.Parse(await packs.Content.ReadAsStringAsync(Token)))

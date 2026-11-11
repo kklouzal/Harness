@@ -477,9 +477,13 @@ app.MapGet("/api/runtime", async (IOwnerRuntimes owners, CurrentIdentity identit
     {
         // Public diagnostics explicitly report unavailable; no invented runtime identity.
     }
+    // The owner's environment as the coordinator holds it: a quarantine (its previous Pod's end is not proved) needs an
+    // Administrator, which the web says where commands and terminals are refused for it.
+    var environment = await owners.GetStatusAsync(identity.User.Id, cancellationToken);
     return Results.Ok(new
     {
         server = RuntimeIdentity.Current,
+        environment = new { state = environment.State, reason = environment.ReasonCode, operator_action_required = environment.OperatorActionRequired },
         execution = snapshot?.Runtime,
         execution_status = execution is null ? "stopped" : snapshot is null ? "unavailable" : "available",
         event_journal = snapshot is null ? null : (object)new

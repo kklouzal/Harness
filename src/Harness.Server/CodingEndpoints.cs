@@ -30,7 +30,9 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}/storage", StorageAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/coding", CodingStateAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/coding/mode", SetModeAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/coding/sync", SyncAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints", ListCheckpointsAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/checkpoints", SaveMilestoneAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints/{checkpointId:guid}/diff", CheckpointDiffAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
@@ -81,6 +83,8 @@ internal static class CodingEndpoints
     internal sealed record ModeRequest(string? Mode, long? Revision, bool? CancelRunning);
 
     internal sealed record RewindRequest(Guid? CheckpointId, string? Scope);
+
+    internal sealed record MilestoneRequest(string? Label);
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -374,10 +378,16 @@ internal static class CodingEndpoints
     /// Before a client deletes a project's conversations in order to delete the project: whatever refuses the project's
     /// deletion regardless of them (a channel binding that targets it), so the client deletes nothing for a project that stays.
     /// </summary>
-    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, CurrentIdentity identity,
+    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, ProjectStorage projectStorage, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
-        await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is null ? ProjectNotFound()
-            : Results.Ok(new { blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken) }));
+        {
+            var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
+            if (project is null) return ProjectNotFound();
+            // A remote project's deletion ends with the unmount of its share: a helper that does not answer is known here.
+            var blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken)
+                          ?? (project.IsRemote ? await projectStorage.UnmountBlockerAsync(identity.User.Id, projectId, cancellationToken) : null);
+            return Results.Ok(new { blocker });
+        });
 
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
@@ -595,6 +605,24 @@ internal static class CodingEndpoints
         return Results.Ok(new { mode = CodingModes.Name(current), revision });
     });
 
+    /// <summary>
+    /// The user's "Sync with base": <c>{ status: synced | up_to_date, ahead, behind }</c>, or <c>409 sync_conflicts</c>
+    /// with the conflicted paths (at most 200) after the rebase was undone.
+    /// </summary>
+    private static Task<IResult> SyncAsync(Guid conversationId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        try
+        {
+            var synced = await service.SyncWithBaseAsync(identity.User.Id, conversationId, cancellationToken);
+            return Results.Ok(new { status = synced.Status, ahead = synced.Ahead, behind = synced.Behind });
+        }
+        catch (CodingSyncConflictException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, code = "sync_conflicts", conflicts = exception.Conflicts.Take(200) });
+        }
+    });
+
     internal static object? PendingRewindResponse(CodingPendingRewind? rewind) => rewind is null ? null : new
     {
         rewindId = rewind.RewindId,
@@ -636,6 +664,24 @@ internal static class CodingEndpoints
         var page = await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, size + 1, before, cancellationToken);
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
     }
+
+    /// <summary>
+    /// The user's milestone: <c>{ label }</c> (one line, 1 to <see cref="CodingSchema.MaximumCheckpointLabelLength"/>
+    /// characters after trimming; the rule of <c>git_checkpoint save</c>) commits the uncommitted changes under that name:
+    /// <c>{ status: saved, checkpoint }</c>, or <c>{ status: no_changes, checkpoint: null, note }</c> when there are none.
+    /// </summary>
+    private static Task<IResult> SaveMilestoneAsync(Guid conversationId, MilestoneRequest request, CodingService service,
+        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        var label = request.Label?.Trim();
+        if (string.IsNullOrEmpty(label) || label.Length > CodingSchema.MaximumCheckpointLabelLength || !TextBounds.IsPersistable(label)
+            || label.Any(char.IsControl))
+            return Invalid($"label must be one line of 1 to {CodingSchema.MaximumCheckpointLabelLength} characters after trimming.");
+        var saved = await service.SaveUserMilestoneAsync(identity.User.Id, conversationId, label, cancellationToken);
+        return Results.Ok(saved is null
+            ? new { status = "no_changes", checkpoint = (object?)null, note = (string?)CodingService.NothingToSave }
+            : new { status = "saved", checkpoint = (object?)CheckpointResponse(saved), note = (string?)null });
+    });
 
     /// <summary>
     /// A checkpoint's change, from the base that its recorded stats count: a turn commit or a

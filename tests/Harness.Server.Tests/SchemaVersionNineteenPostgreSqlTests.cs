@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionNineteenPostgreSqlTests
 {
-    internal const string RestoreSchemaEighteenSql = """
+    internal const string RestoreSchemaEighteenSql = SchemaVersionTwentyPostgreSqlTests.RestoreSchemaNineteenSql + """
         UPDATE harness_schema_version SET version = 18;
         CREATE OR REPLACE FUNCTION harness_owners_with_active_memory() RETURNS SETOF uuid
             LANGUAGE sql STABLE SECURITY DEFINER AS

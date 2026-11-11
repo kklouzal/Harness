@@ -45,9 +45,7 @@ export function groupCheckpoints(checkpoints: readonly CodingCheckpoint[]): Chec
 export function checkpointGroupTitle(group: CheckpointGroup, activeRunId: string | null): string {
   if (group.turn?.label) return group.turn.label
   const only = group.items.length === 1 ? group.items[0]! : null
-  if (only?.kind === 'base') return 'Branch start'
-  if (only?.kind === 'milestone') return only.label ?? 'Milestone'
-  if (only?.kind === 'sync') return `Synced with the base branch`
+  if (only && only.kind !== 'snapshot' && only.kind !== 'turn') return checkpointLabel(only, group)
   if (group.runId !== null && group.runId === activeRunId) return 'Current turn (in progress)'
   return group.turn ? 'Turn commit' : 'Turn without a commit'
 }
@@ -58,13 +56,36 @@ export function checkpointLabel(checkpoint: CodingCheckpoint, group: CheckpointG
     case 'base': return 'Branch start'
     case 'turn': return 'Turn commit'
     case 'milestone': return checkpoint.label ? `Milestone: ${checkpoint.label}` : 'Milestone'
-    case 'sync': return 'Synced with the base branch'
+    // The server's label names the branch ("Synced with main") or the subagent a squash merged.
+    case 'sync': return checkpoint.label ?? 'Synced with the base branch'
     case 'snapshot': {
       const steps = group.items.filter(item => item.kind === 'snapshot')
       return `Step ${steps.length - steps.indexOf(checkpoint)}`
     }
   }
 }
+
+/**
+ * Why a checkpoint cannot rewind the conversation, or null when it can: the transcript rewinds to a turn, and the
+ * branch start, the user's own sync and a milestone the user saved belong to none (the server refuses the same).
+ */
+export function conversationRewindUnavailable(checkpoint: Pick<CodingCheckpoint, 'kind' | 'runId'>): string | null {
+  if (checkpoint.kind === 'base') return 'The branch start belongs to no turn, so only its files can be restored.'
+  if (checkpoint.runId !== null) return null
+  return checkpoint.kind === 'sync' ? 'This sync was made outside any turn, so only its files can be restored.'
+    : 'This milestone was saved outside any turn, so only its files can be restored.'
+}
+
+/** Why a milestone cannot be saved now (the server would refuse it), shown as text under the control; null when it can. */
+export function milestoneDisabledReason(state: { runActive: boolean; plan: boolean; offline: boolean }): string | null {
+  if (state.offline) return 'Milestones can be saved again when the share answers.'
+  if (state.runActive) return 'A milestone can be saved once the current turn finishes.'
+  if (state.plan) return 'Plan mode changes no files: switch to Build to save a milestone.'
+  return null
+}
+
+/** The user's milestone save as the Checkpoints pane shows it: busy, then what happened until the next save. */
+export type MilestoneAction = { busy: boolean; error: string | null; note: string | null }
 
 export const changeSummary = (item: { filesChanged: number; insertions: number; deletions: number }) =>
   item.filesChanged === 0 ? 'No file changes'
@@ -80,6 +101,45 @@ export function branchStatusPresentation(status: BranchStatus, pullRequest: Pick
   if (pullRequest?.state === 'open') return { label: `PR #${pullRequest.number} open`, tone: 'positive' }
   if (pullRequest?.state === 'closed') return { label: `PR #${pullRequest.number} closed`, tone: 'warning' }
   return { label: 'Active', tone: 'info' }
+}
+
+/** A conversation whose work is over: merged, or abandoned. The rail's "Show finished" filter hides these. */
+export const isFinishedConversation = (status: BranchStatus, pullRequest: Pick<PullRequest, 'state' | 'number'> | null): boolean =>
+  ['Merged', 'Abandoned'].includes(branchStatusPresentation(status, pullRequest).label)
+
+/** The rail's "Show finished" choice, remembered per account in this browser (a view filter, not a server setting). */
+export const SHOW_FINISHED_KEY = 'coding-rail.show-finished.v1'
+/** Shown unless the user turned it off; unreadable storage shows everything. */
+export function readShowFinished(storage: Pick<Storage, 'getItem'>): boolean {
+  try { return storage.getItem(SHOW_FINISHED_KEY) !== 'false' } catch { return true }
+}
+export function writeShowFinished(storage: Pick<Storage, 'setItem'>, shown: boolean): void {
+  try { storage.setItem(SHOW_FINISHED_KEY, String(shown)) } catch { /* The choice then lasts for this page only. */ }
+}
+
+/** GET /api/runtime `environment`: the caller's execution environment as the server's coordinator holds it. */
+export type ExecutionEnvironment = { state: string; reason: string | null; operatorActionRequired: boolean }
+
+export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment | null {
+  const environment = typeof value === 'object' && value !== null ? (value as { environment?: unknown }).environment : null
+  if (typeof environment !== 'object' || environment === null) return null
+  const { state, reason, operator_action_required: required } = environment as Record<string, unknown>
+  return typeof state === 'string' && (reason === null || typeof reason === 'string') && typeof required === 'boolean'
+    ? { state, reason, operatorActionRequired: required } : null
+}
+
+/**
+ * What a quarantined environment means and who ends it (docs/execution.md "Owner Pods"): Harness admits nothing for
+ * this account until its previous Pod is proved gone, which it keeps checking; when that cannot happen by itself
+ * (a node that is down, a Pod stuck terminating) an Administrator has to end the Pod. Null when not quarantined.
+ */
+export function quarantineNotice(environment: ExecutionEnvironment | null): string | null {
+  if (environment?.state !== 'quarantined') return null
+  const cause = environment.reason === 'unclaimed_pod' ? 'a Pod that an earlier server start left behind has not been confirmed stopped'
+    : 'its previous Pod has not been confirmed stopped'
+  return `Your execution environment is quarantined: ${cause}. Commands, terminals and git wait until it is. `
+    + 'An Administrator must make sure that Pod has really ended (bring its node back, or remove the stuck Pod from the execution namespace); '
+    + 'Harness checks again by itself and starts a fresh environment on the next use.'
 }
 
 /** The header chip of a known pull request. */
@@ -123,6 +183,39 @@ export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingChec
 /** The request the coding bar's "Sync with <base>" writes into the message box for the agent. */
 export const syncRequestText = (base: string) =>
   `Bring the latest ${base} into this branch with git_sync and resolve any conflicts, then tell me what changed.`
+
+/** The user's own "Sync with <base>" (POST .../coding/sync) as the coding bar shows it until it is dismissed. */
+export type SyncOutcome =
+  | { status: 'busy' }
+  | { status: 'synced' | 'up_to_date' }
+  /** The rebase was undone by the server: `conflicts` are the paths it stopped on (at most 200). */
+  | { status: 'conflicts'; conflicts: string[] }
+  /** Any other refusal, in the server's words. */
+  | { status: 'failed'; message: string }
+
+/** Why the bar's sync cannot run now (the server would refuse it), as the button's title; null when it can. */
+export function syncDisabledReason(state: { runActive: boolean; plan: boolean; offline: boolean }, base: string): string | null {
+  if (state.offline) return `Syncing needs the repository, which is on the offline share.`
+  if (state.runActive) return `Sync with ${base} once the current turn finishes.`
+  if (state.plan) return `Plan mode changes no files: switch to Build to bring in ${base}.`
+  return null
+}
+
+/** How many conflicted paths the bar lists before it counts the rest. */
+export const SYNC_CONFLICTS_SHOWN = 8
+
+/** The sentence of a finished sync's notice. */
+export function syncOutcomeText(outcome: Exclude<SyncOutcome, { status: 'busy' }>, base: string): string {
+  switch (outcome.status) {
+    case 'synced': return `Synced: this branch now contains the latest ${base}.`
+    case 'up_to_date': return `Already up to date with ${base}.`
+    case 'conflicts': {
+      const count = outcome.conflicts.length
+      return `Sync with ${base} stopped: ${count === 0 ? 'some files conflict' : count === 1 ? '1 file conflicts' : `${count} files conflict`} with the latest ${base}. Nothing was changed.`
+    }
+    case 'failed': return outcome.message
+  }
+}
 
 /** A prepared request joins the draft: after any text already written, on a line of its own; never written twice. */
 export const withPreparedMessage = (draft: string, text: string) =>

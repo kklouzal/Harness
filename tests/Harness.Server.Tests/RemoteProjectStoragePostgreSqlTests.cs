@@ -66,8 +66,12 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             return Task.FromResult(Status(projectId, true, storage.Source));
         }
 
+        /// <summary>Set: every status read fails as an unreachable helper does.</summary>
+        internal StorageHelperException? StatusFailure;
+
         public Task<StorageMountStatus> GetStatusAsync(Guid ownerId, Guid projectId, bool probe, CancellationToken cancellationToken) =>
-            Task.FromResult(_mounted.Contains(projectId) ? Status(projectId, probe, null) : new(projectId, false, null, null, null, null, null));
+            StatusFailure is { } failure ? Task.FromException<StorageMountStatus>(failure)
+                : Task.FromResult(_mounted.Contains(projectId) ? Status(projectId, probe, null) : new(projectId, false, null, null, null, null, null));
 
 
         public Task<StorageUnmountResult> UnmountAsync(Guid ownerId, Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
@@ -486,6 +490,18 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             age.Parameters.AddWithValue("ids", new[] { stuck, stale });
             await age.ExecuteNonQueryAsync(Token);
         }
+        // Before a client deletes conversations for a project's deletion it asks what would keep the project: a helper that
+        // does not answer (the deletion ends with the unmount) is named while nothing is deleted yet.
+        using (var clear = await harness.Client.GetAsync($"/api/projects/{stuck}/deletion", Token))
+            Assert.Equal(JsonValueKind.Null, JsonDocument.Parse(await clear.Content.ReadAsStringAsync(Token)).RootElement.GetProperty("blocker").ValueKind);
+        harness.Helper.StatusFailure = new StorageHelperException(StorageHelperException.Unavailable, "The storage-mount helper is unavailable: connection refused");
+        using (var blocked = await harness.Client.GetAsync($"/api/projects/{stuck}/deletion", Token))
+        {
+            var blocker = JsonDocument.Parse(await blocked.Content.ReadAsStringAsync(Token)).RootElement.GetProperty("blocker").GetString();
+            Assert.Contains("cannot be unmounted right now", blocker, StringComparison.Ordinal);
+            Assert.Contains("connection refused", blocker, StringComparison.Ordinal);
+        }
+        harness.Helper.StatusFailure = null;
         harness.Helper.FailUnmount.Add(stuck);
 
         // The pass sweeps the whole (shared) test database, so its count may include other
