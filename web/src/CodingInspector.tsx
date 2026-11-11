@@ -24,7 +24,7 @@ import { CodingIssues, PaneError, StorageOfflineNotice } from './CodingBar.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
-import { TerminalPane } from './CodingTerminals.tsx'
+import { ExecutionQuarantineNotice, TerminalPane } from './CodingTerminals.tsx'
 import { formatDateTime } from './dateTime.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
@@ -209,6 +209,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
           {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
+          {tab === 'runtime' && <ExecutionQuarantineNotice />}
           {tab === 'runtime' && props.runtime}
         </OpenFile.Provider></StorageReport.Provider>
       </div>}

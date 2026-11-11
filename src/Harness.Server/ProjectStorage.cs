@@ -252,6 +252,25 @@ internal sealed class ProjectStorage(
         finally { entry.Gate.Release(); }
     }
 
+    /// <summary>
+    /// Why the helper could not unmount this project's share now, or null: one status read without a share probe.
+    /// Asked before a project's conversations are deleted for its deletion, whose last step is the unmount, so a
+    /// helper that is down is known while nothing is deleted yet. A share that stalls is not a reason: the unmount
+    /// force-detaches it.
+    /// </summary>
+    internal async Task<string?> UnmountBlockerAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await helper.GetStatusAsync(ownerUserId, projectId, probe: false, cancellationToken);
+            return null;
+        }
+        catch (StorageHelperException failure)
+        {
+            return $"The project's share cannot be unmounted right now, which deleting the project needs: {failure.Message} Try again when the storage helper answers.";
+        }
+    }
+
     /// <summary>True when the share is mounted and answered a probe recently; asks the helper only when stale.</summary>
     internal async Task<bool> IsAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
         (await CurrentAsync(ownerUserId, projectId, cancellationToken)).IsOnline;

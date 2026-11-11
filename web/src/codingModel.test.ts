@@ -4,7 +4,7 @@ import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } 
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
   gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
-  storageSourceLabel, storageUsage, syncRequestText, tokenExpired, withPreparedMessage,
+  decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -196,4 +196,33 @@ test('a prepared request joins the draft once, after what is already written', (
   assert.equal(withPreparedMessage('  \n', text), text)
   assert.equal(withPreparedMessage('Also fix the tests.\n', text), `Also fix the tests.\n\n${text}`)
   assert.equal(withPreparedMessage(`Also fix the tests.\n\n${text}`, text), `Also fix the tests.\n\n${text}`)
+})
+
+test('finished conversations are the merged and abandoned ones; the rail remembers whether to show them', () => {
+  assert.equal(isFinishedConversation('merged', null), true)
+  assert.equal(isFinishedConversation('abandoned', null), true)
+  assert.equal(isFinishedConversation('active', { state: 'merged', number: 4 }), true)
+  assert.equal(isFinishedConversation('active', { state: 'open', number: 4 }), false)
+  assert.equal(isFinishedConversation('parked', null), false)
+  const stored = new Map<string, string>()
+  const storage = { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value) } }
+  assert.equal(readShowFinished(storage), true, 'shown until the user hides them')
+  writeShowFinished(storage, false)
+  assert.equal(stored.get(SHOW_FINISHED_KEY), 'false')
+  assert.equal(readShowFinished(storage), false)
+  writeShowFinished(storage, true)
+  assert.equal(readShowFinished(storage), true)
+  assert.equal(readShowFinished({ getItem: () => { throw new Error('blocked') } }), true)
+})
+
+test('a quarantined environment says what waits and what an Administrator must do; any other state says nothing', () => {
+  const quarantined = decodeExecutionEnvironment({ environment: { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true } })
+  assert.deepEqual(quarantined, { state: 'quarantined', reason: 'termination_unproved', operatorActionRequired: true })
+  assert.match(quarantineNotice(quarantined)!, /^Your execution environment is quarantined: its previous Pod has not been confirmed stopped\. Commands, terminals and git wait/)
+  assert.match(quarantineNotice(quarantined)!, /An Administrator must make sure that Pod has really ended/)
+  assert.match(quarantineNotice({ state: 'quarantined', reason: 'unclaimed_pod', operatorActionRequired: true })!, /an earlier server start left behind/)
+  assert.equal(quarantineNotice(decodeExecutionEnvironment({ environment: { state: 'ready', reason: null, operator_action_required: false } })), null)
+  assert.equal(quarantineNotice(null), null)
+  assert.equal(decodeExecutionEnvironment({ environment: { state: 'ready' } }), null)
+  assert.equal(decodeExecutionEnvironment({}), null)
 })

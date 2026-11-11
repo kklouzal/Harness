@@ -82,6 +82,45 @@ export function branchStatusPresentation(status: BranchStatus, pullRequest: Pick
   return { label: 'Active', tone: 'info' }
 }
 
+/** A conversation whose work is over: merged, or abandoned. The rail's "Show finished" filter hides these. */
+export const isFinishedConversation = (status: BranchStatus, pullRequest: Pick<PullRequest, 'state' | 'number'> | null): boolean =>
+  ['Merged', 'Abandoned'].includes(branchStatusPresentation(status, pullRequest).label)
+
+/** The rail's "Show finished" choice, remembered per account in this browser (a view filter, not a server setting). */
+export const SHOW_FINISHED_KEY = 'coding-rail.show-finished.v1'
+/** Shown unless the user turned it off; unreadable storage shows everything. */
+export function readShowFinished(storage: Pick<Storage, 'getItem'>): boolean {
+  try { return storage.getItem(SHOW_FINISHED_KEY) !== 'false' } catch { return true }
+}
+export function writeShowFinished(storage: Pick<Storage, 'setItem'>, shown: boolean): void {
+  try { storage.setItem(SHOW_FINISHED_KEY, String(shown)) } catch { /* The choice then lasts for this page only. */ }
+}
+
+/** GET /api/runtime `environment`: the caller's execution environment as the server's coordinator holds it. */
+export type ExecutionEnvironment = { state: string; reason: string | null; operatorActionRequired: boolean }
+
+export function decodeExecutionEnvironment(value: unknown): ExecutionEnvironment | null {
+  const environment = typeof value === 'object' && value !== null ? (value as { environment?: unknown }).environment : null
+  if (typeof environment !== 'object' || environment === null) return null
+  const { state, reason, operator_action_required: required } = environment as Record<string, unknown>
+  return typeof state === 'string' && (reason === null || typeof reason === 'string') && typeof required === 'boolean'
+    ? { state, reason, operatorActionRequired: required } : null
+}
+
+/**
+ * What a quarantined environment means and who ends it (docs/execution.md "Owner Pods"): Harness admits nothing for
+ * this account until its previous Pod is proved gone, which it keeps checking; when that cannot happen by itself
+ * (a node that is down, a Pod stuck terminating) an Administrator has to end the Pod. Null when not quarantined.
+ */
+export function quarantineNotice(environment: ExecutionEnvironment | null): string | null {
+  if (environment?.state !== 'quarantined') return null
+  const cause = environment.reason === 'unclaimed_pod' ? 'a Pod that an earlier server start left behind has not been confirmed stopped'
+    : 'its previous Pod has not been confirmed stopped'
+  return `Your execution environment is quarantined: ${cause}. Commands, terminals and git wait until it is. `
+    + 'An Administrator must make sure that Pod has really ended (bring its node back, or remove the stuck Pod from the execution namespace); '
+    + 'Harness checks again by itself and starts a fresh environment on the next use.'
+}
+
 /** The header chip of a known pull request. */
 export function pullRequestPresentation(pullRequest: PullRequest): { label: string; tone: Tone; detail: string } {
   switch (pullRequest.state) {

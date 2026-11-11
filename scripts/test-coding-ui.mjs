@@ -471,6 +471,8 @@ async function route(state, request) {
     // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
     if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
     if (!tail && method === 'DELETE') {
+      // A failure of the project's own deletion that no pre-check can know (a share that would not unmount).
+      if (state.projectDeleteFailures?.[id]) return json({ error: state.projectDeleteFailures[id] }, 503)
       if (state.projectRefusals[id]) return json({ error: state.projectRefusals[id] }, 409)
       const left = state.projectConversations[id].length
       if (left > 0) return json({ error: `The project still has ${left} conversation(s); delete them first (their deletion settles their commands and browsers).` }, 409)
@@ -543,6 +545,8 @@ async function route(state, request) {
   }
 
   // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
+  // The caller's execution environment (the Terminal and Runtime panes read it to explain a quarantine).
+  if (p === '/api/runtime') return json({ environment: state.environment ?? { state: 'ready', reason: null, operator_action_required: false } })
   if (p === '/api/commands') return json({ commands: [
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
@@ -846,6 +850,21 @@ try {
       assert.deepEqual(await rail.getByRole('list', { name: 'Projects' }).evaluate(list => [...list.children].map(child => child.getAttribute('role'))),
         state.projects.map(() => 'listitem'))
     })
+    await check('Show finished hides merged conversations, says how many, remembers the choice and brings them back', async () => {
+      const titles = () => rail.locator('.coding-row strong').allTextContents()
+      const filter = rail.getByRole('checkbox', { name: 'Show finished' })
+      assert.equal(await filter.isChecked(), true, 'everything is shown until the user hides finished conversations')
+      await filter.uncheck()
+      assert.deepEqual(await titles(), ['Add the coding UI', 'Explore the parser'])
+      const hidden = rail.getByRole('button', { name: '1 finished hidden' })
+      await hidden.waitFor()
+      // The project's count keeps the total, and the choice is stored for this account in this browser.
+      assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).locator('.count-badge').textContent(), '3')
+      assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter(key => key.endsWith(':coding-rail.show-finished.v1')).map(key => localStorage.getItem(key))), ['false'])
+      await hidden.click()
+      assert.deepEqual(await titles(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
+      assert.equal(await filter.isChecked(), true)
+    })
     await check('a project is created from a copy of an agent workspace', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
       const dialog = page.getByRole('dialog', { name: 'New project' })
@@ -1147,10 +1166,18 @@ try {
     })
     await check('deleting again finishes: the remaining conversations in order, then the project', async () => {
       delete state.deleteRefusals[c2]
+      // The project's own deletion fails once after its conversations are gone: the dialog says exactly what is left,
+      // and the plain delete finishes it.
+      state.projectDeleteFailures = { [p1]: 'The share is busy and could not be unmounted.' }
       await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).click()
       await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.getByRole('alert').getByText('All 2 conversations were deleted, but the project itself was not: The share is busy and could not be unmounted. Nothing else is lost; Delete project again finishes it.').waitFor()
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), [])
+      state.projectDeleteFailures = {}
+      await dialog.getByRole('button', { name: 'Delete project', exact: true }).click()
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
       await dialog.waitFor({ state: 'detached' })
-      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`])
+      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`, `/api/projects/${p1}`])
       await rail.getByText('Project “Harness web” deleted.').waitFor()
       assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).count(), 0)
       await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
@@ -1166,7 +1193,7 @@ try {
       assert.equal(await scratch.getByText(/This also deletes/).count(), 0)
       await scratch.getByRole('button', { name: 'Confirm delete' }).click()
       await scratch.getByRole('alert').getByText(state.projectRefusals[p2]).waitFor()
-      assert.deepEqual(deletes().slice(5), [`/api/projects/${p2}`])
+      assert.deepEqual(deletes().slice(6), [`/api/projects/${p2}`])
       await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
     })
     await check('delete project: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
@@ -1827,6 +1854,17 @@ try {
           [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
         assert.deepEqual(await shownPanel(), [expected])
       }
+    })
+    await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
+      assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
+      state.environment = { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true }
+      await inspector.getByRole('tab', { name: /Runtime/ }).click()
+      const notice = inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' })
+      await notice.waitFor()
+      assert.match(await notice.textContent(), /Commands, terminals and git wait until it is\. An Administrator must make sure that Pod has really ended \(bring its node back, or remove the stuck Pod from the execution namespace\)/)
+      await inspector.getByRole('tab', { name: /Terminal/ }).click()
+      await inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' }).waitFor()
+      state.environment = null
     })
     await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()

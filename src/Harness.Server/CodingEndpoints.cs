@@ -374,10 +374,16 @@ internal static class CodingEndpoints
     /// Before a client deletes a project's conversations in order to delete the project: whatever refuses the project's
     /// deletion regardless of them (a channel binding that targets it), so the client deletes nothing for a project that stays.
     /// </summary>
-    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, CurrentIdentity identity,
+    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, ProjectStorage projectStorage, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
-        await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is null ? ProjectNotFound()
-            : Results.Ok(new { blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken) }));
+        {
+            var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
+            if (project is null) return ProjectNotFound();
+            // A remote project's deletion ends with the unmount of its share: a helper that does not answer is known here.
+            var blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken)
+                          ?? (project.IsRemote ? await projectStorage.UnmountBlockerAsync(identity.User.Id, projectId, cancellationToken) : null);
+            return Results.Ok(new { blocker });
+        });
 
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
