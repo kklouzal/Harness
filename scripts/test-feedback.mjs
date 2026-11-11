@@ -527,6 +527,23 @@ try {
     await settingsNav.getByLabel('1 feedback awaiting review').waitFor()
   })
 
+  await check('a typed note is asked about before Close or a Settings section drops it', async () => {
+    const review = page.getByRole('region', { name: /^Bug from Fixture user/ })
+    const note = review.getByLabel('Note for Administrators')
+    const saved = await note.inputValue()
+    await note.fill(saved + ' Check the tablet layout too.')
+    await review.getByRole('button', { name: 'Close' }).click()
+    const ask = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    await ask.getByRole('button', { name: 'Keep editing' }).click()
+    assert.equal(await note.inputValue(), saved + ' Check the tablet layout too.')
+    await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name: /^Rules/ }).click()
+    await ask.getByRole('button', { name: 'Keep editing' }).click()
+    assert.equal(await note.inputValue(), saved + ' Check the tablet layout too.')
+    await review.getByRole('button', { name: 'Close' }).click()
+    await ask.getByRole('button', { name: 'Discard' }).click()
+    await review.waitFor({ state: 'detached' })
+  })
+
   await check('the overview shows the topic with its attribution and the direction verbatim; a decision reaches the submitter', async () => {
     await page.getByRole('tablist', { name: 'Feedback by review state' }).getByRole('tab', { name: /^Overview/ }).click()
     const card = page.getByRole('article', { name: 'Composer hidden on phones' })

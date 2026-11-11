@@ -25,7 +25,8 @@ const stateLabel = (kind: NativeProviderKind): string => kind.status.state === '
   ? 'Signed in when last checked'
   : kind.status.state === 'sign_in_required' ? 'Sign-in required when last checked' : 'Not checked yet'
 
-export function ProvidersPanel({ active }: { active: boolean }) {
+/** `onChanged` follows every change made here (after this panel's own reread), for the views that list providers. */
+export function ProvidersPanel({ active, onChanged }: { active: boolean; onChanged: () => void }) {
   const [providers, setProviders] = useState<AccountProviders | null>(null)
   const [plugins, setPlugins] = useState<ProviderPluginDescriptor[]>([])
   const [error, setError] = useState<string | null>(null)
@@ -53,11 +54,16 @@ export function ProvidersPanel({ active }: { active: boolean }) {
     void load(abort.signal)
     return () => abort.abort()
   }, [active, load])
+  // The cards reread after each of their changes; Chat's provider pickers and the system status follow it.
+  const reloadChanged = useCallback(async (signal?: AbortSignal) => {
+    await load(signal)
+    onChanged()
+  }, [load, onChanged])
   return <>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {!providers && !error && <p className="muted" role="status">Loading providers…</p>}
-    {providers && <DefaultChatCard providers={providers} reload={load} />}
-    {providers?.kinds.map((kind) => <NativeKindCard active={active} kind={kind} key={kind.kind} plugin={plugins.find((plugin) => plugin.type === kind.kind)} reload={load} />)}
+    {providers && <DefaultChatCard providers={providers} reload={reloadChanged} />}
+    {providers?.kinds.map((kind) => <NativeKindCard active={active} kind={kind} key={kind.kind} plugin={plugins.find((plugin) => plugin.type === kind.kind)} reload={reloadChanged} />)}
   </>
 }
 
@@ -75,7 +81,9 @@ function DefaultChatCard({ providers, reload }: { providers: AccountProviders; r
   }
   return <section aria-labelledby="account-default-chat-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Used for new conversations. It changes nothing for anyone else, and existing conversations keep their provider." title="Default for new chats" titleId="account-default-chat-title" />
-    {!instanceDefault && <p className="muted">This Harness has no shared chat service available right now. Sign in below to chat with your own Codex or Claude Code.</p>}
+    {!instanceDefault && <p className="muted">{options.some((option) => option.scope === 'instance')
+      ? 'No provider is chosen for everyone’s new conversations yet. Choose one here for yours, or sign in below to chat with your own Codex or Claude Code.'
+      : 'This Harness has no shared chat service available right now. Sign in below to chat with your own Codex or Claude Code.'}</p>}
     {personalUnavailable && <p className="warning-notice" role="alert">Your default, {personalUnavailable.name}, can no longer be used for conversations, so new conversations fail to start. Choose another provider here.</p>}
     <label>Default provider<select onChange={(event) => void choose(event.target.value)} value={personalUnavailable?.id ?? personalProviderId ?? ''}>
       <option value="">{instanceDefault ? `This Harness's default (${instanceDefault.name})` : 'None'}</option>

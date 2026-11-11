@@ -16,7 +16,7 @@ import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { McpAccountPanel } from './McpAccountPanel.tsx'
-import { useAccountMcpServersRequest } from './mcpAccountLink.ts'
+import { useAccountPanelRequest } from './accountPanelLink.ts'
 import { RulesSettings } from './RulesSettings.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
@@ -38,7 +38,9 @@ const accountPanels = [
 
 type AccountPanelId = typeof accountPanels[number]['id']
 
-export function AccountView({ active }: { active: boolean }) {
+/** `onProvidersChanged`: a change in Providers (a default, a configuration, a sign-in) that the rest of the app shows (the
+ * provider pickers, the system status), so the shell reads them again. */
+export function AccountView({ active, onProvidersChanged }: { active: boolean; onProvidersChanged: () => void }) {
   const { session } = useAccountSession()
   const [panel, setPanel] = useState<AccountPanelId>('profile')
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
@@ -65,7 +67,7 @@ export function AccountView({ active }: { active: boolean }) {
     })
   }
   const showing = (id: AccountPanelId) => active && panel === id
-  useAccountMcpServersRequest(() => setPanel('mcp'))
+  useAccountPanelRequest(select)
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
@@ -80,7 +82,7 @@ export function AccountView({ active }: { active: boolean }) {
       <WorkspaceBody className="settings-body">
         {showing('profile') && <ProfilePanel setUnsaved={setUnsaved} />}
         {showing('sessions') && <SessionsPanel />}
-        {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
+        {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} onChanged={onProvidersChanged} /></div>}
         {/* Their forms report unsaved edits as Settings' forms do; here the reports reach Account's one guard. */}
         <SettingsDirtyContext value={setUnsaved}>
           {showing('mcp') && <McpAccountPanel />}

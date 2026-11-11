@@ -15,6 +15,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 
 const REVIEW_POLL_MS = 5_000
 
@@ -83,13 +84,15 @@ function ThreadMessage({ message, frozen, current, onOpen }: { message: ReviewMe
 
 type Action = { path: string; body: object; done: string }
 
-export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onChanged, onClose, onOpen }: {
+export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onChanged, onClose, onOpen, onUnsaved }: {
   id: string
   configured: boolean
   notConfiguredReason: string | null
   onChanged: () => void
   onClose: () => void
   onOpen: (id: string) => void
+  /** Whether the panel holds typed text that is not sent or saved. */
+  onUnsaved: (unsaved: boolean) => void
 }) {
   const [detail, setDetail] = useState<FeedbackDetail | null>(null)
   const [review, setReview] = useState<FeedbackReview | null>(null)
@@ -108,6 +111,15 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
   const [reason, setReason] = useState('')
   const [note, setNote] = useState<string | null>(null)
   const ids = { message: useId(), direction: useId(), reason: useId(), note: useId() }
+  // A typed message, direction, reason or changed note is asked about before anything replaces the panel: another
+  // submission or Close (onUnsaved, to the list), another Settings section or view (the Settings guard).
+  const unsaved = message.trim() !== '' || direction.trim() !== '' || reason.trim() !== ''
+    || (note !== null && detail !== null && note !== (detail.adminNote ?? ''))
+  useReportUnsavedChanges('feedback-review', unsaved)
+  useEffect(() => {
+    onUnsaved(unsaved)
+    return () => onUnsaved(false)
+  }, [onUnsaved, unsaved])
 
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
