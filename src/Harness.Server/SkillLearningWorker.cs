@@ -177,7 +177,7 @@ internal sealed class SkillLearningWorker(
 
     internal async Task<bool> ProcessOneAsync(CancellationToken token)
     {
-        var selection = await store.SelectAsync(token);
+        var selection = await store.SelectAsync(token, CanLearnAsync);
         var job = selection.Job;
         if (job is null) return selection.MadeProgress;
         // Ends with the account's authority as well as its own time (spec 16.3), and starts only while the account has it.
@@ -193,9 +193,11 @@ internal sealed class SkillLearningWorker(
                 return true;
             }
             var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, authority);
+            // Selection passes over an owner without a usable provider; one removed or disabled since then makes
+            // this job wait like the rest of that owner's work, not fail.
             if (provider is null || !CanLearnWith(provider, adapters))
             {
-                await store.FailAsync(job, "provider_unavailable", false, token);
+                await store.DeferAsync(job, token);
                 return true;
             }
             jobProvider = provider;
@@ -352,6 +354,9 @@ internal sealed class SkillLearningWorker(
             fenced?.Dispose();
         }
     }
+
+    private async Task<bool> CanLearnAsync(Guid owner, CancellationToken token) =>
+        await providers.GetDefaultSkillLearningAsync(owner, token) is { } provider && CanLearnWith(provider, adapters);
 
     internal static string DiscoveryInput(SkillLearningState state, SkillLearningReferences references) => ModelInputJson.Serialize(new
     {
