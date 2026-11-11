@@ -3265,6 +3265,109 @@ try {
       await palette.waitFor({ state: 'detached' })
       assert.deepEqual(state.errors, [])
     })
+    await check('a Go to entry that would leave an unsaved form does nothing until Discard; Send feedback, which stays, asks nothing', async () => {
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      const name = page.getByLabel('Display name', { exact: true })
+      const writes = () => state.requests.filter((request) => request.method !== 'GET').length
+      const choose = async (text, option) => {
+        await page.keyboard.press('Control+k')
+        await search.fill(text)
+        assert.equal(await selected(), option)
+        await page.keyboard.press('Enter')
+        await palette.waitFor({ state: 'detached' })
+      }
+      const keptEditing = async (what) => {
+        await discard.getByRole('button', { name: 'Keep editing', exact: true }).click()
+        await discard.waitFor({ state: 'detached' })
+        // Long enough for a request or a view change that had only been postponed to show.
+        await page.waitForTimeout(300)
+        assert.equal(await page.locator('[data-view="account"]').count(), 1, `${what}: Account is still shown`)
+        assert.equal(new URL(page.url()).hash, '#/account')
+        assert.equal(await name.inputValue(), 'Unsaved name', `${what}: the typed name is kept`)
+      }
+      await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
+      await name.fill('Unsaved name')
+      const agentBefore = await page.evaluate(() => document.querySelector('#chat-agent')?.value)
+      const before = writes()
+
+      // An action: the conversation is not created while the question is open, nor after Keep editing.
+      await choose('new conversation', 'New conversationBeta agent')
+      await discard.waitFor()
+      assert.equal(writes(), before, 'nothing is written before the answer')
+      await keptEditing('New conversation')
+      assert.equal(writes(), before, 'Keep editing writes nothing')
+
+      // A conversation of another agent, and an agent: the Chat selection does not move behind the question.
+      await choose('alpha conv', 'Alpha conversationAlpha agent')
+      await discard.waitFor()
+      await keptEditing('a found conversation')
+      await choose('alpha agent', 'Alpha agentSwitch Chat to this agent')
+      await discard.waitFor()
+      await keptEditing('an agent')
+      assert.equal(await page.evaluate(() => document.querySelector('#chat-agent')?.value), agentBefore, 'Chat keeps its agent')
+
+      // A Settings section: Settings keeps the section it had (Runtime, from the check above).
+      await choose('rules', 'RulesSettings')
+      await discard.waitFor()
+      await keptEditing('a Settings section')
+
+      // The Cron action leaves no request behind to open the form on a later visit.
+      await choose('add cron', 'Add cron jobBeta agent')
+      await discard.waitFor()
+      await keptEditing('Add cron job')
+
+      // Send feedback opens over the view and leaves nothing: no question, and the form is as it was behind it.
+      await choose('send feedback', 'Send feedback')
+      const feedback = page.getByRole('dialog', { name: 'Send feedback' })
+      await feedback.waitFor()
+      assert.equal(await discard.count(), 0, 'an action that does not leave asks nothing')
+      await feedback.getByRole('button', { name: 'Close', exact: true }).click()
+      await feedback.waitFor({ state: 'detached' })
+      assert.equal(await name.inputValue(), 'Unsaved name')
+      assert.equal(writes(), before)
+
+      // Discard runs the whole entry: the section opens in Settings, and focus follows to the workspace.
+      await choose('rules', 'RulesSettings')
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await page.locator('.settings-navigation button[aria-current="true"]').filter({ hasText: 'Rules' }).waitFor()
+      await page.waitForFunction(() => window.location.hash === '#/settings/rules')
+      await page.waitForFunction(() => document.activeElement?.id === 'workspace')
+      assert.equal(writes(), before)
+      // And the action runs once: Discard creates the conversation the entry named.
+      await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
+      await name.fill('Unsaved again')
+      await choose('new conversation', 'New conversationBeta agent')
+      const created = page.waitForRequest((request) => request.method() === 'POST' && /\/conversations$/.test(new URL(request.url()).pathname))
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await created
+      await page.locator('[data-view="chat"]').waitFor()
+      assert.equal(writes(), before + 1, 'the conversation is created once')
+      assert.deepEqual(state.errors, [])
+    })
+    await check('Back from a Settings section with an unsaved form keeps the address on the section shown until Discard', async () => {
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.locator('.settings-navigation').getByRole('button', { name: /^Runtime/ }).click()
+      await page.waitForFunction(() => window.location.hash === '#/settings/runtime')
+      await page.locator('.settings-navigation').getByRole('button', { name: /^Rules/ }).click()
+      await page.waitForFunction(() => window.location.hash === '#/settings/rules')
+      await page.getByRole('button', { name: /Add provider/ }).first().click()
+      await page.locator('#provider-name').fill('Unsaved provider')
+      const shown = await page.evaluate(() => window.location.hash)
+      await page.goBack()
+      await discard.waitFor()
+      await page.waitForFunction((hash) => window.location.hash === hash, shown)
+      await discard.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await discard.waitFor({ state: 'detached' })
+      await page.waitForTimeout(300)
+      assert.equal(await page.evaluate(() => window.location.hash), shown, 'the address names the section that is shown')
+      assert.equal(await page.locator('#provider-name').inputValue(), 'Unsaved provider')
+      await page.goBack()
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await page.locator('#provider-name').waitFor({ state: 'detached' })
+      await page.waitForFunction((hash) => window.location.hash !== hash && window.location.hash.startsWith('#/settings/'), shown)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
 

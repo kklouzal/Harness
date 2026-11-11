@@ -188,6 +188,10 @@ export function App({ session }: { session: AccountSession }) {
   // every way of changing the view (navigation, Go to, Back and Forward, a notification) then asks once with the shared
   // "Discard unsaved changes?" dialog. Forms that keep their drafts across a view change (Agents, Channel Bindings,
   // Cron, Chat, Settings' provider and runtime forms) register none.
+  //
+  // The question gates the whole action, not only the change of view: an action that ends in another view (a palette
+  // entry that also creates a conversation, a link that also selects an agent) passes all of its steps to
+  // `whenLeaveAllowed`, so nothing of it has happened if the answer is Keep editing.
   const leaveGuards = useRef(new Set<() => boolean>())
   const registerLeaveGuard = useCallback((probe: () => boolean) => {
     leaveGuards.current.add(probe)
@@ -197,16 +201,29 @@ export function App({ session }: { session: AccountSession }) {
   const shownRouteRef = useRef(viewRouteHash(activeView))
   useLayoutEffect(() => { activeViewRef.current = activeView })
   const { confirmDiscard: confirmLeave, dialog: leaveDialog } = useDiscardConfirmation()
-  const setActiveView = useStableCallback((view: WorkspaceViewId) => {
-    const atRisk = view !== activeViewRef.current && [...leaveGuards.current].some((probe) => probe())
-    // Back/Forward already moved the address: put the shown view's address back while the question is open.
-    if (atRisk && window.location.hash !== shownRouteRef.current)
+  // True while an allowed action runs: the view changes inside it were already answered for.
+  const leaveAllowedRef = useRef(false)
+  /** Back/Forward already moved the address: puts the shown view's address back while a question is open. */
+  const restoreShownRoute = () => {
+    if (window.location.hash !== shownRouteRef.current)
       window.history.pushState(null, '', window.location.pathname + window.location.search + shownRouteRef.current)
-    confirmLeave(atRisk, () => setActiveViewNow(view))
+  }
+  /** Runs `proceed`, an action that ends in `view`: at once, or after Discard when leaving the shown view would drop a draft. */
+  const whenLeaveAllowed = useStableCallback((view: WorkspaceViewId, proceed: () => void) => {
+    const atRisk = !leaveAllowedRef.current && view !== activeViewRef.current && [...leaveGuards.current].some((probe) => probe())
+    if (atRisk) restoreShownRoute()
+    confirmLeave(atRisk, () => {
+      const nested = leaveAllowedRef.current
+      leaveAllowedRef.current = true
+      try { proceed() } finally { leaveAllowedRef.current = nested }
+    })
   })
+  const setActiveView = useStableCallback((view: WorkspaceViewId) => whenLeaveAllowed(view, () => setActiveViewNow(view)))
   // A view change removes the old view, and the question about leaving returns focus to a control that may be hidden
   // by then (the phone menu's row, a rail row behind the pane): focus that fell to <body> goes to the workspace, where
-  // navigation puts it, so the next Tab starts in the view and not at the top of the page.
+  // navigation puts it, so the next Tab starts in the view and not at the top of the page. While the next view's code
+  // is still loading, the old view is hidden, not removed, and the browser drops focus from its control only some
+  // time later: a focused control that is no longer rendered counts as lost too, whichever of the two comes first.
   const leaveQuestionOpen = leaveDialog !== null
   const focusSettledRef = useRef({ view: activeView, asking: false })
   useEffect(() => {
@@ -217,7 +234,8 @@ export function App({ session }: { session: AccountSession }) {
     let task = 0
     const frame = window.requestAnimationFrame(() => {
       task = window.setTimeout(() => {
-        if (document.activeElement === null || document.activeElement === document.body) document.getElementById('workspace')?.focus()
+        const focused = document.activeElement
+        if (focused === null || focused === document.body || focused.getClientRects().length === 0) document.getElementById('workspace')?.focus()
       }, 0)
     })
     return () => { window.cancelAnimationFrame(frame); window.clearTimeout(task) }
@@ -847,16 +865,19 @@ export function App({ session }: { session: AccountSession }) {
   }
 
   function selectView(view: WorkspaceViewId) {
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = null
-    setActiveView(view)
-    if (view === 'settings' && administrator) {
-      settingsRef.current?.open()
-      void loadProviders()
-    }
+    whenLeaveAllowed(view, () => {
+      explicitNavigationGenerationRef.current += 1
+      pendingUnsentNavigationRef.current = null
+      setActiveView(view)
+      if (view === 'settings' && administrator) {
+        settingsRef.current?.open()
+        void loadProviders()
+      }
+    })
   }
 
-  function openUnsentWork(conversationId: string, agentId: string | null) {
+  const openUnsentWork = (conversationId: string, agentId: string | null) => whenLeaveAllowed('chat', () => showUnsentWork(conversationId, agentId))
+  function showUnsentWork(conversationId: string, agentId: string | null) {
     if (!agentId || !agents.some((agent) => agent.id === agentId)) return
     const route = safeUnsentRoute(
       { agentId, conversationId },
@@ -918,7 +939,8 @@ export function App({ session }: { session: AccountSession }) {
     return () => setCronHistoryOpener(null)
   }, [])
 
-  function openChannelConversation(agentId: string, conversationId: string) {
+  const openChannelConversation = (agentId: string, conversationId: string) => whenLeaveAllowed('chat', () => showChannelConversation(agentId, conversationId))
+  function showChannelConversation(agentId: string, conversationId: string) {
     if (!agentsRef.current.some((agent) => agent.id === agentId)) {
       if (agentsRef.current.length === 0) {
         initialNotificationRouteRef.current = { agentId, conversationId }
@@ -940,14 +962,18 @@ export function App({ session }: { session: AccountSession }) {
 
   /** Settings → Rules, showing only the rules that apply to one project. */
   function openProjectRules(project: { id: string; name: string }) {
-    selectView('settings')
-    settingsRef.current?.openProjectRules(project)
+    whenLeaveAllowed('settings', () => {
+      selectView('settings')
+      settingsRef.current?.openProjectRules(project)
+    })
   }
 
   /** Settings → Connections, where Managed HTTPS and the companion hostname live. */
   function openHttpsSettings() {
-    setSettingsSection('connections')
-    selectView('settings')
+    whenLeaveAllowed('settings', () => {
+      setSettingsSection('connections')
+      selectView('settings')
+    })
   }
 
   function removeOrphanedUnsentWork(conversationId: string) {
@@ -971,12 +997,16 @@ export function App({ session }: { session: AccountSession }) {
     const restoreRoutedView = () => {
       const route = routeFromHash(window.location.hash)
       if (!route) return
-      stableSelectView(route.view)
-      if (route.settingsSection) settingsRef.current?.openSection(route.settingsSection)
+      const section = route.settingsSection
+      whenLeaveAllowed(route.view, () => {
+        stableSelectView(route.view)
+        // Settings asks about its own unsaved section form; while it does, the address stays on the section shown.
+        if (section && settingsRef.current?.openSection(section) === false) restoreShownRoute()
+      })
     }
     window.addEventListener('popstate', restoreRoutedView)
     return () => window.removeEventListener('popstate', restoreRoutedView)
-  }, [stableSelectView])
+  }, [stableSelectView, whenLeaveAllowed])
   const stableSelectAgent = useStableCallback(selectAgent)
   const stableSelectConversation = useStableCallback(selectConversation)
   const stableSwitchChatMode = useStableCallback(switchChatMode)
@@ -1012,25 +1042,29 @@ export function App({ session }: { session: AccountSession }) {
   }, [])
   const paletteDestinations = useMemo((): PaletteDestination[] => {
     if (!paletteOpen) return []
-    // Once the dialog has returned focus to its opener, focus follows the navigation to the workspace.
-    const then = (run: () => void) => () => { run(); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) }
+    // Every entry that ends in a view goes through the one question about leaving, as a whole. Once the dialog has
+    // returned focus to its opener, focus follows the navigation to the workspace.
+    const to = (view: WorkspaceViewId, run: () => void) => () => whenLeaveAllowed(view, () => {
+      run()
+      window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
+    })
     return [
-      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: then(() => stableSelectView(view)) })),
+      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: to(view, () => stableSelectView(view)) })),
       ...(selectedAgent ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
-        run: then(() => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
+        run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
       ...(cronAgent ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
-        run: then(() => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
+        run: to('cron', () => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
         keywords: conversation.projectId ? 'coding' : 'chat',
-        run: then(() => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
+        run: to('chat', () => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
       })),
       ...agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: agent.id === selectedAgentId ? 'Current agent' : 'Switch Chat to this agent',
-        run: then(() => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
+        run: to('chat', () => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
       ...(administrator ? paletteSettingsSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
-        run: then(() => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
+        run: to('settings', () => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
       { id: 'help:shortcuts', group: 'Help', label: 'Keyboard shortcuts', detail: 'Help', keywords: 'keys hotkeys',
-        run: then(() => {
+        run: to('help', () => {
           stableSelectView('help')
           // Help loads on first use: wait (about two seconds at most) for the section before scrolling to it.
           let frames = 0
@@ -1042,13 +1076,16 @@ export function App({ session }: { session: AccountSession }) {
           window.requestAnimationFrame(reveal)
         }) },
     ]
-  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent])
+  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
   // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
   const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
     decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({
       id: `conversation:${hit.id}`, group: 'Conversations', label: hit.title, detail: hit.agentName, keywords: hit.projectId ? 'coding' : 'chat',
-      run: () => { stableOpenChannelConversation(hit.agentId, hit.id); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) },
-    })), [stableOpenChannelConversation])
+      run: () => whenLeaveAllowed('chat', () => {
+        stableOpenChannelConversation(hit.agentId, hit.id)
+        window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
+      }),
+    })), [stableOpenChannelConversation, whenLeaveAllowed])
   const openToast = useCallback((notification: HarnessNotification) => {
     stableOpenChannelConversation(notification.agentId, notification.conversationId)
     setToasts((current) => current.filter((item) => item.id !== notification.id))

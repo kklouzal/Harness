@@ -105,8 +105,9 @@ export type SettingsWorkspaceHandle = {
   open(): void
   /** Show Settings → Rules limited to the global rules and one project's rules. */
   openProjectRules(project: RulesProjectFilter): void
-  /** Show one Settings section, closing any open provider (the "Go to" palette). */
-  openSection(section: SettingsSection): void
+  /** Show one Settings section, closing any open provider (the "Go to" palette, Back and Forward). False when the
+   * shown form holds unsaved edits: the switch then waits for the answer to "Discard unsaved changes?". */
+  openSection(section: SettingsSection): boolean
 }
 
 export type RulesProjectFilter = { id: string; name: string }
@@ -158,8 +159,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
   const openSection = useStableCallback((section: SettingsSection) => {
-    if (section === 'channels' || section === 'mcp') settings.openSettingsRegistry(section)
-    else settings.openSettingsSection(section)
+    return section === 'channels' || section === 'mcp' ? settings.openSettingsRegistry(section) : settings.openSettingsSection(section)
   })
   useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection }), [open, openProjectRules, openSection])
   // Which shared providers are down now, for their cards: read each time Settings is shown, and only when there is a
@@ -678,8 +678,12 @@ function useSettingsController({
   // Leaving Settings unmounts the shown section, so the forms that reported go with it: the shell asks once, in place
   // of a section-switch question still open here. The provider and runtime drafts are owned here and survive the visit.
   useLeaveGuard(() => unsavedFormsRef.current.size > 0, dismissDiscard)
-  /** Runs a switch that unmounts the shown form, after asking when that form holds unsaved edits. */
-  const leavingForm = (proceed: () => void) => confirmDiscard(hasUnsavedChanges(), () => { unsavedFormsRef.current.clear(); proceed() })
+  /** Runs a switch that unmounts the shown form, after asking when that form holds unsaved edits; false when it asked. */
+  const leavingForm = (proceed: () => void): boolean => {
+    const asking = hasUnsavedChanges()
+    confirmDiscard(asking, () => { unsavedFormsRef.current.clear(); proceed() })
+    return !asking
+  }
 
   function openProjectRules(project: RulesProjectFilter) {
     openSettingsSection('rules')
