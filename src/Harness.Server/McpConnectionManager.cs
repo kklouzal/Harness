@@ -449,7 +449,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             scopes => stepUp is null ? scopes
                 : (scopes ?? []).Union(stepUp.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal).ToArray());
         IMcpSession session;
-        var secrets = stored?.Secrets().ToArray() ?? [];
+        // An account's own sign-in is a consuming owner's: its failure text never names the address it was not given.
+        var secrets = SecretsOf(entry, server, stored?.Secrets());
         try
         {
             var pinned = server.ProtocolEra is { } era && era != "2026-07-28" ? era : null;

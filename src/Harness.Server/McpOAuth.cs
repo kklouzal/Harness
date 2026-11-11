@@ -333,10 +333,12 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         _ = flow.Completion.ContinueWith(completed => _ = completed.Exception, CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
         // The SDK reaches the browser step after discovery and registration, all within the connect timeout.
-        var ready = await Task.WhenAny(flow.UrlReady.Task, flow.Completion,
-            Task.Delay(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds + 5), token));
-        if (ready == flow.UrlReady.Task) return new(flow.Id, flow.UrlReady.Task.Result, flow.ExpiresAt);
-        if (ready == flow.Completion)
+        var deadline = Task.Delay(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds + 5), token);
+        var ready = await Task.WhenAny(flow.UrlReady.Task, flow.Completion, deadline);
+        if (flow.UrlReady.Task.IsCompletedSuccessfully) return new(flow.Id, flow.UrlReady.Task.Result, flow.ExpiresAt);
+        // A connection that ended before the browser step settles the flow, which cancels UrlReady just before
+        // Completion finishes: either one arriving first means the same, and Completion holds the outcome.
+        if (ready != deadline)
         {
             try { await flow.Completion; } // Rethrows the connection failure.
             catch (OperationCanceledException) when (!token.IsCancellationRequested)

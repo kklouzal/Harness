@@ -938,4 +938,42 @@ public sealed class McpMultiUserPostgreSqlTests
         await PostgresTestSupport.DeleteUsers(Cs, admin.Id);
         Assert.Equal(1L, await ScalarAsync<long>("SELECT count(*) FROM mcp_servers WHERE id=@id", ("id", replacement)));
     }
+
+    // A per-account server (docs/mcp.md#per-account-credentials): the account signing in for itself is a consuming owner,
+    // who is never given the server's address. A sign-in that fails must not name it either, in the answer to the
+    // start or in the account's own view afterwards. (The protected-resource document here names another resource,
+    // which the client refuses with a message that quotes both addresses.)
+    [PostgreSqlFact]
+    public async Task AnAccountsOwnSignInFailureNeverNamesTheServersAddress()
+    {
+        var admin = await AccountAsync("signin-admin", AccountRoles.Administrator);
+        var alice = await AccountAsync("signin-alice", AccountRoles.User);
+        await using var authorization = await McpOAuthAuthorizationServer.StartAsync();
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026,
+            configure: app => authorization.Protect(app, () => new Uri("https://another-resource.example/mcp"), null));
+        await using var factory = Host([admin, alice]);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        var created = await JsonAsync(await adminClient.PostAsJsonAsync("/api/mcp/servers", new
+        {
+            name = "wrongresource",
+            url = reference.Url.AbsoluteUri,
+            authKind = "oauth",
+            credentialMode = "per_account",
+            allowPrivateNetwork = true,
+            connectTimeoutSeconds = 10
+        }), HttpStatusCode.Created);
+        var id = created.GetProperty("id").GetGuid();
+
+        using var started = await aliceClient.PostAsJsonAsync($"/api/account/mcp-credentials/{id}/oauth/start", new { }, Token);
+        var answer = await started.Content.ReadAsStringAsync(Token);
+        // The connection ended before the browser step: the answer is the connection's failure, not an unexpected error.
+        Assert.True(started.StatusCode == HttpStatusCode.BadGateway, $"{(int)started.StatusCode} {answer}");
+        Assert.DoesNotContain(reference.Url.Authority, answer, StringComparison.OrdinalIgnoreCase);
+        var own = await (await aliceClient.GetAsync("/api/account/mcp-credentials", Token)).Content.ReadAsStringAsync(Token);
+        Assert.Contains("wrongresource", own, StringComparison.Ordinal);
+        Assert.DoesNotContain(reference.Url.Authority, own, StringComparison.OrdinalIgnoreCase);
+        // The failure itself is still told (what happened, without where).
+        Assert.Contains("[redacted]", answer + own, StringComparison.Ordinal);
+    }
 }
