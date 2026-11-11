@@ -1,13 +1,15 @@
 // Standalone view components in Chromium (development React, StrictMode) with
 // isolated HTTP fixtures. Never contacts a live service. Each check reports
 // separately so a regression run names every failed contract.
+// HARNESS_VIEWS_ONLY=<regex> runs only the scenarios whose name matches (while developing; not a gate), and
+// HARNESS_VIEWS_SCREENSHOTS=<dir> saves the states a scenario names with shot().
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
-import { fixtureRoutes } from './session-test-fixture.mjs'
+import { fixtureRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -114,10 +116,32 @@ function hold() {
   return { promise, release: () => { held.delete(release); release() } }
 }
 
-async function scenario(name, view, fixture, routes, body, { fakeClock = false } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+const only = process.env.HARNESS_VIEWS_ONLY ? new RegExp(process.env.HARNESS_VIEWS_ONLY) : null
+const screenshots = process.env.HARNESS_VIEWS_SCREENSHOTS || null
+// Event streams as fake sources the scenario drives (window.__streams.emit), as test-history-windows does.
+function fakeEventSources() {
+  const sources = []
+  window.EventSource = class extends EventTarget {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+    constructor(url) { super(); this.url = url; this.readyState = 1; sources.push(this); queueMicrotask(() => this.onopen?.(new Event('open'))) }
+    close() { this.readyState = 2 }
+  }
+  window.__streams = { emit(type, value) {
+    let delivered = 0
+    for (const source of sources) if (source.readyState === 1 && source.url.includes(`/conversations/${value.conversationId}/`)) {
+      source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) })); delivered++
+    }
+    return delivered
+  } }
+}
+
+async function scenario(name, view, fixture, routes, body, { fakeClock = false, viewport = { width: 1280, height: 900 }, eventStreams = false } = {}) {
+  if (only && !only.test(name)) return
+  const page = await browser.newPage({ viewport })
   page.setDefaultTimeout(10_000)
   if (fakeClock) await page.clock.install()
+  if (eventStreams) { await page.addInitScript(installFetchEventStreams); await page.addInitScript(fakeEventSources) }
+  const shot = async (label) => { if (screenshots) await page.screenshot({ path: `${screenshots}/${label}.png` }) }
   const problems = []
   page.on('pageerror', (error) => problems.push('page error: ' + error.message))
   page.on('console', (message) => {
@@ -153,7 +177,7 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false }
     try { await fn(); results.push({ check: `${name}: ${label}`, passed: true }) }
     catch (error) { results.push({ check: `${name}: ${label}`, passed: false, error: error.message.split('\n').slice(0, 8).join(' | ') }) }
   }
-  try { await body({ page, requests, check }) }
+  try { await body({ page, requests, check, shot }) }
   finally {
     await check('no page errors, React errors, or unexpected requests', () => assert.deepEqual(problems, []))
     for (const release of [...held]) release()
@@ -1141,6 +1165,210 @@ try {
       assert.notEqual(await page.locator('#cron-thinking').getAttribute('aria-invalid'), 'true')
     })
   })
+
+  // A saved job's runs: when it runs next (in the viewer's time zone, named), a run on request, its transcript, and
+  // the states in which nothing will run (provider on hold, a one-shot already admitted).
+  const cronJob = (n, overrides = {}) => ({ id: `33333333-3333-4333-8333-33333333330${n}`, ownerUserId: 'fixture-user-id', agentId, prompt: `Scheduled prompt ${n}`,
+    intervalSeconds: 86_400, maxRunDurationSeconds: 3_600, isolated: false, oneShot: false, nextRunAt: '2026-10-02T16:00:00Z', pending: false, revision: 3,
+    createdAt: stamp, updatedAt: stamp, providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, lastRun: null,
+    conversationId: `44444444-4444-4444-8444-44444444440${n}`, held: null, oneShotAdmitted: false, ...overrides })
+  const cronRun = (status, overrides = {}) => ({ id: '55555555-5555-4555-8555-555555555501', status, createdAt: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z',
+    completedAt: status === 'succeeded' || status === 'failed' ? '2026-10-01T16:03:00Z' : null, error: status === 'failed' ? 'Provider call failed.' : null,
+    scheduledFor: '2026-10-01T16:00:00Z', cancellationRequestedAt: null, timedOutAt: null, ...overrides })
+  const cronRuns = { jobs: [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
+    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') })], posts: [] }
+  const cronConversation = cronRuns.jobs[0].conversationId
+  const cronRunId = cronRuns.jobs[0].lastRun.id
+  const cronSnapshot = { conversationId: cronConversation, agentId, messages: [
+    { id: '66666666-6666-4666-8666-666666666601', conversationId: cronConversation, runId: cronRunId, runSequence: 0, role: 'user', content: 'Scheduled prompt 1', createdAt: '2026-10-01T16:00:00Z' },
+    { id: '66666666-6666-4666-8666-666666666602', conversationId: cronConversation, runId: cronRunId, runSequence: 1, role: 'assistant', content: 'The nightly build is green.', createdAt: '2026-10-01T16:03:00Z' }],
+  runs: [{ id: cronRunId, ownerUserId: 'fixture-user', conversationId: cronConversation, status: 'succeeded', createdAt: '2026-10-01T16:00:00Z',
+    startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, promptTokens: null, completionTokens: null, totalTokens: null,
+    cachedPromptTokens: null, cacheWritePromptTokens: null, providerId, providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }],
+  reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [] }
+  // A run that ended by asking the user (ask_user): the job conversation's pending question, which only Run history shows.
+  const cronQuestionTool = { id: '77777777-7777-4777-8777-777777777701', ownerUserId: 'fixture-user', agentId, conversationId: cronConversation, runId: cronRunId,
+    sequence: 1, runSequence: 1, providerCallId: 'call-ask', providerTurnId: null, providerToolName: 'ask_user', command: 'ask_user', status: 'succeeded',
+    stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: '2026-10-01T16:02:00Z', startedAt: '2026-10-01T16:02:00Z', completedAt: '2026-10-01T16:02:01Z',
+    question: { id: 'question-cron', prompt: 'The build is red. Open an issue?', allowMultiple: false, allowCustomResponse: false,
+      choices: [{ id: 'yes', label: 'Open an issue', description: null }, { id: 'no', label: 'Leave it', description: null }] } }
+  const cronQuestionSnapshot = { ...cronSnapshot, toolExecutions: [cronQuestionTool],
+    messages: [cronSnapshot.messages[0], { ...cronSnapshot.messages[1], runSequence: 2, content: 'The build is red. Open an issue?' }] }
+  const cronRunsRoutes = async (request, raw) => {
+    if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: cronRuns.jobs }
+    if (request.path === `/api/conversations/${cronConversation}/pending-question`) {
+      return { json: { question: cronRuns.question ?? null } }
+    }
+    if (request.method === 'DELETE' && request.path === `/api/conversations/${cronConversation}/pending-question/${cronQuestionTool.id}`) {
+      cronRuns.posts.push('dismissed'); cronRuns.question = null
+      return { status: 204, body: '' }
+    }
+    if (request.method === 'POST' && request.path === `/api/conversations/${cronConversation}/turns`) {
+      const body = raw.postDataJSON()
+      cronRuns.posts.push(body)
+      if (cronRuns.refuseAnswer) { cronRuns.refuseAnswer = false; return { status: 409, json: { error: 'The job is busy; try again.' } } }
+      cronRuns.question = null
+      return { status: 202, json: {} }
+    }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.method === 'POST' && request.path.endsWith('/run')) {
+      cronRuns.posts.push(request.path)
+      const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
+      job.pending = true
+      return { status: 204, body: '' }
+    }
+    if (request.method === 'PUT' && request.path.startsWith('/api/cron-jobs/')) {
+      const body = raw.postDataJSON(), job = cronRuns.jobs.find((item) => request.path.endsWith(item.id))
+      cronRuns.posts.push(body)
+      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}) })
+      return { json: job }
+    }
+    return null
+  }
+  await scenario('Cron job runs', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
+    async ({ page, check, shot }) => {
+      const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+      const row = (n) => rail.getByRole('button', { name: new RegExp(`Scheduled prompt ${n}`) })
+      const localTime = (value) => page.evaluate((instant) => new Date(instant).toLocaleString(undefined,
+        { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }), value)
+      await check('each job says when it runs next, or why nothing will run', async () => {
+        await row(1).waitFor()
+        const lines = (n) => row(n).locator('small').allTextContents()
+        const next = await page.evaluate(() => new Date('2026-10-02T16:00:00Z').toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+        assert.deepEqual(await lines(1), ['Last run succeeded', `Every 1d · next ${next} · continuous`])
+        assert.deepEqual(await lines(2), ['Awaiting first run', `Every 1d · next ${next} · continuous`])
+        assert.deepEqual(await lines(3), ['On hold: provider unavailable', 'Every 1d · continuous'])
+        assert.deepEqual(await lines(4), ['Last run succeeded', 'One-shot · no further runs · continuous'])
+        // Nothing a row says is cut off.
+        assert.deepEqual(await rail.locator('.cron-job-row small').evaluateAll((items) => items.filter((item) => item.scrollWidth > item.clientWidth).map((item) => item.textContent)), [])
+        await shot('cron-desktop-list')
+      })
+      await check('the next run is shown in the browser\'s time zone with the zone named', async () => {
+        await row(1).click()
+        const meta = `Next run ${await localTime('2026-10-02T16:00:00Z')}`
+        await page.getByText(meta, { exact: true }).waitFor()
+        assert.match(meta, /\d{1,2}:\d{2}.* \S+$/)
+        await page.getByText(`Scheduled ${await localTime('2026-10-01T16:00:00Z')}`, { exact: true }).waitFor()
+        await shot('cron-desktop-editor')
+      })
+      await check('Run history shows the job\'s transcript read-only and returns to the schedule', async () => {
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        const banner = page.getByRole('region', { name: 'Run history' })
+        await banner.waitFor()
+        await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
+          .catch(async () => { throw new Error('no stream for the job conversation') })
+        const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
+        await transcript.getByText('The nightly build is green.').waitFor()
+        assert.match(await banner.textContent(), /Run history:\s*Scheduled prompt 1Finished/)
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        assert.equal(await page.locator('textarea').count(), 0)
+        await shot('cron-desktop-history')
+        // Keyboard: the banner takes the focus the opening button lost, and Back returns it to that button.
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Run history')
+        await page.keyboard.press('Tab')
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Back to schedule')
+        await page.keyboard.press('Enter')
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Scheduled prompt 1')
+        await page.waitForFunction(() => document.activeElement?.id === 'cron-run-history')
+      })
+      await check('Run now requests one run, says so, and waits for it instead of offering another', async () => {
+        await page.getByRole('button', { name: 'Run now', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Run requested. It starts within a few seconds; the schedule is unchanged.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [`/api/cron-jobs/${cronRuns.jobs[0].id}/run`])
+        await page.getByText(/· one occurrence waiting$/).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        assert.match(await row(1).textContent(), /One run waiting/)
+      })
+      await check('a job that has not run offers Run now and no history; a changed next run is saved as an instant', async () => {
+        await row(2).click()
+        await page.getByText('This job has not run yet.', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run history', exact: true }).count(), 0)
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isEnabled(), true)
+        const field = page.getByLabel('Next run')
+        const shown = await page.evaluate(() => { const d = new Date('2026-10-02T16:00:00Z'); const p = (n) => String(n).padStart(2, '0')
+          return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}` })
+        assert.equal(await field.inputValue(), shown)
+        await field.fill('2020-01-01T09:00')
+        await page.getByText('Next run must be in the future.', { exact: true }).waitFor()
+        const next = await page.evaluate(() => { const d = new Date(Date.now() + 3 * 86_400_000); d.setHours(9, 0, 0, 0); const p = (n) => String(n).padStart(2, '0')
+          return { local: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T09:00`, instant: d.toISOString() } })
+        await field.fill(next.local)
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.equal(cronRuns.posts[0].nextRunAt, next.instant)
+        await page.getByText(`Next run ${await localTime(next.instant)}`, { exact: true }).waitFor()
+      })
+      await check('an unchanged next run is not sent, so an edit keeps the schedule', async () => {
+        cronRuns.posts.length = 0
+        await page.locator('#cron-prompt').fill('Scheduled prompt 2, revised')
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.equal('nextRunAt' in cronRuns.posts[0], false)
+      })
+      await check('a question the job asked is answered from its run history, and a refused answer can be sent again', async () => {
+        cronRuns.question = cronQuestionTool
+        cronRuns.posts.length = 0
+        await row(1).click()
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        await page.getByRole('region', { name: 'Run history' }).waitFor()
+        await page.waitForFunction((snapshot) => window.__streams.emit('conversation-state', snapshot) === 1, cronQuestionSnapshot)
+        const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
+        const card = transcript.getByRole('article', { name: 'Assistant question' })
+        const choice = card.getByRole('radio', { name: /Open an issue/ })
+        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
+        await shot('cron-desktop-question')
+        cronRuns.refuseAnswer = true
+        await choice.check()
+        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
+        await page.getByRole('alert').filter({ hasText: 'The job is busy; try again.' }).waitFor()
+        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
+        await choice.check()
+        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
+        await card.getByRole('status').filter({ hasText: 'Response queued' }).waitFor()
+        assert.equal(cronRuns.posts.length, 2)
+        assert.deepEqual([cronRuns.posts[1].answerToQuestionId, typeof cronRuns.posts[1].requestId, cronRuns.posts[1].content.includes('Open an issue')],
+          [cronQuestionTool.id, 'string', true])
+        assert.notEqual(cronRuns.posts[0].requestId, cronRuns.posts[1].requestId)
+        assert.equal(await page.getByRole('alert').count(), 0)
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      })
+      await check('a job on hold says why and cannot be run; an admitted one-shot has no next run', async () => {
+        await row(3).click()
+        await page.getByText(/^On hold until its provider is available · scheduled /).waitFor()
+        assert.deepEqual(await rail.locator('.cron-job-row[aria-current="true"] strong').allTextContents(), ['Scheduled prompt 3'])
+        const run = page.getByRole('button', { name: 'Run now', exact: true })
+        assert.equal(await run.isDisabled(), true)
+        assert.match(await run.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /provider is disabled or no longer used for chat/)
+        await shot('cron-desktop-held')
+        await row(4).click()
+        await page.getByText('No further runs: this one-shot job is removed once its work settles', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        assert.equal(await page.getByLabel('Next run').isDisabled(), true)
+      })
+    }, { eventStreams: true })
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') })]
+  await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
+    async ({ page, check, shot }) => {
+      await check('the editor, its run controls and the run history fit a phone without sideways scrolling', async () => {
+        // A phone shows one pane: the job list is behind the pane switch, and choosing a job returns to the editor.
+        await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+        const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+        await shot('cron-phone-list')
+        await rail.getByRole('button', { name: /Scheduled prompt 1/ }).click()
+        await page.getByRole('button', { name: 'Run now', exact: true }).scrollIntoViewIfNeeded()
+        await shot('cron-phone-editor')
+        const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        assert.equal(await overflow(), 0)
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        await page.getByRole('region', { name: 'Run history' }).waitFor()
+        await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
+        await page.getByText('The nightly build is green.').waitFor()
+        await shot('cron-phone-history')
+        assert.equal(await overflow(), 0)
+      })
+    }, { eventStreams: true, viewport: { width: 390, height: 844 } })
 
   const sourceId = '77777777-7777-4777-8777-777777777777'
   await scenario('Memory index panel', 'memory-index', { agentId }, (request) => request.path === `/api/agents/${agentId}/memory-index`

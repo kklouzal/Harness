@@ -3,7 +3,10 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { captureEditRevision, latestRequestGuard } from './appState.ts'
-import { acknowledgedCronJobPath, cronAgentRequestIsCurrent, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, mergeCronJobSnapshot } from './cronJobs.ts'
+import {
+  acknowledgedCronJobPath, cronAgentRequestIsCurrent, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, localDateTimeInputValue,
+  mergeCronJobSnapshot, validateCronNextRun,
+} from './cronJobs.ts'
 import { AcknowledgedResponseError, ApiError, type ApiResponseAcknowledgement } from './appApi.ts'
 import { nodeWriteField } from './nodes.ts'
 
@@ -26,11 +29,13 @@ const names = [
   'setMutatingJobId', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
   'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setNodeId', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
+  'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryOpen',
+  'validateCronNextRun', 'localDateTimeInputValue',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
 ${source.slice(editStart, editEnd)}
 ${source.slice(start, end)}
-return { save, cancel, remove, refreshJobs };
+return { save, cancel, remove, refreshJobs, runNow };
 }`, { mode: 'strip' })
 const create = new Function(js + '\nreturn create;')() as (env: Record<string, unknown>) => {
   save(event: { preventDefault(): void }): Promise<void>
@@ -63,11 +68,12 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
     isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
-    promptEdited: true, saveAttempted: false,
+    promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyOpen: false,
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,
-    maximumDurationError: null, selectionErrorTarget: 'cron-provider',
+    maximumDurationError: null, nextRunError: null, selectionErrorTarget: 'cron-provider',
+    validateCronNextRun, localDateTimeInputValue,
     selectedJob: mode === 'edit' ? job(selected) : null, nodeWriteField,
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
     AcknowledgedResponseError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
@@ -413,3 +419,45 @@ for (const mode of ['create', 'edit'] as const) {
     assert.match(f.state.error, /revision conflict/)
   })
 }
+
+test('cron next run: sent as an instant only after the user changed the field; Run now posts to the job and reports the request', async () => {
+  const bodyOf = (f: ReturnType<typeof fixture>) => JSON.parse(String(f.pending[0].init?.body))
+  // Reopening a job fills the field with its next run, which an ordinary edit must not send back.
+  const untouched = fixture('edit')
+  void untouched.render().save({ preventDefault() {} })
+  assert.equal('nextRunAt' in bodyOf(untouched), false)
+
+  const chosen = fixture('edit')
+  const later = new Date(Date.now() + 3 * 3_600_000)
+  later.setSeconds(0, 0)
+  chosen.state.nextRun = localDateTimeInputValue(later)
+  chosen.state.nextRunEdited = true
+  void chosen.render().save({ preventDefault() {} })
+  assert.equal(bodyOf(chosen).nextRunAt, later.toISOString())
+
+  // Cleared by the user: nothing is sent, so the server's rule applies.
+  const cleared = fixture('create')
+  cleared.state.nextRunEdited = true
+  void cleared.render().save({ preventDefault() {} })
+  assert.equal('nextRunAt' in bodyOf(cleared), false)
+
+  const run = fixture('edit')
+  const handlers = create({ ...run.refs, ...run.state, agent: { id: 'agent-a' }, cronAgentRequestIsCurrent, latestRequestGuard, decodeCronJobs,
+    mergeCronJobSnapshot, request: (path: string, init?: RequestInit) => new Promise((resolve, reject) => {
+      run.pending.push({ path, init, acknowledgement: { status: 204, location: null }, resolve, reject })
+    }),
+    ...Object.fromEntries(['setMutatingJobId', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading'].map((name) => [name, (value: unknown) => {
+      const key = name[3].toLowerCase() + name.slice(4)
+      run.state[key] = typeof value === 'function' ? (value as (current: unknown) => unknown)(run.state[key]) : value
+    }])) }) as unknown as { runNow(job: Record<string, unknown>): Promise<void> }
+  const requested = handlers.runNow(job('job-a'))
+  assert.deepEqual([run.pending[0].path, run.pending[0].init?.method, run.state.mutatingJobId], ['/api/cron-jobs/job-a/run', 'POST', 'job-a'])
+  run.pending[0].resolve(undefined)
+  await flush()
+  assert.equal(run.state.notice, 'Run requested. It starts within a few seconds; the schedule is unchanged.')
+  // The list is read again at once, so the waiting occurrence shows without the idle poll's minute.
+  assert.equal(run.pending[1].path, '/api/agents/agent-a/cron-jobs')
+  run.pending[1].resolve([{ ...job('job-a'), pending: true }])
+  await requested
+  assert.deepEqual([run.state.jobs[0].pending, run.state.mutatingJobId, run.state.error], [true, null, null])
+})

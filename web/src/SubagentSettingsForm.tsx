@@ -1,6 +1,6 @@
 // Settings → Runtime → Subagents: the instance-wide subagent limits (Administrators; docs/execution.md#subagents).
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, failureText, jsonRequest } from './appApi.ts'
+import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { decodeSubagentSettings, subagentLimits, subagentSettingsError, type SubagentLimit, type SubagentSettings } from './subagentSettings.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -16,16 +16,21 @@ export function SubagentSettingsForm() {
   const [busy, setBusy] = useState(true)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // Offered after a failed load, and after a save refused because another Administrator saved first: reads the limits again.
+  const [reloadOffered, setReloadOffered] = useState(false)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     const controller = new AbortController()
+    setBusy(true); setError(null); setReloadOffered(false)
     api<unknown>(PATH, { signal: controller.signal }).then(value => {
       const settings = decodeSubagentSettings(value)
       setSaved(settings); setDraft(draftOf(settings))
     }).catch((reason: unknown) => {
-      if (!controller.signal.aborted) setError(failureText(reason, 'The subagent settings could not be loaded.'))
+      if (controller.signal.aborted) return
+      setError(failureText(reason, 'The subagent settings could not be loaded.')); setReloadOffered(true)
     }).finally(() => { if (!controller.signal.aborted) setBusy(false) })
     return () => controller.abort()
-  }, [])
+  }, [attempt])
   const invalid = draft ? subagentSettingsError(draft) : null
   const save = async (event: FormEvent) => {
     event.preventDefault()
@@ -37,6 +42,7 @@ export function SubagentSettingsForm() {
       setSaved(settings); setDraft(draftOf(settings)); setStatus('Saved.')
     } catch (reason) {
       setError(failureText(reason, 'The subagent settings could not be saved.'))
+      setReloadOffered(reason instanceof ApiError && reason.status === 409)
     } finally { setBusy(false) }
   }
   return (
@@ -48,11 +54,13 @@ export function SubagentSettingsForm() {
         <label htmlFor={`subagent-${limit.key}`}>{limit.label}</label>
         <div className="settings-input-suffix"><input aria-describedby={`subagent-${limit.key}-help`} disabled={busy} id={`subagent-${limit.key}`}
           max={limit.maximum} min={limit.zeroAllowed ? 0 : limit.minimum} step="1" type="number" value={draft[limit.key]}
-          onChange={event => { setDraft({ ...draft, [limit.key]: event.target.value }); setStatus(null); setError(null) }} /><span>{limit.unit}</span></div>
+          onChange={event => { setDraft({ ...draft, [limit.key]: event.target.value }); setStatus(null); if (!reloadOffered) setError(null) }} /><span>{limit.unit}</span></div>
         <small id={`subagent-${limit.key}-help`}>{limit.help}</small>
       </div>)}
       {draft && invalid && <p className="field-error" role="alert">{invalid}</p>}
       {error && <p className="error" role="alert">{error}</p>}
+      {reloadOffered && <div className="form-actions"><button className="secondary-button" disabled={busy} onClick={() => { setStatus(null); setAttempt(value => value + 1) }} type="button">
+        {draft ? 'Reload saved limits' : 'Retry'}</button></div>}
       {status && <p className="muted" role="status">{status}</p>}
       {draft && <div className="form-actions"><button disabled={busy || Boolean(invalid)} type="submit">{busy ? 'Saving…' : 'Save subagent limits'}</button></div>}
     </form>

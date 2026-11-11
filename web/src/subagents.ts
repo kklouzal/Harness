@@ -128,7 +128,12 @@ export function isSubagentList(value: unknown, parentConversationId: string): va
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))
 }
 
+/** Queued or running: work that will report by itself (what Main waits for). */
 export const isActiveSubagent = (status: MainStatus): boolean => status === 'queued' || status === 'running'
+
+/** The server's active states (docs/execution.md "States"): queued, running and waiting. A waiting member has not ended;
+ * it holds its place in the team until a reply or its own subagents' reports resume it. */
+export const isLiveSubagent = (status: MainStatus): boolean => isActiveSubagent(status) || status === 'waiting'
 
 /**
  * Main's entry: the parent's active run, else waiting while a listed child still works (its report will resume the

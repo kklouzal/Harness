@@ -3,12 +3,12 @@ import test from 'node:test'
 import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
-  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isSubagentList, isSubagentTool, mainStatus,
+  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, isSubagentTool, mainStatus,
   subagentBranchLabel, subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
 import {
-  MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessagesPath, withNewestPage, withOlderPage, type TeamMessage,
+  MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessagesPath, withNewestPage, withOlderPage, type TeamMessage, teamMessageTime,
 } from './teamMessages.ts'
 
 const parent = 'conversation-a'
@@ -210,6 +210,11 @@ test('Main reports its own run, waits while children work, and is idle before an
   assert.equal(isActiveSubagent('queued'), true)
 })
 
+test('a waiting member is live (the server\'s active states), though Main does not wait for it', () => {
+  for (const status of ['queued', 'running', 'waiting'] as const) assert.equal(isLiveSubagent(status), true, status)
+  for (const status of ['finished', 'failed', 'cancelled', 'retired', 'idle'] as const) assert.equal(isLiveSubagent(status), false, status)
+})
+
 test('entries label status and explain waiting', () => {
   assert.equal(subagentStatusLabel('finished'), 'Finished')
   assert.equal(subagentStatusLabel('retired'), 'Retired')
@@ -298,4 +303,13 @@ test('subagent settings decode their bounded limits and validate a draft', () =>
   for (const teamTokenBudget of ['1', '49999', '50000001', '-1', '1e5', ''])
     assert.equal(subagentSettingsError({ ...draft, teamTokenBudget }),
       'Team token budget per turn must be a whole number 0 (unlimited) or from 50,000 to 50,000,000.', teamTokenBudget)
+})
+
+test('a team message shows its time, and its date too when it is from another day', () => {
+  const now = new Date('2026-11-11T18:00:00Z')
+  assert.equal(teamMessageTime('2026-11-11T16:05:00Z', now, 'en-US', 'America/Phoenix'), '09:05 AM')
+  assert.equal(teamMessageTime('2026-11-10T16:05:00Z', now, 'en-US', 'America/Phoenix'), 'Nov 10, 09:05 AM')
+  // The day is the viewer's: 05:30 UTC on the 11th is still the 10th in Phoenix.
+  assert.equal(teamMessageTime('2026-11-11T05:30:00Z', now, 'en-US', 'America/Phoenix'), 'Nov 10, 10:30 PM')
+  assert.equal(teamMessageTime('2026-11-11T05:30:00Z', now, 'en-US', 'UTC'), '05:30 AM')
 })

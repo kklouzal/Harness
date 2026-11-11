@@ -358,6 +358,13 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+  // Stop subagent (SubagentViews.tsx): cancels one run; state.cancelFailure refuses it once.
+  const cancelled = /^\/api\/runs\/([0-9a-f-]{36})\/cancel$/.exec(p)
+  if (cancelled && method === 'POST') {
+    state.cancelledRuns = [...state.cancelledRuns ?? [], cancelled[1]]
+    if (state.cancelFailure) { const failure = state.cancelFailure; state.cancelFailure = null; return json({ error: failure }, 503) }
+    return json({ id: cancelled[1], status: 'cancelled' })
+  }
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
@@ -2083,6 +2090,31 @@ try {
       await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
       await shot('subagents-desktop-drilldown')
     })
+    await check('subagents: Stop subagent cancels only the shown child’s run, reports a failure, and goes when the run ends', async () => {
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      const stop = banner.getByRole('button', { name: 'Stop subagent', exact: true })
+      assert.match(await stop.getAttribute('title'), /Stops only this subagent’s current run/)
+      state.cancelFailure = 'The run could not be cancelled right now.'
+      await stop.click()
+      await banner.getByRole('alert').filter({ hasText: 'The run could not be cancelled right now.' }).waitFor()
+      assert.equal(await stop.isEnabled(), true)
+      await stop.click()
+      await banner.getByRole('button', { name: 'Stopping…', exact: true }).waitFor()
+      assert.equal(await banner.getByRole('alert').count(), 0)
+      // Both requests named the child's run, never the parent's.
+      assert.deepEqual(state.cancelledRuns, [subagentIds.running, subagentIds.running])
+      await shot('subagents-desktop-stopping')
+      // The fixture's child keeps running (later checks follow its live transcript); a child with no active run offers no Stop.
+      await entry(page, 'Lexer tests').click()
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Lexer tests').waitFor()
+      await subagentEvents(page, childConversations.finished)
+      await emitState(childConversations.finished, agentA)
+      assert.equal(await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: /Stop/ }).count(), 0)
+      await entry(page, 'Parser audit').click()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+    })
     await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
       const match = `/conversations/${childConversations.running}/events`
       const problem = page.locator('.subagent-view-problem')
@@ -2197,7 +2229,9 @@ try {
       const status = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-status')
       assert.equal(await status('token-probe-5').getAttribute('title'), 'Asked grammar-check-4 a question and waits for its reply.')
       assert.equal(await status('grammar-check-4').getAttribute('title'), 'Waits for the reports of its own subagents.')
-      assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 3 active · \S+ \/ \S+ tok$/)
+      // Waiting members are active (the server's states): they are counted and not dimmed as ended ones are.
+      assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 5 active · \S+ \/ \S+ tok$/)
+      assert.deepEqual(await list.locator('.subagent-entry.finished .subagent-handle').allTextContents(), ['lexer-tests-2'])
       // Keyboard order is the tree's flat order.
       await entry(page, 'Main').focus()
       for (const expected of ['fuzz-run-6', 'docs-sweep-3', 'parser-audit-1', 'grammar-check-4']) {
@@ -2219,7 +2253,7 @@ try {
       assert.equal(await list.getByRole('toolbar').count(), 0, 'the members are replaced')
       const board = panel.getByRole('region', { name: /^Board/ }), direct = panel.getByRole('region', { name: /^Messages/ })
       await board.locator('.team-message').nth(2).waitFor()
-      const metas = (region) => region.locator('.team-message-meta').evaluateAll(items => items.map(item => item.textContent.replace(/\d\d:\d\d.*$/, '').trim()))
+      const metas = (region) => region.locator('.team-message-meta').evaluateAll(items => items.map(item => [...item.childNodes].filter(node => node.nodeName !== 'TIME').map(node => node.textContent).join('').trim()))
       assert.deepEqual(await metas(board), ['#1parser-audit-1', '#2lexer-tests-2 (retired)reply to #1', '#3Main'])
       assert.deepEqual(await metas(direct), ['grammar-check-4→ to Main, parser-audit-1'])
       assert.equal(await direct.locator('.team-message-body').textContent(), 'Rule 12 is ambiguous;\nsee the second alternative.')
@@ -2270,6 +2304,25 @@ try {
       await emitState(plain, agentA)
       await page.waitForTimeout(200)
       assert.equal(teamReads().length, 4, 'no reads while the view is closed')
+    })
+    await check('team: once every member has retired the list is gone, and a transcript link still opens the team messages', async () => {
+      // While the list (with its Team messages tab) is shown, the links do not repeat it.
+      assert.equal(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count(), 0)
+      delete state.subagents[plain]
+      await emitState(plain, agentA)
+      await list.waitFor({ state: 'detached' })
+      const link = page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).first()
+      await link.click()
+      const panel = page.getByRole('tabpanel')
+      await panel.locator('.team-message', { hasText: 'Rule 13 is clear.' }).waitFor()
+      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents none active')
+      await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'tab' && document.activeElement.textContent === 'Team messages')
+      assert.equal(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count(), 0)
+      // Members shows Main alone; closing the view (Members) removes the list again and the links offer it once more.
+      await list.getByRole('tab', { name: 'Members' }).click()
+      await list.waitFor({ state: 'detached' })
+      assert.ok(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count() > 0)
+      await shot('team-desktop-retired-links')
     })
     await check('team: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -2489,6 +2542,13 @@ try {
         display: getComputedStyle(element).display, width: innerWidth }))
       assert.ok(box.right <= box.width + 0.5 && box.display === 'flex' && box.scroll, JSON.stringify(box))
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      // Inside a chip nothing overlaps: the status with its retirement time has its own row above the usage.
+      const chips = await strip.locator('.subagent-entry').evaluateAll(items => items.map(element => {
+        const box = (selector) => element.querySelector(selector).getBoundingClientRect()
+        const status = box('.subagent-status'), usage = box('.subagent-usage'), rate = box('.subagent-rate'), own = element.getBoundingClientRect()
+        return [status.bottom <= usage.top + 0.5, status.right <= own.right + 0.5, usage.right <= rate.left + 0.5, rate.right <= own.right + 0.5]
+      }))
+      assert.deepEqual(chips, chips.map(() => [true, true, true, true]), 'status above usage, usage left of the rate, all inside the chip')
       await shot(`subagents-phone-${width}-list`)
       await entry(page, 'Lexer tests').scrollIntoViewIfNeeded()
       await entry(page, 'Lexer tests').click()

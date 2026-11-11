@@ -100,3 +100,13 @@ export function withOlderPage(current: TeamMessagePage, page: TeamMessagePage): 
 /** At most MAX_KEPT_TEAM_MESSAGES, the newest; the view offers no older page once it holds that many. */
 const bounded = (page: TeamMessagePage): TeamMessagePage => page.items.length <= MAX_KEPT_TEAM_MESSAGES ? page
   : { items: page.items.slice(page.items.length - MAX_KEPT_TEAM_MESSAGES), hasMore: true }
+
+/** A message's time for the list: the time alone on the viewer's current day, with the date before it on any other
+ * (a team can run past midnight, and its transcript is read on later days). */
+export function teamMessageTime(value: string, now: Date, locale?: string | string[], timeZone?: string): string {
+  const date = new Date(value)
+  const zone = timeZone ? { timeZone } : {}
+  const day = (item: Date) => item.toLocaleDateString('en-CA', zone)
+  const time = date.toLocaleTimeString(locale ?? [], { hour: '2-digit', minute: '2-digit', ...zone })
+  return day(date) === day(now) ? time : `${date.toLocaleDateString(locale ?? [], { month: 'short', day: 'numeric', ...zone })}, ${time}`
+}

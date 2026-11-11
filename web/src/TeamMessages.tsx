@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
 import {
-  MAIN_SENDER, MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessagesPath, withNewestPage, withOlderPage,
+  MAIN_SENDER, MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessageTime, teamMessagesPath, withNewestPage, withOlderPage,
   type TeamMessage, type TeamMessagePage,
 } from './teamMessages.ts'
 
@@ -13,7 +13,7 @@ const COLLAPSED_CHARACTERS = 600
 const COLLAPSED_LINES = 8
 
 const participant = (name: string) => name === MAIN_SENDER ? 'Main' : name
-const timeOf = (value: string) => new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const timeOf = (value: string) => teamMessageTime(value, new Date())
 
 function MessageBody({ body }: { body: string }) {
   const [expanded, setExpanded] = useState(false)
@@ -34,7 +34,7 @@ function MessageItem({ message }: { message: TeamMessage }) {
           {message.replyTo !== null && <span>reply to #{message.replyTo}</span>}</>
         : <>{message.kind === 'task' && <span className="team-message-kind">Task</span>}{sender}
           <span><span aria-hidden="true">→ </span><span className="visually-hidden">to </span>{message.recipients.map(participant).join(', ')}</span></>}
-      <time dateTime={message.createdAt}>{timeOf(message.createdAt)}</time>
+      <time dateTime={message.createdAt} title={new Date(message.createdAt).toLocaleString()}>{timeOf(message.createdAt)}</time>
     </p>
     <MessageBody body={message.body} />
   </li>

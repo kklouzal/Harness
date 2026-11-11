@@ -3150,6 +3150,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const mainSubagentStatus = mainStatus(latestRun, activeRun, listedSubagents?.items ?? [])
   const mainSubagentRate = latestRun?.providerMetrics?.derivedOutputTokensPerSecond ?? null
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
+  const teamListShown = Boolean(listedSubagents || shownSubagent || teamViewOpen)
   const selectSubagent = useStableCallback((subagent: Subagent | null) => {
     const conversationId = selectedConversationIdRef.current
     setViewedSubagent(subagent && conversationId
@@ -3171,8 +3172,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         ? read(`toolExecutionId=${encodeURIComponent(selector.toolExecutionId)}`)
         : (await Promise.all(selector.subagentIds.map(id => read(`subagent=${encodeURIComponent(id)}`)))).flat(),
       open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
+      // The team list carries the Team messages tab; without a listed member (all retired) the links offer it instead.
+      showTeam: teamListShown ? null : () => {
+        if (selectedConversationIdRef.current !== parent) return
+        setTeamOpen(true)
+        window.requestAnimationFrame(() => document.querySelector<HTMLElement>('.subagent-list-tabs [aria-selected="true"]')?.focus())
+      },
     }
-  }, [selectSubagent, selectedConversationId, selectedConversationIdRef])
+  }, [selectSubagent, selectedConversationId, selectedConversationIdRef, setTeamOpen, teamListShown])
   const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
   const stableStageMcpAttachments = useStableCallback(stageMcpAttachments)
   // The transcript's "Attach" on MCP resource links: servers still in this conversation's selection only.
