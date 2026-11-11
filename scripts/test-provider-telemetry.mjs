@@ -316,7 +316,7 @@ try {
   await inspector.getByText('No stderr output.', { exact: true }).waitFor()
   checks.push('Unreadable output tails warn without fabricating empty output; legacy availability stays unknown')
   await inspector.getByRole('button', { name: 'Cancel', exact: true }).click()
-  await inspector.getByRole('status').filter({ hasText: 'Cancellation was acknowledged' }).waitFor()
+  await inspector.getByRole('status').filter({ hasText: 'The cancellation was accepted. The command was not run again.' }).waitFor()
   assert.equal(jobCancellationCount, 1)
   assert.equal(await inspector.getByRole('button', { name: 'Cancel', exact: true }).count(), 0)
   checks.push('Background cancellation retains its acknowledged terminal receipt despite invalid optional metadata and sends one POST')
