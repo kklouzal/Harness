@@ -27,6 +27,11 @@ CREATEDB for that). The database, roles and extension match the Kubernetes test 
 database harness_test owned by the LOGIN role harness_test (NOBYPASSRLS), the
 NOLOGIN role harness_test_runtime granted to it, and the vector extension.
 
+Runs that ended without that cleanup (killed, crashed) leave their databases behind on the
+tmpfs; every start drops those of runs no longer alive. A live run holds a shared advisory
+lock on its name (TestDatabase), so its objects are never taken. The start reports the free
+tmpfs space and refuses to run below MIN_FREE_MIB.
+
 --remove deletes the container and its data.
 
 Override: HARNESS_LOCAL_TEST_POSTGRES_CONTAINER (default: harness-local-test-postgres)
@@ -56,7 +61,7 @@ else
   docker run --detach --name "$container" --label "$LABEL=1" \
     --label "harness.test-password=$password" \
     --publish 127.0.0.1::5432 \
-    --tmpfs /var/lib/postgresql/data:rw,size=8g \
+    --tmpfs /var/lib/postgresql/data:rw,size=16g \
     --shm-size 1g \
     --env POSTGRES_PASSWORD="$password" \
     "$IMAGE" \
@@ -92,17 +97,64 @@ ALTER ROLE harness_test CREATEDB;
 SELECT 'CREATE DATABASE harness_test_template OWNER harness_test'
 WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'harness_test_template') \gexec
 SQL
+# Each class database is created from a template with the WAL_LOG strategy, so a full suite writes its whole size
+# (about 5 GiB) through the WAL. The default 1 GiB max_wal_size let that WAL take over a GiB of the tmpfs on top of the
+# databases themselves. Durability is off anyway, so frequent checkpoints are cheap. Reloadable, so this also applies to
+# a container created before it.
+psql_admin --dbname postgres <<'SQL' >/dev/null
+ALTER SYSTEM SET max_wal_size = '128MB';
+ALTER SYSTEM SET min_wal_size = '32MB';
+SELECT pg_reload_conf();
+SQL
 for database in harness_test harness_test_template; do
   psql_admin --dbname "$database" <<'SQL' >/dev/null
 CREATE EXTENSION IF NOT EXISTS vector;
 SQL
 done
 
+# Leftovers of runs that ended without their cleanup trap (SIGKILL, a crashed or stopped gate). Every object a run
+# creates is named after it (lrun_<12 hex>, then _<suffix>), and the test process holds a shared advisory lock on
+# that name from before it creates any of them until it exits; the lock goes with its session, so a dead run holds
+# none. Taking the lock exclusively here therefore succeeds only for a run no process of which is alive, and holding
+# it while dropping keeps a run that reuses the name (blocked on its shared lock) from racing the drop. Runs of
+# checkouts without the lock are named local_<hex> and are never swept: they cannot be told from live ones.
+psql_admin --dbname harness_test <<'SQL' >/dev/null
+CREATE TEMPORARY TABLE stale_runs AS
+SELECT DISTINCT substring(name FROM '^lrun_[0-9a-f]{12}') AS run
+FROM (SELECT datname::text AS name FROM pg_database UNION ALL SELECT nspname::text FROM pg_namespace) AS objects
+WHERE name ~ '^lrun_[0-9a-f]{12}(_|$)';
+DELETE FROM stale_runs WHERE NOT pg_try_advisory_lock(hashtext('harness-test-run'), hashtext(run));
+SELECT format('DROP SCHEMA IF EXISTS %I CASCADE', nspname) FROM pg_namespace
+WHERE substring(nspname FROM '^lrun_[0-9a-f]{12}') IN (SELECT run FROM stale_runs) \gexec
+SELECT format('DROP DATABASE IF EXISTS %I WITH (FORCE)', datname) FROM pg_database
+WHERE substring(datname FROM '^lrun_[0-9a-f]{12}') IN (SELECT run FROM stale_runs) \gexec
+SELECT pg_advisory_unlock_all();
+SQL
+
+# Each test class's database (a copy of the migrated template, 19 MiB new and more once used) lives until its run
+# ends: a full suite peaked at 6565 MiB (262 class databases, 2026-11-11), so the tmpfs is 16 GiB (memory is used only
+# as it fills), room for two full suites at once; a container created before that has 8 GiB. A filtered run needs far
+# less. Below MIN_FREE_MIB not even a small run fits, so it stops here with the reason instead of failing mid-run.
+readonly MIN_FREE_MIB=1024 FULL_SUITE_MIB=6656
+IFS=' ' read -r size_mib free_mib < <(docker exec "$container" df -P -m /var/lib/postgresql/data | awk 'NR == 2 { print $2, $4 }')
+[[ "$free_mib" =~ ^[0-9]+$ ]] || die 'could not read the free space of the test PostgreSQL data directory'
+printf 'test PostgreSQL %s: %s MiB of %s MiB free\n' "$container" "$free_mib" "$size_mib" >&2
+if (( free_mib < FULL_SUITE_MIB )); then
+  legacy="$(psql_admin --dbname postgres --tuples-only --no-align <<'SQL'
+SELECT count(*) || ' databases, ' || coalesce(sum(pg_database_size(datname)) / 1048576, 0) || ' MiB'
+FROM pg_database WHERE datname ~ '^local_[0-9a-f]{12}_'
+SQL
+)"
+  printf 'warning: a full backend suite needs about %s MiB; other live runs hold the rest. Runs of checkouts that predate the stale-run sweep (local_*): %s.%s\n' \
+    "$FULL_SUITE_MIB" "$legacy" "$( (( size_mib < 16384 )) && printf ' This container has the old %s MiB tmpfs; --remove (with no run active) recreates it with 16 GiB.' "$size_mib")" >&2
+fi
+(( free_mib >= MIN_FREE_MIB )) || die "only $free_mib MiB free on the test PostgreSQL tmpfs (need $MIN_FREE_MIB MiB); wait for other runs to finish, or run scripts/with-local-test-postgres --remove when none is running"
+
 port="$(docker port "$container" 5432/tcp | head -n 1)"
 port="${port##*:}"
 [[ "$port" =~ ^[0-9]+$ ]] || die 'could not resolve the container port'
 
-schema="local_$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
+schema="lrun_$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')"
 cleanup() {
   # The suite's per-class schemas share this prefix; '_' is escaped so it matches only itself.
   psql_admin --dbname harness_test --set schema="$schema" <<'SQL' >/dev/null 2>&1 || true

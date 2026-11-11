@@ -37,6 +37,12 @@ internal static class TestDatabase
     private const string TemplateSetting = "HARNESS_TEST_TEMPLATE_DATABASE";
     private static readonly Lazy<string?> RunTemplate = new(CreateRunTemplate);
     private static readonly HashSet<string> Migrated = new(StringComparer.Ordinal);
+    // scripts/with-local-test-postgres names each run lrun_<12 hex> and, on every start, drops the objects of runs
+    // whose name no session holds this lock on. Held (shared: several processes may share a run) from before this
+    // process creates anything until it exits, on a connection of its own; the lock ends with the session, so a killed
+    // run's objects become reclaimable and a live run's never are.
+    private static NpgsqlConnection? _runLease;
+    internal const string RunLeaseSql = "SELECT pg_advisory_lock_shared(hashtext('harness-test-run'), hashtext(@run))";
 
     // Fixtures log in as the schema owner, which row-level security does not bind, while all application
     // code assumes the restricted serving role, as production logs in as it. So every PostgreSQL test
@@ -73,6 +79,15 @@ internal static class TestDatabase
         // Room for the per-class suffix within PostgreSQL's 63-byte identifiers.
         if (schema.Length > 40 || !System.Text.RegularExpressions.Regex.IsMatch(schema, "^[a-z_][a-z0-9_]*$"))
             throw new InvalidOperationException("HARNESS_TEST_SCHEMA must be a lowercase identifier of at most 40 characters.");
+        if (System.Text.RegularExpressions.Regex.IsMatch(schema, "^lrun_[0-9a-f]{12}$"))
+        {
+            var lease = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(raw) { Pooling = false }.ConnectionString);
+            lease.Open();
+            using var hold = new NpgsqlCommand(RunLeaseSql, lease);
+            hold.Parameters.AddWithValue("run", schema);
+            hold.ExecuteNonQuery();
+            _runLease = lease;
+        }
         using (var connection = new NpgsqlConnection(raw))
         {
             connection.Open();
@@ -100,9 +115,17 @@ internal static class TestDatabase
         return builder.ConnectionString;
     }
 
-    /// <summary>The run's per-class schema names: the base, an underscore, and a digest of the class name.</summary>
+    // Several test processes can share one base name: parallel loops inside one wrapper, or runs without a wrapper,
+    // which all use harness_suite. Each class name and template is also this process's, or one process's start (which
+    // drops a same-named leftover) and end would drop the copies another process is still using.
+    private static readonly string ProcessTag = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(3));
+
+    /// <summary>
+    /// This process's per-class schema names: the base, this process's tag, and a digest of the class name, each
+    /// after an underscore (at most 60 bytes).
+    /// </summary>
     internal static string ClassSchemaName(string baseSchema, string testClass) =>
-        baseSchema + "_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(testClass)))[..12];
+        baseSchema + "_" + ProcessTag + "_" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(testClass)))[..12];
 
     private static string CreateClassSchema(string baseConnection, string testClass)
     {
@@ -157,7 +180,7 @@ internal static class TestDatabase
             return null;
         var builder = new NpgsqlConnectionStringBuilder(baseConnection);
         var schema = builder.SearchPath!.Split(',')[0];
-        var name = schema + "_t";
+        var name = schema + "_" + ProcessTag + "_t";
         using (var connection = new NpgsqlConnection(baseConnection))
         {
             connection.Open();
