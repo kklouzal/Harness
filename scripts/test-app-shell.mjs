@@ -244,6 +244,13 @@ function pageSetup() {
       else if (current.child !== current.alternate.child) for (let child = current.child; child; child = child.sibling) visit(child) } }
 }
 
+// Waits (up to 5 s) for something this process observes, such as a request reaching its route handler: the page can
+// show an action's effect before the handler that records its request has run.
+async function eventually(predicate) {
+  for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50))
+  assert.ok(predicate())
+}
+
 async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: error.stack ?? String(error) }) }
 }
@@ -732,9 +739,14 @@ try {
       const before = requested(/reasoning-messages\/content/).length
       await page.locator('[data-transcript-history] .reasoning-bubble summary').nth(1).click()
       await page.locator('[data-transcript-history] .reasoning-bubble[aria-busy="true"]').getByText('Loading reasoning\u2026').waitFor()
+      // The row shows its loading state as the read starts; the read is counted once it reaches the fixture.
+      await eventually(() => requested(/reasoning-messages\/content/).length > before)
       assert.equal(requested(/reasoning-messages\/content/).length, before + 1)
+      const aborted = page.waitForEvent('requestfailed', { predicate: (request) => new URL(request.url()).pathname.endsWith('/reasoning-messages/content') })
       await page.getByRole('button', { name: 'Empty conversation' }).click()
       await page.getByText('No messages yet.').waitFor()
+      // The abort reaches this process on its own schedule, not with the page's empty state: wait for it.
+      await aborted
       release()
       await page.waitForTimeout(200)
       assert.deepEqual(state.failed.filter((failure) => failure.path.endsWith('/reasoning-messages/content')),
@@ -3521,10 +3533,6 @@ try {
     }
     const rows = (tab) => tab.page.locator('.queued-turn-list li')
     const rowTexts = (tab) => rows(tab).evaluateAll((items) => items.map((item) => item.querySelector('.queued-turn-preview').textContent.trim()))
-    const eventually = async (predicate) => {
-      for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50))
-      assert.ok(predicate())
-    }
     const mutations = (tab) => tab.state.requests.filter((request) => request.method !== 'GET' && /\/(queue(\/[^/]+)?|turns|steer)$/.test(request.path))
       .map((request) => `${request.method} ${request.path.split('/').slice(4).join('/')}`)
 
