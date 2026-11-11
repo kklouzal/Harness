@@ -238,7 +238,7 @@ function SessionsPanel() {
   const others = sessions?.filter((session) => !session.current).length ?? 0
   return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
-      description="Ending a session signs out that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
+      description="Signing a session out ends it in that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
     {sessions?.length === 0 && <p className="muted">No active sessions are recorded.</p>}
@@ -253,14 +253,14 @@ function SessionsPanel() {
         <td data-label="Actions" className="devices-actions">
           {session.current
             ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
-            : <ConfirmButton className="danger-button" confirmLabel="Confirm end session" disabled={busy} label={`End session from ${formatLocalDateTime(session.createdAt)}`} message="End this session? That browser is signed out at its next request."
-              onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be ended.')}>End</ConfirmButton>}
+            : <ConfirmButton className="danger-button" confirmLabel="Confirm sign out" disabled={busy} label={`Sign out the session from ${formatLocalDateTime(session.createdAt)}`} message="Sign this session out? That browser is signed out at its next request."
+              onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be signed out.')}>Sign out</ConfirmButton>}
         </td>
       </tr>)}</tbody>
     </table>}
     {others > 0 && <div className="form-actions">
       <ConfirmButton className="danger-button" confirmLabel="Confirm sign out others" disabled={busy} message="Sign out every other browser? This one stays signed in."
-        onConfirm={() => void act(() => api<unknown>('/api/account/sessions/revoke-others', { method: 'POST' }), 'The other sessions could not be ended.')}>Sign out other sessions</ConfirmButton>
+        onConfirm={() => void act(() => api<unknown>('/api/account/sessions/revoke-others', { method: 'POST' }), 'The other sessions could not be signed out.')}>Sign out other sessions</ConfirmButton>
     </div>}
   </section>
 }

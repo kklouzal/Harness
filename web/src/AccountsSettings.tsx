@@ -207,11 +207,11 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
         {account.state === 'active' && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={busy} label={`Disable ${account.username}`} message={`Disable ${account.username}? It is signed out, stops admitting work and cannot sign in until reactivated. Nothing is deleted.`}
           onConfirm={() => void act(() => post('disable'), 'The account could not be disabled.')}>Disable</ConfirmButton>}
         {account.state === 'disabled' && <button disabled={busy} onClick={() => void act(() => post('reactivate'), 'The account could not be reactivated.')} type="button">Reactivate</button>}
-        {(account.state === 'active' || account.state === 'disabled') && <ConfirmButton className="danger-button" confirmLabel="Confirm end sessions" disabled={busy} label={`End all sessions of ${account.username}`} message={`End every browser session of ${account.username}?${self ? ' That includes this one.' : ''} Durable work keeps running.`}
+        {(account.state === 'active' || account.state === 'disabled') && <ConfirmButton className="danger-button" confirmLabel="Confirm sign out everywhere" disabled={busy} label={`Sign out ${account.username} everywhere`} message={`Sign ${account.username} out of every browser?${self ? ' That includes this one.' : ''} Durable work keeps running.`}
           onConfirm={() => void act(async () => {
             const { revoked } = await request<{ revoked: number }>(accountPaths.account(account.id, 'sessions/revoke'), { method: 'POST' })
-            setNotice(`${revoked} ${revoked === 1 ? 'session' : 'sessions'} ended.`)
-          }, 'The sessions could not be ended.')}>End all sessions</ConfirmButton>}
+            setNotice(`${revoked} ${revoked === 1 ? 'session' : 'sessions'} signed out.`)
+          }, 'The sessions could not be signed out.')}>Sign out everywhere</ConfirmButton>}
         {account.state !== 'deleting' && <ConfirmButton confirmLabel={`Confirm make ${account.role === 'User' ? 'Administrator' : 'User'}`} disabled={busy} label={`Change role of ${account.username}`}
           message={account.role === 'User'
             ? `Make ${account.username} an Administrator? It can then manage this Harness's shared configuration and accounts, though never read another account's private content.`

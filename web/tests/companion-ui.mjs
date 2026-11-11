@@ -570,10 +570,29 @@ try {
       assert.deepEqual(s.writes.at(-1).body, { acceptFingerprint: hostPrint })
       assert.equal(await page.getByRole('textbox', { name: 'Public key for homelab' }).inputValue(), `${sshPublicKey} harness:homelab`)
       await page.locator('.https-certificate-details').getByText(hostPrint).waitFor()
+      // Pinned, but the key was refused: neither the status nor the rail calls the host Ready.
+      const sshStatus = page.getByRole('region', { name: 'Status' }).locator('.status-chip')
+      assert.equal(await sshStatus.innerText(), 'Key refused')
+      const sshRailRow = page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ })
+      assert.match(await sshRailRow.evaluate((row) => row.textContent), /Key refused/)
       s.sshAuth = 'ok'
       await page.getByRole('button', { name: 'Test connection' }).click()
       await page.getByText('Connected and authenticated as admin@172.16.8.1:22.').waitFor()
+      await sshStatus.filter({ hasText: 'Ready' }).waitFor()
       assert.deepEqual(s.sshTests, [null, hostPrint, null])
+      // Unsaved edits to the host are asked about before another pane replaces them; Keep editing leaves both as they were.
+      await page.locator('.ssh-host-form').getByLabel('Notes').fill('Half-written note')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
+      await discard.getByRole('button', { name: 'Discard' }).click()
+      await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
+      // A clean form asks nothing.
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.getByRole('button', { name: 'Test connection' }).waitFor()
+      assert.equal(await discard.count(), 0)
       // A pinned host presenting another key: the old pin is named beside the new one.
       s.sshPresented = otherPrint
       await page.getByRole('button', { name: 'Test connection' }).click()

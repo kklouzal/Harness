@@ -50,6 +50,7 @@ import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
@@ -72,7 +73,12 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
   const [listError, setListError] = useState<string | null>(null)
   const [supportError, setSupportError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
-  const [pane, setPane] = useState<Pane>({ kind: 'list' })
+  const [pane, setPaneNow] = useState<Pane>({ kind: 'list' })
+  // A half-written SSH host is asked about before another pane replaces it, as Agents and Channel Bindings ask.
+  const sshDirty = useRef(false)
+  const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  const setPane = (next: Pane) => confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
   const [removing, setRemoving] = useState<string | null>(null)
   const paneRef = useRef(pane)
   paneRef.current = pane
@@ -116,7 +122,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
     setActionError(null)
     try {
       await request<void>(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' })
-      setPane((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
+      setPaneNow((current) => current.kind === 'device' && current.id === id ? { kind: 'list' } : current)
     } catch (failure) {
       setActionError(failureText(failure, 'This could not be removed.'))
     } finally {
@@ -159,7 +165,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
         meta={pane.kind === 'list' ? 'Computers where this Harness can run tools.' : pane.kind === 'ssh-keys' ? 'Keys Harness signs in to your SSH hosts with.' : undefined}
       />
       <WorkspaceBody className="settings-body devices-body">
-        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} state={ssh} />}
+        {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setSshDirty} state={ssh} />}
         {/* Device read failures belong to the device panes; SshContent reports its own. */}
         {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
         {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
@@ -183,6 +189,7 @@ export function DevicesView({ openHttpsSettings, request = api }: { openHttpsSet
         />}
       </WorkspaceBody>
     </WorkspaceContent>
+    {discardDialog}
   </WorkspaceFrame>
 }
 

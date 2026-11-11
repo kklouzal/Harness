@@ -114,8 +114,13 @@ export function SshRail({ inventory, pane, select }: { inventory: SshInventory |
 export const sshPaneTitle = (pane: SshPane, inventory: SshInventory | null): string =>
   pane.kind === 'ssh-keys' ? 'SSH keys' : pane.kind === 'ssh-add' ? 'Add SSH host' : inventory?.hosts.find((host) => host.id === pane.id)?.name ?? 'SSH host'
 
-/** The content for an SSH pane. */
-export function SshContent({ pane, state, request, select }: { pane: SshPane; state: SshInventoryState; request: Request; select: (pane: SshPane) => void }) {
+/**
+ * The content for an SSH pane. `setDirty` tells the owner whether a host form holds unsaved edits, so it can ask before
+ * a change of pane discards them; `select` is the owner's guarded change of pane.
+ */
+export function SshContent({ pane, state, request, select, setDirty }: {
+  pane: SshPane; state: SshInventoryState; request: Request; select: (pane: SshPane) => void; setDirty: (dirty: boolean) => void
+}) {
   const { inventory, error, reload } = state
   const loadError = error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void reload()} type="button">Retry</button></div>
   if (!inventory) return <>{loadError}{!error && <p className="muted" role="status">Loading SSH hosts…</p>}</>
@@ -124,10 +129,10 @@ export function SshContent({ pane, state, request, select }: { pane: SshPane; st
     <p className="muted">Keys and hosts can still be listed and edited, but keys cannot be created and hosts cannot be tested.</p>
   </section>
   if (pane.kind === 'ssh-keys') return <>{loadError}{notice}<SshKeys inventory={inventory} reload={reload} request={request} select={select} /></>
-  if (pane.kind === 'ssh-add') return <>{loadError}{notice}<SshAddHost inventory={inventory} request={request} select={select} state={state} /></>
+  if (pane.kind === 'ssh-add') return <>{loadError}{notice}<SshAddHost inventory={inventory} request={request} select={select} setDirty={setDirty} state={state} /></>
   const host = inventory.hosts.find((item) => item.id === pane.id)
   if (!host) return <>{loadError}<WorkspaceEmptyState description="It was deleted. Choose another from the list." title="SSH host not found" /></>
-  return <>{loadError}{notice}<SshHostDetails available={inventory.available} host={host} key={host.id} keys={inventory.keys} request={request} select={select} state={state} /></>
+  return <>{loadError}{notice}<SshHostDetails available={inventory.available} host={host} key={host.id} keys={inventory.keys} request={request} select={select} setDirty={setDirty} state={state} /></>
 }
 
 function CopyField({ label, value }: { label: string; value: string }) {
@@ -382,12 +387,13 @@ const editableEqual = (a: SshHost, b: SshHost, keys: SshKey[]) => JSON.stringify
  * becomes the base without touching the draft; one that changed the settings replaces an untouched draft and
  * otherwise leaves the old revision, so the save reports the conflict instead of overwriting.
  */
-function SshHostForm({ host, keys, submitLabel, submit, select }: {
+function SshHostForm({ host, keys, submitLabel, submit, select, setDirty }: {
   host: SshHost | null
   keys: SshKey[]
   submitLabel: string
   submit: (draft: SshHostDraft, expectedRevision: number | undefined) => Promise<FieldErrors | null>
   select: (pane: SshPane) => void
+  setDirty: (dirty: boolean) => void
 }) {
   const [base, setBase] = useState(host)
   const [draft, setDraft] = useState(() => sshHostDraft(host, keys))
@@ -396,6 +402,11 @@ function SshHostForm({ host, keys, submitLabel, submit, select }: {
   const [serverErrors, setServerErrors] = useState<FieldErrors>({})
   const [saving, setSaving] = useState(false)
   const id = useId()
+  // Unsaved edits are the owner's to protect when the pane changes; a form that is gone holds none.
+  useEffect(() => {
+    setDirty(edited)
+    return () => setDirty(false)
+  }, [edited, setDirty])
   if (host && base && host !== base && host.revision > base.revision) {
     if (editableEqual(host, base, keys)) setBase(host)
     else if (!edited) { setBase(host); setDraft(sshHostDraft(host, keys)) }
@@ -474,13 +485,15 @@ function hostRefusalErrors(failure: unknown, fallback: string): FieldErrors {
     : refusal.message, { cause: failure })
 }
 
-function SshAddHost({ inventory, request, state, select }: { inventory: SshInventory; request: Request; state: SshInventoryState; select: (pane: SshPane) => void }) {
+function SshAddHost({ inventory, request, state, select, setDirty }: { inventory: SshInventory; request: Request; state: SshInventoryState; select: (pane: SshPane) => void; setDirty: (dirty: boolean) => void }) {
   const [error, setError] = useState<string | null>(null)
   async function submit(draft: SshHostDraft): Promise<FieldErrors | null> {
     setError(null)
     try {
       const host = decodeSshHost(await request<unknown>('/api/devices/ssh/hosts', jsonRequest(sshHostBody(draft))))
       state.applyHost(host)
+      // Saved: nothing is left to discard when the page moves to the new host.
+      setDirty(false)
       select({ kind: 'ssh-host', id: host.id })
       void state.reload()
       return null
@@ -500,18 +513,19 @@ function SshAddHost({ inventory, request, state, select }: { inventory: SshInven
     {error && <p className="error" role="alert">{error}</p>}
     <section aria-labelledby="ssh-add-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader title="Host" titleId="ssh-add-title" />
-      <SshHostForm host={null} keys={inventory.keys} select={select} submit={submit} submitLabel="Add host" />
+      <SshHostForm host={null} keys={inventory.keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Add host" />
     </section>
   </>
 }
 
-function SshHostDetails({ host, keys, available, request, state, select }: {
+function SshHostDetails({ host, keys, available, request, state, select, setDirty }: {
   host: SshHost
   keys: SshKey[]
   available: boolean
   request: Request
   state: SshInventoryState
   select: (pane: SshPane) => void
+  setDirty: (dirty: boolean) => void
 }) {
   const [error, setError] = useState<{ message: string; conflict: boolean } | null>(null)
   const [saved, setSaved] = useState<string | null>(null)
@@ -548,6 +562,8 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
     setError(null)
     try {
       await request<void>(`/api/devices/ssh/hosts/${encodeURIComponent(host.id)}`, { method: 'DELETE' })
+      // The host is gone, and edits to it with it.
+      setDirty(false)
       select({ kind: 'ssh-keys' })
     } catch (failure) {
       setError({ message: sshRefusal(failure, 'The host could not be deleted.').message, conflict: false })
@@ -577,7 +593,7 @@ function SshHostDetails({ host, keys, available, request, state, select }: {
     {saved && <p className="workspace-success" role="status">{saved}</p>}
     <section aria-labelledby="ssh-host-edit-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader title="Settings" titleId="ssh-host-edit-title" />
-      <SshHostForm host={host} key={formKey} keys={keys} select={select} submit={submit} submitLabel="Save host" />
+      <SshHostForm host={host} key={formKey} keys={keys} select={select} setDirty={setDirty} submit={submit} submitLabel="Save host" />
     </section>
     <section className="danger-zone">
       <div><strong>Delete host</strong><p>Agents can no longer reach it. The key stays, and so does its public key on the host.</p></div>
