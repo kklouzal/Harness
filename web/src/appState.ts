@@ -197,6 +197,28 @@ export function shouldSubmitComposerKey(
   return key === 'Enter' && !shiftKey && !isComposing && keyCode !== 229
 }
 
+/**
+ * Whether a paste into the composer attaches the clipboard's files instead of inserting text. Office applications put
+ * a rendered picture beside the text of copied cells or paragraphs (plain text, HTML and an image): that is a text
+ * paste. A copied image (HTML without plain text) or copied files (no HTML) are attached.
+ */
+export function composerPasteAttachesFiles(types: readonly string[], fileCount: number, plainText: string): boolean {
+  if (fileCount === 0) return false
+  return !(types.includes('text/html') && plainText.trim().length > 0)
+}
+
+/** The composer's message limit (server MaxMessageLength). */
+export const COMPOSER_MAX_LENGTH = 20_000
+
+/** The remaining-length note shown from 90 % of the limit, else null. The text box stops accepting input at the limit,
+ * so a paste that reached it was cut. */
+export function composerLengthNote(length: number, limit = COMPOSER_MAX_LENGTH): string | null {
+  if (length < limit * 0.9) return null
+  return length >= limit
+    ? `${limit.toLocaleString('en-US')} character limit reached. Text beyond it was not added: attach long text as a file.`
+    : `${length.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} characters`
+}
+
 export type RequestGuard = ReadonlySet<string>
 
 export function acquireRequest(current: RequestGuard, resourceId: string): RequestGuard {

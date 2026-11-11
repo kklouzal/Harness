@@ -55,7 +55,7 @@ import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
-import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
+import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit, type TurnEditStore } from './turnEdit.ts'
 import { retryWhileSettling } from './settlingRetry.ts'
 import {
   commandExecutionPath,
@@ -286,6 +286,8 @@ type ChatWorkspaceProps = {
   composerSession: ComposerSessionState
   /** Recovered queues, read once to restore an in-progress queued-turn edit. */
   initialQueues: Record<string, QueuedTurn[]>
+  /** Keeps an edit of a sent message across a reload of this tab (turnEdit.ts). */
+  turnEdits: TurnEditStore
   attention: AttentionView
   agentMutations: RequestGuard
   /** Which rail the Chat page shows (persisted per tab by the shell). */
@@ -308,7 +310,7 @@ type CodingDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, contextSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, attention, agentMutations, chatMode, switchChatMode, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, turnEdits, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
@@ -407,7 +409,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     return null
   })
-  const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(null)
+  // A recovered edit is kept only while its text is still the draft; otherwise the draft is ordinary text.
+  const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(() => {
+    const recovered = turnEdits.read()
+    return recovered && composerDraft(composerDrafts, recovered.conversationId).trim() ? recovered : null
+  })
+  useEffect(() => turnEdits.write(editingTurn), [editingTurn, turnEdits])
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
   /** Stops an edit's settling retries when the conversation changes or the workspace unmounts. */
   const turnEditRetriesRef = useRef(new AbortController())
@@ -431,8 +438,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Slash commands: listings shared by the composer menu and submission, the
   // conversations with a command submission in flight, and the latest result.
   const [commandCatalog] = useState(() => createCommandCatalog(api))
-  const commandSubmissionsRef = useRef(new Set<string>())
-  const [commandNotice, setCommandNotice] = useState<CommandNotice | null>(null)
+  /** The command each conversation is running, with the handle that cancels its request. */
+  const commandSubmissionsRef = useRef(new Map<string, { label: string; controller: AbortController }>())
+  /** Each conversation's latest command reply, so a reply that arrives while another conversation is shown waits there. */
+  const [commandNotices, setCommandNotices] = useState<Readonly<Record<string, CommandNotice>>>({})
+  const setCommandNotice = (conversationId: string, update: (current: CommandNotice | null) => CommandNotice | null) =>
+    setCommandNotices((current) => {
+      const previous = Object.hasOwn(current, conversationId) ? current[conversationId]! : null
+      const next = update(previous)
+      if (next === previous) return current
+      const { [conversationId]: _replaced, ...rest } = current
+      return next ? { ...rest, [conversationId]: next } : rest
+    })
+  const commandNotice = selectedConversationId && Object.hasOwn(commandNotices, selectedConversationId)
+    ? commandNotices[selectedConversationId]! : null
+  const cancelCommand = (conversationId: string) => commandSubmissionsRef.current.get(conversationId)?.controller.abort()
   // Bumped by every /mcp result: the header's MCP control then re-reads the selection (MCP-DESIGN.md: the
   // conversation stream does not carry it).
   const [mcpRefreshKey, setMcpRefreshKey] = useState(0)
@@ -2093,8 +2113,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       while (batch.pending.length && ownsAttachmentOperation(operation)) {
         const chosen = stagedAttachmentsRef.current
         const nextFile = batch.pending[0]!
-        if (uploadRefusal([nextFile], chosen, mediaLimitsRef.current)) {
-          batch.problem = 'Ready files already reach this turn’s capacity. Remove a selected file before continuing; remaining files have not been sent.'
+        if (uploadRefusal([nextFile], chosen, mediaLimitsRef.current, queuedAttachmentCount(batch.conversationId))) {
+          batch.problem = 'Ready files (and files in queued messages) already reach this turn’s capacity. Remove a selected file, or wait for the queued messages to be sent, before continuing; remaining files have not been sent.'
           batch.paused = true
           return
         }
@@ -2182,6 +2202,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  /** Files this tab's queued messages of the conversation hold: staged on the server, not yet sent. */
+  const queuedAttachmentCount = (conversationId: string) =>
+    (composerSessionRef.current.queues[conversationId] ?? []).reduce((count, turn) => count + (turn.attachmentIds?.length ?? 0), 0)
+
   function resumeAttachmentBatch() {
     const batch = pendingAttachmentBatchRef.current
     if (batch) void runAttachmentBatch(batch)
@@ -2193,6 +2217,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!conversationId || !agentId || !files) return
     if (editedQueuedTurn) {
       setAttachmentAdmissionError('Finish or cancel queued-message editing before attaching files.')
+      return
+    }
+    // An edited message is sent as text only (turnEdit.ts): a file staged now would ride along with a later message.
+    if (editedTurn) {
+      setAttachmentAdmissionError('An edited message is sent without files. Send or cancel the edit before attaching files.')
       return
     }
     if (pendingAttachmentBatchRef.current || attachmentUploadRef.current) {
@@ -2208,7 +2237,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     if (selected.length === 0) return
     const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
-    const refusal = uploadRefusal(selected, current, limits)
+    const refusal = uploadRefusal(selected, current, limits, queuedAttachmentCount(conversationId))
     if (refusal) {
       setAttachmentAdmissionError(refusal)
       return
@@ -2340,6 +2369,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (selectedConversationId && editedQueuedTurn) {
       if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
       const conversationId = selectedConversationId
+      // Commands are never queued (docs/commands.md): saved here, the text would reach the model as a message.
+      const edited = composerSubmission(content, commandCatalog.latest(conversationId), 0)
+      if (edited.kind === 'command') {
+        setChannelError('mutation', `/${edited.invocation.name} is a command, and commands are not queued. Cancel the edit and run it from an empty message box, or change the text.`, { conversationId })
+        return
+      }
       setQueuedTurnsByConversation((current) => ({
         ...current,
         [conversationId]: updateQueuedTurn(
@@ -2353,7 +2388,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setChannelError('mutation', null)
       return
     }
-    if (!selectedConversationId || clearingContext || manualCompacting || pendingCompaction || uploadingAttachments
+    // A message sent during a compaction waits in the queue for it (queuedTurnDispatch.ts), as it does for a run.
+    if (!selectedConversationId || clearingContext || manualCompacting || uploadingAttachments
         || attachmentUploadRef.current?.batch.conversationId === selectedConversationId
         || (!content.trim() && visibleStagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
@@ -2390,7 +2426,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     )
     if (decision.kind === 'message') return false
     // The draft is kept until acceptance, so a repeated submit must not run it twice.
-    if (commandSubmissionsRef.current.has(conversationId)) return true
+    const running = commandSubmissionsRef.current.get(conversationId)
+    if (running) {
+      setChannelError('mutation', `${running.label} is still running. Wait for its reply or cancel it, then send this again.`, { conversationId })
+      return true
+    }
     if (decision.kind === 'attachments-staged') {
       setChannelError('mutation', `/${decision.name} is a command, and commands do not take attachments. Remove the staged files to run it.`, { conversationId })
     } else if (decision.kind === 'load-commands') {
@@ -2402,7 +2442,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   async function loadCommandsAndSubmit(conversationId: string, content: string, name: string) {
-    commandSubmissionsRef.current.add(conversationId)
+    commandSubmissionsRef.current.set(conversationId, { label: 'The command list', controller: new AbortController() })
     let listing: CommandListing
     try {
       listing = await commandCatalog.load(conversationId)
@@ -2428,13 +2468,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const consumeDraft = () => setComposerDrafts((current) => composerDraft(current, conversationId) === content
       ? setComposerDraft(current, conversationId, '')
       : current)
-    commandSubmissionsRef.current.add(conversationId)
+    const controller = new AbortController()
+    commandSubmissionsRef.current.set(conversationId, { label, controller })
     setChannelError('mutation', null)
-    setCommandNotice({ conversationId, tone: 'info', text: `Running ${label}…`, pending: true })
+    setCommandNotice(conversationId, () => ({ conversationId, tone: 'info', text: `Running ${label}…`, pending: true }))
     try {
       const value = await api<unknown>(
         commandExecutionPath(conversationId),
-        jsonRequest(commandExecutionRequest(invocation, createRequestId())),
+        { ...jsonRequest(commandExecutionRequest(invocation, createRequestId(), resumeRuns[conversationId])), signal: controller.signal },
       )
       consumeDraft()
       let result: CommandResult
@@ -2454,13 +2495,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       notice = commandResultNotice(conversationId, result, invocation)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) consumeDraft()
-      if (selectedConversationIdRef.current === conversationId)
+      // Cancelled by the user: the draft stays for another try. A command the server had already finished keeps its effect.
+      if (controller.signal.aborted) notice = { conversationId, tone: 'info', pending: false,
+        text: `${label} was cancelled. If it had already finished on the server, its effect stays.` }
+      else if (selectedConversationIdRef.current === conversationId)
         setChannelError('mutation', reason instanceof AcknowledgedResponseError
           ? `${label} was accepted, but its response could not be read. Reload Harness to see its effect; do not run it again.`
           : reason instanceof Error ? reason.message : `${label} could not be run.`, { conversationId })
     } finally {
       commandSubmissionsRef.current.delete(conversationId)
-      setCommandNotice((current) => current?.conversationId === conversationId && current.pending ? notice : current)
+      setCommandNotice(conversationId, (current) => current?.pending ? notice : current)
     }
   }
 
@@ -2504,10 +2548,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useEffect(() => dispatchQueuedHead({
     selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns,
-    dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
+    pendingCompaction: Boolean(pendingCompaction), dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
     setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
     setToolCallStarts, setProviderProgress, setChannelError,
-  }), [activeRun, latestRun, loadingMessages, conversationObserved, queuedTurns, runs, selectedConversationId])
+  }), [activeRun, latestRun, loadingMessages, conversationObserved, queuedTurns, runs, selectedConversationId, Boolean(pendingCompaction)])
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
@@ -2587,6 +2631,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return
     }
     const previousDraft = editingTurn?.conversationId === conversationId ? editingTurn.previousDraft : messageContent
+    // One edit at a time: an edit left open in another conversation ends, and that conversation gets its draft back.
+    if (editingTurn && editingTurn.conversationId !== conversationId) {
+      const abandoned = editingTurn
+      setComposerDrafts((current) => setComposerDraft(current, abandoned.conversationId, abandoned.previousDraft))
+    }
     // A coding conversation (one with a project) also restores its files; the conversation says which it is.
     setEditingTurn(beginTurnEdit(message, messages, previousDraft, createRequestId(),
       selectedConversation ? selectedConversation.projectId !== null : null))
@@ -3495,8 +3544,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         </div>}
         {selectedCoding && codingSession.action?.kind === 'redo' && codingSession.action.error && <p className="coding-notice danger rewind-notice" role="alert">
           {codingSession.action.error}</p>}
-        {selectedConversation && commandNotice?.conversationId === selectedConversation.id && <SlashCommandNotice
-          dismiss={() => setCommandNotice(null)} notice={commandNotice} />}
+        {selectedConversation && commandNotice && <SlashCommandNotice cancel={() => cancelCommand(selectedConversation.id)}
+          dismiss={() => setCommandNotice(selectedConversation.id, () => null)} notice={commandNotice} />}
         </>}
         {selectedConversation && shownSubagent && <SubagentReadOnlyNote />}
         {selectedConversation && !shownSubagent && <ChatComposer

@@ -8,6 +8,7 @@ import {
   type ComposerSessionState,
 } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
+import { turnEditStore } from './turnEdit.ts'
 import {
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
@@ -154,6 +155,7 @@ export function App({ session }: { session: AccountSession }) {
       return { failed: true, session: decodeComposerSession(null) }
     }
   })
+  const [turnEdits] = useState(() => turnEditStore(() => scopedStorage(sessionStorage, session.scope)))
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -916,6 +918,7 @@ export function App({ session }: { session: AccountSession }) {
         controls={controls}
         conversations={conversations}
         initialQueues={composerRecovery.session.queues}
+        turnEdits={turnEdits}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
         attention={attention}

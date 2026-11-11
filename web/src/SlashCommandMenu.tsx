@@ -3,6 +3,7 @@ import {
   completeSlashCommand,
   initialSlashMenuState,
   matchSlashCommands,
+  slashCommandIsTyped,
   slashMenuKey,
   slashMenuReducer,
   slashMenuView,
@@ -168,7 +169,7 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
         shiftKey: event.shiftKey,
         modified: event.altKey || event.ctrlKey || event.metaKey,
         composing: event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229,
-      })
+      }, slashCommandIsTyped(options[view.activeIndex], view.query))
       if (!outcome.handled) return false
       event.preventDefault()
       if (outcome.action) dispatch(outcome.action)
@@ -180,11 +181,11 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
 }
 
 /**
- * A command's reply near the composer; it cannot be dismissed while the request runs. Both forms
+ * A command's reply near the composer; while the request runs it offers Cancel instead of Dismiss. Both forms
  * share one root element, so the live region that announced "Running /btw…" stays in the document
  * and announces the side answer that replaces it.
  */
-export function SlashCommandNotice({ notice, dismiss }: { notice: CommandNotice; dismiss: () => void }) {
+export function SlashCommandNotice({ notice, dismiss, cancel }: { notice: CommandNotice; dismiss: () => void; cancel: () => void }) {
   if (notice.sideQuestion !== undefined) return <div aria-label="Side answer" className="slash-command-notice side-answer" role="status">
     <div className="side-answer-body">
       <p className="side-answer-label">Side answer · not added to the conversation</p>
@@ -196,6 +197,8 @@ export function SlashCommandNotice({ notice, dismiss }: { notice: CommandNotice;
   // A long reply (such as an /mcp listing) scrolls inside the notice, by keyboard as well.
   return <div className={`slash-command-notice ${notice.tone}`} role="status">
     <KeyboardScrollable as="div" className="slash-command-notice-text" contentKey={notice.text} label="Command result">{notice.text}</KeyboardScrollable>
-    {!notice.pending && <button aria-label="Dismiss command result" onClick={dismiss} type="button">Dismiss</button>}
+    {notice.pending
+      ? <button aria-label="Cancel the running command" onClick={cancel} type="button">Cancel</button>
+      : <button aria-label="Dismiss command result" onClick={dismiss} type="button">Dismiss</button>}
   </div>
 }

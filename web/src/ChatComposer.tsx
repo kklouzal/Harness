@@ -1,6 +1,6 @@
 import { lazy, memo, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
-import { shouldSubmitComposerKey } from './appState.ts'
+import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
@@ -126,6 +126,7 @@ export const ChatComposer = memo(function ChatComposer({
   })
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
   return (<>
     <form className="message-form" onSubmit={postMessage}>
@@ -164,7 +165,7 @@ export const ChatComposer = memo(function ChatComposer({
         aria-describedby="message-queue-status"
         aria-keyshortcuts="Enter"
         id="message"
-        maxLength={20000}
+        maxLength={COMPOSER_MAX_LENGTH}
         rows={2}
         value={messageContent}
         onChange={(event) => {
@@ -175,7 +176,7 @@ export const ChatComposer = memo(function ChatComposer({
         }}
         onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
           const files = Array.from(event.clipboardData.files)
-          if (files.length === 0) return
+          if (!composerPasteAttachesFiles(event.clipboardData.types, files.length, event.clipboardData.getData('text/plain'))) return
           event.preventDefault()
           void uploadAttachments(files)
         }}
@@ -239,6 +240,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </ul>
       )}
+      {lengthNote && <p className="attachment-notice composer-length-note" role="status">{lengthNote}</p>}
       {attachmentNotices.map((notice) => <p className="attachment-notice" key={notice} role="status">{notice}</p>)}
       {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
       <div className="queue-status" id="message-queue-status">
@@ -361,8 +363,8 @@ export const ChatComposer = memo(function ChatComposer({
         >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
         <button className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
-          : !executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+          : !executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction, queuedTurns.length)}
         </button>
       </div>
     </form>

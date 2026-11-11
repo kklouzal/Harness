@@ -101,3 +101,14 @@ test('compression progress uses the one tool-progress form: attempt of total att
   assert.equal(mcpProgressText(report), '2 of 3')
   assert.equal(isMcpToolProgress({ toolExecutionId: report.toolExecutionId, message: report.message }, 'c'), false)
 })
+
+test('files held by queued messages count toward the turn limit, and the refusal says so', () => {
+  const limits = composerMediaLimits(media, null)
+  const small = (name: string) => ({ name, type: 'text/plain', size: 10 })
+  assert.equal(uploadRefusal([small('a'), small('b')], [], limits, 4), null)
+  assert.match(uploadRefusal([small('a'), small('b'), small('c')], [], limits, 4)!, /Queued messages hold 4 files .* only 2 more files fit now/)
+  assert.match(uploadRefusal([small('a')], [{ byteLength: 1 }], limits, 5)!, /Queued messages hold 5 files .* no more files fit now/)
+  assert.match(uploadRefusal([small('a'), small('b')], [], limits, 5)!, /only 1 more file fits now/)
+  // Without queued files the plain limit text is unchanged.
+  assert.equal(uploadRefusal(Array.from({ length: 7 }, (_, index) => small(String(index))), [], limits), 'A turn can include at most 6 files.')
+})

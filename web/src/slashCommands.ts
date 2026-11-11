@@ -146,6 +146,10 @@ export function matchSlashCommands(commands: readonly CommandSummary[], query: s
 
 export const completeSlashCommand = (command: CommandSummary) => `/${command.name} `
 
+/** Whether the menu query spells out this command's name or one of its aliases in full. */
+export const slashCommandIsTyped = (command: CommandSummary | undefined, query: string): boolean =>
+  command !== undefined && (command.name === query || command.aliases.includes(query))
+
 export type ComposerSubmission =
   | { kind: 'message' }
   | { kind: 'load-commands'; name: string }
@@ -163,8 +167,9 @@ export function composerSubmission(draft: string, listing: CommandListing | null
   return { kind: 'command', invocation }
 }
 
-export const commandExecutionRequest = (invocation: SlashCommandInvocation, requestId: string) =>
-  ({ name: invocation.name, arguments: invocation.arguments, requestId })
+/** `resumeRunId` is the composer's "Context to continue" choice, which a turn command continues like a message. */
+export const commandExecutionRequest = (invocation: SlashCommandInvocation, requestId: string, resumeRunId?: string) =>
+  ({ name: invocation.name, arguments: invocation.arguments, requestId, ...(resumeRunId ? { resumeRunId } : {}) })
 
 /** `sideQuestion` is set for a `/btw` answer: the notice then shows a side answer (markdown)
  * under its question instead of a status line. It is never part of the transcript. */
@@ -257,8 +262,11 @@ export type SlashMenuKeyOutcome =
   | { handled: true; action: SlashMenuAction | null; complete: number | null }
 
 /** Keys the open menu consumes. Without options, Enter keeps submitting and
- * Tab keeps moving focus; IME composition and modified keys are never consumed. */
-export function slashMenuKey(view: SlashMenuView, optionCount: number, draft: string, key: SlashMenuKey): SlashMenuKeyOutcome {
+ * Tab keeps moving focus; IME composition and modified keys are never consumed.
+ * `activeIsTyped`: the active option is the very name or alias the draft spells out, so
+ * Enter has nothing to complete and runs the command (Tab still completes it). */
+export function slashMenuKey(view: SlashMenuView, optionCount: number, draft: string, key: SlashMenuKey,
+  activeIsTyped = false): SlashMenuKeyOutcome {
   if (!view.open || key.composing || key.modified) return { handled: false }
   if (key.key === 'Escape') return { handled: true, action: { type: 'dismiss', draft }, complete: null }
   if (optionCount === 0 || key.shiftKey) return { handled: false }
@@ -266,6 +274,7 @@ export function slashMenuKey(view: SlashMenuView, optionCount: number, draft: st
     const step = key.key === 'ArrowDown' ? 1 : -1
     return { handled: true, action: { type: 'activate', query: view.query, index: (view.activeIndex + step + optionCount) % optionCount }, complete: null }
   }
+  if (key.key === 'Enter' && activeIsTyped) return { handled: false }
   if (key.key === 'Enter' || key.key === 'Tab') return { handled: true, action: null, complete: view.activeIndex }
   return { handled: false }
 }

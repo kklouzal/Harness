@@ -2664,10 +2664,15 @@ internal static class FeatureEndpoints
     internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
-        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
+        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(new
+        {
+            error = "This conversation no longer exists. It may have been deleted from another tab or device.",
+            code = "conversation_not_found"
+        }),
         ConversationTurnAdmissionStatus.ContentConflict => Results.Conflict(new
         {
-            error = "This request ID was already used with different turn content."
+            error = "An earlier attempt to send this message was already accepted with different text. Reload the conversation to see what was sent; delete this copy, or send the new text as a separate message.",
+            code = "request_content_conflict"
         }),
         ConversationTurnAdmissionStatus.AttachmentConflict => Results.Conflict(new
         {
@@ -2700,12 +2705,13 @@ internal static class FeatureEndpoints
         }),
         ConversationTurnAdmissionStatus.StaleQuestion => Results.Conflict(new
         {
-            error = "This question is no longer pending. Review the queued answer before sending a new turn.",
+            error = "This question is no longer pending: it was already answered or dismissed.",
             code = "stale_question"
         }),
         ConversationTurnAdmissionStatus.RequestConflict => Results.Conflict(new
         {
-            error = "This request ID was already used for this conversation."
+            error = "This message was already sent to this conversation in another form. Reload the conversation to see it before sending it again.",
+            code = "request_conflict"
         }),
         ConversationTurnAdmissionStatus.SelectionChanged => Results.Conflict(new
         {

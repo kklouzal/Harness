@@ -30,6 +30,8 @@ export type QueuedTurnDispatchEnvironment = {
   latestRun: Run | null
   runs: Run[]
   queuedTurns: QueuedTurn[]
+  /** A compaction of the conversation is pending: admission refuses turns until it ends. */
+  pendingCompaction?: boolean
   /** Conversations with a dispatch in flight, including conflict recovery. */
   dispatchingConversationIdsRef: { readonly current: Set<string> }
   selectedConversationIdRef: { readonly current: string | null }
@@ -43,6 +45,14 @@ export type QueuedTurnDispatchEnvironment = {
   setToolCallStarts: Dispatch<SetStateAction<LiveToolCallStart[]>>
   setProviderProgress: Dispatch<SetStateAction<ProviderProgress | null>>
   setChannelError: (channel: 'mutation', error: string | null, scope?: { conversationId: string }) => void
+}
+
+export const STALE_QUESTION_ERROR = 'The question was already answered or dismissed. Retry sends this text as a new message; Delete drops it.'
+
+/** A queued answer without its question: an ordinary message. */
+function withoutQuestionBinding(turn: QueuedTurn): QueuedTurn {
+  const { answerToQuestionId: _question, ...message } = turn
+  return message
 }
 
 /** The chat owner's state seams that publish an admitted turn. */
@@ -83,7 +93,9 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
     dispatchingConversationIdsRef, selectedConversationIdRef, api, setQueuedTurnsByConversation, setRuns, setChannelError,
   } = environment
   const conversationId = selectedConversationId
-  if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
+  // A pending compaction refuses admissions (409); the queue waits for it like it waits for a run.
+  if (!conversationId || loadingMessages || environment.pendingCompaction
+      || dispatchingConversationIdsRef.current.has(conversationId)) return
   const observation = {
     activeRun: Boolean(activeRun),
     latestRun,
@@ -165,10 +177,15 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
         }))
       })
     }
+    // The question was answered or dismissed elsewhere: the binding can never be admitted again, so the
+    // failed turn lets go of it and Retry (or Edit) sends the text as an ordinary message.
+    const staleQuestion = reason instanceof ApiError && reason.status === 409 && reason.code === 'stale_question'
     setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
-        (item) => transitionQueuedTurn(
+        (item) => staleQuestion ? transitionQueuedTurn(
+          withoutQuestionBinding(item), 'failed', undefined, STALE_QUESTION_ERROR)
+          : transitionQueuedTurn(
           item,
           'failed',
           undefined,

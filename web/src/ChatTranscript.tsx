@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { ContextInjectionCard, ContextInputSpanCard } from './ContextInjectionCards.tsx'
 import { placeInjections, type ContextInjectionState } from './contextInjections.ts'
+import { COMPOSER_MAX_LENGTH } from './appState.ts'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
@@ -103,7 +104,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           tool={questionTool}
         />
       ) : <TranscriptMessage assistantName={assistantName} inlineClips={inlineClips} message={message} usage={usage}
-        onEdit={editTurn && isEditableTurnMessage(message) ? editTurn : null} subagentLinks={subagentLinks} />
+        onEdit={editTurn && isEditableTurnMessage(message) && message.content.length <= COMPOSER_MAX_LENGTH ? editTurn : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
       <ToolGroupBubble

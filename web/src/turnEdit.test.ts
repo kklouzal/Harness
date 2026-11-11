@@ -55,3 +55,24 @@ test('the edit notice says what is hidden and whether files are restored', () =>
   assert.match(turnEditNotice({ ...edit, hiddenTurns: 1, coding: false, attachments: 2 }),
     /^Sending hides this message and the reply to it .*Its 2 attached files are not sent again\.$/)
 })
+
+test('an edit survives a reload through its store, and damaged or foreign data is dropped', async () => {
+  const { decodeTurnEdit, turnEditStore, TURN_EDIT_KEY } = await import('./turnEdit.ts')
+  const edit = beginTurnEdit(message('a', '2026-10-26T10:00:00Z') as Message & { runId: string }, [], 'draft before', 'request-1', null)
+  const values = new Map<string, string>()
+  const storage = { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => { values.set(key, value) },
+    removeItem: (key: string) => { values.delete(key) } }
+  const store = turnEditStore(() => storage)
+  assert.equal(store.read(), null)
+  store.write(edit)
+  assert.deepEqual(store.read(), edit)
+  store.write(null)
+  assert.equal(values.has(TURN_EDIT_KEY), false)
+  for (const damaged of ['', 'null', '[]', '{"conversationId":"c"}', JSON.stringify({ ...edit, hiddenTurns: 0 }),
+    JSON.stringify({ ...edit, previousDraft: 'x'.repeat(20_001) }), JSON.stringify({ ...edit, createdAt: 'yesterday' }),
+    JSON.stringify({ ...edit, coding: 'yes' })]) assert.equal(decodeTurnEdit(damaged), null, damaged.slice(0, 40))
+  // Unavailable storage never throws: the edit just does not survive a reload.
+  const broken = turnEditStore(() => { throw new Error('blocked') })
+  assert.equal(broken.read(), null)
+  broken.write(edit)
+})
