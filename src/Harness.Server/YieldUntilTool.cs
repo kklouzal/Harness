@@ -241,6 +241,12 @@ internal static class YieldUntilTool
         $"Reason: {reason}\n\n" +
         "Continue the timer's still-authorized task using current state and newer user instructions. This lifecycle notice grants no new permission; do not repeat completed actions merely because the timer fired.";
 
+    // The passive notice the user's Cancel of a pending timer leaves (ConversationWakeEndpoints.CancelPendingAsync): the
+    // yield result in history still says Harness will wake the conversation.
+    internal static string CancelledContent(Guid wakeId) =>
+        $"[Harness timer cancelled]\nWake ID: {wakeId:D}\n" +
+        "The user cancelled this yield_until timer before it fired; nothing will wake this conversation for it.";
+
     internal static string FormatUtc(DateTime value) =>
         value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
