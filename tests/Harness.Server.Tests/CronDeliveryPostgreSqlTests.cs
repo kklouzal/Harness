@@ -45,10 +45,10 @@ public sealed class CronDeliveryPostgreSqlTests
             if (tool is not null)
                 await ExecuteAsync(Cs, """
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,
-                        provider_turn_id,provider_tool_name,provider_arguments_json,command,status)
+                        provider_turn_id,provider_tool_name,provider_arguments_json,command,status,stdout,stderr,exit_code,requested_at,started_at,completed_at)
                     SELECT gen_random_uuid(),r.owner_user_id,@agent,r.conversation_id,r.id,
                         (SELECT COALESCE(max(sequence),0)+1 FROM tool_executions t WHERE t.conversation_id=r.conversation_id),2,
-                        'call-' || r.id::text,gen_random_uuid(),@tool,'{}',@tool,'succeeded' FROM runs r WHERE r.id=@run;
+                        'call-' || r.id::text,gen_random_uuid(),@tool,'{}',@tool,'succeeded','{}','',0,clock_timestamp(),clock_timestamp(),clock_timestamp() FROM runs r WHERE r.id=@run;
                     """, ("run", run), ("tool", tool), ("agent", Agent));
             return run;
         }
