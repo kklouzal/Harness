@@ -234,7 +234,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
       <h4>Thresholds</h4>
       <small>A note is added when the best match reaches the minimum score and stands out from the other matches by the minimum margin. A match that shares no word with the message must also reach the semantic bypass. “With summary” passes up to four matches to the compaction model; “without summary” uses the single best match, so it is stricter.</small>
       {!profile
-        ? <p className="muted">No embedding provider is set for embeddings, so active memory cannot run and has no thresholds.</p>
+        ? <p className="muted">No embedding provider is set, so active memory cannot run and has no thresholds. An Administrator sets it in Settings → Connections.</p>
         : <>
           <p className="active-memory-profile">
             {profileSourceLabels[profile.source]}{profile.version !== null && ` · version ${profile.version}`}{profile.pinned && <span className="status-chip checking">Pinned</span>}

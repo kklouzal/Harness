@@ -126,7 +126,7 @@ test('an unusable curator provider names the growing pause and where to look', (
   const text = describeCurationWait(unavailable, now)
   assert.match(text, /^The curator model cannot be used: no enabled memory curator provider is set, or it does not answer\./)
   assert.match(text, /a growing pause \(30 seconds at first, 15 minutes at most\), next at /)
-  assert.match(text, /no attempt is used up\. If this lasts, check the memory curator provider in Settings\.$/)
+  assert.match(text, /no attempt is used up\. If this lasts, an Administrator should check the memory curator provider in Settings → Connections\.$/)
   assert.doesNotMatch(text, /at most every 15 minutes/)
 })
 
@@ -208,7 +208,7 @@ test('a failed routine says when it runs again and, for a provider failure, what
   // No enabled memory curator provider, or one that does not answer: both are things the owner can fix.
   for (const category of ['provider_unavailable', 'provider_transport', 'provider_timeout', 'provider_protocol'])
     assert.match(describeRoutineFailure({ ...routine, status: 'failed', lastError: category }, again),
-      /^The latest run failed: .+\. It runs again after the next midnight\. Check in Settings that a memory curator provider is set, enabled and answering\.$/)
+      /^The latest run failed: .+\. It runs again after the next midnight\. An Administrator can check in Settings → Connections that a memory curator provider is set, enabled and answering\.$/)
   assert.equal(describeRoutineFailure({ ...routine, status: 'failed', lastError: 'context_unavailable' }, again),
     'The latest run failed: provider could not measure or admit the context. It runs again after the next midnight.')
   assert.equal(describeRoutineFailure({ ...routine, status: 'failed', lastError: null }, again), 'The latest run failed. It runs again after the next midnight.')
