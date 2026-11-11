@@ -256,7 +256,7 @@ internal sealed class ConversationWakeStore(
         var wakeId = Guid.NewGuid();
         var content = YieldUntilTool.WakeContent(wakeId, wakeAtUtc, arguments.Reason);
         EnsureContent(content);
-        var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc, arguments.Note);
+        var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc);
 
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;

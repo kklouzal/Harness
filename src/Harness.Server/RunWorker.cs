@@ -4791,7 +4791,7 @@ internal sealed class RunWorker(
             error);
 
         static string? FirstRunError(DateTime? firstRunAt, DateTime utcNow) => firstRunAt is not { } first ? null
-            : first <= utcNow ? $"first_run_at must be in the future; current Harness UTC time is {YieldUntilTool.FormatUtc(utcNow)}."
+            : first <= utcNow ? $"first_run_at must be in the future; {YieldUntilTool.Now(utcNow)}."
             : first > utcNow.AddSeconds(CronSchedule.MaximumIntervalSeconds) ? "first_run_at must be within 365 days."
             : null;
 

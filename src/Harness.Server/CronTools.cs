@@ -51,7 +51,7 @@ internal static class CronTools
                 interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 1800 every 30 minutes, 3600 hourly." },
                 at = new { type = "string", description = "Clock time HH:MM (24h, your status snapshot's zone) instead of interval_seconds, e.g. 09:00." },
                 days = new { type = "string", description = "With at: daily (default), weekdays, or mon,wed,fri." },
-                first_run_at = new { type = "string", description = "With interval_seconds: first run, RFC 3339 with offset." },
+                first_run_at = new { type = "string", description = "With interval_seconds: first run, on your status snapshot's clock: YYYY-MM-DDTHH:MM:SS, no Z." },
                 deliver = new { type = "boolean", description = "false keeps replies in the Cron view instead of posting them here." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds, not the schedule interval. create default 3600; edit omission preserves the current value." },
                 isolated = new { type = "boolean", description = "create default false; true gives each occurrence separate context. edit omission preserves the current value." },
@@ -132,7 +132,8 @@ internal static class CronTools
     internal static bool TryParseEditArguments(
         string json,
         out EditArguments? arguments,
-        out string? error)
+        out string? error,
+        InstanceTimeZone.Value? timeZone = null)
     {
         arguments = null;
         if (!TryParseObject(json, out var document, out error)) return false;
@@ -241,9 +242,13 @@ internal static class CronTools
             DateTime? firstRunAt = null;
             if (root.TryGetProperty("first_run_at", out var firstValue))
             {
-                if (firstValue.ValueKind != JsonValueKind.String || !ChannelTimestamps.TryParseUtc(firstValue.GetString(), out var first))
+                // Z or an offset names the instant; without either it is a time on the instance's clock (the snapshot's).
+                if (firstValue.ValueKind != JsonValueKind.String
+                    || !(ChannelTimestamps.TryParseUtc(firstValue.GetString(), out var first)
+                        || InstanceTimeZone.TryParseWallClock(firstValue.GetString(), timeZone ?? InstanceTimeZone.Current, out first)))
                 {
-                    error = "cron_edit first_run_at must be an RFC 3339 time with Z or a numeric offset, for example 2026-01-31T17:00:00-07:00.";
+                    error = "cron_edit first_run_at must be a real time on your status snapshot's clock, for example 2026-01-31T17:00:00 " +
+                        "(RFC 3339 with Z or an offset also works).";
                     return false;
                 }
                 if (at is not null)
