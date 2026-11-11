@@ -1,5 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -779,6 +781,50 @@ public sealed class StorageGovernancePostgreSqlTests
         }
     }
 
+    // The storage status is each account's own figures. Two of its facts cover every account (the database size, and
+    // the last housekeeping pass with its removed-item count and failed steps): an Administrator sees them, a User does not.
+    [PostgreSqlFact]
+    public async Task InstanceWideStorageFiguresAreForAdministratorsOnly()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var account = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"governance-role-{Guid.NewGuid():N}", "Governance role"));
+        var workspaceRoot = Path.Combine(Path.GetTempPath(), $"governance-role-{Guid.NewGuid():N}");
+        try
+        {
+            foreach (var role in new[] { AccountRoles.User, AccountRoles.Administrator })
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, account with { Role = role }, workspaceRoot);
+                factory.Services.GetRequiredService<StorageGovernanceStore>().RecordHousekeepingPass(14, ["staged-file"], TimeSpan.FromHours(6));
+                using var client = factory.CreateClient();
+                using var payload = JsonDocument.Parse(await client.GetStringAsync("/api/storage"));
+                var status = payload.RootElement;
+                // The account's own counts are there for both roles.
+                Assert.Equal(JsonValueKind.Number, status.GetProperty("messageCount").ValueKind);
+                Assert.Equal(JsonValueKind.Number, status.GetProperty("wikiPageCount").ValueKind);
+                if (role == AccountRoles.Administrator)
+                {
+                    Assert.True(status.GetProperty("databaseBytes").GetInt64() > 0);
+                    var housekeeping = status.GetProperty("housekeeping");
+                    Assert.Equal(14, housekeeping.GetProperty("lastRemoved").GetInt64());
+                    Assert.Equal("staged-file", Assert.Single(housekeeping.GetProperty("lastFailedSteps").EnumerateArray()).GetString());
+                }
+                else
+                {
+                    Assert.Equal(JsonValueKind.Null, status.GetProperty("databaseBytes").ValueKind);
+                    Assert.Equal(JsonValueKind.Null, status.GetProperty("housekeeping").ValueKind);
+                    Assert.DoesNotContain("staged-file", status.GetRawText(), StringComparison.Ordinal);
+                    Assert.DoesNotContain("lastRemoved", status.GetRawText(), StringComparison.Ordinal);
+                }
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, account.Id);
+            if (Directory.Exists(workspaceRoot)) Directory.Delete(workspaceRoot, recursive: true);
+        }
+    }
+
     // Status says when housekeeping last finished in this process, what it removed, which steps failed and
     // when the next pass is due; before the first pass finishes those are unknown, not zero.
     [PostgreSqlFact]
@@ -791,7 +837,7 @@ public sealed class StorageGovernancePostgreSqlTests
         {
             var time = new HousekeepingClock(new DateTimeOffset(2026, 11, 10, 12, 0, 0, TimeSpan.Zero));
             var store = new StorageGovernanceStore(connectionString, TestWorkspaces.Create(Path.GetTempPath()).AgentRoots(), time);
-            var before = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            var before = (await store.GetStatusAsync(owner.Id)).Housekeeping!;
             Assert.Equal(6, before.IntervalHours);
             Assert.Null(before.LastCompletedAt);
             Assert.Null(before.LastRemoved);
@@ -799,7 +845,7 @@ public sealed class StorageGovernancePostgreSqlTests
             Assert.Empty(before.LastFailedSteps);
 
             store.RecordHousekeepingPass(14, [], TimeSpan.FromHours(6));
-            var clean = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            var clean = (await store.GetStatusAsync(owner.Id)).Housekeeping!;
             Assert.Equal(time.GetUtcNow().UtcDateTime, clean.LastCompletedAt);
             Assert.Equal(14, clean.LastRemoved);
             Assert.Equal(time.GetUtcNow().UtcDateTime.AddHours(6), clean.NextRunAt);
@@ -807,7 +853,7 @@ public sealed class StorageGovernancePostgreSqlTests
 
             time.Now = time.Now.AddHours(6);
             store.RecordHousekeepingPass(0, ["staged-file"], TimeSpan.FromMinutes(5));
-            var failed = (await store.GetStatusAsync(owner.Id)).Housekeeping;
+            var failed = (await store.GetStatusAsync(owner.Id)).Housekeeping!;
             Assert.Equal(time.GetUtcNow().UtcDateTime, failed.LastCompletedAt);
             Assert.Equal(0, failed.LastRemoved);
             Assert.Equal(["staged-file"], failed.LastFailedSteps);

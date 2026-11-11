@@ -59,7 +59,8 @@ test('housekeeping times are optional, and before the first pass they are unknow
   for (const patch of [{ intervalHours: 0 }, { lastCompletedAt: 'soon' }, { lastRemoved: -1 }, { lastRemoved: null }, { nextRunAt: null },
     { lastFailedSteps: 'staged-file' }, { lastFailedSteps: [3] }, { lastCompletedAt: null }])
     assert.throws(() => readStorageGovernanceStatus({ ...fixture(), housekeeping: { ...pass, ...patch } }), JSON.stringify(patch))
-  assert.throws(() => readStorageGovernanceStatus({ ...fixture(), housekeeping: null }))
+  // null is the server withholding it from a User, not a malformed pass.
+  assert.equal(readStorageGovernanceStatus({ ...fixture(), housekeeping: null }).housekeeping, null)
 })
 
 test('housekeeping is described by its schedule, its last run and what failed', () => {
@@ -72,4 +73,12 @@ test('housekeeping is described by its schedule, its last run and what failed', 
   const failed = describeHousekeeping({ ...pass, lastRemoved: 1, lastFailedSteps: ['staged-file', 'skills', 'new-step'], nextRunAt: '2026-11-10T12:05:00Z' }, clock)
   assert.equal(failed.last, 'Last run 12:00: removed 1 item across all accounts.')
   assert.equal(failed.failure, 'The last run could not clean up unsent files, unused skills, and new step. It tries again 12:05; the server log has the cause.')
+})
+
+test('instance-wide figures may be withheld from a User: null, never a guess', () => {
+  const own = { ...fixture(), databaseBytes: null, housekeeping: null }
+  assert.equal(readStorageGovernanceStatus(own), own)
+  const { databaseBytes: _size, ...missing } = fixture()
+  assert.throws(() => readStorageGovernanceStatus(missing), /invalid or unsupported retention metadata/)
+  assert.throws(() => readStorageGovernanceStatus({ ...fixture(), databaseBytes: -1 }), /invalid or unsupported retention metadata/)
 })

@@ -2,7 +2,7 @@ import { isRecord } from './jsonValues.ts'
 import type { StorageGovernanceStatus, StorageHousekeeping } from './appTypes.ts'
 
 const counters = [
-  'databaseBytes', 'messageCount', 'messageBytes', 'attachedFileCount', 'attachedFileBytes',
+  'messageCount', 'messageBytes', 'attachedFileCount', 'attachedFileBytes',
   'stagedFileCount', 'stagedFileBytes', 'eligibleStagedFileCount', 'eligibleStagedFileBytes',
   'semanticIndexCount', 'semanticIndexBytes', 'eligibleSemanticIndexCount', 'retiredSemanticIndexCount',
   'wikiPageCount', 'wikiBytes', 'dreamBacklog', 'channelPayloadCount', 'channelPayloadBytes', 'eligibleChannelPayloadCount',
@@ -31,7 +31,10 @@ export function readStorageGovernanceStatus(value: unknown): StorageGovernanceSt
     throw new Error('Storage status returned invalid managed-copy retirement counts.')
   if (pending && (value.blockedManagedCopyRetirements as number) > (value.pendingManagedCopyRetirements as number))
     throw new Error('Storage status returned inconsistent managed-copy retirement counts.')
-  if (Object.hasOwn(value, 'housekeeping') && !validHousekeeping(value.housekeeping))
+  // Instance-wide figures: sent to an Administrator, null for a User (older servers sent the size to everyone).
+  if (!Object.hasOwn(value, 'databaseBytes') || !(value.databaseBytes === null || count(value.databaseBytes)))
+    throw new Error('Storage status returned invalid or unsupported retention metadata.')
+  if (Object.hasOwn(value, 'housekeeping') && value.housekeeping !== null && !validHousekeeping(value.housekeeping))
     throw new Error('Storage status returned invalid housekeeping times.')
   return value as StorageGovernanceStatus
 }
