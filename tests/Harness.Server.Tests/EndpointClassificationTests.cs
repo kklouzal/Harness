@@ -208,6 +208,7 @@ public sealed class EndpointClassificationTests
         "POST /api/conversations/{id}/mcp/elicitations/{elicitationId}",
         "POST /api/conversations/{id}/mcp/resources/attach",
         "POST /api/cron-jobs/{jobId}/cancel",
+        "POST /api/cron-jobs/{jobId}/run",
         "POST /api/devices/enrollments",
         "POST /api/devices/ssh/hosts",
         "POST /api/devices/ssh/hosts/{id}/test",
