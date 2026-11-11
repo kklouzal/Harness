@@ -1290,7 +1290,8 @@ public sealed partial class AccountSessionPostgreSqlTests
             using (var list = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
             {
                 var row = (await list.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().Single(item => item.GetProperty("id").GetGuid() == target);
-                Assert.Equal(new[] { "activatedAt", "createdAt", "displayName", "id", "networkAllowlist", "recoveryEmailConfirmed", "role", "settlement", "state", "username" },
+                // lastSignInAt: the newest sign-in the audit recorded, approved as ordinary account administration (feature audit 2026-11-11).
+                Assert.Equal(new[] { "activatedAt", "createdAt", "displayName", "id", "lastSignInAt", "networkAllowlist", "recoveryEmailConfirmed", "role", "settlement", "state", "username" },
                     row.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
             }
             foreach (var path in new[] { "/api/admin/accounts", "/api/admin/audit", "/api/runtime", "/api/settings", "/api/storage", "/api/admin/providers", "/api/goal-ledger/status" })
@@ -1337,7 +1338,9 @@ public sealed partial class AccountSessionPostgreSqlTests
             {
                 // The answer names the account, which the person holding the link may never have been told.
                 Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
-                Assert.Equal(newName, (await activated.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("username").GetString());
+                var named = await activated.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(newName, named.GetProperty("username").GetString());
+                Assert.False(named.GetProperty("disabled").GetBoolean());
             }
             using (var signedIn = await fixture.Factory.NewBrowser().LoginAsync(newName, chosen)) Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
 

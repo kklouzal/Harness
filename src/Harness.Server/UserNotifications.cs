@@ -315,6 +315,31 @@ internal static class UserNotificationEndpoints
         }));
         app.MapPost("/api/push/subscriptions", SaveSubscriptionAsync);
         app.MapDelete("/api/push/subscriptions/{subscriptionId:guid}", DeleteSubscriptionAsync);
+        app.MapPost("/api/push/subscriptions/{subscriptionId:guid}/test", TestSubscriptionAsync);
+    }
+
+    // One push to one of the account's own subscriptions, so a person can see that notifications reach this browser
+    // without waiting for a real one. It creates no notification event: nothing is retried, recorded or shown in the app.
+    private static async Task<IResult> TestSubscriptionAsync(
+        Guid subscriptionId, HttpContext context, CurrentIdentity currentIdentity, AccountRateLimits limits,
+        UserNotificationWorker worker, CancellationToken cancellationToken)
+    {
+        if (!limits.TryAcquire(context, "push-test", currentIdentity.User.Id.ToString("N")))
+            return Results.Json(new { error = "Too many test notifications. Wait a minute and try again.", code = "rate_limited" },
+                statusCode: StatusCodes.Status429TooManyRequests);
+        return await worker.SendTestAsync(currentIdentity.User.Id, subscriptionId, cancellationToken) switch
+        {
+            PushTestOutcome.Sent => Results.NoContent(),
+            PushTestOutcome.NotFound => Results.NotFound(new { error = "This browser's notification subscription is not saved for your account. Disable and enable desktop notifications again.", code = "subscription_not_found" }),
+            PushTestOutcome.Expired => Results.Json(new { error = "The browser's push service no longer knows this subscription, so it was removed. Enable desktop notifications again.", code = "subscription_expired" },
+                statusCode: StatusCodes.Status410Gone),
+            PushTestOutcome.Rejected => Results.Json(new { error = "The browser's push service refused the notification. The server's Web Push (VAPID) keys may have changed: disable and enable desktop notifications again.", code = "push_rejected" },
+                statusCode: StatusCodes.Status502BadGateway),
+            PushTestOutcome.Unavailable => Results.Json(new { error = "Web Push is not configured on this Harness.", code = "push_unavailable" },
+                statusCode: StatusCodes.Status409Conflict),
+            _ => Results.Json(new { error = "The browser's push service could not be reached from Harness. Try again later.", code = "push_failed" },
+                statusCode: StatusCodes.Status502BadGateway)
+        };
     }
 
     private static async Task<IResult> GetStatePageAsync(
@@ -761,16 +786,24 @@ internal sealed class WebPushTransport : IDisposable
     }
 }
 
+/// <summary>What one test push came to (<see cref="UserNotificationWorker.SendTestAsync"/>).</summary>
+internal enum PushTestOutcome { Sent, Unavailable, NotFound, Expired, Rejected, Failed }
+
 internal sealed class UserNotificationWorker(
     IConfiguration configuration,
     DatabaseInitializationReadiness readiness,
     UserNotificationBroadcaster broadcaster,
     WebPushSettings settings,
-    ILogger<UserNotificationWorker> logger) : BackgroundService
+    ILogger<UserNotificationWorker> logger,
+    HttpMessageHandler? pushHandler = null) : BackgroundService
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
-    private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
+    private readonly WebPushTransport? _push = settings.Enabled ? new(settings, pushHandler) : null;
+    // A test push is the one use of the transport outside the loop. It holds this gate while it sends, and whoever
+    // releases the transport takes the gate first, so the transport is never released under a send (a send is bounded
+    // by the transport's 15-second timeout) and no send starts after the release.
+    private readonly SemaphoreSlim _testGate = new(1, 1);
     private readonly OwnerRotation _rotation = new();
     // Who releases the push transport: nobody yet, the loop (it entered first), or already released.
     private const int TransportUnclaimed = 0, TransportOwnedByLoop = 1, TransportReleased = 2;
@@ -814,9 +847,67 @@ internal sealed class UserNotificationWorker(
         }
         finally
         {
+            ReleaseTransport();
+        }
+    }
+
+    private void ReleaseTransport()
+    {
+        _testGate.Wait();
+        try
+        {
             Volatile.Write(ref _transport, TransportReleased);
             _push?.Dispose();
         }
+        finally { _testGate.Release(); }
+    }
+
+    /// <summary>
+    /// Sends one push to the owner's subscription and waits for the push service's answer. The payload names no
+    /// conversation; the service worker shows its fixed test text for it. A subscription the push service has forgotten
+    /// is removed, as a real delivery would remove it.
+    /// </summary>
+    internal async Task<PushTestOutcome> SendTestAsync(Guid ownerUserId, Guid subscriptionId, CancellationToken cancellationToken)
+    {
+        if (_push is null) return PushTestOutcome.Unavailable;
+        var subscription = new PushSubscription();
+        await using (var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken))
+        {
+            await using var command = new NpgsqlCommand(
+                "SELECT endpoint, p256dh, auth FROM web_push_subscriptions WHERE id=@id AND owner_user_id=@owner", ownerDb.Connection);
+            command.Parameters.AddWithValue("id", subscriptionId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return PushTestOutcome.NotFound;
+            subscription.Endpoint = reader.GetString(0);
+            subscription.SetKey(PushEncryptionKeyName.P256DH, reader.GetString(1));
+            subscription.SetKey(PushEncryptionKeyName.Auth, reader.GetString(2));
+        }
+        await _testGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (Volatile.Read(ref _transport) == TransportReleased) return PushTestOutcome.Unavailable;
+            var message = new PushMessage("{\"kind\":\"test\"}") { TimeToLive = 60, Urgency = PushMessageUrgency.High };
+            await _push.Client.RequestPushMessageDeliveryAsync(subscription, message, cancellationToken);
+            return PushTestOutcome.Sent;
+        }
+        catch (PushServiceClientException exception) when (exception.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.Gone)
+        {
+            await DeleteExpiredSubscriptionAsync(ownerUserId, subscriptionId, cancellationToken);
+            return PushTestOutcome.Expired;
+        }
+        catch (PushServiceClientException exception) when (IsPermanentPushRejection(exception.StatusCode))
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Web Push service rejected a test notification with {StatusCode}", exception.StatusCode);
+            return PushTestOutcome.Rejected;
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested && exception is PushServiceClientException
+            or HttpRequestException or TaskCanceledException or CryptographicException or FormatException or ArgumentException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("A test notification could not be sent: {ErrorType}", exception.GetType().Name);
+            return PushTestOutcome.Failed;
+        }
+        finally { _testGate.Release(); }
     }
 
     // The push transport is released before ExecuteTask completes, whichever way the service ends. A loop that
@@ -828,7 +919,7 @@ internal sealed class UserNotificationWorker(
     {
         base.Dispose();
         if (Interlocked.CompareExchange(ref _transport, TransportReleased, TransportUnclaimed) == TransportUnclaimed)
-            _push?.Dispose();
+            ReleaseTransport();
     }
 
     // One round trip for an owner with nothing due: enqueue due reminders, claim events to publish,

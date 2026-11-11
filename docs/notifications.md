@@ -16,6 +16,8 @@ Configure the full stable VAPID tuple: a URL-safe base64 uncompressed 65-byte P-
 
 Use a trustworthy origin: `http://localhost` for local development, otherwise correctly trusted HTTPS. A plain LAN-IP HTTP site or a clicked-through certificate warning is not equivalent. The [Kubernetes runbook](../deploy/kubernetes/README.md#https-and-browser-notifications) covers its private-CA setup.
 
+Once enabled, **Send test notification** (Account → Notifications) asks the server for one push to this browser and reports the push service's answer; the notification reads "Test notification: desktop notifications work in this browser." It creates no attention event. If the push service accepted it and nothing appears, the cause is the site permission or the operating system's notification settings.
+
 The **Enable desktop notifications** button requests permission through explicit user action. Registration waits for that specific service worker to have an active worker before subscribing; it does not wait indefinitely for an unrelated worker. Native browser/OS notification settings remain independent of Harness’s preference.
 
 Each identity can have up to 32 subscriptions. An endpoint belongs to one Harness identity at a time; endpoints are validated against supported browser push services rather than permitting arbitrary HTTPS server-side requests. Transient sends retry at most five times, expired 404/410 endpoints are removed, and payloads contain bounded status/display metadata and an in-app deep link—not prompt/answer text. Question TTL is at most 24 hours at the push service, other turn TTL at most one hour.

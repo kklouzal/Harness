@@ -545,6 +545,71 @@ public sealed partial class AccountSessionPostgreSqlTests
             Assert.Equal("That password did not work.", refusal.GetProperty("error").GetString());
         }
 
+        // Settings → Accounts shows when each account last signed in, from the audit's sign-in events (session rows go with
+        // their deadline), and the audit list narrows to one area and one account.
+        [PostgreSqlFact]
+        public async Task AdministratorsSeeTheLastSignInAndCanFilterTheAudit()
+        {
+            await using var fixture = await StartAsync();
+            var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            var (userId, userName) = await fixture.AccountAsync();
+            var (idleId, _) = await fixture.AccountAsync();
+            using var admin = await fixture.LoggedInAsync(adminName);
+            using (await fixture.LoggedInAsync(userName)) { }
+            using (var listed = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+            {
+                var accounts = (await listed.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().ToDictionary(row => row.GetProperty("id").GetGuid());
+                Assert.Equal(JsonValueKind.String, accounts[userId].GetProperty("lastSignInAt").ValueKind);
+                Assert.True(accounts[userId].GetProperty("lastSignInAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-5));
+                Assert.Equal(JsonValueKind.Null, accounts[idleId].GetProperty("lastSignInAt").ValueKind);
+            }
+            using (var disabled = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{userId}/disable"))
+                Assert.Equal(HttpStatusCode.NoContent, disabled.StatusCode);
+
+            async Task<JsonElement[]> AuditAsync(string query)
+            {
+                using var response = await admin.SendAsync(HttpMethod.Get, $"/api/admin/audit?limit=500{query}");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                return (await response.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().ToArray();
+            }
+            bool Involves(JsonElement row, Guid id) =>
+                row.GetProperty("actorUserId").ValueKind == JsonValueKind.String && row.GetProperty("actorUserId").GetGuid() == id
+                || row.GetProperty("targetUserId").ValueKind == JsonValueKind.String && row.GetProperty("targetUserId").GetGuid() == id;
+            var signIns = await AuditAsync($"&area=session&account={userId}");
+            Assert.NotEmpty(signIns);
+            Assert.All(signIns, row => { Assert.StartsWith("session.", row.GetProperty("action").GetString(), StringComparison.Ordinal); Assert.True(Involves(row, userId)); });
+            var changes = await AuditAsync($"&area=account&account={userId}");
+            Assert.Contains(changes, row => row.GetProperty("action").GetString()!.StartsWith("account.", StringComparison.Ordinal) && Involves(row, adminId));
+            Assert.All(changes, row => { Assert.StartsWith("account.", row.GetProperty("action").GetString(), StringComparison.Ordinal); Assert.True(Involves(row, userId)); });
+            Assert.Empty(await AuditAsync($"&area=mail&account={userId}"));
+            // An area is a whole first part, never a prefix of one.
+            Assert.Empty(await AuditAsync("&area=sess"));
+            using var malformed = await admin.SendAsync(HttpMethod.Get, "/api/admin/audit?area=Account%27");
+            Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+        }
+
+        // An operator's recovery link also works for a disabled account. Its holder is told so, since the password is set
+        // and sign-in is still refused: the link came from the operator, so this tells no stranger anything.
+        [PostgreSqlFact]
+        public async Task AnOperatorRecoveryLinkForADisabledAccountSaysItIsDisabled()
+        {
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            await ScalarAsync(fixture.ConnectionString, "UPDATE users SET state='disabled' WHERE id=@id", id);
+            var issued = await fixture.Factory.Services.GetRequiredService<AccountStore>().OperatorRecoverAsync(id, CancellationToken.None);
+            using var anonymous = fixture.Factory.NewBrowser();
+            await anonymous.StateAsync();
+            using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = NextPassword }))
+            {
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
+                var body = await activated.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(username, body.GetProperty("username").GetString());
+                Assert.True(body.GetProperty("disabled").GetBoolean());
+            }
+            using var refused = await fixture.Factory.NewBrowser().LoginAsync(username, NextPassword);
+            Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
+        }
+
         // Without a credential key an SMTP password cannot be stored: the Administrator is told why, and nothing is saved. A password
         // longer than delivery can decrypt again is refused before it is stored.
         [PostgreSqlFact]

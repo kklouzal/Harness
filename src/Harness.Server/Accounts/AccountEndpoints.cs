@@ -180,7 +180,8 @@ internal static class AccountEndpoints
         if (request.Capability is null || request.Password is null) return Results.BadRequest(new { error = "A link and a password are required." });
         var result = await store.RedeemAsync(request.Capability, request.Password, users, cancellationToken);
         // The holder of the link proved it is theirs, so the page can say which name to sign in with.
-        return result.Succeeded ? Results.Ok(new { username = result.Username }) : IdentityErrors(result.Errors);
+        // `disabled`: the link was the operator's, so saying so tells no stranger anything, and the person learns why sign-in fails.
+        return result.Succeeded ? Results.Ok(new { username = result.Username, disabled = result.Disabled }) : IdentityErrors(result.Errors);
     }
 
     private static IResult IdentityErrors(IEnumerable<IdentityError> errors)
@@ -443,8 +444,12 @@ internal static class AccountEndpoints
         _ => throw new ArgumentOutOfRangeException(nameof(change))
     };
 
-    private static async Task<IResult> ListAuditAsync(long? before, int? limit, AccountStore store, CancellationToken cancellationToken) =>
-        Results.Ok(await store.ListAuditAsync(before, Math.Clamp(limit ?? 100, 1, 500), cancellationToken));
+    private static async Task<IResult> ListAuditAsync(long? before, int? limit, string? area, Guid? account, AccountStore store, CancellationToken cancellationToken)
+    {
+        if (area is not null && (area.Length is 0 or > 64 || !area.All(character => char.IsAsciiLetterLower(character) || character is '.' or '_')))
+            return Results.BadRequest(new { error = "area is an action's first part, such as account, session or mail." });
+        return Results.Ok(await store.ListAuditAsync(before, Math.Clamp(limit ?? 100, 1, 500), area, account, cancellationToken));
+    }
 
     private static async Task<IResult> GetMailSettingsAsync(AccountMailService mail, CancellationToken cancellationToken) =>
         Results.Ok(await mail.GetSettingsAsync(cancellationToken));

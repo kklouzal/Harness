@@ -10,7 +10,7 @@ internal enum AccountChange { Applied, Unchanged, NotFound, LastAdministrator, N
 internal sealed record InvitationIssued(Guid UserId, string Capability, DateTimeOffset ExpiresAt);
 
 /// <summary><c>Username</c> is the redeemed account's, on success only.</summary>
-internal sealed record RedeemResult(bool Succeeded, IReadOnlyList<IdentityError> Errors, string? Username = null);
+internal sealed record RedeemResult(bool Succeeded, IReadOnlyList<IdentityError> Errors, string? Username = null, bool Disabled = false);
 
 internal sealed record AccountSessionView(
     Guid Id, DateTimeOffset CreatedAt, DateTimeOffset LastInteractiveAt, DateTimeOffset AbsoluteExpiresAt,
@@ -86,7 +86,9 @@ internal sealed class AccountStore(
     private const string SummarySelect = """
         SELECT u.id, u.username, u.display_name, u.role, u.state, u.created_at, u.activated_at, u.recovery_email_confirmed,
                ARRAY(SELECT host(c) || '/' || masklen(c) FROM unnest(u.network_allowlist) AS c),
-               s.kind, s.phase, s.requested_at, s.settled_at, s.attempts, s.blocker, s.unresolved_retirements
+               s.kind, s.phase, s.requested_at, s.settled_at, s.attempts, s.blocker, s.unresolved_retirements,
+               -- The newest sign-in the audit recorded. No session row serves: those go with their deadline.
+               (SELECT max(e.at) FROM account_audit_events e WHERE e.action='session.login' AND e.target_user_id=u.id)
         FROM users u LEFT JOIN account_lifecycle_settlements s ON s.user_id = u.id
         """;
 
@@ -97,7 +99,8 @@ internal sealed class AccountStore(
         reader.GetBoolean(7), reader.GetFieldValue<string[]>(8),
         reader.IsDBNull(9) ? null : new AccountSettlementView(reader.GetString(9), reader.GetString(10),
             reader.GetFieldValue<DateTimeOffset>(11), reader.IsDBNull(12) ? null : reader.GetFieldValue<DateTimeOffset>(12),
-            reader.GetInt32(13), reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetInt32(15)));
+            reader.GetInt32(13), reader.IsDBNull(14) ? null : reader.GetString(14), reader.GetInt32(15)),
+        reader.IsDBNull(16) ? null : reader.GetFieldValue<DateTimeOffset>(16));
 
     /// <summary>Returns null when the username is taken.</summary>
     internal async Task<InvitationIssued?> CreatePendingAsync(
@@ -292,7 +295,8 @@ internal sealed class AccountStore(
         await AuditAsync(connection, transaction, null, $"account.activate.{purpose}", userId, "account", "applied", null, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         authorityRegistry.InvalidateUser(userId);
-        return new RedeemResult(true, [], account.Username);
+        // An operator's recovery link works for a disabled account too: its password is set and it still cannot sign in.
+        return new RedeemResult(true, [], account.Username, row.Value.State == AccountStates.Disabled);
     }
 
     private static RedeemResult InvalidCapability() => new(false,
@@ -542,14 +546,20 @@ internal sealed class AccountStore(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task<IReadOnlyList<AccountAuditView>> ListAuditAsync(long? before, int limit, CancellationToken cancellationToken)
+    /// <summary><paramref name="area"/> is an action's first segment ("account", "session", "mail"); <paramref name="account"/> matches the actor or the target.</summary>
+    internal async Task<IReadOnlyList<AccountAuditView>> ListAuditAsync(long? before, int limit, string? area, Guid? account, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
         await using var command = new NpgsqlCommand("""
             SELECT id, at, actor_user_id, action, target_user_id, resource_class, outcome FROM account_audit_events
-            WHERE @before IS NULL OR id<@before ORDER BY id DESC LIMIT @limit
+            WHERE (@before IS NULL OR id<@before)
+              AND (@area IS NULL OR action=@area OR left(action, length(@area)+1)=@area || '.')
+              AND (@account IS NULL OR actor_user_id=@account OR target_user_id=@account)
+            ORDER BY id DESC LIMIT @limit
             """, connection);
         command.Parameters.Add("before", NpgsqlDbType.Bigint).Value = (object?)before ?? DBNull.Value;
+        command.Parameters.Add("area", NpgsqlDbType.Text).Value = (object?)area ?? DBNull.Value;
+        command.Parameters.Add("account", NpgsqlDbType.Uuid).Value = (object?)account ?? DBNull.Value;
         command.Parameters.AddWithValue("limit", limit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var events = new List<AccountAuditView>();
