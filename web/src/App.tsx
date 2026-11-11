@@ -215,6 +215,24 @@ export function App({ session }: { session: AccountSession }) {
       window.history.pushState(null, '', window.location.pathname + window.location.search + shownRouteRef.current)
     confirmLeave(atRisk, () => setActiveViewNow(view))
   })
+  // A view change removes the old view, and the question about leaving returns focus to a control that may be hidden
+  // by then (the phone menu's row, a rail row behind the pane): focus that fell to <body> goes to the workspace, where
+  // navigation puts it, so the next Tab starts in the view and not at the top of the page.
+  const leaveQuestionOpen = leaveDialog !== null
+  const focusSettledRef = useRef({ view: activeView, asking: false })
+  useEffect(() => {
+    const before = focusSettledRef.current
+    focusSettledRef.current = { view: activeView, asking: leaveQuestionOpen }
+    if (leaveQuestionOpen || (before.view === activeView && !before.asking)) return
+    // A frame, then a task: until then the browser still names a control that the change has hidden as the focused one.
+    let task = 0
+    const frame = window.requestAnimationFrame(() => {
+      task = window.setTimeout(() => {
+        if (document.activeElement === null || document.activeElement === document.body) document.getElementById('workspace')?.focus()
+      }, 0)
+    })
+    return () => { window.cancelAnimationFrame(frame); window.clearTimeout(task) }
+  }, [activeView, leaveQuestionOpen])
   const viewRouteSyncedRef = useRef(false)
   const [accountVisited, setAccountVisited] = useState(false)
   if (activeView === 'account' && !accountVisited) setAccountVisited(true)

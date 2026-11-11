@@ -87,9 +87,9 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   // A half-written SSH host is asked about before another pane replaces it, as Agents and Channel Bindings ask.
   const sshDirty = useRef(false)
   const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
-  // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does.
-  useLeaveGuard(() => sshDirty.current)
-  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
+  // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does, in place of one still open.
+  useLeaveGuard(() => sshDirty.current, dismissDiscard)
   const setPane = (next: Pane) => {
     if (sshDirty.current) keepFocusAfterDialog()
     confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })

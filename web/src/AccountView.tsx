@@ -38,20 +38,18 @@ export function AccountView({ active }: { active: boolean }) {
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
   const [providersMounted, setProvidersMounted] = useState(false)
   const shown = accountPanels.find((item) => item.id === panel)!
-  // A typed display name, password or recovery address is asked about before another panel replaces the forms.
+  // A typed display name, password or recovery address is asked about before another panel replaces the forms, and
+  // (useLeaveGuard below) before another view does.
   const unsaved = useRef(new Set<string>())
   const setUnsaved = useCallback((form: string, dirty: boolean) => { if (dirty) unsaved.current.add(form); else unsaved.current.delete(form) }, [])
-  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
-  // The question ends with the visit it was asked in. This view stays mounted while another is shown (browser Back
-  // leaves it with the dialog open), and a modal dialog left open in it would keep the whole page inert.
-  const [asking, setAsking] = useState(false)
-  if (asking && !active) setAsking(false)
+  const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
+  // The forms are unmounted when Account is left: the shell asks the same question before any change of view, in
+  // place of one still open here. So no question outlives the visit it was asked in: this view stays mounted while
+  // another is shown, and a modal dialog left open in it would keep the whole page inert.
+  useLeaveGuard(() => unsaved.current.size > 0, dismissDiscard)
   const select = (id: AccountPanelId) => {
     if (id === panel) return
-    if (unsaved.current.size > 0) {
-      keepFocusAfterDialog()
-      setAsking(true)
-    }
+    if (unsaved.current.size > 0) keepFocusAfterDialog()
     confirmDiscard(unsaved.current.size > 0, () => {
       unsaved.current.clear()
       setPanel(id)
@@ -79,7 +77,7 @@ export function AccountView({ active }: { active: boolean }) {
         {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {asking && active && discardDialog}
+    {discardDialog}
   </WorkspaceFrame>
 }
 
@@ -149,8 +147,6 @@ function DisplayNameForm({ current, username, role, setUnsaved }: { current: str
   useUnsavedReport(setUnsaved, 'name', name !== current)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
-  // This panel is unmounted when Account is left: the shell asks before an edited name would go with it.
-  useLeaveGuard(() => name !== current)
   async function submit(event: FormEvent) {
     event.preventDefault()
     const restoreFocus = rememberFocus()
@@ -182,7 +178,6 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [repeat, setRepeat] = useState('')
-  useLeaveGuard(() => current !== '' || next !== '' || repeat !== '')
   useUnsavedReport(setUnsaved, 'password', current.length > 0 || next.length > 0 || repeat.length > 0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -228,8 +223,7 @@ function ChangePasswordForm({ username, setUnsaved }: { username: string; setUns
 /** `current` is the confirmed address. A new one replaces it only once its own confirmation link is opened. */
 function RecoveryEmailForm({ current, setUnsaved }: { current: string | null; setUnsaved: SetUnsaved }) {
   const [email, setEmail] = useState('')
-  useLeaveGuard(() => email.trim() !== '')
-  useUnsavedReport(setUnsaved, 'recovery', email.length > 0)
+  useUnsavedReport(setUnsaved, 'recovery', email.trim() !== '')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {

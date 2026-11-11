@@ -851,18 +851,39 @@ try {
     await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
     assert.equal(await discard.count(), 0, 'An untouched panel is not asked about')
     await first.getByRole('button', { name: /^Profile/ }).click()
-    // The view stays mounted while another is shown: a question left open in it would keep the whole page inert.
+    // Leaving Account would drop the forms with the typed name: the shell asks, once, in place of the panel's question
+    // if that is still open. Keep editing leaves the view, its address and the name; no second question is under it.
     await first.getByLabel('Display name').fill('Alice Draft')
     await sessions.focus()
     await first.keyboard.press('Enter')
     await discard.waitFor()
     await first.evaluate(() => { location.hash = '#/devices' })
+    await first.waitForFunction(() => document.activeElement?.closest('dialog[open]') !== null && location.hash === '#/account')
+    assert.equal(await discard.count(), 1, 'One question, not the panel\u2019s and the shell\u2019s')
+    await first.keyboard.press('Escape')
     await discard.waitFor({ state: 'detached' })
-    await first.getByRole('button', { name: /^Add device/ }).first().focus()
-    await focusOn(first, 'Add device')
+    assert.equal(await first.locator('dialog[open]').count(), 0)
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Draft')
+    await focusOn(first, 'Sessions')
+    // Discard leaves. The view stays mounted while another is shown: a question left open in it would keep the whole
+    // page inert, so Tab must work in Devices, starting in the view (focus went with the old view to the workspace).
+    await first.keyboard.press('Enter')
+    await discard.waitFor()
+    await first.evaluate(() => { location.hash = '#/devices' })
+    await first.waitForFunction(() => location.hash === '#/account')
+    assert.equal(await discard.count(), 1)
+    await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+    await first.getByRole('button', { name: /^Add device/ }).first().waitFor()
+    assert.equal(await first.locator('dialog[open]').count(), 0)
+    assert.equal(new URL(first.url()).hash, '#/devices')
+    await first.waitForFunction(() => document.activeElement?.id === 'workspace').catch(async () => assert.fail('Focus should follow the view change to the workspace, not stay on '
+      + await first.evaluate(() => `${document.activeElement?.tagName}.${document.activeElement?.className}`)))
+    await first.keyboard.press('Tab')
+    assert.equal(await first.evaluate(() => document.activeElement?.closest('#workspace') !== null && document.activeElement?.id !== 'workspace'), true, 'Tab continues inside Devices')
     await first.evaluate(() => { location.hash = '#/account' })
     await first.getByLabel('Display name').waitFor()
     assert.equal(await discard.count(), 0, 'The question does not come back with the view')
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed', 'The discarded name is gone')
     // At phone width the rail row that asked is hidden once the dialog closes: focus goes to the pane switch, as after any rail choice.
     await first.setViewportSize({ width: 390, height: 844 })
     const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch button')
