@@ -2582,7 +2582,14 @@ try {
       await selectBinding('Voice room')
       await page.getByRole('button', { name: 'Join voice', exact: true }).click()
       await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
-      await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+      // The join has already read the roster, and Refresh replaces it with the loading state before its own read
+      // lands. Hold that read until the loading state shows, so the roster checked below is the refreshed one and
+      // not the one about to be replaced.
+      const refreshed = gate(new RegExp(`/api/channel-bindings/${uuid(802)}/voice/participants$`))
+      try {
+        await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+        await page.locator('.binding-voice-roster').getByRole('status').filter({ hasText: 'Loading participants…' }).waitFor()
+      } finally { refreshed() }
       const guest = page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true })
       await guest.waitFor()
       assert.equal(await guest.isChecked(), false)
