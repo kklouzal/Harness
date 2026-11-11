@@ -183,6 +183,61 @@ public sealed class CronDeliveryPostgreSqlTests
         }
     }
 
+    // The server-side message queue (docs/api.md#the-message-queue) and a scheduled result on one conversation: the
+    // result is a notice, never an entry of the queue. It waits while the person's queued messages are sent, one turn
+    // each, and is shown when the conversation is idle; its notice run is a wake turn that takes no queued message
+    // and whose end sends nothing.
+    [PostgreSqlFact]
+    public async Task AScheduledResultWaitsForTheMessageQueueToDrainAndIsAWakeNoticeOutsideIt()
+    {
+        var f = await CreateAsync("queue");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, creating) = await f.ConversationAsync();
+            var job = (await f.Store.CreateAsync(f.Owner, f.Agent, f.Input("Check the build.", originRun: creating), DateTime.UtcNow, token)).Job!;
+            var result = await f.RunAsync(job.Id, "succeeded", "The build is green.");
+            // A turn is running in the origin and a message waits behind it.
+            var working = Guid.NewGuid();
+            await ExecuteAsync(f.Cs, """
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content) VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Work');
+                INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+                VALUES(gen_random_uuid(),@owner,@conversation,@run,'queue-1','Queued follow-up','queued','pending');
+                """, ("run", working), ("owner", f.Owner), ("conversation", conversation));
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+
+            // The turn ends: its commit sends the queued message, so the conversation is still mid-turn and the result waits.
+            await ExecuteAsync(f.Cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", working));
+            var promoted = await ScalarAsync<Guid>(f.Cs, "SELECT id FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running')",
+                ("conversation", conversation));
+            Assert.Equal("Queued follow-up", await ScalarAsync<string>(f.Cs, "SELECT content FROM messages WHERE run_id=@run AND run_sequence=0", ("run", promoted)));
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            Assert.Null((await f.DecisionAsync(result)).Delivery);
+
+            // The queue has drained and the conversation is idle: the notice is shown, as a wake turn after the queued one.
+            await ExecuteAsync(f.Cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", promoted));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal(("delivered", "Shown in the conversation that created this job."), await f.DecisionAsync(result));
+            var notice = await ScalarAsync<Guid>(f.Cs, "SELECT id FROM runs WHERE conversation_id=@conversation AND request_id=@request AND status='succeeded'",
+                ("conversation", conversation), ("request", CronDelivery.NoticeRequestId(result)));
+            // The transcript marks it as Harness's own turn (the run read model's wake flag), and the queued turn is not one.
+            Assert.True(await ScalarAsync<bool>(f.Cs, $"SELECT {(global::RunResponse.WakeSql("runs"))} FROM runs WHERE id=@run", ("run", notice)));
+            Assert.False(await ScalarAsync<bool>(f.Cs, $"SELECT {(global::RunResponse.WakeSql("runs"))} FROM runs WHERE id=@run", ("run", promoted)));
+            Assert.True(await ScalarAsync<bool>(f.Cs, "SELECT (SELECT created_at FROM runs WHERE id=@notice) > (SELECT created_at FROM runs WHERE id=@promoted)",
+                ("notice", notice), ("promoted", promoted)));
+            // Nothing was queued behind the notice and its end started nothing.
+            Assert.Equal(0L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM run_steering_requests WHERE run_id=@run OR promoted_run_id=@run", ("run", notice)));
+            Assert.Equal(0L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running')",
+                ("conversation", conversation)));
+            Assert.Equal(4L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM runs WHERE conversation_id=@conversation", ("conversation", conversation)));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task AChannelOriginGetsOneOutboxMessageWithItsBindingsLineageAndAOneShotWaitsForIt()
     {

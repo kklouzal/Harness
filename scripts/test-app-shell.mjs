@@ -419,6 +419,10 @@ try {
         }
         return json({ error: 'Unexpected conversation route ' + tail }, 404)
       }
+      // Message search (the rail's box): one message of the other agent's conversation holds the word "itinerary".
+      if (p === '/api/conversations/message-search') return json('itinerary'.startsWith((url.searchParams.get('q') ?? '').trim().toLowerCase())
+        ? [{ conversationId: beta, agentId: agentB, agentName: 'Beta agent', title: 'Beta conversation', projectId: null,
+            messageId: uuid(970), role: 'assistant', createdAt: stamp(5), snippet: 'Here is the «itinerary» for Lisbon' }] : [])
       // Title search across every agent (the rail's box and Go to): the fixture's three titled conversations.
       if (p === '/api/conversations/search') {
         const text = (url.searchParams.get('q') ?? '').toLowerCase()
@@ -3157,6 +3161,35 @@ try {
       await page.waitForFunction(() => document.title === 'Cron · Harness')
       assert.equal(await palette.count(), 0)
       await page.waitForFunction(() => document.activeElement?.id === 'workspace', null, { timeout: 5000 })
+    })
+    await check('the rail\'s search lists title and message matches, and a message match opens its conversation with its agent', async () => {
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
+      const box = page.getByRole('searchbox', { name: 'Search titles and messages of all agents\' conversations' })
+      const results = page.getByRole('group', { name: 'Search results' })
+      // A word no title holds: only the message group, with where and when the message was written and its fragment.
+      await box.fill('itin')
+      const hit = results.locator('.conversation-search-message')
+      await hit.waitFor()
+      assert.equal(await results.getByText('Titles', { exact: true }).count(), 0)
+      assert.equal(await results.getByText('Messages', { exact: true }).count(), 1)
+      assert.match(await hit.textContent(), /^Beta conversationBeta agent · reply · .*Here is the «itinerary» for Lisbon$/)
+      assert.equal(await results.getByRole('alert').count(), 0)
+      // A word of a title: the title group; no message holds it.
+      await box.fill('empty')
+      await results.getByRole('button', { name: /^Empty conversation/ }).waitFor()
+      assert.equal(await results.getByText('Titles', { exact: true }).count(), 1)
+      assert.equal(await results.locator('.conversation-search-message').count(), 0)
+      await box.fill('nothing holds this')
+      await results.getByText('No title or message contains “nothing holds this”.').waitFor()
+      await box.fill('itinerary')
+      await hit.click()
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
+      assert.equal(await box.inputValue(), '')
+      await page.locator('#chat-agent').selectOption(agentA)
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
+      assert.deepEqual(state.errors, [])
     })
     await check('Go to finds a conversation and an agent, and the arrow keys move the choice', async () => {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
