@@ -104,7 +104,9 @@ internal sealed class ManualConversationCompactionService : BackgroundService
             reports.Remove(expired);
         if (reports.Count >= MaximumReports && !reports.ContainsKey(key))
             reports.Remove(reports.MinBy(report => report.Value.CompletedAt).Key);
-        reports[key] = (new(outcome.Status, TextBounds.BoundDiagnostic(outcome.Reason, 1000)), now);
+        // The usage figures stay with the report: a channel's /compact that reads it after the operation ended says them.
+        reports[key] = (new(outcome.Status, TextBounds.BoundDiagnostic(outcome.Reason, 1000), UsageBefore: outcome.UsageBefore,
+            UsageAfter: outcome.UsageAfter, UsageUnit: outcome.UsageUnit), now);
     }
 
     /// <summary>The admitted compaction of this conversation, while the supervisor still holds it; a waiter only observes it.</summary>

@@ -67,13 +67,13 @@ internal static class ChannelInsightEndpoints
                 FROM channel_inbound_events i
                 LEFT JOIN channel_bindings b ON b.id=i.binding_id AND b.owner_user_id=i.owner_user_id
                 WHERE i.owner_user_id=@owner AND i.account_id=@account AND i.status='failed'
-                  AND i.failure_dismissed_at IS NULL
+                  AND (i.failure_dismissed_at IS NULL OR i.failure_dismissed_at < i.updated_at)
                 UNION ALL
                 SELECT o.id, 'outbound', o.status, NULL, o.last_error, o.updated_at, b.display_name
                 FROM channel_outbox o
                 LEFT JOIN channel_bindings b ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
                 WHERE o.owner_user_id=@owner AND o.account_id=@account
-                  AND o.status IN ('rejected','failed','indeterminate') AND o.failure_dismissed_at IS NULL
+                  AND o.status IN ('rejected','failed','indeterminate') AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)
             ) failures
             ORDER BY updated_at DESC, id
             LIMIT {MaximumFailures};
@@ -93,32 +93,60 @@ internal static class ChannelInsightEndpoints
                 at = reader.GetDateTime(5),
                 bindingName = reader.IsDBNull(6) ? null : reader.GetString(6)
             });
-        return Results.Ok(new { failures, limit = MaximumFailures });
+        await reader.DisposeAsync();
+        var total = await CountAsync(ownerDb.Connection, null, identity.User.Id, accountId, cancellationToken);
+        return Results.Ok(new { failures, limit = MaximumFailures, total });
     }
 
-    // Takes the caller's current failures on this connection out of the counts and the list. Nothing is retried or
-    // deleted: the rows keep their status and error.
-    private static async Task<IResult> DismissFailuresAsync(Guid accountId, IConfiguration configuration,
+    internal sealed record DismissFailuresRequest(IReadOnlyList<Guid>? Ids);
+
+    // Takes exactly the listed failures (the ids the caller was shown) out of the counts and the list, and answers how
+    // many remain. Nothing is retried or deleted: the rows keep their status and error, and one that fails again later
+    // (its row changes after the dismissal) counts again.
+    private static async Task<IResult> DismissFailuresAsync(Guid accountId, DismissFailuresRequest request, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken cancellationToken)
     {
+        if (request.Ids is not { Count: > 0 and <= MaximumFailures } ids || ids.Distinct().Count() != ids.Count)
+            return Results.BadRequest(new { error = $"Name 1 to {MaximumFailures} distinct failures to dismiss." });
         await using var ownerDb = await OwnerDb.BeginAsync(ConnectionString(configuration), identity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand("""
             WITH inbound AS (
-                UPDATE channel_inbound_events SET failure_dismissed_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND account_id=@account AND status='failed' AND failure_dismissed_at IS NULL
+                UPDATE channel_inbound_events i SET failure_dismissed_at=clock_timestamp()
+                WHERE i.owner_user_id=@owner AND i.account_id=@account AND i.status='failed' AND i.id = ANY(@ids)
+                  AND (i.failure_dismissed_at IS NULL OR i.failure_dismissed_at < i.updated_at)
                 RETURNING 1
             ), outbound AS (
-                UPDATE channel_outbox SET failure_dismissed_at=clock_timestamp()
-                WHERE owner_user_id=@owner AND account_id=@account
-                  AND status IN ('rejected','failed','indeterminate') AND failure_dismissed_at IS NULL
+                UPDATE channel_outbox o SET failure_dismissed_at=clock_timestamp()
+                WHERE o.owner_user_id=@owner AND o.account_id=@account
+                  AND o.status IN ('rejected','failed','indeterminate') AND o.id = ANY(@ids)
+                  AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)
                 RETURNING 1
             )
             SELECT (SELECT count(*) FROM inbound) + (SELECT count(*) FROM outbound);
             """, ownerDb.Connection, ownerDb.Transaction);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         command.Parameters.AddWithValue("account", accountId);
+        command.Parameters.AddWithValue("ids", ids.ToArray());
         var dismissed = (long)(await command.ExecuteScalarAsync(cancellationToken))!;
+        var remaining = await CountAsync(ownerDb.Connection, ownerDb.Transaction, identity.User.Id, accountId, cancellationToken);
         await ownerDb.Transaction.CommitAsync(cancellationToken);
-        return Results.Ok(new { dismissed });
+        return Results.Ok(new { dismissed, remaining });
+    }
+
+    // The caller's failures on this connection that are not dismissed (or failed again since).
+    private static async Task<long> CountAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner, Guid account,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT (SELECT count(*) FROM channel_inbound_events i
+                    WHERE i.owner_user_id=@owner AND i.account_id=@account AND i.status='failed'
+                      AND (i.failure_dismissed_at IS NULL OR i.failure_dismissed_at < i.updated_at))
+                 + (SELECT count(*) FROM channel_outbox o
+                    WHERE o.owner_user_id=@owner AND o.account_id=@account AND o.status IN ('rejected','failed','indeterminate')
+                      AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at));
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("account", account);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 }

@@ -73,16 +73,16 @@ internal static partial class ChannelManagementEndpoints
                       AND i.status IN ('received','processing')),
                    (SELECT count(*)::integer FROM channel_inbound_events i
                     WHERE i.owner_user_id=@owner_user_id AND i.account_id=a.id
-                      AND i.status='failed' AND i.failure_dismissed_at IS NULL),
+                      AND i.status='failed' AND (i.failure_dismissed_at IS NULL OR i.failure_dismissed_at < i.updated_at)),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status IN ('queued','sending')),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status IN ('rejected','failed') AND o.failure_dismissed_at IS NULL),
+                      AND o.status IN ('rejected','failed') AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status='indeterminate' AND o.failure_dismissed_at IS NULL),
+                      AND o.status='indeterminate' AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)),
                    (SELECT count(*)::integer FROM channel_topology_events t
                     WHERE t.account_id=a.id
                       AND t.status IN ('received','processing')),

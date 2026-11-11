@@ -25,7 +25,19 @@ public sealed class ChannelAgentNameMatcherTests
     [InlineData("Dr Ada, what time is it?", "Dr. Ada", true)]
     [InlineData("Dr., Ada?", "Dr. Ada", true)]
     [InlineData("the renovation", "Nova", false)]
+    // A name of punctuation only is matched as written, as before.
+    [InlineData("hello ...", "...", true)]
     [InlineData("hello", "...", false)]
+    // Speech-to-text writes possessives and punctuation freely: they still name the agent.
+    [InlineData("Claudia's turn to talk", "Claudia", true)]
+    [InlineData("is that Claudia’s idea?", "Claudia", true)]
+    [InlineData("Claudia'll know", "Claudia", true)]
+    [InlineData("ask Claudia.", "Claudia", true)]
+    [InlineData("Claudia?!", "Claudia", true)]
+    [InlineData("\"Claudia\", she said", "Claudia", true)]
+    [InlineData("Dr. Ada's notes", "Dr. Ada", true)]
+    [InlineData("Dr Ada's notes", "Dr. Ada", true)]
+    [InlineData("Claudias", "Claudia", false)]
     [InlineData("Hi, Dr. Ada!", "Dr. Ada", true)]
     [InlineData("Tell me, ÉLISE.", "élise", true)]
     [InlineData("Tell me, Elise.", "Élise", false)]
@@ -42,6 +54,8 @@ public sealed class ChannelAgentNameMatcherTests
     [InlineData("Dr., Ada: stop!", "Dr. Ada")]
     [InlineData("stop, ada   lovelace", "Ada Lovelace")]
     [InlineData("Nova-7 stop", "Nova 7")]
+    [InlineData("Claudia, stop.", "Claudia")]
+    [InlineData("hey Claudia stop it", "Claudia")]
     public void ANameTheStopWordAcceptsAlsoNamesTheAgent(string transcript, string name)
     {
         Assert.True(ChannelVoiceStopWord.IsCommand(transcript, name, ["stop"]));
