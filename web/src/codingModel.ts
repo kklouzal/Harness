@@ -180,7 +180,7 @@ export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingChec
   }
 }
 
-/** The request the coding bar's "Sync with <base>" writes into the message box for the agent. */
+/** The request the coding bar's sync notice writes into the message box when a sync met conflicts, for the agent to resolve. */
 export const syncRequestText = (base: string) =>
   `Bring the latest ${base} into this branch with git_sync and resolve any conflicts, then tell me what changed.`
 

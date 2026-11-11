@@ -184,10 +184,10 @@ export function App({ session }: { session: AccountSession }) {
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
   // Leaving a view whose form is unmounted when hidden would drop an unsaved draft. Such a form registers a probe
-  // while it is mounted (useLeaveGuard: Devices' SSH host form, Account's profile forms); every way of changing the
-  // view (navigation, Go to, Back and Forward, a notification) then asks once with the shared "Discard unsaved
-  // changes?" dialog. Forms whose owners stay mounted (Agents, Settings, Channel Bindings, Cron, Chat) keep their
-  // drafts across a view change and register none.
+  // while it is mounted (useLeaveGuard: Devices' SSH host form, Account's profile forms, the Settings section forms);
+  // every way of changing the view (navigation, Go to, Back and Forward, a notification) then asks once with the shared
+  // "Discard unsaved changes?" dialog. Forms that keep their drafts across a view change (Agents, Channel Bindings,
+  // Cron, Chat, Settings' provider and runtime forms) register none.
   const leaveGuards = useRef(new Set<() => boolean>())
   const registerLeaveGuard = useCallback((probe: () => boolean) => {
     leaveGuards.current.add(probe)
