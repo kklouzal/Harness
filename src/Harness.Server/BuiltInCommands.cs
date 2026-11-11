@@ -12,7 +12,8 @@ internal sealed class BuiltInCommands(
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     IChannelConversationControl conversationControl,
-    ManualConversationCompactionService manualCompaction) : ICommandModule
+    ManualConversationCompactionService manualCompaction,
+    TimeProvider timeProvider) : ICommandModule
 {
     internal const string NewConversationTitle = "New conversation";
 
@@ -305,7 +306,7 @@ internal sealed class BuiltInCommands(
             && manualCompaction.Operation(route.OwnerUserId, route.ConversationId) is { } operation)
         {
             using var waited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            var first = await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, waited.Token));
+            var first = await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, timeProvider, waited.Token));
             waited.Cancel();
             cancellationToken.ThrowIfCancellationRequested();
             if (first != operation)
