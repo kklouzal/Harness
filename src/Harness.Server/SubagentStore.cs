@@ -31,6 +31,22 @@ internal sealed class SubagentStore(
     internal const int MaximumListedErrorCharacters = 500;
     // An activation its parent cancelled ends without a report: the parent already knows, and a report would wake it.
     internal const string ParentCancelledReason = "Cancelled by its parent.";
+    // The user stopped the member's run from its transcript (POST /api/runs/{id}/cancel): its report says so, so the parent
+    // does not take the cancellation for a fault and start the same work again.
+    internal const string UserStoppedReason = "Stopped by the user.";
+
+    /// <summary>Records that the user cancelled this run, when it is a member's activation (no effect on any other run).</summary>
+    internal static async Task MarkUserStoppedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
+        Guid runId, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand(
+            "UPDATE subagent_tasks SET cancellation_reason=COALESCE(cancellation_reason,@reason) WHERE id=@run AND owner_user_id=@owner",
+            connection, transaction);
+        command.Parameters.AddWithValue("reason", UserStoppedReason);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await command.ExecuteNonQueryAsync(token);
+    }
     // Likewise an activation of a member whose creation a rewind hid: that turn no longer exists for the parent.
     internal const string RewoundReason = "Its creation was rewound.";
     // Reported (not silent): its parent must learn why the work stopped.

@@ -3037,6 +3037,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "This run is already terminal and cannot be cancelled." });
         }
 
+        await SubagentStore.MarkUserStoppedAsync(connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
         RunResponse response;
         await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {
