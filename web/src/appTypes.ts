@@ -8,7 +8,10 @@ import type { ProviderMetrics } from './providerTelemetry.ts'
 export type Health = 'checking' | 'ready' | 'unavailable'
 
 export type ProviderStatus = {
+  /** The provider's type (its kind), not its name. */
   provider: string
+  /** The registered provider's id; null from a server that does not send it. */
+  providerId: string | null
   model: string
   status: 'reachable' | 'unavailable' | 'unknown' | 'signed_in' | 'sign_in_required'
   /** The page's own, never sent: the read answered that no provider is chosen for the account's new conversations (chatSetup.ts). */

@@ -561,6 +561,8 @@ app.MapGet("/api/provider/status", async (
         return Results.Ok(new
         {
             provider = provider.Type,
+            // Which registered provider this is (the type names only its kind), so a page can match it to the list.
+            providerId = provider.Id,
             model = provider.Model,
             status = NativeAccountMetadata.StatusOf(known),
             verifiedAt = known?.AccountVerifiedAt,
@@ -591,6 +593,8 @@ app.MapGet("/api/provider/status", async (
         return Results.Ok(new
         {
             provider = provider.Type,
+            // Which registered provider this is (the type names only its kind), so a page can match it to the list.
+            providerId = provider.Id,
             model = provider.Model,
             status = health.Status,
             contextMaximum = metadata?.Capability.ContextMaximum,

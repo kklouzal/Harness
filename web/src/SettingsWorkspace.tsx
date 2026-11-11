@@ -18,6 +18,7 @@ import {
   decodeRegistryProviderStatus,
   providerStatusRequestIsCurrent,
   providerSupports,
+  statusDescribesProvider,
   validateProviderDraft,
   withoutProviderCredentialSecrets,
   type ProviderDraft,
@@ -203,8 +204,7 @@ function useSettingsController({
   // until the answer (or when it fails) the shell's status stands in, which is the same provider for most accounts.
   const instanceDefaultChat = providers.find((provider) => provider.isDefaultChat) ?? null
   // The shell's status already describes the instance default when it names the same provider and model: no second read.
-  const shellIsInstanceDefault = instanceDefaultChat !== null && shellProviderStatus !== null
-    && shellProviderStatus.provider === instanceDefaultChat.name && shellProviderStatus.model === instanceDefaultChat.model
+  const shellIsInstanceDefault = statusDescribesProvider(shellProviderStatus, instanceDefaultChat)
   const instanceDefaultChatId = shellIsInstanceDefault ? null : instanceDefaultChat?.id ?? null
   const [instanceWindow, setInstanceWindow] = useState<{ providerId: string; maximum: number | null } | null>(null)
   useEffect(() => {

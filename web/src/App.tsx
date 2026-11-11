@@ -137,6 +137,7 @@ const LAST_AGENT_KEY = 'harness.chat.last-agent.v1'
 /** Shown when the default provider status cannot be read. */
 const unavailableProviderStatus: ProviderStatus = {
   provider: 'unavailable',
+  providerId: null,
   model: 'unavailable',
   status: 'unavailable',
   contextMaximum: null,

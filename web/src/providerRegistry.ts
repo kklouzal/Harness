@@ -1035,12 +1035,19 @@ export function decodeProviderStatus(value: unknown): ProviderStatus {
       || typeof value.exactPromptCountingStatus !== 'string' || !value.exactPromptCountingStatus)
     throw new Error('Provider status returned an invalid response.')
   return {
-    provider: value.provider, model: value.model, status: value.status as ProviderStatus['status'],
+    provider: value.provider, providerId: typeof value.providerId === 'string' && value.providerId ? value.providerId : null,
+    model: value.model, status: value.status as ProviderStatus['status'],
     contextMaximum: value.contextMaximum, contextCapabilityStatus: value.contextCapabilityStatus,
     compatibilityStatus: value.compatibilityStatus, reservedCompletionTokens: value.reservedCompletionTokens,
     exactPromptCountingStatus: value.exactPromptCountingStatus,
     providerRuntime: decodeProviderRuntime(value.providerRuntime),
   }
+}
+
+/** Whether the default provider status describes `provider` as registered: the same record (by id, since `provider`
+ * in the status is the type) with the same model. */
+export function statusDescribesProvider(status: ProviderStatus | null, provider: { id: string; model: string } | null): boolean {
+  return status !== null && provider !== null && status.providerId === provider.id && status.model === provider.model
 }
 
 /** One registered provider's health (GET /api/providers/{id}/status); the
