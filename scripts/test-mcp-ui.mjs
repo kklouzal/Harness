@@ -878,7 +878,7 @@ try {
       const posted = state.bodies.filter(item => item.path === '/api/mcp/servers').at(-1).body
       assert.deepEqual(posted, { name: 'lan-wiki', url: 'http://10.0.0.8:8080/mcp', transport: 'sse', authKind: 'headers', allowPrivateNetwork: true,
         trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
-        credential: { action: 'replace', headers: { 'X-Api-Key': HEADER_SECRET } } })
+        credentialMode: 'shared', credential: { action: 'replace', headers: { 'X-Api-Key': HEADER_SECRET } } })
       await content.getByRole('heading', { name: 'lan-wiki', level: 2 }).waitFor()
       await content.getByText('Stored headers: X-Api-Key.').waitFor()
       assert.equal(await page.locator('input[type="password"]').count(), 0)
@@ -1552,7 +1552,8 @@ try {
       await own('tickets').locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
       await own('desk').locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
       assert.equal(new URL(page.url()).hash, '#/account')
-      assert.equal(await account.getByRole('button', { name: /MCP servers/ }).getAttribute('aria-current'), 'true')
+      // At phone width the rail is behind the open panel, so it is out of the accessibility tree.
+      assert.equal(await account.getByRole('button', { name: /MCP servers/, includeHidden: true }).getAttribute('aria-current'), 'true')
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`${size}-account-mcp-empty`)
     })
@@ -1560,7 +1561,11 @@ try {
       const row = own('tickets')
       await row.getByRole('button', { name: 'Save token' }).click()
       await row.getByText('Enter your token.').waitFor()
-      await row.getByLabel('Your token').fill('refused token')
+      await row.getByLabel('Your token').fill('with space')
+      await row.getByRole('button', { name: 'Save token' }).click()
+      await row.getByText(/^The token is 1–.* ASCII characters without spaces or line breaks\.$/).waitFor()
+      assert.equal(state.bodies.some(item => item.path === `/api/account/mcp-credentials/${tickets}`), false, 'a token the page refuses is not sent')
+      await row.getByLabel('Your token').fill('refused-token')
       await row.getByRole('button', { name: 'Save token' }).click()
       await row.getByText('A bearer server needs a token of printable ASCII characters without spaces.').waitFor()
       await row.getByLabel('Your token').fill(OWN_SECRET)
@@ -1788,7 +1793,7 @@ try {
       const puts = () => state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).map(item => item.body)
       const expected = (revision, offerPrompts) => ({ expectedRevision: revision, url: 'https://github.mcp.example.com/mcp', transport: 'auto', authKind: 'bearer',
         allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true, enabled: true, offerPrompts, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
-        resultModelBytes: 32768, credential: { action: 'keep' } })
+        resultModelBytes: 32768, credentialMode: 'shared', credential: { action: 'keep' } })
       assert.deepEqual(puts(), [expected(4, false)])
       await prompts.getByText('2 prompts listed · not offered as commands').waitFor()
       await prompts.getByText(/“Offer prompts as commands” is off/).waitFor()
