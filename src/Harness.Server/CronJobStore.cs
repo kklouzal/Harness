@@ -112,12 +112,13 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
     private readonly TimeZoneInfo _zone = calendarZone ?? InstanceTimeZone.Current.Zone;
 
     // A run's delivery as people read it (aliases cr, sent): the decision, corrected by what the channel outbox then did
-    // with the message (still queued, or refused or lost).
+    // with the message (still queued, or refused or lost). The outbox's error is a sentence of its own, so it follows a
+    // full stop (the page prefixes "Could not be delivered: ", and two colons in a row read as one chained clause).
     private const string DeliveryJoinSql = "LEFT JOIN channel_outbox sent ON sent.source_cron_run_id=cr.run_id";
     private const string DeliveryColumnsSql = """
         CASE WHEN sent.status IN ('failed','rejected','indeterminate') THEN 'unavailable' ELSE cr.delivery END AS delivery,
                CASE WHEN sent.status IN ('failed','rejected','indeterminate')
-                        THEN left('The channel message was not sent: ' || COALESCE(sent.last_error, sent.status), 500)
+                        THEN left('The channel message was not sent. ' || COALESCE(sent.last_error, 'Its state: ' || sent.status || '.'), 500)
                     WHEN sent.status IN ('queued','sending') THEN 'Queued for the channel that created this job.'
                     ELSE cr.delivery_detail END AS delivery_detail,
                cr.delivered_at
