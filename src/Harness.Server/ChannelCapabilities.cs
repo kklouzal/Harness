@@ -324,7 +324,7 @@ internal static class ChannelMessageMutationContract
             || !Valid(value.NativeConversationId, 500)
             || value.Kind == "edit" && !Valid(value.Content, 20_000)
             || value.Kind == "delete" && (value.Content is not null || attachments.Count > 0)
-            || attachments.Count > AttachmentLimits.MaxFilesPerTurn)
+            || attachments.Count > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException(
                 "Channel adapter returned an invalid message mutation.");
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -672,7 +672,7 @@ internal static class ChannelInboundContract
         ChannelNativeAddress address)
     {
         if (values is null or { Count: 0 }) return Array.Empty<ChannelAttachmentReference>();
-        if (kind != "message" || values.Count > AttachmentLimits.MaxFilesPerTurn)
+        if (kind != "message" || values.Count > AttachmentLimits.MaxChannelAttachmentReferences)
             throw new ChannelProtocolException("Channel adapter returned invalid attachments.");
         var result = new List<ChannelAttachmentReference>(values.Count);
         var ids = new HashSet<string>(StringComparer.Ordinal);

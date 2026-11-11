@@ -795,7 +795,8 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       }
       if (closed || item !== current) continue
       if (session === null) {
-        say(item, "Music stopped: I'm no longer in a voice channel in this server.")
+        // Out of voice, or in it without working audio: the notice is true of both.
+        say(item, "Music stopped and the queue was cleared: I could not play in a voice channel of this server for a minute.")
         clear()
         continue
       }

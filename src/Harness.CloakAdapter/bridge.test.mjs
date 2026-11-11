@@ -56,7 +56,7 @@ import {
   forumStarterMessage,
   groupSendOptions,
   inboundAttachments,
-  inboundEnvelope,
+  inboundEnvelope, INBOUND_CONTENT_CUT_NOTE,
   inboundMentions,
   inspectBindingScope,
   interactionInboundEnvelope,
@@ -4067,14 +4067,17 @@ test('inbound content is bounded after native attachment references are removed'
     channelId: 'channel', isDM: false, threadId: null, threadParentId: null,
     createdAt: null,
   }
-  assert.throws(() => inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null),
-    /ingress limit/)
-  try {
-    inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null)
-    assert.fail('expected oversized content')
-  } catch (reason) {
-    assert.equal(reason.dropReason, 'content_too_large')
-  }
+  // A longer message is not dropped: it arrives cut, ending with the note that says so.
+  const long = inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null).content
+  assert.equal(long.length, 20_000)
+  assert.ok(long.endsWith(INBOUND_CONTENT_CUT_NOTE))
+  assert.equal(long.slice(0, -INBOUND_CONTENT_CUT_NOTE.length), 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length))
+  // The cut never splits a surrogate pair.
+  const emoji = inboundEnvelope({ ...base, content: 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length - 1) + '😀'.repeat(200) }, null).content
+  assert.equal(emoji, 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length - 1) + INBOUND_CONTENT_CUT_NOTE)
+  // An edit to a long text is cut the same way.
+  assert.ok(messageMutationEnvelope({ messageId: 'message', serverId: 'server', channelId: 'channel', content: 'y'.repeat(30_000) },
+    'edit', 'observation').content.endsWith(INBOUND_CONTENT_CUT_NOTE))
   assert.equal(inboundEnvelope({ ...base, content: 'x'.repeat(20_000) }, null).content.length,
     20_000)
   const attachment = { fileId: '123e4567-e89b-12d3-a456-426614174000', name: 'report.pdf' }

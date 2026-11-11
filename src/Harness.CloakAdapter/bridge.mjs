@@ -28,6 +28,8 @@ import {
 const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_INBOUND_CONTENT_CHARS = 20_000
+// What a longer message ends with: the sender gets an answer that says so, where the whole message used to vanish.
+export const INBOUND_CONTENT_CUT_NOTE = '\n\n[Harness received only the first part of this message: it is longer than 20,000 characters.]'
 // Core's text plus what the projection adds: mention prefixes (at most 100 ids) and the
 // skipped-attachment note (at most MAX_OUTBOUND_ATTACHMENT_FILES lines).
 const MAX_PROJECTED_CONTENT_CHARS = MAX_CONTENT_CHARS + 131_072
@@ -3412,6 +3414,14 @@ export function attachmentMessageContent(content, attachments) {
       `[file:${attachment.nativeId}:${attachment.fileName}]`, '')
   }
   content = content.trim()
+  if (content.length > MAX_INBOUND_CONTENT_CHARS) {
+    // Like a file over its limit, a message over the limit is not dropped: its start is kept, cut between
+    // code points, and the note tells the agent (and so the sender) that the rest never arrived.
+    let end = MAX_INBOUND_CONTENT_CHARS - INBOUND_CONTENT_CUT_NOTE.length
+    const last = content.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end--
+    content = content.slice(0, end).trimEnd() + INBOUND_CONTENT_CUT_NOTE
+  }
   return content || (attachments.length > 0
     ? '[User sent attachment(s) without accompanying text.]' : content)
 }

@@ -66,9 +66,10 @@ public sealed partial class ChannelManagementPostgreSqlTests
 
                 await host.ReportVoiceIngressAsync(account, succeeded: true);
                 Assert.Equal(initial, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
-                await host.ReportVoiceIngressAsync(account, succeeded: false);
+                await host.ReportVoiceIngressAsync(account, succeeded: false, "Configured speech-to-text provider is unavailable.");
                 var failed = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
-                Assert.Contains("could not complete transcription", failed.Warning);
+                Assert.Equal("A voice utterance could not be transcribed or admitted: Configured speech-to-text provider is unavailable. "
+                    + "It was dropped and is not replayed. If this repeats, check the default speech-to-text provider in Settings → Providers.", failed.Warning);
 
                 var schema = $"voice_warning_{Guid.NewGuid():N}";
                 var trigger = $"reject_warning_{Guid.NewGuid():N}";
@@ -119,6 +120,18 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await host.ReportVoiceIngressAsync(account with { }, succeeded: true);
                 Assert.Equal(warning, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
                 await host.ReportVoiceIngressAsync(account, succeeded: true);
+                Assert.Null((await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+
+                // A reply that could not be spoken warns the same way, until a reply plays; an utterance does not clear it.
+                await host.ReportVoiceSpeechAsync(account.Id, "Configured text-to-speech provider is unavailable.");
+                var speech = await ReadVoiceRuntimeObservationAsync(connection, account.Id);
+                Assert.Equal("A voice reply could not be spoken: Configured text-to-speech provider is unavailable. "
+                    + "Its text is in the conversation's transcript. If this repeats, check the default text-to-speech provider in Settings → Providers.", speech.Warning);
+                await host.ReportVoiceIngressAsync(account, succeeded: true);
+                Assert.Equal(speech, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+                await host.ReportVoiceSpeechAsync(Guid.NewGuid(), null);
+                Assert.Equal(speech, await ReadVoiceRuntimeObservationAsync(connection, account.Id));
+                await host.ReportVoiceSpeechAsync(account.Id, null);
                 Assert.Null((await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
             });
         }
