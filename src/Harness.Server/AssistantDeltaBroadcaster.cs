@@ -87,6 +87,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     {
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.AcknowledgeToolCallStarted(runId, providerCallId);
+        SpeechTap?.ToolCall(runId, providerCallId);
     }
 
     private void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text, bool reasoning)

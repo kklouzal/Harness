@@ -764,10 +764,11 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     }
 
     /// <summary>
-    /// The clips generate_audio has made in the run so far, in call order: a delivery that follows the run's stream plays
-    /// each when its call has finished, before the clip is published on the next message.
+    /// The clips generate_audio has made so far for these calls of the run, in call order: a delivery that follows the
+    /// run's stream plays each when its call has finished, before the clip is published on the next message.
     /// </summary>
-    internal async Task<IReadOnlyList<Guid>> ReadRunClipsAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    internal async Task<IReadOnlyList<Guid>> ReadRunClipsAsync(ChannelVoiceOutboxItem item, string[] providerCallIds,
+        CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand($$"""
@@ -775,10 +776,11 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
                 AND t.conversation_id=a.conversation_id
             WHERE t.run_id=@run AND t.owner_user_id=@owner AND t.provider_tool_name='{{GenerateAudioTool.Name}}'
-              AND t.status='succeeded' AND a.kind='audio'
+              AND t.provider_call_id=ANY(@calls) AND t.status='succeeded' AND a.kind='audio'
             ORDER BY t.run_sequence, t.sequence, a.id
             LIMIT {{AttachmentLimits.MaxFilesPerTurn}}
             """, ownerDb.Connection);
+        command.Parameters.AddWithValue("calls", providerCallIds);
         command.Parameters.AddWithValue("run", item.SourceRunId!.Value);
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
         var clips = new List<Guid>();
@@ -903,7 +905,7 @@ internal sealed class ChannelVoiceOutboxWorker(
     // With nothing to play, how long unfinished text may wait for its sentence to end before it is cut.
     internal static readonly TimeSpan MaximumPieceWait = TimeSpan.FromSeconds(2);
     // A segment that starts this long after the one before it ended waits for the room to fall quiet again.
-    private static readonly TimeSpan QuietAgainAfter = TimeSpan.FromSeconds(1.5);
+    internal TimeSpan QuietAgainAfter { get; set; } = TimeSpan.FromSeconds(1.5);
     // While a delivery waits on its run (a tool call, a provider outage): how often it renews its claim and rereads the run.
     private static readonly TimeSpan LiveRecheck = TimeSpan.FromSeconds(20);
     // One delivery per account; this many accounts at once.
@@ -958,6 +960,7 @@ internal sealed class ChannelVoiceOutboxWorker(
     internal async Task BeginLiveRepliesAsync(CancellationToken cancellationToken)
     {
         if (liveReplies is null) return;
+        liveReplies.Sweep();
         foreach (var reply in liveReplies.TakeBeginRequests())
         {
             var began = false;
@@ -966,9 +969,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 began = reply.FirstText is { } first
                     && await store.BeginLiveAsync(reply.OwnerUserId, reply.RunId, first, cancellationToken);
             }
-            catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+            catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                // The reply is then spoken whole when its run has ended (the terminal projection).
+                // The reply is then spoken when its run has ended (the terminal projection).
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning(exception, "The voice delivery of run {RunId} could not begin while it streams", reply.RunId);
             }
@@ -1056,6 +1059,8 @@ internal sealed class ChannelVoiceOutboxWorker(
         bool MayContinue { get; }
         /// <summary>How the row ends when every segment has played: its error note (null: played in full).</summary>
         string? EndNote { get; }
+        /// <summary>The delivery no longer holds its row (recovery or route settlement took it): nothing more is played.</summary>
+        bool Lost { get; }
     }
 
     // A finished run's planned segments (PlanSegments), each text cut into pieces: the first speech segment is one
@@ -1067,6 +1072,7 @@ internal sealed class ChannelVoiceOutboxWorker(
 
         public bool MayContinue => _pieces.Count > 0 || _index < planned.Count;
         public string? EndNote => null;
+        public bool Lost => false;
 
         public Task<ChannelVoiceSegment?> NextAsync(bool first, CancellationToken cancellationToken)
         {
@@ -1101,12 +1107,14 @@ internal sealed class ChannelVoiceOutboxWorker(
     {
         private readonly HashSet<Guid> _clipsSeen = [];
         private readonly Queue<Guid> _clips = new();
-        private bool _atClips;
+        // The tool calls whose clips play here, until the run writes on.
+        private string[]? _calls;
         private bool _ended;
         private long _renewed = System.Diagnostics.Stopwatch.GetTimestamp();
 
         public bool MayContinue => !_ended || _clips.Count > 0 || live.TryPeek(out _);
         public string? EndNote { get; private set; }
+        public bool Lost { get; private set; }
 
         public async Task<ChannelVoiceSegment?> NextAsync(bool first, CancellationToken cancellationToken)
         {
@@ -1117,16 +1125,19 @@ internal sealed class ChannelVoiceOutboxWorker(
                 {
                     if (next.Text is null)
                     {
+                        // The calls of an earlier turn have finished by now: their last clips first.
+                        if (await ReadClipsAsync(cancellationToken)) continue;
                         live.TryTake(out _);
-                        _atClips = true;
+                        _calls = next.Calls;
                         await ReadClipsAsync(cancellationToken);
                         continue;
                     }
                     // Text after a tool call: every clip of the calls before it plays first.
-                    if (_atClips)
+                    if (_calls is not null)
                     {
-                        _atClips = false;
-                        if (await ReadClipsAsync(cancellationToken)) continue;
+                        var found = await ReadClipsAsync(cancellationToken);
+                        _calls = null;
+                        if (found) continue;
                     }
                     live.TryTake(out _);
                     var text = new StringBuilder(next.Text);
@@ -1152,16 +1163,16 @@ internal sealed class ChannelVoiceOutboxWorker(
                     }
                 }
                 // Nothing to speak yet. A tool result may have brought a clip; text that has waited too long is cut.
-                var signalled = await live.WaitAsync(_atClips || live.StreamEnded ? LiveRecheck : MaximumPieceWait, cancellationToken);
-                if (_atClips && live.TakeChanged()) await ReadClipsAsync(cancellationToken);
+                var signalled = await live.WaitAsync(_calls is not null || live.StreamEnded ? LiveRecheck : MaximumPieceWait,
+                    cancellationToken);
+                if (live.TakeChanged()) await ReadClipsAsync(cancellationToken);
                 if (!signalled && !live.CutOverdue()
                     && System.Diagnostics.Stopwatch.GetElapsedTime(_renewed) >= LiveRecheck)
                 {
                     _renewed = System.Diagnostics.Stopwatch.GetTimestamp();
-                    // The claim no longer holds the row (recovery or route settlement took it): nothing more is played.
                     if (!await store.RenewLeaseAsync(item, cancellationToken))
                     {
-                        _ended = true;
+                        Lost = _ended = true;
                         return null;
                     }
                 }
@@ -1170,8 +1181,9 @@ internal sealed class ChannelVoiceOutboxWorker(
 
         private async Task<bool> ReadClipsAsync(CancellationToken cancellationToken)
         {
+            if (_calls is null) return false;
             var found = false;
-            foreach (var clip in await store.ReadRunClipsAsync(item, cancellationToken))
+            foreach (var clip in await store.ReadRunClipsAsync(item, _calls, cancellationToken))
                 if (_clipsSeen.Add(clip))
                 {
                     _clips.Enqueue(clip);
@@ -1222,7 +1234,8 @@ internal sealed class ChannelVoiceOutboxWorker(
                 {
                     case PreparedKind.End:
                         // Nothing was handed to the bridge: the row is skipped, never played.
-                        reply.Outcome = source.EndNote is not null ? "cancelled" : first ? "skipped_nothing_to_speak" : "played";
+                        reply.Outcome = source.EndNote is not null ? first ? "skipped_run_cancelled" : "interrupted_run_cancelled"
+                            : first ? "skipped_nothing_to_speak" : "played";
                         await store.CompleteAsync(item, first ? "skipped" : "played",
                             source.EndNote ?? (first ? "The run ended with nothing to speak." : null), cancellationToken, live?.Spoken);
                         if (reply.ChunksPlayed > 0 && source.EndNote is null) await ReportSpeechAsync(item, null);
@@ -1340,7 +1353,8 @@ internal sealed class ChannelVoiceOutboxWorker(
             try
             {
                 using var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop.Token);
-                if (await source.NextAsync(first, waiting.Token) is not { } next) return new(PreparedKind.End);
+                if (await source.NextAsync(first, waiting.Token) is not { } next)
+                    return new(source.Lost ? PreparedKind.SettledElsewhere : PreparedKind.End);
                 segment = next;
             }
             catch (OperationCanceledException) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)

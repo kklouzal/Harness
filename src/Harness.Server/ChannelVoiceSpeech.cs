@@ -94,6 +94,7 @@ internal sealed class VoiceSpeechSegmenter
     {
         fence = _fence;
         var code = false;
+        var speakable = false;
         var first = -1;
         int clause = -1, space = -1;
         for (var index = 0; index < text.Length; index++)
@@ -107,13 +108,15 @@ internal sealed class VoiceSpeechSegmenter
                 if (character == '\n')
                 {
                     code = false;
-                    if (!fence && (mode == Mode.Overdue || index - first >= MinimumPieceCharacters))
+                    // A line with nothing to say (a rule, stray markup) ends here whatever its length, and is dropped.
+                    if (!fence && (mode == Mode.Overdue || !speakable || index - first >= MinimumPieceCharacters))
                         return SkipWhiteSpace(text, index);
                 }
                 space = index + 1;
                 continue;
             }
             if (first < 0) first = index;
+            speakable |= char.IsLetterOrDigit(character);
             if (character == '`')
             {
                 var run = index;
@@ -217,6 +220,8 @@ internal interface IAssistantSpeechTap
 {
     void RunStarted(Guid ownerUserId, Guid conversationId, Guid runId);
     void Text(Guid runId, string text);
+    /// <summary>A tool call of the current provider turn was accepted (saved); the turn's kept end follows.</summary>
+    void ToolCall(Guid runId, string providerCallId);
     /// <summary>A provider turn's streamed text is settled: kept (saved as the run's output) or discarded.</summary>
     void TurnEnded(Guid runId, bool kept);
     void StreamEnded(Guid runId);
@@ -255,6 +260,11 @@ internal sealed class ChannelVoiceLiveReplies : IAssistantSpeechTap
     public void Text(Guid runId, string text)
     {
         if (_replies.TryGetValue(runId, out var reply) && reply.Append(text)) RequestBegin(reply);
+    }
+
+    public void ToolCall(Guid runId, string providerCallId)
+    {
+        if (_replies.TryGetValue(runId, out var reply)) reply.ToolCall(providerCallId);
     }
 
     public void TurnEnded(Guid runId, bool kept)
@@ -299,8 +309,22 @@ internal sealed class ChannelVoiceLiveReplies : IAssistantSpeechTap
     /// <summary>The runs this process can deliver while they are still running.</summary>
     internal Guid[] BegunRuns() => _replies.Values.Where(reply => reply.Begun).Select(reply => reply.RunId).ToArray();
 
+    /// <summary>The stream of a claimed delivery's run, when this process holds it; the delivery then owns it.</summary>
     internal ChannelVoiceLiveReply? Find(Guid? runId) =>
-        runId is { } id && _replies.TryGetValue(id, out var reply) && reply.Begun ? reply : null;
+        runId is { } id && _replies.TryGetValue(id, out var reply) && reply.Attach() ? reply : null;
+
+    // How long a begun reply whose stream has ended may wait for its delivery to be claimed.
+    private static readonly TimeSpan UnclaimedLifetime = TimeSpan.FromHours(2);
+
+    /// <summary>
+    /// Forgets begun replies whose row was never claimed here long after their stream ended (the row was settled
+    /// elsewhere, such as a route that closed): if such a row is claimed after all, it is spoken from the stored reply.
+    /// </summary>
+    internal void Sweep()
+    {
+        foreach (var reply in _replies.Values)
+            if (reply.Unclaimed(UnclaimedLifetime)) Drop(reply);
+    }
 }
 
 /// <summary>
@@ -310,8 +334,11 @@ internal sealed class ChannelVoiceLiveReplies : IAssistantSpeechTap
 /// </summary>
 internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationId, Guid runId)
 {
-    /// <summary>A piece of text to speak, or (null) the point where the clips of the tools called so far play.</summary>
-    internal readonly record struct Item(string? Text);
+    /// <summary>
+    /// A piece of text to speak, or the point where a provider turn called tools (their provider call ids): the clips
+    /// those calls make play there, before any later text.
+    /// </summary>
+    internal readonly record struct Item(string? Text, string[]? Calls = null);
 
     private readonly Lock _gate = new();
     private readonly VoiceSpeechSegmenter _segmenter = new();
@@ -321,6 +348,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     private readonly StringBuilder _spoken = new();
     // Offsets in the current provider turn's text where released pieces ended.
     private readonly List<int> _boundaries = [];
+    private readonly List<string> _calls = [];
     private readonly SemaphoreSlim _signal = new(0, 1);
     // The text of a discarded or interrupted attempt at this provider turn, and how much of it the new attempt repeated.
     private string? _replay;
@@ -330,6 +358,8 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     private bool _beginRequested;
     private bool _begun;
     private bool _streamEnded;
+    private long _streamEndedAt;
+    private bool _attached;
     private bool _changed;
     private bool _closed;
 
@@ -387,6 +417,13 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
         }
     }
 
+    internal void ToolCall(string providerCallId)
+    {
+        // Bounded as a message's attachments are: more calls than that cannot all publish a clip.
+        lock (_gate)
+            if (!_closed && _calls.Count < 64) _calls.Add(providerCallId);
+    }
+
     internal bool EndTurn(bool kept)
     {
         lock (_gate)
@@ -398,8 +435,12 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
                 return false;
             }
             FinishTurn();
-            _ready.Enqueue(new(null));
-            Signal();
+            if (_calls.Count > 0)
+            {
+                _ready.Enqueue(new(null, [.. _calls]));
+                _calls.Clear();
+                Signal();
+            }
             return RequestBegin();
         }
     }
@@ -411,6 +452,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
         {
             if (_closed) return false;
             _streamEnded = true;
+            _streamEndedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             // The attempt may be repeated after a provider outage; a finished run flushes it (Finish).
             Repeatable();
             Signal();
@@ -436,6 +478,23 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     internal void MarkBegun()
     {
         lock (_gate) _begun = true;
+    }
+
+    // The claimed delivery takes the reply; false before the row exists.
+    internal bool Attach()
+    {
+        lock (_gate)
+        {
+            if (_begun) _attached = true;
+            return _begun;
+        }
+    }
+
+    internal bool Unclaimed(TimeSpan lifetime)
+    {
+        lock (_gate)
+            return _begun && !_attached && _streamEnded
+                && System.Diagnostics.Stopwatch.GetElapsedTime(_streamEndedAt) >= lifetime;
     }
 
     internal void Close()
