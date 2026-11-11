@@ -26,13 +26,14 @@ internal static class ProviderDeletion
     {
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         var scope = await ReadScopeAsync(connectionString, identity.User.Id, providerId, cancellationToken);
-        if (scope is null) return Results.NotFound();
+        if (scope is null) return ProviderGone();
         if (scope is { Owner: null } && identity.User.Role != AccountRoles.Administrator) return AdministratorRequired();
         if (scope.Owner is null)
-            return Results.Ok(await ReadSharedPreviewAsync(connectionString, providerId, plugins, cancellationToken));
+            return await ReadSharedPreviewAsync(connectionString, providerId, plugins, cancellationToken) is { } shared
+                ? Results.Ok(shared) : ProviderGone();
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, identity.User.Id, cancellationToken);
         var preview = await ReadPersonalPreviewAsync(ownerDb.Connection, null, identity.User.Id, providerId, plugins, cancellationToken);
-        return preview is null ? Results.NotFound() : Results.Ok(preview);
+        return preview is null ? ProviderGone() : Results.Ok(preview);
     }
 
     internal static async Task<IResult> DeleteAsync(
@@ -43,13 +44,16 @@ internal static class ProviderDeletion
     {
         var connectionString = ConfigurationValue.Required(configuration.GetConnectionString("Postgres"), "ConnectionStrings:Postgres");
         var scope = await ReadScopeAsync(connectionString, identity.User.Id, providerId, cancellationToken);
-        if (scope is null) return Results.NotFound();
+        if (scope is null) return ProviderGone();
         if (scope.Owner is not null)
             return await DeletePersonalAsync(providerId, connectionString, identity.User.Id, plugins, broadcaster, cancellationToken,
                 expectedConversationCount, expectedReplacementProviderId, expectedReplacementModel);
         if (identity.User.Role != AccountRoles.Administrator) return AdministratorRequired();
 
-        var preview = await ReadSharedPreviewAsync(connectionString, providerId, plugins, cancellationToken);
+        // Another removal finished after the scope read: the truth is that the provider is gone, whatever this
+        // request expected (its expectations describe a provider that no longer exists, not changed details).
+        if (await ReadSharedPreviewAsync(connectionString, providerId, plugins, cancellationToken) is not { } preview)
+            return ProviderGone();
         // Active work only delays a shared removal: an Administrator cannot finish another account's work, and the fence
         // stops new work now. A missing default role or replacement needs the Administrator first.
         if (preview.DefaultRoles.Length > 0 || preview.ConversationCount > 0 && preview.ReplacementProviderId is null)
@@ -59,17 +63,17 @@ internal static class ProviderDeletion
                 || preview.ConversationCount > 0
                     && (expectedReplacementProviderId != preview.ReplacementProviderId
                         || expectedReplacementModel != preview.ReplacementModel)))
-            return Results.Conflict(new
-            {
-                error = "Provider removal details changed. Review the updated preview and confirm again."
-            });
+            // The counts also change when the other removal finishes while this preview visits the accounts.
+            return await ReadScopeAsync(connectionString, identity.User.Id, providerId, cancellationToken) is null
+                ? ProviderGone()
+                : Results.Conflict(new { error = "Provider removal details changed. Review the updated preview and confirm again." });
         switch (await FenceSharedAsync(connectionString, providerId, identity.User.Id, preview, cancellationToken))
         {
             case SharedFence.DefaultRolesChanged:
                 return Results.Conflict(new { error = "This provider's default roles changed. Review the updated preview and confirm again." });
             // Another removal finished between this request's reads and its fence.
             case SharedFence.ProviderGone:
-                return Results.NotFound();
+                return ProviderGone();
         }
 
         var outcome = await retirements.ProcessAsync(providerId, cancellationToken);
@@ -77,6 +81,12 @@ internal static class ProviderDeletion
             ? Results.NoContent()
             : Results.Accepted($"/api/providers/{providerId}/deletion-preview", new { status = "retiring", ownersPending = outcome.OwnersPending, outcome.Blocker });
     }
+
+    // Absent, removed meanwhile, or another account's own: one answer for all three.
+    private static IResult ProviderGone() => Results.NotFound(new
+    {
+        error = "This provider no longer exists: it was removed elsewhere, or it is not yours. Reload Settings to see the current providers."
+    });
 
     private static IResult AdministratorRequired() =>
         Results.Json(new { error = "This requires an Administrator.", code = "administrator_required" }, statusCode: StatusCodes.Status403Forbidden);
@@ -107,7 +117,7 @@ internal static class ProviderDeletion
             await LockOwnerAsync(connection, transaction, owner, cancellationToken);
             var conversations = await LockDependentsAsync(connection, transaction, owner, providerId, int.MaxValue, cancellationToken);
             var preview = await ReadPersonalPreviewAsync(connection, transaction, owner, providerId, plugins, cancellationToken);
-            if (preview is null) return Results.NotFound();
+            if (preview is null) return ProviderGone();
             if (preview.Blocker is not null) return Results.Conflict(new { error = preview.Blocker });
             if (expectedConversationCount is not null
                 && (expectedConversationCount != preview.ConversationCount
@@ -293,7 +303,8 @@ internal static class ProviderDeletion
     }
 
     /// <summary>The safe aggregate an Administrator sees: counts across owners, one bounded read per owner, no private name or identifier.</summary>
-    internal static async Task<ProviderDeletionPreview> ReadSharedPreviewAsync(
+    /// <summary>Null when the shared provider does not exist (any more).</summary>
+    internal static async Task<ProviderDeletionPreview?> ReadSharedPreviewAsync(
         string connectionString, Guid providerId, ProviderPluginDescriptorCatalog plugins, CancellationToken cancellationToken)
     {
         string name;
@@ -332,8 +343,7 @@ internal static class ProviderDeletion
                 """, connection);
             command.Parameters.AddWithValue("id", providerId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
-                return new(providerId, "", 0, [], false, null, null, null, "This provider no longer exists.", ProviderScope.Instance);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
             name = reader.GetString(0);
             roles = reader.GetFieldValue<string[]>(1);
             replacementId = reader.IsDBNull(2) ? null : reader.GetGuid(2);

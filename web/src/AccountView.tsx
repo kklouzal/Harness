@@ -15,6 +15,10 @@ import {
 import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
+import { McpAccountPanel } from './McpAccountPanel.tsx'
+import { useAccountMcpServersRequest } from './mcpAccountLink.ts'
+import { RulesSettings } from './RulesSettings.tsx'
+import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
@@ -25,6 +29,8 @@ const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
   { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
   { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
+  { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens' },
+  { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents' },
   { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
   { id: 'usage', label: 'Usage', detail: 'What your work stores' },
   { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status' },
@@ -47,6 +53,8 @@ export function AccountView({ active }: { active: boolean }) {
   // place of one still open here. So no question outlives the visit it was asked in: this view stays mounted while
   // another is shown, and a modal dialog left open in it would keep the whole page inert.
   useLeaveGuard(() => unsaved.current.size > 0, dismissDiscard)
+  // An Administrator's rules, the Global ones included, are in Settings → Rules: one editor in one place.
+  const panels = accountPanels.filter((item) => item.id !== 'rules' || session.user.role !== 'Administrator')
   const select = (id: AccountPanelId) => {
     if (id === panel) return
     if (unsaved.current.size > 0) keepFocusAfterDialog()
@@ -57,11 +65,12 @@ export function AccountView({ active }: { active: boolean }) {
     })
   }
   const showing = (id: AccountPanelId) => active && panel === id
+  useAccountMcpServersRequest(() => setPanel('mcp'))
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>
-        {accountPanels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => select(item.id)} type="button">
+        {panels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => select(item.id)} type="button">
           <span><strong>{item.label}</strong><small>{item.detail}</small></span>
         </button>)}
       </div>
@@ -72,6 +81,11 @@ export function AccountView({ active }: { active: boolean }) {
         {showing('profile') && <ProfilePanel setUnsaved={setUnsaved} />}
         {showing('sessions') && <SessionsPanel />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
+        {/* Their forms report unsaved edits as Settings' forms do; here the reports reach Account's one guard. */}
+        <SettingsDirtyContext value={setUnsaved}>
+          {showing('mcp') && <McpAccountPanel />}
+          {showing('rules') && <RulesSettings />}
+        </SettingsDirtyContext>
         {showing('notifications') && <DesktopNotificationsCard />}
         {showing('usage') && <UsagePanel />}
         {showing('feedback') && <MyFeedbackPanel />}

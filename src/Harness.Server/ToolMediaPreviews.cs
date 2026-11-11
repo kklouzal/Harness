@@ -31,10 +31,10 @@ internal static class ToolMediaPreviews
         command.Parameters.AddWithValue("owner", identity.User.Id);
         response.Headers.CacheControl = "private, no-store";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("media preview");
         var mediaType = reader.GetString(0);
         var kind = Kind(mediaType);
-        return kind is null ? Results.NotFound()
+        return kind is null ? ApiErrors.NotFound("media preview")
             : Results.Ok(new ToolMediaPreviewMetadata(kind, mediaType, reader.GetInt32(1)));
     }
 

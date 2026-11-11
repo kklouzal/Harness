@@ -27,7 +27,9 @@ export type DenyRule = {
 }
 
 export type ParserStatus = { available: boolean; error: string | null }
-export type DenyRuleList = { rules: DenyRule[]; parser: ParserStatus; knownTools: string[] }
+/** `canEditGlobal`: whether the caller (an Administrator) may add, change or delete Global rules. Everyone manages
+ * the rules of their own agents and projects. */
+export type DenyRuleList = { rules: DenyRule[]; canEditGlobal: boolean; parser: ParserStatus; knownTools: string[] }
 
 const scopes: readonly RuleScope[] = ['global', 'project', 'agent']
 const kinds: readonly RuleKind[] = ['tool', 'shell', 'path', 'network']
@@ -64,13 +66,14 @@ export function readDenyRule(value: unknown): DenyRule {
 }
 
 export function readDenyRuleList(value: unknown): DenyRuleList {
-  if (!isRecord(value) || !Array.isArray(value.rules) || !isRecord(value.parser) || !Array.isArray(value.knownTools))
+  if (!isRecord(value) || !Array.isArray(value.rules) || typeof value.canEditGlobal !== 'boolean' || !isRecord(value.parser) ||
+    !Array.isArray(value.knownTools))
     throw new Error(unreadable)
   const parser = value.parser
   if (typeof parser.available !== 'boolean' || !optionalText(parser.error, 4000) ||
     !value.knownTools.every(tool => typeof tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(tool)))
     throw new Error(unreadable)
-  return { rules: value.rules.map(readDenyRule), parser: parser as ParserStatus, knownTools: value.knownTools as string[] }
+  return { rules: value.rules.map(readDenyRule), canEditGlobal: value.canEditGlobal, parser: parser as ParserStatus, knownTools: value.knownTools as string[] }
 }
 
 export type RuleGroup = { key: string; scope: RuleScope; title: string; description: string; rules: DenyRule[] }
@@ -80,14 +83,32 @@ export type RuleGroup = { key: string; scope: RuleScope; title: string; descript
 const compareCreated = (left: string | null, right: string | null) =>
   left === null || right === null ? (left === null ? 0 : 1) - (right === null ? 0 : 1) : compareTimestamps(left, right)
 
-/** The names of the caller's projects (GET /api/projects), for rule scopes; anything else in the response is ignored. */
-export function readRuleProjects(value: unknown): { id: string; name: string }[] {
-  if (!Array.isArray(value)) throw new Error('Invalid projects response.')
+function readNamed(value: unknown, what: 'projects' | 'agents'): { id: string; name: string }[] {
+  const invalid = () => new Error(`Invalid ${what} response.`)
+  if (!Array.isArray(value)) throw invalid()
   return value.map(item => {
-    if (!isRecord(item) || !isUuid(item.id) || typeof item.name !== 'string' || item.name.length === 0) throw new Error('Invalid projects response.')
+    if (!isRecord(item) || !isUuid(item.id) || typeof item.name !== 'string' || item.name.length === 0) throw invalid()
     return { id: item.id, name: item.name }
   })
 }
+
+/** The names of the caller's projects (GET /api/projects), for rule scopes; anything else in the response is ignored. */
+export const readRuleProjects = (value: unknown) => readNamed(value, 'projects')
+
+/** The names of the caller's agents (GET /api/agents), where the page is not handed them (Account → Rules). */
+export const readRuleAgents = (value: unknown) => readNamed(value, 'agents')
+
+/** Whether the viewer may edit, disable or delete this rule here: a rule saved in Harness (not a project's
+ * `.harness/rules` file, not a reserved kind), and a Global one only for an Administrator. */
+export const canEditRule = (rule: Pick<DenyRule, 'scope' | 'source' | 'kind' | 'effect'>, canEditGlobal: boolean) =>
+  rule.source === 'settings' && rule.kind !== 'network' && rule.effect !== 'ask' && (rule.scope !== 'global' || canEditGlobal)
+
+/** The scopes the editor offers: Global only to someone who may write Global rules. */
+export const ruleScopeChoices = (canEditGlobal: boolean): { value: RuleScope; label: string }[] => [
+  ...(canEditGlobal ? [{ value: 'global' as const, label: 'Global: every account' }] : []),
+  { value: 'agent', label: 'Agent: one of your agents' },
+  { value: 'project', label: 'Project: one of your projects' },
+]
 
 /** Rules grouped by scope in evaluation order: global, then projects, then agents. */
 export function groupRules(
@@ -129,8 +150,9 @@ export type RuleDraft = {
   position: string
 }
 
-export const emptyRuleDraft = (): RuleDraft => ({
-  scope: 'global', agentId: '', projectId: '', kind: 'shell', effect: 'deny', access: 'read_write',
+/** A new rule starts Global for an Administrator and on one of the viewer's own agents for everyone else. */
+export const emptyRuleDraft = (canEditGlobal = true): RuleDraft => ({
+  scope: canEditGlobal ? 'global' : 'agent', agentId: '', projectId: '', kind: 'shell', effect: 'deny', access: 'read_write',
   pattern: '', note: '', enabled: true, position: '',
 })
 

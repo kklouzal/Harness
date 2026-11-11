@@ -403,7 +403,7 @@ async function route(state, request) {
   if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
   if (p === '/api/account/remote-roots') return json({ roots: state.remoteRoots })
-  if (p === '/api/rules') return json({ parser: { available: true, error: null }, knownTools: ['exec', 'file_edit'], rules: [
+  if (p === '/api/rules') return json({ canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['exec', 'file_edit'], rules: [
     { id: uuid(91), scope: 'global', projectId: null, agentId: null, kind: 'shell', effect: 'deny', access: null, pattern: 'git push --force *',
       note: 'No force pushes.', enabled: true, position: 1, defaultKey: 'force-push', source: 'settings', revision: 1, createdAt: stamp(0), updatedAt: stamp(0), validationError: null },
     { id: uuid(92), scope: 'project', projectId: p1, agentId: null, kind: 'path', effect: 'deny', access: 'write', pattern: 'deploy/**',
@@ -583,7 +583,7 @@ async function route(state, request) {
     if (tail === 'mcp' && method === 'GET') {
       const child = Object.values(childConversations).includes(id)
       return json({ readOnly: child, totals: { enabledTools: 1, tokenEstimate: 900 }, servers: [{ serverId: uuid(201), name: 'github',
-        status: 'connected', lastError: null, enabled: true, capabilities: { prompts: false, resources: false, completions: false }, offerPrompts: true,
+        status: 'connected', lastError: null, enabled: true, capabilities: { prompts: false, resources: false, completions: false }, offerPrompts: true, credentialMode: 'shared', ownCredential: null,
         tools: [{ name: 'search_issues', kind: 'tool', harnessName: 'github__search_issues', title: 'Search issues',
           description: 'Searches issues.', enabled: true, readOnly: true, tokenEstimate: 900, pending: false, unavailableReason: null }] }] })
     }

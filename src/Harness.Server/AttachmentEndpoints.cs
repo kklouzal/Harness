@@ -174,7 +174,7 @@ internal static class AttachmentEndpoints
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         var result = new List<AttachmentMetadata>();
         while (await reader.ReadAsync(cancellationToken)) result.Add(AttachmentMetadata.Read(reader));
@@ -244,7 +244,7 @@ internal static class AttachmentEndpoints
                 {
                     error = $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}."
                 }, statusCode: StatusCodes.Status413PayloadTooLarge),
-                _ => Results.NotFound()
+                _ => ApiErrors.NotFound("conversation")
             };
         }
         catch (AttachmentPublicationUnconfirmedException failure)
@@ -283,7 +283,7 @@ internal static class AttachmentEndpoints
                 {
                     error = "Missing-copy confirmation applies only to an already retired attachment."
                 }),
-                _ => Results.NotFound()
+                _ => ApiErrors.NotFound("attachment")
             };
         }
         catch (AttachmentRetirementCleanupException failure)

@@ -26,7 +26,7 @@ internal static class CronJobEndpoints
     {
         var jobs = await store.ListAsync(
             currentIdentity.User.Id, agentId, cancellationToken);
-        if (jobs is null) return Results.NotFound();
+        if (jobs is null) return ApiErrors.NotFound("agent");
         var summaries = await nodes.ReadAsync(currentIdentity.User.Id, cancellationToken);
         return Results.Ok(jobs.Select(job => new CronJobView(job, NodeDirectory.Summary(job.NodeId, summaries))).ToArray());
     }
@@ -94,7 +94,7 @@ internal static class CronJobEndpoints
         var result = await store.CreateAsync(
             currentIdentity.User.Id, agentId, validation.Input! with { NextRunAt = nextRunAt },
             now, cancellationToken);
-        if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result.Status == CronMutationStatus.NotFound) return ApiErrors.NotFound("agent");
         if (result.Status != CronMutationStatus.Succeeded)
             return Results.Conflict(new
             {
@@ -137,7 +137,7 @@ internal static class CronJobEndpoints
             currentIdentity.User.Id, jobId, request.ExpectedRevision.Value,
             validation.Input! with { NextRunAt = nextRunAt }, now,
             cancellationToken);
-        if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result.Status == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
         if (result.Status == CronMutationStatus.Active)
             return Results.Conflict(new
             {
@@ -161,7 +161,7 @@ internal static class CronJobEndpoints
     {
         var result = await store.DeleteAsync(
             currentIdentity.User.Id, jobId, cancellationToken);
-        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new
             {
@@ -187,7 +187,7 @@ internal static class CronJobEndpoints
     {
         var action = await store.CancelActiveAsync(
             currentIdentity.User.Id, jobId, cancellationToken);
-        if (action is null) return Results.NotFound();
+        if (action is null) return ApiErrors.NotFound("scheduled job");
         if (!action.Progressed)
             return Results.Conflict(new { error = "This scheduled job has no active run." });
         if (action.CancelledRunId is Guid runId)
@@ -211,7 +211,7 @@ internal static class CronJobEndpoints
     {
         var result = await store.RunNowAsync(
             currentIdentity.User.Id, jobId, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
-        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.NotFound) return ApiErrors.NotFound("scheduled job");
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new { error = "This scheduled job already has a queued or running run, or its one-shot run was already admitted." });
         if (result == CronMutationStatus.Paused)
@@ -274,7 +274,7 @@ internal static class CronJobEndpoints
 
         var provider = await providerRegistry.GetAsync(
             ownerUserId, request.ProviderId, cancellationToken);
-        if (provider is null) return new(null, Results.NotFound());
+        if (provider is null) return new(null, ApiErrors.ProviderNotFound());
         if (!provider.Enabled)
             return Invalid("A disabled provider cannot be selected for a scheduled job.", conflict: true);
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)

@@ -1,4 +1,3 @@
-import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useId, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -15,6 +14,7 @@ import {
   upsertCommandTemplate,
   type CommandTemplate,
 } from './commandTemplates.ts'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 const contentExample = `---
@@ -31,8 +31,6 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
   const id = useId()
   const [templates, setTemplates] = useState<CommandTemplate[] | null>(null)
   const [editor, setEditor] = useState<Editor>(null)
-  // Settings' sections are unmounted when Settings is left: the shell asks before an open editor's text would go with it.
-  useLeaveGuard(() => editor !== null)
   // Mounting starts the initial load; never paint the failed-load recovery state first.
   const [busy, setBusy] = useState(true)
   const [message, setMessage] = useState<string | null>(null)
@@ -87,6 +85,9 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
     return `Template /${template.name} deleted.`
   }, 'The template could not be deleted.')
 
+  // An open editor is dirty only when it differs from the template it was opened for (or, when new, has text).
+  useReportUnsavedChanges('command-templates', editor !== null
+    && (editor.name !== (editor.template?.name ?? '') || editor.content !== (editor.template?.content ?? '')))
   return <section aria-busy={busy} aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} settings-group`}>
     <WorkspaceSurfaceHeader description="Shared templates, available as slash commands in every account's conversations." meta="Slash commands"
       title="Command templates" titleId={`${id}-title`} />

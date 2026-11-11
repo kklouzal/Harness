@@ -45,9 +45,7 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             exception is TimeoutException or IOException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            return new(ProviderHealthState.Unavailable,
-                $"The server did not answer GET /v1/models within {limit.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} s. " +
-                "It may be starting, overloaded or unreachable at this address.");
+            return ProviderStatusProbe.Unanswered("GET /v1/models", limit);
         }
     }
 

@@ -552,7 +552,7 @@ internal static class UserNotificationEndpoints
             if (!await PendingUserQuestionStore.ClearAsync(
                     ownerDb.Connection, ownerDb.Transaction, currentIdentity.User.Id, conversationId,
                     executionId, cancellationToken))
-                return Results.NotFound();
+                return ApiErrors.NotFound("question");
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -671,7 +671,7 @@ internal static class UserNotificationEndpoints
         command.Parameters.AddWithValue("id", subscriptionId);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 0
-            ? Results.NotFound()
+            ? ApiErrors.NotFound("notification subscription")
             : Results.NoContent();
     }
 

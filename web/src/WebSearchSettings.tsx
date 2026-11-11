@@ -1,7 +1,7 @@
-import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { readWebSearchSettings, webSearchCodeLabel, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 import { formatDateTime } from './dateTime.ts'
@@ -84,8 +84,7 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
 
   const dirty = data !== null && (apiKey.length > 0 || enabled !== data.settings.enabled ||
     safeSearch !== data.settings.safeSearch || country !== data.settings.country || language !== data.settings.language)
-  // Unmounted when Settings is left: the shell asks before unsaved choices (or a typed key) would go with it.
-  useLeaveGuard(() => dirty)
+  useReportUnsavedChanges('web-search', dirty)
   return <section aria-labelledby="web-search-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Instance-wide tool service, independent of model selection." meta="Tool service" title="Brave Web Search" titleId="web-search-title" />
     <p>One search service shared by all your agents. Searches return links and excerpts; they do not automatically browse pages or generate answers.</p>

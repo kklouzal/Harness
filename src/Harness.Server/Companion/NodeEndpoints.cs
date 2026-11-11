@@ -160,7 +160,7 @@ internal static class NodeEndpoints
         SelectionFacts? facts;
         await using (var scope = await OwnerDb.ScopeAsync(ConnectionStringOf(configuration), identity.User.Id, cancellationToken))
             facts = await ReadFactsAsync(scope.Connection, null, identity.User.Id, conversationId, cancellationToken);
-        return facts is null ? Results.NotFound() : Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts, nodes, cancellationToken));
+        return facts is null ? ApiErrors.NotFound("conversation") : Results.Ok(await ViewAsync(identity.User.Id, conversationId, facts, nodes, cancellationToken));
     }
 
     private static string ConnectionStringOf(IConfiguration configuration) =>
@@ -174,7 +174,7 @@ internal static class NodeEndpoints
         await using var work = await OwnerDb.BeginAsync(ConnectionStringOf(configuration), identity.User.Id, cancellationToken);
         var (connection, transaction) = (work.Connection, work.Transaction);
         var facts = await ReadFactsAsync(connection, transaction, identity.User.Id, conversationId, cancellationToken);
-        if (facts is null) return Results.NotFound();
+        if (facts is null) return ApiErrors.NotFound("conversation");
         if (facts.Source != "web")
             return Error(StatusCodes.Status409Conflict, "node_selection_fixed", "This conversation's node cannot be changed here.");
         var requested = request.NodeId.Id;

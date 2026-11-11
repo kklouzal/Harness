@@ -36,23 +36,8 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
         return [new("last-generation", DisplayName: "Last successful A1111 generation")];
     }
 
-    public async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await ListModelsAsync(provider with
-            {
-                RequestTimeout = provider.RequestTimeout < TimeSpan.FromSeconds(2)
-                    ? provider.RequestTimeout : TimeSpan.FromSeconds(2)
-            }, cancellationToken);
-            return new(ProviderHealthState.Reachable);
-        }
-        catch (Exception exception) when (exception is ProviderUnavailableException or ProviderProtocolException)
-        {
-            return new(ProviderHealthState.Unavailable);
-        }
-    }
+    public Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        transport.GetHealthAsync(provider, cancellationToken);
 }
 
 internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactory)
@@ -543,13 +528,66 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         }
     }
 
+    private static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(2);
+    private const string HealthRequest = "GET /sdapi/v1/sd-models";
+
+    /// <summary>
+    /// The checkpoint list, read within two seconds: an address that answers it as A1111 does is reachable. It does not
+    /// show whether the customized snapshot endpoint exists (a stock server passes; the first generation says so).
+    /// <see cref="ProviderHealthStatus.Detail"/> is fixed wording and the HTTP status only.
+    /// </summary>
+    internal async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        var limit = provider.RequestTimeout < HealthTimeout ? provider.RequestTimeout : HealthTimeout;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(limit);
+            using var request = ProviderHttp.Request(provider, HttpMethod.Get, new Uri(provider.RequireBaseUrl(), "sdapi/v1/sd-models"));
+            using var client = httpClientFactory.CreateClient(HttpClientName);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            if (!response.IsSuccessStatusCode)
+                return ProviderStatusProbe.GenerationServerRefused(HealthRequest, response.StatusCode,
+                    response.StatusCode == System.Net.HttpStatusCode.NotFound
+                        ? "The address answers but has no AUTOMATIC1111 API: check the Base URL and that the server runs with its API enabled (--api)."
+                        : "Check the Base URL and the server's own log.");
+            using var document = await ReadJsonAsync(response, MaxCatalogBytes, timeout.Token);
+            ParseModels(document.RootElement);
+            return new(ProviderHealthState.Reachable);
+        }
+        catch (ProviderCredentialUnavailableException unusable)
+        {
+            return ProviderStatusProbe.CredentialUnreadable(unusable);
+        }
+        catch (HttpRequestException unreached)
+        {
+            return ProviderStatusProbe.Unreached(unreached);
+        }
+        catch (Exception exception) when (
+            exception is TimeoutException or IOException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            return ProviderStatusProbe.Unanswered(HealthRequest, limit);
+        }
+        // An answer that is not a checkpoint list (ProviderModelCatalogException included).
+        catch (Exception exception) when (exception is ProviderProtocolException or ProviderUnavailableException or InvalidOperationException)
+        {
+            return new(ProviderHealthState.Unavailable,
+                $"The server answered {HealthRequest}, but not with an AUTOMATIC1111 checkpoint list. Check that the Base URL is the A1111 server's API root.");
+        }
+    }
+
     private async Task<IReadOnlyList<ProviderModel>> ListModelsCoreAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get,
             new Uri(provider.RequireBaseUrl(), "sdapi/v1/sd-models"));
         using var document = await SendAsync(provider, request, MaxCatalogBytes, cancellationToken);
-        var root = document.RootElement;
+        return ParseModels(document.RootElement);
+    }
+
+    private static IReadOnlyList<ProviderModel> ParseModels(JsonElement root)
+    {
         if (root.ValueKind != JsonValueKind.Array || root.GetArrayLength() > 1000)
             throw new ProviderModelCatalogException();
         var result = new List<ProviderModel>(root.GetArrayLength());
@@ -586,14 +624,19 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                     ? await ValidationFailureDetailsAsync(response.Content, timeout.Token)
                     : GenerationProviderFailures.StatusHint(response.StatusCode)));
         }
+        return await ReadJsonAsync(response, maximumBytes, timeout.Token);
+    }
+
+    private static async Task<JsonDocument> ReadJsonAsync(HttpResponseMessage response, int maximumBytes, CancellationToken token)
+    {
         if (response.Content.Headers.ContentLength > maximumBytes)
             throw new ProviderProtocolException("Image provider response exceeded the size limit.");
-        await using var source = await response.Content.ReadAsStreamAsync(timeout.Token);
+        await using var source = await response.Content.ReadAsStreamAsync(token);
         await using var bounded = new BoundedReadStream(source, maximumBytes,
             () => new ProviderProtocolException("Image provider response exceeded the size limit."), leaveOpen: true);
         try
         {
-            var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 32 }, timeout.Token);
+            var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 32 }, token);
             try { ValidateUniqueProperties(document.RootElement); return document; }
             catch { document.Dispose(); throw; }
         }

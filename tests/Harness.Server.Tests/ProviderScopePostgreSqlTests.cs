@@ -163,7 +163,7 @@ public sealed class ProviderScopePostgreSqlTests
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Delete, $"/api/providers/{shared}"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, $"/api/providers/{shared}/deletion-preview"));
         Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, "/api/providers/reorder", new { providerIds = new[] { shared } }));
-        foreach (var path in new[] { "/api/admin/providers", "/api/settings", "/api/rules", "/api/command-templates", "/api/web-search/settings", "/api/language-packs", "/api/language-packs/runtime", "/api/https", "/api/goal-ledger/status", "/api/runtime", "/api/channel-plugins" })
+        foreach (var path in new[] { "/api/admin/providers", "/api/settings", "/api/command-templates", "/api/web-search/settings", "/api/language-packs", "/api/language-packs/runtime", "/api/https", "/api/goal-ledger/status", "/api/runtime", "/api/channel-plugins" })
             Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Get, path));
         foreach (var role in new[] { "compaction", "embedding", "goal-ledger", "skill-learning", "memory-curator", "speech-to-text", "text-to-speech", "image-generation" })
             Assert.Equal(HttpStatusCode.Forbidden, await StatusAsync(userClient, HttpMethod.Put, $"/api/providers/default-{role}/{shared}"));
@@ -522,6 +522,61 @@ public sealed class ProviderScopePostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_retirements WHERE provider_id=@id", ("id", extra)));
     }
 
+    // The same race one step earlier: the provider goes between the request's scope read and its preview. The request
+    // carries the expectations of a preview that showed conversations; "details changed" would send the Administrator
+    // to a preview of a provider that does not exist.
+    [PostgreSqlFact]
+    public async Task ASharedRemovalWhoseProviderVanishedAnswersNotFoundWhateverItExpected()
+    {
+        var (admin, _, _, _) = await AccountsAsync();
+        var chat = await InstanceChatAsync();
+        await using var factory = new DatabaseApplicationFactory(Cs, admin);
+        using var client = ClientFor(factory);
+        var extra = await CreateProviderAsync(client, ProviderBody("Raced", "llama.cpp", "http://raced.invalid/"));
+
+        // The barrier is the retirements table, which the removal's shared preview and fence read and its scope read does
+        // not: a session waits on it while the other removal deletes the provider. What this proves: the 404 and its
+        // text for a removal that carries expectations, and that no retirement row is left. What it does not prove is
+        // which read found the provider gone: by code order the first statement of the request to touch the table is
+        // the preview (ProviderDeletion.DeleteAsync), but the one waiter reads as "COMMIT" in pg_stat_activity, so it
+        // cannot be told from outside that it is the request in its preview and not the request before its scope read
+        // (tried 2026-11-11 by matching the waiting statement's text).
+        await using var winner = new NpgsqlConnection(Cs);
+        await winner.OpenAsync(Token);
+        await using var transaction = await winner.BeginTransactionAsync(Token);
+        await using (var hold = new NpgsqlCommand("LOCK TABLE provider_retirements IN ACCESS EXCLUSIVE MODE", winner, transaction))
+            await hold.ExecuteNonQueryAsync(Token);
+        var losing = client.DeleteAsync(
+            $"/api/providers/{extra}?expectedConversationCount=3&expectedReplacementProviderId={chat}&expectedReplacementModel=m", Token);
+        await using (var blocked = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))
+            """, winner, transaction))
+        {
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+            while (await blocked.ExecuteScalarAsync(Token) is not true)
+            {
+                Assert.True(DateTime.UtcNow < deadline, "The removal never waited on the barrier.");
+                Assert.False(losing.IsCompleted);
+                await Task.Delay(20, Token);
+            }
+        }
+        await using (var finish = new NpgsqlCommand("DELETE FROM providers WHERE id=@id", winner, transaction))
+        {
+            finish.Parameters.AddWithValue("id", extra);
+            Assert.Equal(1, await finish.ExecuteNonQueryAsync(Token));
+        }
+        await transaction.CommitAsync(Token);
+
+        using var response = await losing;
+        Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+        Assert.Equal("This provider no longer exists: it was removed elsewhere, or it is not yours. Reload Settings to see the current providers.",
+            (await response.Content.ReadFromJsonAsync<JsonElement>(Token)).GetProperty("error").GetString());
+        // Its preview answers the same, not a made-up preview of nothing.
+        using var preview = await client.GetAsync($"/api/providers/{extra}/deletion-preview", Token);
+        Assert.Equal(HttpStatusCode.NotFound, preview.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM provider_retirements WHERE provider_id=@id", ("id", extra)));
+    }
+
     [PostgreSqlFact]
     public async Task AGlobalProviderChangeRetriesEachAffectedOwnersGoalsThroughDurableMaintenance()
     {
@@ -549,7 +604,7 @@ public sealed class ProviderScopePostgreSqlTests
         var configuration = PostgresTestSupport.Configuration(Cs, "unused", "unused");
         var rules = new DenyRuleStore(configuration);
         var definition = new DenyRuleDefinition(DenyRuleKind.Tool, DenyRuleEffect.Deny, null, "web_fetch", "");
-        var created = await rules.CreateAsync(admin.Id, new(DenyRuleScope.Global, null, null, definition, true, null), Token);
+        var created = await rules.CreateAsync(admin.Id, administrator: true, new(DenyRuleScope.Global, null, null, definition, true, null), Token);
         Assert.Equal(DenyRuleMutationStatus.Succeeded, created.Status);
         Assert.Null(await ScalarAsync<Guid?>("SELECT owner_user_id FROM deny_rules WHERE id=@id", ("id", created.Rule!.Id)));
 
@@ -560,12 +615,12 @@ public sealed class ProviderScopePostgreSqlTests
         // A narrower allow cannot lift it: the rule set denies despite the agent's allow.
         var agent = Guid.NewGuid();
         await ExecuteAsync("INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @user, 'A', 'P')", ("agent", agent), ("user", user.Id));
-        var allow = await rules.CreateAsync(user.Id, new(DenyRuleScope.Agent, null, agent,
+        var allow = await rules.CreateAsync(user.Id, administrator: false, new(DenyRuleScope.Agent, null, agent,
             new DenyRuleDefinition(DenyRuleKind.Tool, DenyRuleEffect.Allow, null, "web_fetch", ""), true, null), Token);
         Assert.Equal(user.Id, await ScalarAsync<Guid>("SELECT owner_user_id FROM deny_rules WHERE id=@id", ("id", allow.Rule!.Id)));
         // That private rule is its owner's: another Administrator neither lists nor reaches it.
         Assert.DoesNotContain(await rules.ListAsync(admin.Id, Token), rule => rule.Id == allow.Rule.Id);
-        Assert.Equal(DenyRuleMutationStatus.NotFound, await rules.DeleteAsync(admin.Id, allow.Rule.Id, null, Token));
+        Assert.Equal(DenyRuleMutationStatus.NotFound, await rules.DeleteAsync(admin.Id, administrator: true, allow.Rule.Id, null, Token));
         var set = DenyRuleSet.Create(await rules.LoadApplicableAsync(user.Id, agent, null, Token), null, null);
         var evaluation = DenyRuleEvaluator.Evaluate(set, new("web_fetch", null, []), () => throw new InvalidOperationException("No shell text here."), null);
         Assert.Equal(DenyRuleScope.Global, Assert.Single(evaluation.Denials).Scope);

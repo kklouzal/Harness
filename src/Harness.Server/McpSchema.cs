@@ -3,7 +3,7 @@
 /// because it holds no private content: the server registry, every tool a server has advertised with
 /// its pinned and pending definitions, encrypted credentials, OAuth sign-in flows, and content-addressed
 /// advertised definitions for run snapshots. Private to the consuming owner: per-conversation selections
-/// and elicitation requests. A conversation's selection is materialized from the defaults when the
+/// and elicitation requests, and each account's own credential for a per-account server. A conversation's selection is materialized from the defaults when the
 /// conversation commits (every creation path, through the deferred trigger below); subagent children
 /// have no rows and resolve to their parent. Runs record their effective MCP tools at claim.
 /// </summary>
@@ -225,6 +225,64 @@ internal static class McpSchema
         END $mcp_runs$;
         """;
 
+    // Schema 23: per-account credentials (docs/mcp.md#per-account-credentials). A server's credential mode, and for a
+    // per-account server each account's own static credential or OAuth tokens: private rows (row-level security by
+    // owner), AES-256-GCM ciphertext bound to the server, the owner and the kind. A generation comes from a sequence
+    // and is never reused, so a token cache of a removed credential can never match one entered later. With no owner
+    // set, only the two definer functions reach the table: a count for the Administrator's view, and the clearing a
+    // server change needs (refused inside an owner's transaction).
+    internal const string PerAccountCredentialsSql = """
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS credential_mode text NOT NULL DEFAULT 'shared';
+        DO $mcp_credential_mode$ BEGIN
+            ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_credential_mode_check
+                CHECK (credential_mode IN ('shared','per_account') AND (credential_mode = 'shared' OR auth_kind <> 'none'));
+        EXCEPTION WHEN duplicate_object THEN NULL;
+        END $mcp_credential_mode$;
+        CREATE SEQUENCE IF NOT EXISTS mcp_account_credential_generations;
+        CREATE TABLE IF NOT EXISTS mcp_account_credentials (
+            server_id uuid NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,
+            owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind text NOT NULL CHECK (kind IN ('static','oauth')),
+            ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 38 AND 300000),
+            header_names text[] NOT NULL DEFAULT '{}' CHECK (cardinality(header_names) <= 32),
+            has_token boolean NOT NULL DEFAULT false,
+            oauth_issuer text CHECK (oauth_issuer IS NULL OR char_length(oauth_issuer) BETWEEN 1 AND 2048),
+            oauth_scope text CHECK (oauth_scope IS NULL OR char_length(oauth_scope) BETWEEN 1 AND 4096),
+            oauth_expires_at timestamptz,
+            generation bigint NOT NULL DEFAULT nextval('mcp_account_credential_generations') CHECK (generation > 0),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (server_id, owner_user_id)
+        );
+        CREATE INDEX IF NOT EXISTS mcp_account_credentials_owner_idx ON mcp_account_credentials(owner_user_id);
+        CREATE OR REPLACE FUNCTION harness_mcp_account_credential_count(p_server uuid) RETURNS integer
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$ SELECT count(*)::integer FROM mcp_account_credentials WHERE server_id = p_server $fn$;
+        CREATE OR REPLACE FUNCTION harness_mcp_clear_account_credentials(p_server uuid) RETURNS integer
+            LANGUAGE plpgsql SECURITY DEFINER AS $fn$
+        DECLARE cleared integer;
+        BEGIN
+            IF NULLIF(current_setting('harness.owner_user_id', TRUE), '') IS NOT NULL THEN
+                RAISE EXCEPTION 'Other accounts'' MCP credentials are cleared only outside an owner''s transaction.'
+                    USING ERRCODE = 'insufficient_privilege';
+            END IF;
+            DELETE FROM mcp_account_credentials WHERE server_id = p_server;
+            GET DIAGNOSTICS cleared = ROW_COUNT;
+            RETURN cleared;
+        END $fn$;
+        DO $mcp_definer_functions$
+        DECLARE definer regprocedure;
+        BEGIN
+            FOR definer IN SELECT p.oid::regprocedure FROM pg_proc p
+                WHERE p.pronamespace = current_schema()::regnamespace AND p.prosecdef
+                  AND p.proname IN ('harness_mcp_account_credential_count', 'harness_mcp_clear_account_credentials')
+            LOOP
+                EXECUTE format('ALTER FUNCTION %s SET search_path = %I, pg_temp', definer, current_schema());
+                EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC', definer);
+            END LOOP;
+        END $mcp_definer_functions$;
+        """;
+
     // Reapplied by every migration after the module schemas, whose tables these read (DatabaseInitializer.MigrateAsync).
     internal const string RoutinesSql = """
         -- Among present servers a name is the tool prefix; a retired one frees it.
@@ -257,6 +315,9 @@ internal static class McpSchema
                 JOIN mcp_servers s ON s.id=t.server_id AND s.enabled AND s.retired_at IS NULL
                 WHERE cs.conversation_id=harness_mcp_selection_conversation(p_conversation) AND cs.owner_user_id=p_owner
                   AND cs.enabled AND t.removed_at IS NULL AND t.schema_error IS NULL AND t.approved_at IS NOT NULL
+                  -- A per-account server offers its tools only to an account that has entered its own credential.
+                  AND (s.credential_mode='shared' OR EXISTS(SELECT 1 FROM mcp_account_credentials a
+                      WHERE a.server_id=s.id AND a.owner_user_id=p_owner))
                 ORDER BY t.harness_name LIMIT 256) selected
         $body$;
 

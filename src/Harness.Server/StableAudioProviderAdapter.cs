@@ -80,11 +80,21 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
     internal const int MaxWaveBytes = 160 * 1024 * 1024;
     private static readonly TimeSpan CancelTimeout = TimeSpan.FromSeconds(5);
 
+    private static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// The music server's <c>GET /health</c>, then (for a server without that route, and always for the sound-effect
+    /// type) the Gradio configuration and its generate endpoint, within three seconds in all.
+    /// <see cref="ProviderHealthStatus.Detail"/> says which step failed and what to check, from fixed wording and the HTTP
+    /// status only; it names the other Stable Audio server when the address turns out to be that one.
+    /// </summary>
     internal async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, StableAudioServer server,
         CancellationToken cancellationToken)
     {
+        var limit = provider.RequestTimeout < HealthTimeout ? provider.RequestTimeout : HealthTimeout;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(provider.RequestTimeout < TimeSpan.FromSeconds(3) ? provider.RequestTimeout : TimeSpan.FromSeconds(3));
+        timeout.CancelAfter(limit);
+        var step = "GET /health";
         try
         {
             using var client = httpClientFactory.CreateClient(HttpClientName);
@@ -93,23 +103,79 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
             // The music server reports its model state; a server without the route is judged by its endpoint instead.
             if (response.StatusCode != HttpStatusCode.NotFound)
             {
-                if (!response.IsSuccessStatusCode) return new(ProviderHealthState.Unavailable);
+                if (!response.IsSuccessStatusCode)
+                    return ProviderStatusProbe.GenerationServerRefused(step, response.StatusCode, "Check the Base URL and the server's own log.");
                 using var health = await ReadJsonAsync(response, MaxSmallResponseBytes, timeout.Token);
                 if (health.RootElement.ValueKind != JsonValueKind.Object
-                    || !health.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String
-                    || status.GetString() != "ready")
-                    return new(ProviderHealthState.Unavailable);
+                    || !health.RootElement.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
+                    return NotStableAudio(step, server);
+                if (status.GetString() != "ready")
+                    return new(ProviderHealthState.Unavailable,
+                        "The server answered GET /health, but reports that it is not ready: its model may still be loading, or failed to load. Check the server.");
                 // The sound-effect server has no health route, so one that answers is another server (the music
                 // server, most likely): its endpoint decides, as it will when a clip is asked for.
                 if (server == StableAudioServer.Music) return new(ProviderHealthState.Reachable);
             }
-            await ReadEndpointAsync(provider, server, timeout.Token);
-            return new(ProviderHealthState.Reachable);
+            step = "GET /config";
+            var (configStatus, config) = await ReadConfigAsync(provider, timeout.Token);
+            using (config)
+            {
+                if (config is null)
+                    return ProviderStatusProbe.GenerationServerRefused(step, configStatus, configStatus == HttpStatusCode.NotFound
+                        ? "The address answers but is not a Gradio server: check the Base URL (the Stable Audio server's root)."
+                        : "Check the Base URL and the server's own log.");
+                try
+                {
+                    ParseEndpoint(provider.RequireBaseUrl(), config.RootElement, server);
+                    return new(ProviderHealthState.Reachable);
+                }
+                // A Gradio server whose generate endpoint is not this type's: say so when it is the other type's.
+                catch (ProviderUnavailableException)
+                {
+                    return IsServer(config.RootElement, provider, server == StableAudioServer.Music ? StableAudioServer.SoundEffects : StableAudioServer.Music)
+                        ? new(ProviderHealthState.Unavailable, server == StableAudioServer.Music
+                            ? "This address is the Stable Audio sound-effect server, not the music server. Enter the music server's address as the Base URL, " +
+                              "or give this address to a provider of the type Stable Audio sound effects."
+                            : "This address is the Stable Audio music server, not the sound-effect server. Enter the sound-effect server's address as the Base URL; " +
+                              "a Stable Audio music provider can make sound effects at this address.")
+                        : NotStableAudio(step, server);
+                }
+            }
         }
-        catch (Exception exception) when (exception is HttpRequestException or IOException or ProviderProtocolException
-            or ProviderUnavailableException || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        catch (ProviderCredentialUnavailableException unusable)
         {
-            return new(ProviderHealthState.Unavailable);
+            return ProviderStatusProbe.CredentialUnreadable(unusable);
+        }
+        catch (HttpRequestException unreached)
+        {
+            return ProviderStatusProbe.Unreached(unreached);
+        }
+        catch (Exception exception) when (exception is IOException or TimeoutException
+            || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            return ProviderStatusProbe.Unanswered($"its health check ({step})", limit);
+        }
+        // An answer that is not JSON, not Gradio's sse_v3 configuration, or over the size limit.
+        catch (ProviderProtocolException)
+        {
+            return NotStableAudio(step, server);
+        }
+    }
+
+    private static ProviderHealthStatus NotStableAudio(string step, StableAudioServer server) => new(ProviderHealthState.Unavailable,
+        $"The server answered {step}, but not as the Stable Audio {(server == StableAudioServer.Music ? "music" : "sound-effect")} server does. " +
+        "Check that the Base URL is that server's root.");
+
+    private static bool IsServer(JsonElement config, ProviderConfig provider, StableAudioServer server)
+    {
+        try
+        {
+            ParseEndpoint(provider.RequireBaseUrl(), config, server);
+            return true;
+        }
+        catch (Exception exception) when (exception is ProviderUnavailableException or ProviderProtocolException)
+        {
+            return false;
         }
     }
 
@@ -326,15 +392,19 @@ internal sealed partial class GradioAudioTransport(IHttpClientFactory httpClient
 
     internal async Task<GradioEndpoint> ReadEndpointAsync(ProviderConfig provider, StableAudioServer server, CancellationToken token)
     {
-        var baseUrl = provider.RequireBaseUrl();
+        var (status, document) = await ReadConfigAsync(provider, token);
+        using var config = document ?? throw new ProviderUnavailableException(
+            $"Audio provider's Gradio configuration returned HTTP {(int)status}; no audio was generated." + GenerationProviderFailures.StatusHint(status));
+        return ParseEndpoint(provider.RequireBaseUrl(), config.RootElement, server);
+    }
+
+    /// <summary>Gradio's <c>GET /config</c>: the document, or null with the status that refused it.</summary>
+    private async Task<(HttpStatusCode Status, JsonDocument? Config)> ReadConfigAsync(ProviderConfig provider, CancellationToken token)
+    {
         using var client = httpClientFactory.CreateClient(HttpClientName);
-        using var request = Request(provider, HttpMethod.Get, new Uri(baseUrl, "config"));
+        using var request = Request(provider, HttpMethod.Get, new Uri(provider.RequireBaseUrl(), "config"));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-        if (!response.IsSuccessStatusCode)
-            throw new ProviderUnavailableException($"Audio provider's Gradio configuration returned HTTP {(int)response.StatusCode}; no audio was generated."
-                + GenerationProviderFailures.StatusHint(response.StatusCode));
-        using var config = await ReadJsonAsync(response, MaxConfigBytes, token, maxDepth: 256);
-        return ParseEndpoint(baseUrl, config.RootElement, server);
+        return (response.StatusCode, response.IsSuccessStatusCode ? await ReadJsonAsync(response, MaxConfigBytes, token, maxDepth: 256) : null);
     }
 
     internal static GradioEndpoint ParseEndpoint(Uri baseUrl, JsonElement config, StableAudioServer server)

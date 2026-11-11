@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  readRuleProjects,
+  canEditRule, readRuleAgents, readRuleProjects, ruleScopeChoices,
   emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleRequestBody,
   type DenyRule,
 } from './denyRules.ts'
@@ -14,7 +14,7 @@ const rule = (overrides: Partial<DenyRule> = {}): DenyRule => ({
   defaultKey: 'force-push', source: 'settings', revision: 1, createdAt: '2026-10-26T00:00:00Z', updatedAt: '2026-10-26T00:00:00Z',
   validationError: null, ...overrides,
 })
-const list = (rules: unknown[]) => ({ rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+const list = (rules: unknown[], canEditGlobal: unknown = true) => ({ rules, canEditGlobal, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
 
 test('rule lists decode every scope and kind', () => {
   const decoded = readDenyRuleList(list([
@@ -24,6 +24,8 @@ test('rule lists decode every scope and kind', () => {
   ]))
   assert.equal(decoded.rules.length, 3)
   assert.equal(decoded.parser.available, true)
+  assert.equal(decoded.canEditGlobal, true)
+  assert.equal(readDenyRuleList(list([rule()], false)).canEditGlobal, false)
 })
 for (const change of [
   { scope: 'team' }, { kind: 'process' }, { effect: 'block' }, { access: 'read' }, { pattern: '' }, { pattern: 'x'.repeat(1001) },
@@ -35,8 +37,10 @@ test('a path rule must carry its access', () => {
   assert.throws(() => readDenyRuleList(list([rule({ kind: 'path', access: null })])))
 })
 test('malformed list envelopes are rejected', () => {
-  for (const bad of [null, [], { rules: [] }, { rules: [], parser: { available: 'yes', error: null }, knownTools: [] },
-    { rules: [], parser: { available: true, error: null }, knownTools: ['Bad Tool'] }])
+  for (const bad of [null, [], { rules: [] }, { rules: [], canEditGlobal: true, parser: { available: 'yes', error: null }, knownTools: [] },
+    { rules: [], canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['Bad Tool'] },
+    // Whether the viewer may write Global rules is the server's answer: a list without it is not guessed at.
+    { rules: [], parser: { available: true, error: null }, knownTools: [] }, list([], 'yes')])
     assert.throws(() => readDenyRuleList(bad))
 })
 
@@ -139,4 +143,27 @@ test('project names for rule scopes come from the project list and reject anythi
 test('a pattern is sent without surrounding whitespace, which the server refuses', () => {
   assert.equal(ruleRequestBody({ ...emptyRuleDraft(), pattern: '  git push * ' }).pattern, 'git push *')
   assert.throws(() => ruleRequestBody({ ...emptyRuleDraft(), pattern: '   ' }), /one-line pattern/)
+})
+
+test('agent names for Account → Rules come from the agent list', () => {
+  assert.deepEqual(readRuleAgents([{ id: agentId, name: 'Coder', systemPrompt: 'Code.' }]), [{ id: agentId, name: 'Coder' }])
+  assert.throws(() => readRuleAgents([{ id: agentId, name: '' }]), /Invalid agents response/)
+  assert.throws(() => readRuleAgents({ agents: [] }), /Invalid agents response/)
+})
+
+test('only someone who may write Global rules is offered the Global scope or a Global rule to edit', () => {
+  assert.deepEqual(ruleScopeChoices(true).map(choice => choice.value), ['global', 'agent', 'project'])
+  assert.deepEqual(ruleScopeChoices(false).map(choice => choice.value), ['agent', 'project'])
+  assert.equal(emptyRuleDraft().scope, 'global')
+  assert.equal(emptyRuleDraft(true).scope, 'global')
+  assert.equal(emptyRuleDraft(false).scope, 'agent')
+  assert.equal(canEditRule(rule(), true), true)
+  assert.equal(canEditRule(rule(), false), false)
+  // The viewer's own agent and project rules are theirs whatever their role.
+  assert.equal(canEditRule(rule({ scope: 'agent', agentId }), false), true)
+  assert.equal(canEditRule(rule({ scope: 'project', projectId }), false), true)
+  // A project's .harness/rules file and reserved rules are never edited here.
+  assert.equal(canEditRule(rule({ id: null, scope: 'project', projectId, source: 'project_file' }), true), false)
+  assert.equal(canEditRule(rule({ kind: 'network' }), true), false)
+  assert.equal(canEditRule(rule({ effect: 'ask' }), true), false)
 })

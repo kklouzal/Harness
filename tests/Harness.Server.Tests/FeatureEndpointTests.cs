@@ -1797,7 +1797,7 @@ public sealed class FeatureEndpointTests
             using var hidden = await otherClient.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
             var hiddenError = (await hidden.Content.ReadFromJsonAsync<ErrorResponse>())?.Error;
-            Assert.Equal("The requested API resource was not found.", hiddenError);
+            Assert.Equal("This agent no longer exists or is not yours. It may have been deleted elsewhere: reload to see what is there now.", hiddenError);
             using var absent = await otherClient.DeleteAsync($"/api/agents/{Guid.NewGuid()}");
             Assert.Equal(HttpStatusCode.NotFound, absent.StatusCode);
             Assert.Equal(hiddenError, (await absent.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);

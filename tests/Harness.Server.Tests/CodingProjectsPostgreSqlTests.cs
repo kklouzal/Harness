@@ -162,6 +162,61 @@ public sealed class CodingProjectsPostgreSqlTests
     /// <summary>One of CodingProjectsPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class CodingProjectsCases1
     {
+        // A project without a provider of its own takes the person's Chat preference, as a chat conversation does. When
+        // that provider cannot serve conversations the create is refused with the fix, before any branch is made; a project
+        // that names its provider is unaffected.
+        [PostgreSqlFact]
+        public async Task AProjectConversationOnAnUnusablePersonalChatPreferenceIsRefusedAtCreate()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-unusable-default");
+            var agent = await CreateAgentAsync(harness.Client);
+            static object Provider(string name, bool enabled) => new
+            {
+                name,
+                type = "llama.cpp",
+                model = "some-model",
+                requestTimeoutSeconds = 120,
+                enabled,
+                displayOrder = 99,
+                configuration = new { baseUrl = "https://preferred.invalid", useFor = "conversations" }
+            };
+            object Preferred(bool enabled) => Provider("Preferred", enabled);
+            async Task<Guid> ProviderAsync(string name)
+            {
+                using var created = await harness.Client.PostAsJsonAsync("/api/providers", Provider(name, true), Token);
+                Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Token));
+                return (await Json(created)).GetProperty("id").GetGuid();
+            }
+            var preferred = await ProviderAsync("Preferred");
+            var other = await ProviderAsync("Other");
+            using (var prefer = await harness.Client.PutAsync($"/api/providers/default-chat/{preferred}", null, Token))
+                Assert.Equal(HttpStatusCode.NoContent, prefer.StatusCode);
+            using (var disable = await harness.Client.PutAsJsonAsync($"/api/providers/{preferred}", Preferred(false), Token))
+                Assert.True(disable.StatusCode == HttpStatusCode.NoContent, await disable.Content.ReadAsStringAsync(Token));
+
+            async Task<Guid> ProjectAsync(Guid? provider)
+            {
+                using var created = await harness.Client.PostAsJsonAsync("/api/projects",
+                    new { name = "Demo " + Guid.NewGuid().ToString("N")[..6], defaultAgentId = agent, defaultProviderId = provider }, Token);
+                Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Token));
+                return (await Json(created)).GetProperty("project").GetProperty("id").GetGuid();
+            }
+            var inheriting = await ProjectAsync(null);
+            using (var refused = await harness.Client.PostAsJsonAsync($"/api/projects/{inheriting}/conversations", new { title = "Fix the parser" }, Token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                var body = await Json(refused);
+                Assert.Equal("Your default provider Preferred is disabled. Choose another under Account → Providers.", body.GetProperty("error").GetString());
+                Assert.Equal("default_provider_unusable", body.GetProperty("code").GetString());
+            }
+            Assert.Empty((await harness.Client.GetFromJsonAsync<JsonElement[]>($"/api/projects/{inheriting}/conversations", Token))!);
+
+            var pinned = await ProjectAsync(other);
+            using (var created = await harness.Client.PostAsJsonAsync($"/api/projects/{pinned}/conversations", new { title = "Fix the parser" }, Token))
+                Assert.True(created.StatusCode == HttpStatusCode.Created, await created.Content.ReadAsStringAsync(Token));
+        }
+
         [PostgreSqlFact]
         public async Task AProjectDirectoryLeftByAFailedDeletionIsSweptAtStart()
         {

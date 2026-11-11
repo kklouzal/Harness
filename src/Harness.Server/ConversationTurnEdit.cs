@@ -195,7 +195,7 @@ internal static class ConversationTurnEditEndpoints
         switch (outcome.Status)
         {
             case ConversationTurnEditStatus.NotFound:
-                return outcome.Message is null ? Results.NotFound() : Results.NotFound(new { error = outcome.Message });
+                return outcome.Message is null ? ApiErrors.NotFound("conversation") : Results.NotFound(new { error = outcome.Message });
             case ConversationTurnEditStatus.Busy:
                 return Results.Conflict(new { error = outcome.Message, code = "conversation_busy" });
             case ConversationTurnEditStatus.NotEditable:

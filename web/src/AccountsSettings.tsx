@@ -1,6 +1,6 @@
 // Settings → Accounts (spec 5.4, 14.5): administration over metadata. No route used here can read an account's
 // private content. An activation link appears once, from memory, and is never stored.
-import { useLeaveGuard } from './DiscardChangesDialog.tsx'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import {
@@ -122,9 +122,8 @@ function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & 
 function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedInvitation, username: string) => void; request: typeof api }) {
   const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
-  // Unmounted when Settings is left: the shell asks before typed account details would go with it.
-  useLeaveGuard(() => username.trim() !== '' || displayName.trim() !== '')
   const [role, setRole] = useState<ManagedAccount['role']>('User')
+  useReportUnsavedChanges('create-account', username.trim() !== '' || displayName.trim() !== '')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
@@ -264,6 +263,7 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
   // this form's own save it takes the stored value as the server canonicalized it.
   const [shownSaved, setShownSaved] = useState(saved)
   const [replaceOnReload, setReplaceOnReload] = useState(false)
+  useReportUnsavedChanges(`allowlist:${account.id}`, ranges !== saved)
   if (shownSaved !== saved) {
     setShownSaved(saved)
     if (replaceOnReload || ranges === shownSaved) setRanges(saved)
@@ -307,6 +307,7 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
 function RemoteRootsForm({ account, request }: { account: ManagedAccount; request: typeof api }) {
   const [saved, setSaved] = useState<string | null>(null)
   const [lines, setLines] = useState('')
+  useReportUnsavedChanges(`remote-roots:${account.id}`, saved !== null && lines !== saved)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   const field = useRef<HTMLTextAreaElement>(null)
@@ -443,6 +444,9 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   const [fromAddress, setFromAddress] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
+  // Dirty against what was loaded; a typed password always counts (it is never loaded).
+  useReportUnsavedChanges('mail-settings', settings !== null && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587)
+    || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== ''))
   const load = useCallback(async (signal?: AbortSignal) => {
     try {
       const value = decodeMailSettings(await request<unknown>('/api/admin/mail-settings', signal ? { signal } : {}))

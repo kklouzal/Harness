@@ -1,19 +1,22 @@
-import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
-  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, readRuleProjects, ruleDraft, ruleKindLabel,
-  ruleRequestBody, type DenyRule, type DenyRuleList, type EvaluationDraft, type RuleDraft, type RuleEvaluation,
+  canEditRule, emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleAgents, readRuleEvaluation, readRuleProjects,
+  ruleDraft, ruleKindLabel, ruleRequestBody, ruleScopeChoices, type DenyRule, type DenyRuleList, type EvaluationDraft, type RuleDraft, type RuleEvaluation,
 } from './denyRules.ts'
 
 type AgentOption = { id: string; name: string }
 
-/** Settings → Rules: deny rules for tools, shell commands and paths, by scope. With `projectFilter`
- * (opened from a coding project's settings) only the global rules and that project's rules are listed. */
-export function RulesSettings({ agents, request = api, projectFilter = null, clearProjectFilter }: {
-  agents: readonly AgentOption[]
+/** Deny rules for tools, shell commands and paths, by scope: Settings → Rules for an Administrator and Account → Rules
+ * for everyone else. The server says whether the viewer may write Global rules (`canEditGlobal`); without that the
+ * Global group is read-only and the editor offers only the viewer's own agents and projects. Without `agents`
+ * (Account → Rules) the page reads the viewer's agents itself. With `projectFilter` (opened from a coding project's
+ * settings) only the global rules and that project's rules are listed. */
+export function RulesSettings({ agents: givenAgents, request = api, projectFilter = null, clearProjectFilter }: {
+  agents?: readonly AgentOption[]
   request?: typeof api
   projectFilter?: { id: string; name: string } | null
   clearProjectFilter?: () => void
@@ -21,13 +24,16 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   const [data, setData] = useState<DenyRuleList | null>(null)
   // Project names for the project scope. They only label and offer scopes: without them a project is entered by ID.
   const [projects, setProjects] = useState<AgentOption[]>([])
+  const [ownAgents, setOwnAgents] = useState<AgentOption[]>([])
+  const agents = givenAgents ?? ownAgents
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [editing, setEditing] = useState<DenyRule | 'new' | null>(null)
   const [draft, setDraft] = useState<RuleDraft>(emptyRuleDraft)
-  // Settings' sections are unmounted when Settings is left: the shell asks before an open editor's text would go with it.
-  useLeaveGuard(() => editing !== null)
+  // What the open editor started from: an untouched editor holds nothing to lose.
+  const [draftBaseline, setDraftBaseline] = useState<RuleDraft>(emptyRuleDraft)
+  useReportUnsavedChanges('rules', editing !== null && JSON.stringify(draft) !== JSON.stringify(draftBaseline))
   const [formError, setFormError] = useState<string | null>(null)
   const [test, setTest] = useState<EvaluationDraft>({ subject: 'command', text: '', access: 'read', agentId: '' })
   const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)
@@ -54,8 +60,14 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     setError(null)
     try {
       await run(async signal => {
-        const next = readDenyRuleList(await request<unknown>('/api/rules', { signal }))
-        if (!signal.aborted) setData(next)
+        // The agents name the rule groups and fill the editor, so the list waits for them where the page reads them.
+        const [next, listed] = await Promise.all([
+          request<unknown>('/api/rules', { signal }).then(readDenyRuleList),
+          givenAgents ? null : request<unknown>('/api/agents', { signal }).then(readRuleAgents),
+        ])
+        if (signal.aborted) return
+        if (listed) setOwnAgents(listed)
+        setData(next)
       }, 'Loading rules…')
     } catch (failure) {
       if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(failureText(failure, 'Rules could not be loaded.'))
@@ -76,9 +88,11 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   function openEditor(rule: DenyRule | 'new') {
     setFormError(null); setNotice(null)
     setEditing(rule)
-    setDraft(rule === 'new'
-      ? projectFilter ? { ...emptyRuleDraft(), scope: 'project', projectId: projectFilter.id } : emptyRuleDraft()
-      : ruleDraft(rule))
+    const opened = rule === 'new'
+      ? projectFilter ? { ...emptyRuleDraft(), scope: 'project' as const, projectId: projectFilter.id } : emptyRuleDraft(data?.canEditGlobal ?? true)
+      : ruleDraft(rule)
+    setDraft(opened)
+    setDraftBaseline(opened)
   }
 
   async function save() {
@@ -155,9 +169,15 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   return <section aria-labelledby="rules-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
     <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
-    <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness. An Agent or Project rule applies to one of your own agents or projects; other accounts’ agents and projects get the Global rules only, and User-role accounts cannot see or add rules.</p>
-    <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
+    {data && (data.canEditGlobal
+      ? <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness. An Agent or Project rule applies to one of your own agents or projects. Every account sees the Global rules and adds rules for its own agents and projects under Account → Rules; only an Administrator changes Global rules, and nobody sees another account’s own rules.</p>
+      : <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness, yours included; an Administrator manages those. A rule you add applies to one of your own agents or projects and to nobody else’s. Your rules can refuse more, never less: none of them lifts a Global deny.</p>)}
+    {/* Folded so the rules themselves are near the top, on a phone above all; the summary still says the limits exist. */}
+    <details className="rules-limits">
+      <summary>What rules do not cover: they are guardrails, not a security boundary</summary>
+    <p className="muted">The sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
     <p className="muted">Shell and path rules apply only to tools running on Harness. On a device only tool rules apply, so a rule such as the seeded force-push refusal does not cover commands run there. Devices have their own protections instead: deletes outside a device’s approved folders, writes to system or protected files and commands that could break the system ask you first (Devices → device → Approved folders).</p>
+    </details>
     {projectFilter && <div className="rules-filter-banner" role="status">
       <p>Showing the global rules and the rules of project <strong>{projectFilter.name}</strong>. Rules of the agent running a
         conversation apply as well.</p>
@@ -173,10 +193,13 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
         <button type="button" disabled={busy} onClick={() => openEditor('new')}>Add rule</button>
         <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
       </div>
-      {editing !== null && <RuleEditor agents={agents} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
+      {editing !== null && <RuleEditor key={editing === 'new' ? 'new' : editing.id} agents={agents} scopes={ruleScopeChoices(data.canEditGlobal)} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
         knownTools={data.knownTools} onCancel={() => setEditing(null)} onChange={setDraft} onSave={() => void save()} />}
+      {!data.canEditGlobal && !groups.some(group => group.scope !== 'global') &&
+        <p className="muted">You have no rules of your own yet. Add rule makes one for one of your agents or projects.</p>}
       {groups.map(group => <div className="deny-rule-group" key={group.key}>
         <h3>{group.title} <small>{group.description}</small></h3>
+        {group.scope === 'global' && !data.canEditGlobal && <p className="muted">An Administrator manages the Global rules. You can read them here and test against them below.</p>}
         {group.rules.length === 0 ? <p className="muted">No rules in this scope.</p> : <ol className="deny-rule-list">
           {group.rules.map(rule => <li className={`deny-rule${rule.enabled ? '' : ' disabled'}`} key={rule.id ?? `${rule.source}-${rule.position}`}>
             <div className="deny-rule-header">
@@ -189,7 +212,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
             </div>
             {rule.note && <p>{rule.note}</p>}
             {rule.validationError && <p className="error">This rule no longer applies: {rule.validationError}</p>}
-            {rule.source === 'settings' && rule.kind !== 'network' && rule.effect !== 'ask' && <div className="settings-actions">
+            {canEditRule(rule, data.canEditGlobal) && <div className="settings-actions">
               <button type="button" disabled={busy} onClick={() => openEditor(rule)}>Edit</button>
               <button type="button" disabled={busy} onClick={() => void toggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</button>
               <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busy}
@@ -237,23 +260,31 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   </section>
 }
 
-function RuleEditor({ agents, projects, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
-  agents: readonly AgentOption[]; projects: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
+function RuleEditor({ agents, scopes, projects, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
+  agents: readonly AgentOption[]; scopes: ReturnType<typeof ruleScopeChoices>; projects: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
   knownTools: readonly string[]; onCancel: () => void; onChange: (draft: RuleDraft) => void; onSave: () => void
 }) {
   const set = (change: Partial<RuleDraft>) => onChange({ ...draft, ...change })
+  // The editor opens above the list, which can be far from the rule's Edit button: bring it into view with the
+  // keyboard in its first field. It is keyed by the rule, so this runs once for each rule opened.
+  const scope = useRef<HTMLSelectElement>(null)
+  useEffect(() => {
+    scope.current?.closest('form')?.scrollIntoView({ block: 'start' })
+    scope.current?.focus({ preventScroll: true })
+  }, [])
   return <form className="settings-form" onSubmit={event => { event.preventDefault(); onSave() }}>
     <fieldset className="settings-timeouts" disabled={busy}>
       <legend>{isNew ? 'New rule' : 'Edit rule'}</legend>
       <label>Scope
-        <select value={draft.scope} onChange={event => set({ scope: event.target.value as RuleDraft['scope'] })}>
-          <option value="global">Global: every account</option><option value="agent">Agent: one of your agents</option><option value="project">Project: one of your projects</option>
+        <select ref={scope} value={draft.scope} onChange={event => set({ scope: event.target.value as RuleDraft['scope'] })}>
+          {scopes.map(scope => <option key={scope.value} value={scope.value}>{scope.label}</option>)}
         </select></label>
       {draft.scope === 'agent' && <label>Agent
-        <select value={draft.agentId} onChange={event => set({ agentId: event.target.value })}>
+        <select value={draft.agentId} onChange={event => set({ agentId: event.target.value })} aria-describedby={agents.length === 0 ? 'rule-agent-help' : undefined}>
           <option value="">Choose an agent</option>
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select></label>}
+        </select>
+        {agents.length === 0 && <small id="rule-agent-help">You have no agents yet. Create one under Agents, then add its rule here.</small>}</label>}
       {draft.scope === 'project' && (projects.length > 0
         ? <label>Project
           <select value={draft.projectId} onChange={event => set({ projectId: event.target.value })}>

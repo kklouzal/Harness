@@ -123,8 +123,12 @@ internal sealed class McpSelectionStore(McpStore store)
     internal sealed record ToolView(string Name, string HarnessName, string? Title, string? Description, bool Enabled,
         bool ReadOnly, int TokenEstimate, bool Pending, string? UnavailableReason, string Kind);
 
+    /// <param name="PerAccount">Each account enters its own credential for this server (docs/mcp.md#per-account-credentials).</param>
+    /// <param name="OwnCredential">On such a server: this owner has entered one. Without it none of its tools is offered to this owner's runs.</param>
+    /// <param name="OwnCredentialKind">On such a server: what an account enters, <c>sign_in</c> (oauth) or <c>credential</c> (a token or headers), so a page can name it; no more of the configuration than that.</param>
     internal sealed record ServerView(Guid ServerId, string Name, string Status, string? LastError, bool Enabled,
-        IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts);
+        IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts,
+        bool PerAccount = false, bool OwnCredential = false, string? OwnCredentialKind = null);
 
     internal sealed record View(Guid ConversationId, Guid? InheritedFrom, bool ReadOnly, bool Locked,
         IReadOnlyList<ServerView> Servers, int EnabledToolCount, int TokenEstimate);
@@ -152,7 +156,7 @@ internal sealed class McpSelectionStore(McpStore store)
     internal sealed record ServerChange(Guid ServerId, bool? Enabled, IReadOnlyList<ToolChange>? Tools);
 
     /// <returns>The view, or null when the conversation is not the owner's.</returns>
-    internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerRow, (string Status, string? Error)> status,
+    internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerRow, bool, (string Status, string? Error)> status,
         CancellationToken token)
     {
         await using var ownerDb = await store.ScopeAsync(owner, token);
@@ -160,10 +164,12 @@ internal sealed class McpSelectionStore(McpStore store)
     }
 
     private static async Task<View?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid owner,
-        Guid conversationId, Func<McpServerRow, (string Status, string? Error)> status, CancellationToken token)
+        Guid conversationId, Func<McpServerRow, bool, (string Status, string? Error)> status, CancellationToken token)
     {
         if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: false, token) is not { } target) return null;
         var servers = (await McpStore.ListServersAsync(connection, transaction, token)).ToList();
+        var ownCredentials = servers.Any(server => server.Config.PerAccount)
+            ? await McpStore.ListAccountCredentialsAsync(connection, transaction, owner, token) : null;
         var selectedServers = new Dictionary<Guid, bool>();
         var selectedTools = new Dictionary<(Guid, string), bool>();
         await using (var command = new NpgsqlCommand("""
@@ -216,10 +222,15 @@ internal sealed class McpSelectionStore(McpStore store)
                 toolViews.Add(new(tool.Name, tool.HarnessName, McpApiText.Title(pinned.Title), McpApiText.Description(pinned.Description),
                     enabled, tool.ReadOnly, tool.TokenEstimate ?? 0, tool.PendingSha256 is not null, unavailable, tool.Kind));
             }
-            var advertised = serverEnabled ? toolViews.Where(tool => tool.Enabled && tool.UnavailableReason is null).ToArray() : [];
-            var (liveStatus, liveError) = status(server);
+            // As harness_mcp_run_tools decides: a per-account server contributes nothing until this owner has its own credential.
+            var ownCredential = server.Config.PerAccount && ownCredentials?.ContainsKey(server.Config.Id) == true;
+            var offered = serverEnabled && (!server.Config.PerAccount || ownCredential);
+            var advertised = offered ? toolViews.Where(tool => tool.Enabled && tool.UnavailableReason is null).ToArray() : [];
+            var (liveStatus, liveError) = status(server, ownCredential);
             views.Add(new(server.Config.Id, server.Config.Name, liveStatus, liveError, serverEnabled, toolViews,
-                advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts));
+                advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts,
+                server.Config.PerAccount, ownCredential,
+                !server.Config.PerAccount ? null : server.Config.AuthKind == McpAuthKinds.OAuth ? "sign_in" : "credential"));
         }
         return new(conversationId, target.Effective == conversationId ? null : target.Effective,
             target.Effective != conversationId, target.Busy, views, views.Sum(view => view.EnabledToolCount),
@@ -256,7 +267,7 @@ internal sealed class McpSelectionStore(McpStore store)
     /// races a change; a subagent child's own selection is read-only.
     /// </summary>
     internal async Task<View?> UpdateAsync(Guid owner, Guid conversationId, IReadOnlyList<ServerChange> changes,
-        Func<McpServerRow, (string Status, string? Error)> status, CancellationToken token)
+        Func<McpServerRow, bool, (string Status, string? Error)> status, CancellationToken token)
     {
         await using var ownerDb = await store.BeginAsync(owner, token);
         var connection = ownerDb.Connection;

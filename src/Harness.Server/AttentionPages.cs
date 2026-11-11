@@ -257,7 +257,7 @@ internal static class AttentionPages
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         ToolExecutionResponse? question = null;
         if (await reader.ReadAsync(cancellationToken))

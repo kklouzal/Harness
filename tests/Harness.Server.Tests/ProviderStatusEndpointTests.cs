@@ -481,6 +481,60 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal(JsonValueKind.Null, ok.RootElement.GetProperty("detail").ValueKind);
     }
 
+    // A provider that answers a status read need not wait for its outage's next scheduled attempt (up to 90 s): the
+    // read asks the prober to check now. Without an outage, or when the provider does not answer, nothing is probed.
+    [Fact]
+    public async Task ProviderStatus_ThatFindsTheProviderReachableProbesItsOpenOutageAtOnce()
+    {
+        var providerId = Guid.Parse("324691ef-c96e-4375-a08d-215189fb6964");
+        var reachable = true;
+        var handler = new StubHandler(_ => reachable
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") }
+            : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        // Manual time that never advances: the outage's own schedule (first attempt after 30 s) cannot fire here.
+        var time = new ManualTimeProvider(new DateTimeOffset(2026, 11, 11, 12, 0, 0, TimeSpan.Zero));
+        var probe = new ProviderOutageTests.ScriptedProbe();
+        await using var tracker = new ProviderOutageTracker(probe, new ProviderOutageTests.RecordingOutageStore(),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<ProviderOutageTracker>.Instance, time);
+        await using var factory = new ProviderFactory(handler, configure: services =>
+        {
+            services.RemoveAll<ProviderOutageTracker>();
+            services.AddSingleton(tracker);
+        });
+        using var client = factory.CreateClient();
+        async Task<string?> StatusAsync()
+        {
+            using var body = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{providerId}/status", TestContext.Current.CancellationToken));
+            return body.RootElement.GetProperty("status").GetString();
+        }
+
+        // No outage: a reachable answer has nothing to probe.
+        Assert.Equal("reachable", await StatusAsync());
+        Assert.Equal(0, probe.Calls(providerId));
+        Assert.False(tracker.IsDown(providerId));
+
+        var provider = new ProviderConfig(providerId, null, "Default chat", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/prefix/"),
+            "test-model", TimeSpan.FromSeconds(120), true, 0);
+        await tracker.ReportAsync(provider, Guid.NewGuid(), new(ProviderTransientRetry.FailureKind.Connection, null, null), CancellationToken.None);
+        await ProviderOutageTests.Eventually(() => time.PendingTimers == 1);
+        Assert.Equal(0, probe.Calls(providerId));
+
+        // An unreachable answer leaves the outage to its schedule.
+        reachable = false;
+        Assert.Equal("unavailable", await StatusAsync());
+        await Task.Delay(100, TestContext.Current.CancellationToken);
+        Assert.Equal(0, probe.Calls(providerId));
+        Assert.Equal(0, tracker.Get(providerId)!.FailedAttempts);
+
+        // A reachable answer: the prober checks now (its scripted answer is "up"), and the outage ends with no time passing.
+        reachable = true;
+        probe.Next(providerId, ProviderProbeResult.Up(provider));
+        Assert.Equal("reachable", await StatusAsync());
+        await ProviderOutageTests.Eventually(() => !tracker.IsDown(providerId));
+        Assert.Equal(1, probe.Calls(providerId));
+        Assert.Equal(0, time.Elapsed.Ticks);
+    }
+
     // The speech types have a health check of their own (GET v1/models): no /health request, no prompt metadata.
     [Theory]
     [InlineData(ProviderTypes.OpenAiSpeechToText)]
@@ -578,7 +632,8 @@ public sealed class ProviderStatusEndpointTests
         ProviderConfig? provider = null,
         ICodexAccountService? codexAccountService = null,
         CurrentUser? user = null,
-        string? connectionString = null) : HarnessWebApplicationFactory
+        string? connectionString = null,
+        Action<IServiceCollection>? configure = null) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
@@ -617,6 +672,7 @@ public sealed class ProviderStatusEndpointTests
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
                 services.AddHttpClient(OpenAiSpeechTransport.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
+                configure?.Invoke(services);
             });
         }
     }

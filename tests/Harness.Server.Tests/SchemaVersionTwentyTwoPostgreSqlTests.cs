@@ -11,7 +11,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyTwoPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyOneSql = """
+    internal const string RestoreSchemaTwentyOneSql = SchemaVersionTwentyThreePostgreSqlTests.RestoreSchemaTwentyTwoSql + """
         UPDATE harness_schema_version SET version = 21;
         DROP INDEX account_audit_events_sign_in_idx;
         """;

@@ -1853,7 +1853,7 @@ try {
     ],
     posted: [],
   }
-  const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  const ruleList = () => ({ rules: rulesState.rules, canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
   let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
     // Project names for rule scopes (RulesSettings); this fixture has none.
@@ -1948,7 +1948,7 @@ try {
   // The composer's MCP resource picker: the shown listing, the server selector and Attach stay on one server.
   const conversationId = '50000000-0000-4000-8000-000000000001'
   const mcpServer = (serverId, name) => ({ serverId, name, status: 'connected', lastError: null, enabled: true,
-    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, tools: [] })
+    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, credentialMode: 'shared', ownCredential: null, tools: [] })
   const serverA = '50000000-0000-4000-8000-00000000000a', serverB = '50000000-0000-4000-8000-00000000000b'
   const attachBodies = []
   await scenario('MCP resource picker', 'mcp-resource-picker', { conversationId, servers: [mcpServer(serverA, 'alpha'), mcpServer(serverB, 'beta')] }, (request, raw) => {

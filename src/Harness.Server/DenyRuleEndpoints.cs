@@ -3,14 +3,19 @@ internal static class DenyRuleEndpoints
     private const int MaxPosition = 1_000_000;
     private const int MaxEvaluatedCommandLength = ExecTool.MaxCommandLength;
 
+    // Every signed-in account reads the rules that bind it (the Global ones and its own) and manages the rules of its own
+    // agents and projects. A Global rule binds every account, so only an Administrator writes one: the store decides that
+    // by the rule's stored and requested scope, and the handlers answer 403 with the reason.
     internal static void MapDenyRules(this WebApplication app)
     {
-        app.MapGet("/api/rules", ListAsync).RequireAdministrator();
-        app.MapPost("/api/rules", CreateAsync).RequireAdministrator();
-        app.MapPost("/api/rules/evaluate", EvaluateAsync).RequireAdministrator();
-        app.MapPut("/api/rules/{ruleId:guid}", UpdateAsync).RequireAdministrator();
-        app.MapDelete("/api/rules/{ruleId:guid}", DeleteAsync).RequireAdministrator();
+        app.MapGet("/api/rules", ListAsync);
+        app.MapPost("/api/rules", CreateAsync);
+        app.MapPost("/api/rules/evaluate", EvaluateAsync);
+        app.MapPut("/api/rules/{ruleId:guid}", UpdateAsync);
+        app.MapDelete("/api/rules/{ruleId:guid}", DeleteAsync);
     }
+
+    private static bool IsAdministrator(CurrentIdentity identity) => identity.User.Role == AccountRoles.Administrator;
 
     private static async Task<IResult> ListAsync(DenyRuleStore store, BashParserLibrary parser,
         CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -19,6 +24,8 @@ internal static class DenyRuleEndpoints
         return Results.Ok(new
         {
             rules = rules.Select(ToResponse),
+            // Whether this caller may add, change or delete Global rules; its own Agent and Project rules always.
+            canEditGlobal = IsAdministrator(currentIdentity),
             parser = ParserStatus(parser),
             knownTools = DenyRuleValidation.KnownToolNames.Order(StringComparer.Ordinal),
         });
@@ -29,12 +36,12 @@ internal static class DenyRuleEndpoints
     {
         var input = Validate(request, out var error);
         if (input is null) return Results.BadRequest(new { error });
-        var result = await store.CreateAsync(currentIdentity.User.Id, input, cancellationToken);
+        var result = await store.CreateAsync(currentIdentity.User.Id, IsAdministrator(currentIdentity), input, cancellationToken);
         return result.Status switch
         {
             DenyRuleMutationStatus.Succeeded => Results.Created($"/api/rules/{result.Rule!.Id}", ToResponse(result.Rule)),
             DenyRuleMutationStatus.LimitReached => Results.Conflict(new { error = $"At most {DenyRuleStore.MaxRulesPerOwner} rules can be saved. Delete unused rules first." }),
-            _ => MissingTarget(result.Status) ?? Results.NotFound()
+            _ => Refused(result.Status) ?? Results.NotFound(new { error = AccountGone })
         };
     }
 
@@ -45,12 +52,12 @@ internal static class DenyRuleEndpoints
             return Results.BadRequest(new { error = "expectedRevision must be the rule's current positive revision." });
         var input = Validate(request, out var error);
         if (input is null) return Results.BadRequest(new { error });
-        var result = await store.UpdateAsync(currentIdentity.User.Id, ruleId, request.ExpectedRevision.Value, input, cancellationToken);
+        var result = await store.UpdateAsync(currentIdentity.User.Id, IsAdministrator(currentIdentity), ruleId, request.ExpectedRevision.Value, input, cancellationToken);
         return result.Status switch
         {
             DenyRuleMutationStatus.Succeeded => Results.Ok(ToResponse(result.Rule!)),
             DenyRuleMutationStatus.Conflict => Results.Conflict(new { error = "The rule changed since it was loaded. Refresh and try again." }),
-            _ => MissingTarget(result.Status) ?? Results.NotFound(new { error = RuleGone })
+            _ => Refused(result.Status) ?? Results.NotFound(new { error = RuleGone })
         };
     }
 
@@ -59,19 +66,28 @@ internal static class DenyRuleEndpoints
     {
         if (expectedRevision is <= 0)
             return Results.BadRequest(new { error = "expectedRevision must be positive when supplied." });
-        return await store.DeleteAsync(currentIdentity.User.Id, ruleId, expectedRevision, cancellationToken) switch
+        var status = await store.DeleteAsync(currentIdentity.User.Id, IsAdministrator(currentIdentity), ruleId, expectedRevision, cancellationToken);
+        return status switch
         {
             DenyRuleMutationStatus.Succeeded => Results.NoContent(),
             DenyRuleMutationStatus.Conflict => Results.Conflict(new { error = "The rule changed since it was loaded. Refresh before deleting it." }),
-            _ => Results.NotFound(new { error = RuleGone })
+            _ => Refused(status) ?? Results.NotFound(new { error = RuleGone })
         };
     }
 
     private const string RuleGone = "This rule no longer exists. Reload the rules.";
+    // The caller's account row went away between the request's sign-in check and the write.
+    private const string AccountGone = "Your account no longer exists, so the rule was not saved. Sign in again.";
 
-    // A rule saved for an agent or project that does not exist (a mistyped project ID, an agent deleted meanwhile).
-    private static IResult? MissingTarget(DenyRuleMutationStatus status) => status switch
+    // A write the caller can understand and act on: a Global rule without the Administrator role, or a rule saved for an
+    // agent or project that does not exist (a mistyped project ID, an agent deleted meanwhile).
+    private static IResult? Refused(DenyRuleMutationStatus status) => status switch
     {
+        DenyRuleMutationStatus.GlobalNeedsAdministrator => Results.Json(new
+        {
+            error = "Global rules apply to every account, so only an Administrator can add, change or delete them. You can add rules for your own agents and projects.",
+            code = "administrator_required",
+        }, statusCode: StatusCodes.Status403Forbidden),
         DenyRuleMutationStatus.AgentNotFound => Results.NotFound(new { error = "The agent this rule names no longer exists. Choose another agent." }),
         DenyRuleMutationStatus.ProjectNotFound => Results.NotFound(new { error = "No project of yours has this ID. Check the ID, or open the rules from the project's own settings so it is filled in." }),
         _ => null
