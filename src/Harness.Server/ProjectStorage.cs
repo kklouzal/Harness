@@ -235,6 +235,9 @@ internal sealed class ProjectStorage(
                     false => Publish(entry, projectId, ProjectStorageStatus.Offline,
                         status.Detail ?? "The share did not answer a probe.", status.ProbeMilliseconds, status.Source)
                 };
+            // Not mounted, whatever was recorded: without this a cached online state of the same identity would answer
+            // for a share that was unmounted since, and nothing would be mounted.
+            entry.MountedIdentity = null;
             var approved = RemoteRoots.Covers(await approvals.RootsAsync(ownerUserId, cancellationToken), storage);
             return await MountCoreAsync(entry, ownerUserId, projectId, storage, approved, cancellationToken);
         }

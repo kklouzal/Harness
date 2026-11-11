@@ -167,6 +167,12 @@ public sealed class ProjectStorageTests : IDisposable
         Assert.True((await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken)).IsOnline);
         Assert.Equal((probes + 1, mounts), (_helper.Probes, _helper.Mounts));
 
+        // A share unmounted behind a fresh online state of the same identity is mounted again, not answered from the cache.
+        _helper.Mounted = false;
+        Assert.True((await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken)).IsOnline);
+        Assert.Equal(mounts + 1, _helper.Mounts);
+        mounts = _helper.Mounts;
+
         // Outside the approved roots nothing is mounted.
         _helper.Mounted = false;
         _approvals.Roots = [];

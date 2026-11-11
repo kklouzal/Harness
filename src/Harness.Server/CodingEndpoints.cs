@@ -21,6 +21,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}", GetProjectAsync);
         app.MapPut("/api/projects/{projectId:guid}", UpdateProjectAsync);
         app.MapDelete("/api/projects/{projectId:guid}", DeleteProjectAsync);
+        app.MapGet("/api/projects/{projectId:guid}/deletion", DeletionCheckAsync);
         app.MapPut("/api/projects/{projectId:guid}/default-branch", RenameDefaultBranchAsync);
         app.MapGet("/api/projects/{projectId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/projects/{projectId:guid}/conversations", CreateConversationAsync);
@@ -368,6 +369,15 @@ internal static class CodingEndpoints
             : requested.Kind == current.Kind && requested.Server == current.Server && requested.Export == current.Export
               && requested.Share == current.Share && requested.Subdirectory == current.Subdirectory
               && (requested.Options ?? []).SequenceEqual(current.Options ?? [], StringComparer.Ordinal);
+
+    /// <summary>
+    /// Before a client deletes a project's conversations in order to delete the project: whatever refuses the project's
+    /// deletion regardless of them (a channel binding that targets it), so the client deletes nothing for a project that stays.
+    /// </summary>
+    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+        await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is null ? ProjectNotFound()
+            : Results.Ok(new { blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken) }));
 
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>

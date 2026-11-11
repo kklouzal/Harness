@@ -468,6 +468,8 @@ async function route(state, request) {
         revision: current.revision + 1 })
       return json(current)
     }
+    // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
+    if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
     if (!tail && method === 'DELETE') {
       if (state.projectRefusals[id]) return json({ error: state.projectRefusals[id] }, 409)
       const left = state.projectConversations[id].length
@@ -1118,6 +1120,15 @@ try {
       assert.match(await confirm.getAttribute('title'), /^Delete “Harness web” and its 3 conversations, with their transcripts, branches, unmerged work and checkpoints/)
       assert.deepEqual(deletes(), [], 'nothing is deleted before the confirmation')
       await shot('desktop-delete-project-confirm')
+    })
+    await check('a channel binding that targets the project stops the deletion before any conversation is deleted', async () => {
+      state.projectRefusals[p1] = 'The project is the target of 1 channel binding(s) (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.getByRole('alert').getByText(/The project is the target of 1 channel binding\(s\) \(Cloak #dev\).* Nothing was deleted\./).waitFor()
+      assert.deepEqual(deletes(), [], 'no conversation and no project was deleted')
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
+      delete state.projectRefusals[p1]
+      await dialog.getByRole('button', { name: 'Delete project and its 3 conversations' }).click()
     })
     await check('a refused conversation stops the deletion, is named with the server’s reason, and the project is kept', async () => {
       await dialog.getByRole('button', { name: 'Confirm delete' }).click()

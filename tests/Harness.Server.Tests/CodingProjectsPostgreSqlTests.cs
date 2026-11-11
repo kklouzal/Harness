@@ -243,6 +243,9 @@ public sealed class CodingProjectsPostgreSqlTests
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", "node_modules", "dep", "index.js"), "x\n", Token);
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", "vendor", ".gitignore"), "!node_modules/\n", Token);
             await File.WriteAllTextAsync(Path.Combine(workspace, "app", "vendor", "node_modules", "keep.js"), "x\n", Token);
+            // The re-include also holds below the .gitignore's directory.
+            Directory.CreateDirectory(Path.Combine(workspace, "app", "vendor", "deep", "node_modules"));
+            await File.WriteAllTextAsync(Path.Combine(workspace, "app", "vendor", "deep", "node_modules", "nested.js"), "x\n", Token);
             File.CreateSymbolicLink(Path.Combine(workspace, "app", "link"), "../../outside/secret");
             File.CreateSymbolicLink(Path.Combine(workspace, "linked"), Path.Combine(workspace, "app"));
             using (var refusedLink = await harness.Client.PostAsJsonAsync("/api/projects",
@@ -257,8 +260,8 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(1, importBody.GetProperty("import").GetProperty("skippedRepositories").GetInt64());
             var root = ExecRootDescriptor.Project(harness.Owner.Id, agent, importedId);
             var files = await GitAsync(harness, root, "ls-tree", "-r", "--name-only", "refs/heads/main");
-            Assert.Equal([".harness/commands/review.md", "link", "src/main.c", "vendor/.gitignore", "vendor/node_modules/keep.js"], files.Split('\n'));
-            Assert.Equal(4, importBody.GetProperty("import").GetProperty("files").GetInt64());
+            Assert.Equal([".harness/commands/review.md", "link", "src/main.c", "vendor/.gitignore", "vendor/deep/node_modules/nested.js", "vendor/node_modules/keep.js"], files.Split('\n'));
+            Assert.Equal(5, importBody.GetProperty("import").GetProperty("files").GetInt64());
             Assert.Equal(3, importBody.GetProperty("import").GetProperty("skippedRuntime").GetInt64());
             Assert.Equal("120000", (await GitAsync(harness, root, "ls-tree", "refs/heads/main", "link")).Split(' ')[0]);
             Assert.Equal("../../outside/secret", await GitAsync(harness, root, "cat-file", "blob", "refs/heads/main:link"));
@@ -1314,6 +1317,9 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal("merged", row.GetProperty("status").GetString());
             using var refused = await harness.Client.DeleteAsync($"/api/projects/{project}", Token);
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            // Nothing but its conversations keeps this project: the pre-check a client reads before deleting them is clear.
+            Assert.Equal(JsonValueKind.Null, (await GetJsonAsync(harness, $"/api/projects/{project}/deletion")).GetProperty("blocker").ValueKind);
+            await GetJsonAsync(harness, $"/api/projects/{Guid.NewGuid()}/deletion", HttpStatusCode.NotFound);
         }
 
         [PostgreSqlFact]
@@ -1359,6 +1365,64 @@ public sealed class CodingProjectsPostgreSqlTests
             await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.UndoAsync(harness.Owner.Id, conversation, Token));
             Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
             Assert.NotNull((await SnapshotAsync(harness, conversation)).PendingRewind);
+        }
+
+        [PostgreSqlFact]
+        public async Task RedoAfterSteppedUndosReturnsOneStepAndKeepsTranscriptAndFilesAtTheSameTurn()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-undo-redo-stack");
+            var agent = await CreateAgentAsync(harness.Client, "Ada");
+            var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+            var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+            var worktree = harness.Service.Worktree(branch);
+            var file = Path.Combine(worktree.ServerPath, "notes.txt");
+            async Task<CodingCheckpoint> TurnAsync(string content)
+            {
+                var run = await AdmitTurnAsync(harness, conversation, content);
+                await File.WriteAllTextAsync(file, content + "\n", Token);
+                var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
+                await FinishRunAsync(harness, run);
+                return turn;
+            }
+            Task<CodingPendingRewind?> OpenAsync() => harness.Store.PendingRewindAsync(harness.Owner.Id, conversation, Token);
+            await TurnAsync("one");
+            var turn2 = await TurnAsync("two");
+            var turn3 = await TurnAsync("three");
+
+            // Two undos, one redo: the files are back at turn two, and so is the transcript, because the first undo (to
+            // turn two) is in effect again. Before, the second undo had superseded it for good: every turn stayed visible
+            // while the files lacked turn three.
+            await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            await harness.Service.RedoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal("two\n", await File.ReadAllTextAsync(file, Token));
+            Assert.Equal(turn2.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
+            var open = await OpenAsync();
+            Assert.Equal((turn2.Id, "files_and_conversation"), (open?.CheckpointId, open?.Scope));
+
+            // A second redo returns everything and leaves no rewind open.
+            await harness.Service.RedoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal("three\n", await File.ReadAllTextAsync(file, Token));
+            Assert.Equal(turn3.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
+            Assert.Null(await OpenAsync());
+            await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.RedoAsync(harness.Owner.Id, conversation, Token));
+
+            // Undo twice, redo once, then send: the re-opened rewind is the one applied, so exactly turn three is hidden.
+            await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            await harness.Service.RedoAsync(harness.Owner.Id, conversation, Token);
+            await AdmitTurnAsync(harness, conversation, "four");
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var hidden = new NpgsqlCommand(
+                "SELECT id FROM runs WHERE conversation_id = @conversation AND transcript_hidden_by IS NOT NULL;", connection);
+            hidden.Parameters.AddWithValue("conversation", conversation);
+            var runs = new List<Guid>();
+            await using (var reader = await hidden.ExecuteReaderAsync(Token))
+                while (await reader.ReadAsync(Token)) runs.Add(reader.GetGuid(0));
+            Assert.Equal([turn3.RunId!.Value], runs);
+            Assert.Equal("two\n", await File.ReadAllTextAsync(file, Token));
         }
 
         [PostgreSqlFact]

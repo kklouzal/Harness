@@ -831,6 +831,35 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await command.ExecuteNonQueryAsync(CancellationToken.None);
     }
 
+    // Why the project cannot be deleted whatever happens to its conversations: channel bindings that target it.
+    private static async Task<string?> BindingBlockerAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var bindings = new NpgsqlCommand("""
+            SELECT count(*), string_agg(display_name, ', ' ORDER BY display_name, id) FILTER (WHERE rank <= 3)
+            FROM (SELECT display_name, id, row_number() OVER (ORDER BY display_name, id) AS rank
+                  FROM channel_bindings WHERE project_id = @id AND owner_user_id = @owner) targeting;
+            """, connection, transaction);
+        bindings.Parameters.AddWithValue("id", projectId);
+        bindings.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await bindings.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        var count = reader.GetInt64(0);
+        return count == 0 ? null
+            : $"The project is the target of {count} channel binding(s) ({reader.GetString(1)}{(count > 3 ? ", …" : "")}); " +
+              "remove the project from those bindings or delete them first (Channel Bindings).";
+    }
+
+    /// <summary>
+    /// What would refuse the project's deletion even with every conversation gone (read before a client deletes the
+    /// conversations for it, so nothing is deleted for a project that then stays). Advisory: the deletion checks again.
+    /// </summary>
+    internal async Task<string?> ProjectDeletionBlockerAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        return await BindingBlockerAsync(ownerDb.Connection, null, ownerUserId, projectId, cancellationToken);
+    }
+
     private static async Task<bool> LockDeletableProjectAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
@@ -843,22 +872,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
         // A binding that sets project_id holds KEY SHARE on the project row until it commits, so
         // after the lock above this read sees every binding that targets the project.
-        await using (var bindings = new NpgsqlCommand("""
-            SELECT count(*), string_agg(display_name, ', ' ORDER BY display_name, id) FILTER (WHERE rank <= 3)
-            FROM (SELECT display_name, id, row_number() OVER (ORDER BY display_name, id) AS rank
-                  FROM channel_bindings WHERE project_id = @id AND owner_user_id = @owner) targeting;
-            """, connection, transaction))
-        {
-            bindings.Parameters.AddWithValue("id", projectId);
-            bindings.Parameters.AddWithValue("owner", ownerUserId);
-            await using var reader = await bindings.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            var count = reader.GetInt64(0);
-            if (count > 0)
-                throw new CodingConflictException(
-                    $"The project is the target of {count} channel binding(s) ({reader.GetString(1)}{(count > 3 ? ", …" : "")}); " +
-                    "remove the project from those bindings or delete them first (Channel Bindings).");
-        }
+        if (await BindingBlockerAsync(connection, transaction, ownerUserId, projectId, cancellationToken) is { } blocker)
+            throw new CodingConflictException(blocker);
         await using (var live = new NpgsqlCommand("""
             SELECT count(*) FROM coding_conversations WHERE project_id = @id AND owner_user_id = @owner;
             """, connection, transaction))
@@ -1541,6 +1556,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// The redoable user rewind (as <see cref="RedoableRewindAsync"/>) with its checkpoint's sequence,
     /// for the API and the conversation state stream: what the pending-rewind banner names.
     /// </summary>
+    /// <summary>The rewind a redo would return now, read in its own scope (for a command's reply).</summary>
+    internal async Task<CodingPendingRewind?> PendingRewindAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
+        return await PendingRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
+    }
+
     internal static async Task<CodingPendingRewind?> PendingRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
@@ -1580,15 +1602,34 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             ? reader.GetGuid(0) : null;
     }
 
+    /// <summary>
+    /// Marks the rewind redone and re-opens the user's rewind it had superseded, if any: the files are back at that
+    /// earlier rewind's checkpoint (the redone one's safety point), so its transcript part must be in effect again,
+    /// and a further redo returns it too (rewinds redo as a stack, newest first). The superseded rewind is the one
+    /// created immediately before: a rewind is superseded only by the next one's insert, and only while no turn was
+    /// admitted since (a pending one would have been applied instead).
+    /// </summary>
     internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            UPDATE coding_rewinds SET state = 'redone', settled_at = clock_timestamp()
-            WHERE id = @id AND state IN ('pending', 'restored');
+            WITH redone AS (
+                UPDATE coding_rewinds SET state = 'redone', settled_at = clock_timestamp()
+                WHERE id = @id AND state IN ('pending', 'restored')
+                RETURNING conversation_id, created_at
+            ), reopened AS (
+                UPDATE coding_rewinds w
+                SET state = CASE WHEN w.scope = 'files' THEN 'restored' ELSE 'pending' END, settled_at = NULL
+                FROM redone
+                WHERE w.id = (SELECT earlier.id FROM coding_rewinds earlier
+                              WHERE earlier.conversation_id = redone.conversation_id AND earlier.created_at < redone.created_at
+                              ORDER BY earlier.created_at DESC LIMIT 1)
+                  AND w.state = 'superseded' AND w.origin = 'user'
+            )
+            SELECT count(*) FROM redone;
             """, connection, transaction);
         command.Parameters.AddWithValue("id", rewindId);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))! == 1;
     }
 
     /// <summary>

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
+  decodeDeletionCheck, codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
   decodeCodingSnapshot, decodeCodingState, decodeParkedDiff, decodeParkedMerge, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
   decodeProject, decodeProjectCreated, decodeProjectProblems,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
@@ -478,6 +478,10 @@ test('paths encode their parameters', () => {
   assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
   assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
   // Check now probes the share only; Measure now also schedules the measurement (the server's default for refresh).
+  assert.equal(codingPaths.projectDeletion(id(1)), `/api/projects/${id(1)}/deletion`)
+  assert.equal(decodeDeletionCheck({ blocker: null }), null)
+  assert.equal(decodeDeletionCheck({ blocker: 'The project is the target of 1 channel binding(s) (Site).' }), 'The project is the target of 1 channel binding(s) (Site).')
+  assert.throws(() => decodeDeletionCheck({}), /deletion check/)
   assert.equal(codingPaths.storage(id(1)), `/api/projects/${id(1)}/storage`)
   assert.equal(codingPaths.storage(id(1), 'check'), `/api/projects/${id(1)}/storage?refresh=true&measure=false`)
   assert.equal(codingPaths.storage(id(1), 'measure'), `/api/projects/${id(1)}/storage?refresh=true`)

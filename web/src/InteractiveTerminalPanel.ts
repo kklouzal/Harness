@@ -10,7 +10,7 @@ import {
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import {
-  terminalBinaryBytes, terminalTabLeavesFocus, terminalTextBytes, type TerminalStatus,
+  terminalBinaryBytes, terminalTabLeavesFocus, terminalTextBytes, type TerminalStatus, terminalStreamGone,
 } from './codingTerminal.ts'
 
 export function InteractiveTerminalPanel({
@@ -211,17 +211,21 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
           }
         }
 
+        let refusals = 0
         stopEvents = openReconnectingEventSource(
           sessionEventSource(() => callbacks.current.eventsPath(cursor)),
           (events) => {
             events.addEventListener('terminal-output', consume)
             events.addEventListener('terminal-state', consume)
           },
-          () => report('live'),
-          // The server no longer has this terminal (its Pod stopped, the session was removed) or the cursor: another
-          // attempt gets the same answer, so the view says so instead of reconnecting for ever.
+          () => { refusals = 0; report('live') },
+          // The server no longer has this terminal (its Pod stopped, the session was removed) or the cursor: the view
+          // says so instead of reconnecting for ever. A "not found" right after a server restart can be the server not
+          // yet holding its sessions again, so it is believed only when repeated (terminalStreamGone).
           (event) => {
-            if (streamRefusal(event) === null) { report('reconnecting'); return }
+            const refusal = streamRefusal(event)
+            refusals = refusal === null ? 0 : refusals + 1
+            if (refusal === null || !terminalStreamGone(refusal, refusals)) { report('reconnecting'); return }
             report('unavailable')
             return false
           },

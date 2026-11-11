@@ -110,7 +110,11 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         RunAsync(invocation, cancellationToken, async route =>
         {
             await Service.RedoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
-            return CommandResult.Completed("coding_redone", "The rewind was redone: files and branch are back as they were.",
+            // Rewinds redo newest first: an earlier one this redo uncovered is in effect again.
+            var earlier = await Service.Store.PendingRewindAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            return CommandResult.Completed("coding_redone", earlier is null
+                    ? "The rewind was redone: files and branch are back as they were."
+                    : $"The last rewind was redone. An earlier rewind to checkpoint {earlier.Sequence} is still in effect ({(earlier.Scope == "files_and_conversation" ? "files and conversation" : "files only")}); /redo again returns that too.",
                 conversationChanged: true);
         });
 
