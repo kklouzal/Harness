@@ -49,6 +49,17 @@ self.addEventListener('push', (event) => {
     } catch {
       payload = null
     }
+    // A test from Account → Notifications: fixed text like every other, and renotified so a second test is seen.
+    if (payload && payload.kind === 'test') {
+      await self.registration.showNotification(notificationTitle, {
+        body: 'Test notification: desktop notifications work in this browser.',
+        icon: notificationIcon,
+        tag: 'harness-test',
+        renotify: true,
+        data: { url: new URL('/', self.location.origin).href, generic: true },
+      })
+      return
+    }
     const destination = payload ? sameOriginDestination(payload.url) : null
     if (!payload || typeof payload.conversationId !== 'string' || !destination) {
       await showGenericNotification()

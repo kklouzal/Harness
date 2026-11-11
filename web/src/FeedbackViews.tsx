@@ -187,7 +187,13 @@ export function FeedbackAdmin() {
       </div>
     </section>
     {selected && <FeedbackReviewPanel configured={summary?.curation.configured ?? false} id={selected} key={selected}
-      notConfiguredReason={summary?.curation.reason ?? null} onChanged={changed} onClose={() => setSelected(null)} onOpen={setSelected} />}
+      notConfiguredReason={summary?.curation.reason ?? null} onChanged={changed} onOpen={setSelected}
+      onClose={() => {
+        // Back to the link that opened it, when the list still shows it.
+        const opened = selected
+        setSelected(null)
+        requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-feedback-open="${CSS.escape(opened)}"]`)?.focus())
+      }} />}
   </>
 }
 
@@ -220,7 +226,7 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
         <td>{formatLocalDateTime(item.createdAt)}</td>
         <td>{item.submitter?.displayName ?? '—'}</td>
         <td>{feedbackCategoryLabel(item.category)}</td>
-        <td><button className="link-button" onClick={() => onOpen(item.id)} type="button">{item.curation?.summary ?? item.excerpt ?? '(empty)'}</button>
+        <td><button className="link-button" data-feedback-open={item.id} onClick={() => onOpen(item.id)} type="button">{item.curation?.summary ?? item.excerpt ?? '(empty)'}</button>
           {item.screenshotCount > 0 && <small> · {item.screenshotCount} screenshot{item.screenshotCount === 1 ? '' : 's'}</small>}</td>
         <td>{item.curation?.verdict && <span className={`status-chip feedback-verdict-${item.curation.verdict}`}>{VERDICT_LABELS[item.curation.verdict] ?? item.curation.verdict}</span>}
           {item.curation?.jobState && <small> {item.curation.jobKind} {JOB_STATE_LABELS[item.curation.jobState] ?? item.curation.jobState}</small>}</td>

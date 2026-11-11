@@ -34,6 +34,8 @@ export function companionFixtureBody(pathname, method = 'GET') {
   if (pathname === '/api/nodes') return { nodes: [harnessNode], hasActiveDevice: false }
   if (pathname === '/api/https') return unmanagedHttps
   if (pathname === '/api/channel-bindings/tools') return bindingToolCatalog
+  // Devices → device → Used by: nothing is set to the device.
+  if (/^\/api\/devices\/[^/]+\/usage$/.test(pathname)) return { conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } }
   if (/^\/api\/agents\/[^/]+\/active-memory$/.test(pathname)) return defaultActiveMemoryView
   const selection = /^\/api\/conversations\/([^/]+)\/node-selection$/.exec(pathname)
   return selection && {

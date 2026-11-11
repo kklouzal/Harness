@@ -451,6 +451,18 @@ export async function disablePush(storage: ScopedStorage): Promise<void> {
   await removeSavedSubscription(subscription, storage)
 }
 
+/**
+ * Asks the server for one test push to this browser's saved subscription. Resolves once the browser's push service
+ * accepted it; whether the OS then shows it is for the person to see. Without a saved subscription there is nothing to test.
+ */
+export async function sendTestPush(storage: ScopedStorage, request: (path: string, init: RequestInit) => Promise<unknown>): Promise<void> {
+  let id: string | null = null
+  try { id = storage.getItem(subscriptionIdKey) } catch { /* Read as none saved. */ }
+  const path = id ? pushSubscriptionPath(id) : null
+  if (!path) throw new Error('This browser has no saved notification subscription. Disable and enable desktop notifications again.')
+  await request(`${path}/test`, { method: 'POST' })
+}
+
 /** At logout: this account stops receiving delivery in this browser. */
 export async function retirePushDelivery(storage: ScopedStorage): Promise<void> {
   if (!('serviceWorker' in navigator)) return

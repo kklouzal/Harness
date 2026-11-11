@@ -17,6 +17,8 @@ export type ManagedAccount = {
   activatedAt: string | null
   recoveryEmailConfirmed: boolean
   networkAllowlist: string[]
+  /** The newest sign-in the audit recorded, or null when it holds none. */
+  lastSignInAt: string | null
 }
 /** A deletion still finishing after its account row went (the purge removes it before the files): no name, only what it owes. */
 export type RemovedAccount = { id: string; removed: true; settlement: { phase: string, blocker: string | null } }
@@ -64,12 +66,13 @@ export const decodeManagedAccounts = (value: unknown): AccountListEntry[] => dec
       || (row.role !== 'User' && row.role !== 'Administrator')
       || !['pending', 'active', 'disabled', 'deleting'].includes(row.state as string)
       || !date(row.createdAt) || !nullableDate(row.activatedAt) || typeof row.recoveryEmailConfirmed !== 'boolean'
-      || !Array.isArray(row.networkAllowlist) || !row.networkAllowlist.every(text))
+      || !Array.isArray(row.networkAllowlist) || !row.networkAllowlist.every(text) || !nullableDate(row.lastSignInAt ?? null))
     throw new Error('The account list returned an invalid response.')
   return {
     id: row.id, username: row.username, displayName: row.displayName, role: row.role, state: row.state as ManagedAccount['state'],
     settlement: decodeSettlement(row.settlement),
     createdAt: row.createdAt, activatedAt: row.activatedAt, recoveryEmailConfirmed: row.recoveryEmailConfirmed, networkAllowlist: row.networkAllowlist as string[],
+    lastSignInAt: (row.lastSignInAt ?? null) as string | null,
   }
 }, 'The account list')
 
@@ -225,3 +228,22 @@ const settlementBlockers: Record<string, string> = {
 }
 
 export const settlementBlockerText = (blocker: string): string => settlementBlockers[blocker] ?? blocker
+
+/** The audit's areas: the first part of an action (`account.disable` is in `account`), as `GET /api/admin/audit?area=` takes it. */
+export const auditAreas = [
+  { value: 'account', label: 'Accounts' },
+  { value: 'session', label: 'Sign-ins' },
+  { value: 'mail', label: 'Mail settings' },
+  { value: 'feedback', label: 'Feedback' },
+  { value: 'ssh', label: 'SSH hosts and keys' },
+  { value: 'mcp', label: 'MCP servers' },
+] as const
+
+/** The audit list's query: a page of `limit` before an event ID, optionally one area and one account (as actor or target). */
+export function auditQuery(limit: number, before: number | null, area: string, account: string): string {
+  const query = new URLSearchParams({ limit: String(limit) })
+  if (before !== null) query.set('before', String(before))
+  if (area) query.set('area', area)
+  if (account) query.set('account', account)
+  return `/api/admin/audit?${query}`
+}

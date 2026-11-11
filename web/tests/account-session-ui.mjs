@@ -77,7 +77,7 @@ function createServer() {
 
 const noContext = new Set(['/api/client/upgrade', '/api/auth/state', '/api/auth/login', '/api/auth/logout', '/api/auth/activate',
   '/api/auth/password-reset/request', '/api/auth/password-reset/complete', '/api/auth/recovery-email/verify'])
-const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], ...overrides })
+const managedRow = (overrides) => ({ id: 'dddddddd-0000-4000-8000-000000000001', username: 'carol', displayName: 'Carol', role: 'User', state: 'pending', createdAt: stamp, activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [], lastSignInAt: null, ...overrides })
 
 async function handle(server, route, labels) {
   const request = route.request(), url = new URL(request.url()), pathname = url.pathname, method = request.method()
@@ -118,7 +118,9 @@ async function handle(server, route, labels) {
   if (pathname === '/api/auth/activate' || pathname === '/api/auth/password-reset/complete' || pathname === '/api/auth/recovery-email/verify') {
     const body = request.postDataJSON()
     // An activation answers with the account's username; the other two with nothing.
-    if (body.capability === 'good-capability' && pathname === '/api/auth/activate') return reply({ username: 'bob' })
+    if (body.capability === 'good-capability' && pathname === '/api/auth/activate') return reply({ username: 'bob', disabled: false })
+    // An operator's recovery link for a disabled account.
+    if (body.capability === 'disabled-capability' && pathname === '/api/auth/activate') return reply({ username: 'bob', disabled: true })
     return body.capability === 'good-capability' ? empty() : reply({ error: 'This link is invalid or has expired.', code: 'capability_invalid' }, 400)
   }
   if (pathname === '/api/auth/password-reset/request') return empty()
@@ -353,6 +355,8 @@ try {
     await first.getByLabel('Password').fill('wrong')
     await first.getByRole('button', { name: 'Sign in', exact: true }).click()
     await first.getByRole('alert').filter({ hasText: 'That username and password did not work.' }).waitFor()
+    // The form disabled its controls while it asked: focus returns to the control that had it, not to the top of the page.
+    await first.waitForFunction(() => document.activeElement?.textContent === 'Sign in')
     await assertNoLeak(first, accounts.alice.secret, 'UNATTRIBUTED-DRAFT')
     await login(first, accounts.alice)
     await shown(first, accounts.alice).waitFor()
@@ -608,6 +612,13 @@ try {
     assert.deepEqual(server.mailTests, ['alice@example.test', 'alice@example.test'])
     // An active account's row says whether its owner can recover alone.
     await active.getByText('No recovery email confirmed: a forgotten password needs the deployment operator.').waitFor()
+    // And its summary says when it last signed in, or that the audit holds no sign-in.
+    await active.locator('summary').getByText('no sign-in recorded', { exact: false }).waitFor()
+    server.managed = server.managed.map((item) => ({ ...item, lastSignInAt: stamp }))
+    await first.reload()
+    await first.getByRole('button', { name: /^Accounts/ }).click()
+    await first.locator('.accounts-row', { hasText: 'carol' }).locator('summary').getByText('last sign-in', { exact: false }).waitFor()
+    await first.locator('.accounts-row', { hasText: 'carol' }).locator('summary').click()
   })
 
   await check('Delete account states that it cannot be undone as visible text, not only in the tooltip, and deletes through its route', async () => {
@@ -664,7 +675,16 @@ try {
     const row = first.locator('.accounts-audit tbody tr')
     await row.getByRole('cell', { name: 'alice', exact: true }).waitFor()
     await row.getByRole('cell', { name: unknown, exact: true }).waitFor()
+    // The filters narrow the list on the server: each choice rereads from the newest event with its query.
+    const audit = first.locator('.accounts-audit')
+    const queries = () => server.log.filter((entry) => entry.pathname === '/api/admin/audit').map((entry) => entry.search)
+    await audit.locator('select').first().selectOption('session')
+    assert.equal(await waitFor(() => Number(queries().at(-1) === '?limit=100&area=session')), 1, queries().join(' '))
+    await audit.locator('select').nth(1).selectOption({ label: 'alice' })
+    assert.equal(await waitFor(() => Number(queries().at(-1) === `?limit=100&area=session&account=${accounts.alice.id}`)), 1, queries().join(' '))
     server.audit = []
+    await audit.locator('select').first().selectOption('mail')
+    await audit.getByText('No audit events match these filters.').waitFor()
   })
 
   await check('an antiforgery refusal refreshes the token, tells the person, and retries nothing', async () => {
@@ -735,6 +755,12 @@ try {
       assert.equal(new URL(link.url()).hash, '')
       assert.equal(await link.evaluate(() => location.hash + location.search), '')
       assert.deepEqual(server.log.slice(start).filter((entry) => JSON.stringify(entry).includes('bad-capability')), [], 'Not sent on load')
+      // A password shorter than the rule is refused on the page, with the server's wording, before anything is sent.
+      await link.getByLabel('New password', { exact: true }).fill('too short')
+      await link.getByLabel('Repeat it').fill('too short')
+      await link.getByRole('button', { name: action }).click()
+      await link.getByRole('alert').filter({ hasText: 'Use at least 15 characters.' }).waitFor()
+      assert.deepEqual(server.log.slice(start).filter((entry) => entry.pathname === capabilityPath), [], 'Not sent for a password the rule refuses')
       await link.getByLabel('New password', { exact: true }).fill('a-long-enough-password-1')
       await link.getByLabel('Repeat it').fill('different')
       await link.getByRole('button', { name: action }).click()
@@ -763,6 +789,17 @@ try {
     await link.getByRole('heading', { name: 'Sign in' }).waitFor()
     assert.equal(await link.getByLabel('Username').inputValue(), 'bob')
     assert.equal(await link.evaluate(() => document.activeElement?.getAttribute('name')), 'password', 'the password is the next thing to type')
+    await link.close()
+  })
+
+  await check('an operator recovery link for a disabled account says the account is disabled and who can enable it', async () => {
+    const link = await tab(context, 'disabled')
+    await link.goto(`${origin}/#/activate/disabled-capability`)
+    await link.getByLabel('New password', { exact: true }).fill('bob-long-enough-password-1')
+    await link.getByLabel('Repeat it').fill('bob-long-enough-password-1')
+    await link.getByRole('button', { name: 'Activate account' }).click()
+    await link.getByText('Your password is set for bob, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.').waitFor()
+    assert.equal(await link.getByText('Sign in with it.').count(), 0)
     await link.close()
   })
 

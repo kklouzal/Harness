@@ -1,11 +1,11 @@
 // Spec 17.1: one's own account. The execution-environment status panel joins `accountPanels` when its route exists.
 // Once shown, the view stays mounted for the session, hidden while another view is open, because Providers owns a native
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { accountPaths, decodeOwnProfile, decodeOwnSessions, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
-import { PASSWORD_HINT } from './AuthScreens.tsx'
+import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
@@ -17,6 +17,7 @@ import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
@@ -112,6 +113,7 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -122,6 +124,7 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
       setStatus({ text: failureText(failure, 'Your display name could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-profile-title" className={workspaceClasses.surface}>
@@ -147,6 +150,13 @@ function ChangePasswordForm({ username }: { username: string }) {
       setError('The two new passwords differ.')
       return
     }
+    // Before the request: a new password the rule refuses would otherwise cost a round trip that also checks the current one.
+    const problem = passwordLengthProblem(next)
+    if (problem) {
+      setError(problem)
+      return
+    }
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -156,6 +166,7 @@ function ChangePasswordForm({ username }: { username: string }) {
     } catch (failure) {
       setBusy(false)
       setError(failureText(failure, 'Your password could not be changed.'))
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-password-title" className={workspaceClasses.surface}>
@@ -179,6 +190,7 @@ function RecoveryEmailForm({ current }: { current: string | null }) {
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -189,6 +201,7 @@ function RecoveryEmailForm({ current }: { current: string | null }) {
       setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <section aria-labelledby="account-recovery-title" className={workspaceClasses.surface}>
@@ -223,7 +236,10 @@ function SessionsPanel() {
     void load(abort.signal)
     return () => abort.abort()
   }, [load])
+  const sessionsPanel = useRef<HTMLElement>(null)
   async function act(work: () => Promise<unknown>, fallback: string) {
+    // A signed-out session's row goes with its button: focus then stays in the panel.
+    const restoreFocus = rememberFocus(() => sessionsPanel.current)
     setBusy(true)
     setError(null)
     try {
@@ -233,10 +249,11 @@ function SessionsPanel() {
       setError(failureText(failure, fallback))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   const others = sessions?.filter((session) => !session.current).length ?? 0
-  return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface}>
+  return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface} ref={sessionsPanel} tabIndex={-1}>
     <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
       description="Signing a session out ends it in that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}

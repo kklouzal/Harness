@@ -75,3 +75,15 @@ test('a settlement blocker reads as words, and an unknown code as itself', async
   assert.equal(settlementBlockerText('share_still_mounted'), 'a project share is still mounted')
   assert.equal(settlementBlockerText('some_new_blocker'), 'some_new_blocker')
 })
+
+test('the audit query carries its filters only when set, and an account row carries its last sign-in', async () => {
+  const { auditQuery, decodeManagedAccounts } = await import('./accountApi.ts')
+  assert.equal(auditQuery(100, null, '', ''), '/api/admin/audit?limit=100')
+  assert.equal(auditQuery(100, 42, 'session', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), '/api/admin/audit?limit=100&before=42&area=session&account=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+  const row = { id: 'a', username: 'alice', displayName: 'Alice', role: 'User', state: 'active', settlement: null, createdAt: '2026-11-01T00:00:00Z',
+    activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [] }
+  const [signedIn, older] = decodeManagedAccounts([{ ...row, lastSignInAt: '2026-11-09T08:00:00Z' }, row])
+  assert.equal('removed' in signedIn! ? null : signedIn!.lastSignInAt, '2026-11-09T08:00:00Z')
+  assert.equal('removed' in older! ? 'x' : older!.lastSignInAt, null, 'a server without the field reads as no sign-in recorded')
+  assert.throws(() => decodeManagedAccounts([{ ...row, lastSignInAt: 'yesterday' }]), /invalid response/)
+})

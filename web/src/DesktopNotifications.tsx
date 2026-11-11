@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api } from './appApi.ts'
+import { ApiError, api, failureText } from './appApi.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage, type ScopedStorage, type StorageScope } from './accountStorage.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -11,6 +11,7 @@ import {
   inspectPushState,
   readPushPreferences,
   reminderDelayText,
+  sendTestPush,
   reconcilePushSubscription,
   updatePushPreferences,
   writePushPreferences,
@@ -40,6 +41,8 @@ export function DesktopNotificationsCard() {
   const [state, setState] = useState<PushUiState>('checking')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
+  /** The status is a failed test: an error to read, with notifications still enabled. */
+  const [testFailed, setTestFailed] = useState(false)
 
   useEffect(() => {
     let stopped = false
@@ -71,6 +74,7 @@ export function DesktopNotificationsCard() {
     if (!configuration || busy) return
     setBusy(true)
     setStatus(null)
+    setTestFailed(false)
     try {
       await enablePush(configuration, preferences, storage)
       setState('enabled')
@@ -87,6 +91,7 @@ export function DesktopNotificationsCard() {
     if (busy) return
     setBusy(true)
     setStatus(null)
+    setTestFailed(false)
     try {
       await disablePush(storage)
       setState('disabled')
@@ -99,12 +104,32 @@ export function DesktopNotificationsCard() {
     }
   }
 
+  // A push that reaches the push service may still be hidden by the OS, so the result says what to look for.
+  async function test() {
+    if (busy) return
+    setBusy(true)
+    setStatus(null)
+    setTestFailed(false)
+    try {
+      await sendTestPush(storage, (path, init) => api<unknown>(path, init))
+      setStatus('A test notification was sent to this browser. It should appear within a few seconds; if it does not, check this site’s notification permission and the operating system’s notification settings.')
+    } catch (error) {
+      // The server removed a subscription the push service had forgotten: this browser is no longer enabled.
+      if (error instanceof ApiError && (error.code === 'subscription_expired' || error.code === 'subscription_not_found')) setState('disabled')
+      setTestFailed(true)
+      setStatus(failureText(error, 'The test notification could not be sent.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function save(next: PushPreferences) {
     setPreferences(next)
     try { writePushPreferences(storage, next) } catch { /* Still applies this session. */ }
     if (state !== 'enabled') return
     setBusy(true)
     setStatus(null)
+    setTestFailed(false)
     try {
       await updatePushPreferences(next, storage)
       setStatus('Notification preferences saved.')
@@ -123,7 +148,7 @@ export function DesktopNotificationsCard() {
       <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder{configuration ? ` after ${reminderDelayText(configuration.reminderSeconds)}` : ''}. A notification only says there is something to review: opening Harness shows what, after you sign in.</p>
       {state === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
       {state === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
-      {status && <p className={state === 'error' ? 'error' : 'workspace-success'} role="status">{status}</p>}
+      {status && <p className={state === 'error' || testFailed ? 'error' : 'workspace-success'} role="status">{status}</p>}
     </div>
     <fieldset disabled={busy || state === 'unavailable' || state === 'denied'}>
       <legend>Notify me when</legend>
@@ -132,7 +157,10 @@ export function DesktopNotificationsCard() {
       <label><input checked={preferences.notifyTurnFailed} onChange={(event) => void save({ ...preferences, notifyTurnFailed: event.target.checked })} type="checkbox" /> A turn fails or is cancelled</label>
     </fieldset>
     {state === 'enabled'
-      ? <button disabled={busy} onClick={() => void disable()} type="button">{busy ? 'Saving…' : 'Disable desktop notifications'}</button>
+      ? <div className="form-actions">
+        <button className="secondary-button" disabled={busy} onClick={() => void test()} type="button">Send test notification</button>
+        <button disabled={busy} onClick={() => void disable()} type="button">{busy ? 'Working…' : 'Disable desktop notifications'}</button>
+      </div>
       : <button className="primary-button" disabled={busy || state === 'checking' || state === 'unavailable' || state === 'denied'} onClick={() => void enable()} type="button">{busy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
   </section>
 }

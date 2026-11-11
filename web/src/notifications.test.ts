@@ -360,3 +360,17 @@ test('the reminder delay is stated in the unit that gives it exactly', async () 
   assert.equal(reminderDelayText(7200), '2 hours')
   assert.equal(reminderDelayText(90), '90 seconds')
 })
+
+test('a test push goes to this browser\'s saved subscription, and without one nothing is requested', async () => {
+  const { sendTestPush } = await import('./notifications.ts')
+  const id = '11111111-1111-4111-8111-111111111111'
+  const requests: string[] = []
+  const request = async (path: string, init: RequestInit) => { requests.push(`${init.method} ${path}`) }
+  const stored = (value: string | null) => ({ getItem: () => value, setItem: () => undefined, removeItem: () => undefined })
+  await sendTestPush(stored(id) as never, request)
+  assert.deepEqual(requests, [`POST /api/push/subscriptions/${id}/test`])
+  await assert.rejects(sendTestPush(stored(null) as never, request), /no saved notification subscription/)
+  await assert.rejects(sendTestPush(stored('not-a-uuid') as never, request), /no saved notification subscription/)
+  await assert.rejects(sendTestPush({ getItem: () => { throw new Error('blocked') } } as never, request), /no saved notification subscription/)
+  assert.equal(requests.length, 1)
+})

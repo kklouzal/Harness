@@ -1,9 +1,11 @@
 // Settings → Accounts (spec 5.4, 14.5): administration over metadata. No route used here can read an account's
 // private content. An activation link appears once, from memory, and is never stored.
-import { useCallback, useEffect, useState, type FormEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import {
   accountPaths,
+  auditAreas,
+  auditQuery,
   allowlistRanges,
   decodeAuditEntries,
   decodeIssuedInvitation,
@@ -22,6 +24,7 @@ import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPath
 import { ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
@@ -83,6 +86,9 @@ const accountSettling = (account: AccountListEntry) => 'removed' in account
 
 function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & { username: string }; close: () => void }) {
   const [copied, setCopied] = useState<string | null>(null)
+  // The panel replaces nothing that had focus, and it is what the Administrator acts on next.
+  const link = useRef<HTMLInputElement>(null)
+  useEffect(() => { link.current?.focus() }, [invitation.activationUrl])
   async function copy() {
     try {
       await navigator.clipboard.writeText(invitation.activationUrl)
@@ -94,7 +100,7 @@ function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & 
   return <section aria-labelledby="accounts-invitation-title" className={`${workspaceClasses.surface} devices-created`}>
     <WorkspaceSurfaceHeader description={`Expires ${formatLocalDateTime(invitation.expiresAt)}. This link is shown only now: anyone holding it can set this account's password, so send it privately.`}
       title={`Activation link for ${invitation.username}`} titleId="accounts-invitation-title" />
-    <label>Activation link<input aria-label={`Activation link for ${invitation.username}`} onFocus={(event) => event.target.select()} readOnly value={invitation.activationUrl} /></label>
+    <label>Activation link<input aria-label={`Activation link for ${invitation.username}`} onFocus={(event) => event.target.select()} readOnly ref={link} value={invitation.activationUrl} /></label>
     {copied && <p className="muted" role="status">{copied}</p>}
     <div className="form-actions">
       <button onClick={() => void copy()} type="button">Copy link</button>
@@ -111,6 +117,7 @@ function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedI
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -123,6 +130,7 @@ function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedI
       setError(failureText(failure, 'The account could not be created.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <section aria-labelledby="accounts-create-title" className={workspaceClasses.surface}>
@@ -162,7 +170,10 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const self = account.id === session.user.id
+  const row = useRef<HTMLDetailsElement>(null)
   async function act(work: () => Promise<void>, fallback: string) {
+    // An action often removes its own button (Disable becomes Reactivate): focus then goes to the row's summary.
+    const restoreFocus = rememberFocus(() => row.current?.querySelector('summary'))
     setBusy(true)
     setError(null)
     setNotice(null)
@@ -173,17 +184,19 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
       setError(failureText(failure, fallback))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   const post = (action: string) => request<void>(accountPaths.account(account.id, action), { method: 'POST' })
   const name = account.displayName === account.username ? account.username : `${account.displayName} (${account.username})`
   // Read when the row is first opened, not for every account on the page.
   const [opened, setOpened] = useState(false)
-  return <details className="accounts-row" onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
+  return <details className="accounts-row" onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }} ref={row}>
     <summary>
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
-      <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatLocalDateTime(account.activatedAt)}` : ` · created ${formatLocalDateTime(account.createdAt)}`}</small>
+      <small className="muted">{account.role}{self ? ' · you' : ''}{account.activatedAt ? ` · activated ${formatLocalDateTime(account.activatedAt)}` : ` · created ${formatLocalDateTime(account.createdAt)}`}
+        {account.state !== 'pending' && ` · ${account.lastSignInAt ? `last sign-in ${formatLocalDateTime(account.lastSignInAt)}` : 'no sign-in recorded'}`}</small>
     </summary>
     <div className="accounts-row-body">
       {/* What the deployment operator's --recover-account names, when no other recovery method is left (spec 5.3). */}
@@ -328,12 +341,12 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
   const [more, setMore] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [area, setArea] = useState('')
+  const [account, setAccount] = useState('')
   const read = useCallback(async (before: number | null, signal?: AbortSignal) => {
     setBusy(true)
     try {
-      const query = new URLSearchParams({ limit: String(AUDIT_PAGE) })
-      if (before !== null) query.set('before', String(before))
-      const page = decodeAuditEntries(await request<unknown>(`/api/admin/audit?${query}`, signal ? { signal } : {}))
+      const page = decodeAuditEntries(await request<unknown>(auditQuery(AUDIT_PAGE, before, area, account), signal ? { signal } : {}))
       if (signal?.aborted) return
       setEntries((current) => before === null ? page : [...current ?? [], ...page])
       setMore(page.length === AUDIT_PAGE)
@@ -343,7 +356,8 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
     } finally {
       if (!signal?.aborted) setBusy(false)
     }
-  }, [request])
+  }, [account, area, request])
+  // Also when a filter changes: `read` is new then, and the list starts again from the newest matching event.
   useEffect(() => {
     if (!opened) return
     const abort = new AbortController()
@@ -355,9 +369,23 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
   const who = (id: string | null, none: string) => id === null ? none : usernames.get(id) ?? <code>{id}</code>
   return <details className={`${workspaceClasses.surface} accounts-audit`} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
     <summary><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
+    <div className="accounts-audit-filters">
+      <label>Area
+        <select onChange={(event) => setArea(event.target.value)} value={area}>
+          <option value="">All areas</option>
+          {auditAreas.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+        </select>
+      </label>
+      <label>Account
+        <select onChange={(event) => setAccount(event.target.value)} value={account}>
+          <option value="">All accounts</option>
+          {accounts?.flatMap((item) => 'removed' in item ? [] : [<option key={item.id} value={item.id}>{item.username}</option>])}
+        </select>
+      </label>
+    </div>
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void read(null)} type="button">Retry</button></div>}
     {entries === null && !error && <p className="muted" role="status">Loading audit events…</p>}
-    {entries?.length === 0 && <p className="muted">No audit events are recorded yet.</p>}
+    {entries?.length === 0 && <p className="muted">{area || account ? 'No audit events match these filters.' : 'No audit events are recorded yet.'}</p>}
     {entries && entries.length > 0 && <table className="devices-table">
       <caption className="visually-hidden">Account audit events, newest first</caption>
       <thead><tr><th scope="col">When</th><th scope="col">Action</th><th scope="col">Outcome</th><th scope="col">Actor</th><th scope="col">Target</th></tr></thead>
@@ -403,6 +431,7 @@ function MailSettingsForm({ request }: { request: typeof api }) {
     return () => abort.abort()
   }, [load])
   async function act(work: () => Promise<void>, done: string, fallback: string) {
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -415,6 +444,7 @@ function MailSettingsForm({ request }: { request: typeof api }) {
       setStatus({ text: failureText(failure, fallback), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   function submit(event: FormEvent) {
@@ -428,6 +458,7 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   const [testStatus, setTestStatus] = useState<FormStatusValue | null>(null)
   async function sendTest(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setTesting(true)
     setTestStatus(null)
     try {
@@ -437,6 +468,7 @@ function MailSettingsForm({ request }: { request: typeof api }) {
       setTestStatus({ text: failureText(failure, 'The test message could not be sent.'), failed: true })
     } finally {
       setTesting(false)
+      restoreFocus()
     }
   }
   const unsaved = settings !== null && settings.configured

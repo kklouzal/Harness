@@ -2290,6 +2290,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .devices-target-choice input { width: auto; margin: 0; }
 .devices-roots, .devices-pending { display: grid; gap: var(--space-2); margin: var(--space-2) 0 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .devices-roots li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); }
+.device-usage ul { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .devices-roots li > span { min-width: 0; }
 .devices-pending li { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--space-2) var(--space-4); padding: var(--space-2) 0; border-top: 1px solid var(--color-divider); }
 .devices-pending li:first-child { border-top: 0; }
@@ -2362,6 +2363,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 .accounts-row > summary { display: flex; align-items: center; flex-wrap: wrap; gap: var(--space-2); padding: var(--space-3) var(--space-4); cursor: pointer; }
 .accounts-row-body { display: grid; gap: var(--space-3); padding: 0 var(--space-4) var(--space-4); }
 .accounts-audit > summary { cursor: pointer; }
+.accounts-audit-filters { display: flex; flex-wrap: wrap; gap: var(--space-3); margin: var(--space-3) 0; }
+.accounts-audit-filters label { flex: 1 1 12rem; }
 .accounts-mail-test { margin-top: var(--space-4); padding-top: var(--space-4); border-top: 1px solid var(--color-divider); }
 
 /* Feedback (docs/design/feedback.md): the header's right-most button, its dialog and the two lists. */

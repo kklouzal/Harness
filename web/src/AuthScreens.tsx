@@ -1,11 +1,19 @@
-import { useState, type FormEvent, type ReactNode } from 'react'
+import { useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { AccountSessionController } from './accountSession.ts'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import type { CapabilityLink } from './capabilityFragment.ts'
 import { BrandMark } from './icons.tsx'
 import { isRecord } from './jsonValues.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 export const PASSWORD_HINT = 'Use at least 15 characters. A long phrase works well.'
+
+/**
+ * The one part of the server's password rule a page can check by itself (HarnessPasswordValidator counts Unicode scalar
+ * values, as this does): the message the server would give, or null. The common-password list stays the server's.
+ */
+export const passwordLengthProblem = (password: string): string | null =>
+  [...password].length < 15 ? 'Use at least 15 characters.' : [...password].length > 128 ? 'Use at most 128 characters.' : null
 
 export function AuthScreenFrame({ title, children }: { title: string; children: ReactNode }) {
   return <main className="auth-screen">
@@ -35,6 +43,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -43,6 +52,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
       await controller.completeLogin()
     } catch (failure) {
       setBusy(false)
+      restoreFocus()
       setError(failureText(failure, 'Harness could not be reached. Try again.'))
     }
   }
@@ -53,7 +63,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
       <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
       {error && <p className="error" role="alert">{error}</p>}
       <div className="form-actions auth-actions">
-        <button disabled={busy || username.length === 0 || password.length === 0} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
+        <button disabled={busy} type="submit">{busy ? 'Signing in…' : 'Sign in'}</button>
         {forgot && <button className="secondary-button" disabled={busy} onClick={forgot} type="button">Forgot password?</button>}
       </div>
     </form>
@@ -66,8 +76,11 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
   const [busy, setBusy] = useState(false)
   const [sent, setSent] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const backButton = useRef<HTMLButtonElement>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    // The form goes once the request was accepted: Back to sign in is what remains.
+    const restoreFocus = rememberFocus(() => backButton.current)
     setBusy(true)
     setError(null)
     try {
@@ -77,6 +90,7 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
       setError(failureText(failure, 'Harness could not be reached. Try again.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <AuthScreenFrame title="Reset your password">
@@ -87,7 +101,7 @@ function ForgotPasswordForm({ back, username, setUsername }: { back: () => void;
         {error && <p className="error" role="alert">{error}</p>}
         <div className="form-actions"><button disabled={busy || username.length === 0} type="submit">{busy ? 'Sending…' : 'Send reset link'}</button></div>
       </form>}
-    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} type="button">Back to sign in</button></div>
+    <div className="form-actions auth-actions"><button className="secondary-button" onClick={back} ref={backButton} type="button">Back to sign in</button></div>
   </AuthScreenFrame>
 }
 
@@ -107,6 +121,8 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   const [done, setDone] = useState(false)
   // An activation answers with the account's username, which the person may never have been told.
   const [redeemedUsername, setRedeemedUsername] = useState<string | null>(null)
+  // An operator's recovery link also works for a disabled account, which still cannot sign in.
+  const [redeemedDisabled, setRedeemedDisabled] = useState(false)
   const [error, setError] = useState<string | null>(link.capability === null ? 'This link is invalid or has expired.' : null)
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -114,12 +130,19 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       setError('The two passwords differ.')
       return
     }
+    const problem = needsPassword ? passwordLengthProblem(password) : null
+    if (problem) {
+      setError(problem)
+      return
+    }
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
       const answer = await api<unknown>(screen.path, jsonRequest(needsPassword ? { capability: link.capability, password } : { capability: link.capability }))
       const named = isRecord(answer) && typeof answer.username === 'string' && answer.username.length > 0 ? answer.username : null
       setRedeemedUsername(named)
+      setRedeemedDisabled(isRecord(answer) && answer.disabled === true)
       setPassword('')
       setConfirmation('')
       setDone(true)
@@ -129,11 +152,14 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
         : failureText(failure, 'Harness could not be reached. Try again.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   const leave = <div className="form-actions auth-actions"><button autoFocus={done} className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} type="button">Continue to Harness</button></div>
   if (done) return <AuthScreenFrame title={screen.title}>
-    <p className="workspace-success" role="status">{screen.done}{redeemedUsername && <> Your username is <strong>{redeemedUsername}</strong>.</>}</p>{leave}
+    {redeemedDisabled
+      ? <p className="storage-warning" role="status">Your password is set{redeemedUsername && <> for <strong>{redeemedUsername}</strong></>}, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.</p>
+      : <p className="workspace-success" role="status">{screen.done}{redeemedUsername && <> Your username is <strong>{redeemedUsername}</strong>.</>}</p>}{leave}
   </AuthScreenFrame>
   if (link.capability === null) return <AuthScreenFrame title={screen.title}><p className="error" role="alert">{error}</p>{leave}</AuthScreenFrame>
   return <AuthScreenFrame title={screen.title}>

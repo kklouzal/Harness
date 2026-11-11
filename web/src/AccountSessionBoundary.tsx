@@ -6,6 +6,7 @@ import { sessionKey, type AccountSession, type AccountSessionController } from '
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import { AuthScreenFrame, CapabilityScreen, LoginScreen } from './AuthScreens.tsx'
+import { rememberFocus } from './focusRestore.ts'
 
 /**
  * Owns everything private on the page. It renders no application until the server names a session, and keys the
@@ -46,6 +47,8 @@ function ReauthenticationDialog({ cancel, confirmed, username }: { cancel: () =>
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    // A refused password leaves the dialog open: the cursor goes back into the field instead of nowhere.
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setError(null)
     try {
@@ -55,6 +58,7 @@ function ReauthenticationDialog({ cancel, confirmed, username }: { cancel: () =>
     } catch (failure) {
       setError(failureText(failure, 'Your password could not be confirmed.'))
       setBusy(false)
+      restoreFocus()
     }
   }
   return <Dialog busy={busy} onClose={cancel} size="small" title="Confirm your password"

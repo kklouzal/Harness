@@ -291,6 +291,8 @@ try {
     assert.ok(await page.evaluate((ids) => ids.some((id) => document.getElementById(id)?.textContent === 'Describe your feedback.'), describedBy))
     assert.equal(await body.getAttribute('aria-invalid'), 'true')
     await dialog(page).getByText('Choose a category.').waitFor()
+    // Focus goes to the first control that needs an answer: the first category.
+    await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'radio' && document.activeElement.getAttribute('aria-invalid') === 'true')
     assert.equal(admin.server.requests.filter((request) => request.startsWith('POST')).length, 0)
   })
 
@@ -363,6 +365,7 @@ try {
   await check('sending posts the draft with its context and screenshots, then clears the draft', async () => {
     await dialog(page).getByRole('button', { name: 'Send feedback' }).click()
     await page.getByRole('dialog', { name: 'Thank you' }).waitFor()
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Close' && document.activeElement.closest('dialog') !== null)
     const sent = admin.server.items[0]
     assert.equal(sent.category, 'bug')
     assert.equal(sent.body, 'The send button hides behind the keyboard on phones.')
