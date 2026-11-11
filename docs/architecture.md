@@ -36,7 +36,7 @@ Providers, provider defaults, deny rules and deny-rule seed markers hold both sh
 | Component | Responsibility |
 |---|---|
 | `src/Harness.Server` | ASP.NET Core API, PostgreSQL stores, run/tool orchestration, provider/channel contracts, background maintenance, and SSE. |
-| `web` | React client, local drafts/unsent queue, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
+| `web` | React client, local drafts and not-yet-accepted sends, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
 | PostgreSQL with `vector` | Authoritative users, agents, scope/history, providers, runs, tools, attachments, goals, skills, memory, queues, and operational records. |
 | `harness-companion-proxy`, device router | NGINX terminating device TLS with optional client certificates; device identity, certificates through cert-manager, sessions and call correlation; a separate root rotator job ([Native companion](companion.md)). |
 | `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, per-root filesystem confinement (agent workspace or coding worktree policy), sandboxed local git, and runtime cleanup; also the language servers and formatters of installed [language packs](language-packs.md), launched under the same per-root confinement from the read-only tools volume. |
@@ -93,7 +93,7 @@ Core-managed goal/status/skill projections do not become new user messages merel
 
 ## Delivery and observability
 
-Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts and unsent queue rows remain local until admission.
+Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts remain local. A message sent while a run is active is held by the server ([the message queue](api.md#the-message-queue)) and sent when that run ends; a tab keeps only what the server has not accepted yet (a failed request, an answer bound to a question, a context choice).
 
 Health exposes server/database/runtime readiness separately from provider capabilities. Stored context estimates, provider-reported occupancy, cumulative token usage, and cached-token counts each have their own units and scope. A cache hit does not remove occupied context. Historical deployment logs describe their recorded revision, not the working tree in this package.
 

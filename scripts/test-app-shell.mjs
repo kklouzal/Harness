@@ -106,6 +106,58 @@ const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: age
   runs: runs[conversationId], reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [],
   goalLedger: null, maintenanceFailures: [], ...extra })
 
+// The server's message queue of one conversation (POST/PUT/DELETE /queue and the live state's `queuedTurns`), shared by
+// the pages of a section as one server is shared by tabs and devices: every change is published to all of them.
+function queueFixture(conversationId, activeRun) {
+  const pages = new Set()
+  const fixture = { entries: [], runs: [], messages: [], posts: [], files: new Map() }
+  fixture.snapshot = () => snapshot(conversationId, {
+    runs: [...runs[conversationId].filter((listed) => !fixture.runs.some((changed) => changed.id === listed.id)), ...fixture.runs],
+    messages: [...messages[conversationId], ...fixture.messages], ...(fixture.entries.length ? { queuedTurns: fixture.entries } : {}) })
+  fixture.publish = () => Promise.all([...pages].map((page) => page.evaluate(({ id, data }) => window.__emit(id, 'conversation-state', data),
+    { id: conversationId, data: fixture.snapshot() })))
+  // The run ends with no client involved: the first message becomes the next turn, the others wait behind it.
+  fixture.endRun = async () => {
+    const [head, ...waiting] = fixture.entries
+    const ended = { ...activeRun, status: 'succeeded', completedAt: stamp(60) }, next = run(uuid(950 + fixture.runs.length), conversationId, 'running', 61)
+    fixture.runs = [ended, next]
+    fixture.messages = [...fixture.messages, { id: uuid(960 + fixture.messages.length), conversationId, runId: next.id, runSequence: 0, role: 'user',
+      content: head.content, createdAt: stamp(61), attachments: head.attachments }]
+    fixture.entries = waiting.map((entry) => ({ ...entry, runId: next.id }))
+    await fixture.publish()
+    return next
+  }
+  fixture.attach = (page, state) => {
+    pages.add(page)
+    state.queue = async (route, request, entryId) => {
+      const body = request.method() === 'DELETE' ? null : request.postDataJSON()
+      const index = fixture.entries.findIndex((entry) => entry.id === entryId)
+      if (entryId !== null && index < 0)
+        return route.fulfill({ status: 404, json: { error: 'This queued message is no longer waiting: it was already sent, steered or deleted.', code: 'queue_entry_gone' } })
+      if (request.method() === 'POST') {
+        fixture.posts.push(body)
+        let entry = fixture.entries.find((item) => item.requestId === body.requestId)
+        if (!entry) {
+          entry = { id: uuid(900 + fixture.posts.length), requestId: body.requestId, runId: activeRun.id, content: body.content || 'Attached file(s) for review.',
+            attachments: (body.attachmentIds ?? []).map((id) => fixture.files.get(id)), createdAt: stamp(40 + fixture.posts.length) }
+          fixture.entries = [...fixture.entries, entry]
+        }
+        await route.fulfill({ status: 202, json: { disposition: 'queued', entry } })
+      } else if (request.method() === 'PUT') {
+        const entry = { ...fixture.entries[index], content: body.content }
+        fixture.entries = fixture.entries.map((item) => item.id === entryId ? entry : item)
+        await route.fulfill({ status: 200, json: entry })
+      } else {
+        const [removed] = fixture.entries.splice(index, 1)
+        fixture.entries = [...fixture.entries]
+        await route.fulfill({ status: 200, json: { attachmentIds: removed.attachments.map((file) => file.id) } })
+      }
+      await fixture.publish()
+    }
+  }
+  return fixture
+}
+
 // Native sign-in lives on Account → Providers only (spec 9.1).
 const openProviders = async (page) => {
   await page.getByRole('button', { name: 'Account', exact: true }).click()
@@ -352,6 +404,10 @@ try {
           { revision: '2', changedAt: stamp(2), observationId: null, goal: { outcome: 'Ship the release', state: 'satisfied',
             details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
+        // The conversation's server-side queue: a section that tests it supplies one (queueFixture).
+        const queueRoute = /^queue(?:\/([^/]+))?$/.exec(tail)
+        if (queueRoute) return state.queue ? state.queue(route, request, queueRoute[1] ?? null) : json({ error: 'Queue fixture rejects' }, 503)
+        if (/^attachments\/[^/]+$/.test(tail) && request.method() === 'DELETE' && state.queue) return route.fulfill({ status: 204 })
         if (tail === 'context-reset') return json({ status: 'reset' })
         if (tail === 'context-injections') {
           if (state.contextInjectionsFail) return json({ error: 'Controlled injection failure' }, 503)
@@ -3143,24 +3199,33 @@ try {
   })
 
   sections.add(async () => {
-    // A restored selection with a queued turn: nothing is sent before that
-    // conversation's runs are observed, and a running run then holds the turn.
+    // A restored selection with a turn this tab still held (a queue kept in sessionStorage, as before the server
+    // queue): nothing is sent before that conversation's runs are observed; then, with a run running, the turn goes
+    // to the server's queue instead of waiting in the tab, and the tab keeps no copy.
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-1', content: 'Queued work', phase: 'pending' }] },
       conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
     const navigation = JSON.stringify({ view: 'settings', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
       settingsRegistry: 'providers' })
-    runs[alpha].push(run(uuid(303), alpha, 'running', 9))
+    const active = run(uuid(303), alpha, 'running', 9)
+    runs[alpha].push(active)
     const { context, page, state, gate, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
+    const server = queueFixture(alpha, active)
+    server.attach(page, state)
     const release = gate(new RegExp(`/api/conversations/${alpha}/runs$`))
     await page.goto(origin)
-    await check('queued turns wait for the conversation run state before dispatch', async () => {
+    await check('a turn held in the tab waits for the conversation run state, then goes to the server queue while the run is running', async () => {
       await page.waitForFunction(() => document.querySelector('[data-view="settings"]') || document.querySelector('[role="status"]'))
       await page.waitForFunction((alpha) => window.__sources.some((source) => source.url.includes(alpha)), alpha)
       await page.waitForTimeout(400)
-      assert.equal(requested(/\/turns$/).length, 0, 'sent before run state was observed')
+      assert.equal(requested(/\/(turns|queue)$/).length, 0, 'sent before run state was observed')
       release()
+      await page.waitForFunction(([key, id]) => !(JSON.parse(sessionStorage.getItem(key) ?? '{}').queues ?? {})[id], [COMPOSER_SESSION_KEY, alpha])
+      // Sent once, to the queue, under the turn's own request ID; never as a turn while the run is running.
+      assert.deepEqual(server.posts, [{ content: 'Queued work', requestId: 'queued-turn-1' }])
+      assert.equal(requested(/\/turns$/).length, 0, 'sent as a turn while a run is running')
+      assert.deepEqual(server.entries.map((entry) => entry.content), ['Queued work'])
       await page.waitForTimeout(400)
-      assert.equal(requested(/\/turns$/).length, 0, 'sent while a run is running')
+      assert.equal(requested(/\/queue$/).length, 1, 'sent again')
       assert.deepEqual(state.errors, [])
     })
     runs[alpha].pop()
@@ -3181,7 +3246,7 @@ try {
       const nativeFetch = window.fetch
       window.__clickedDuringDispatch = false
       window.fetch = function (input, init) {
-        if (String(input).endsWith('/turns') && init?.method === 'POST') {
+        if (String(input).endsWith('/queue') && init?.method === 'POST') {
           const button = document.querySelector('button[aria-label="Delete queued turn 1"]')
           window.__clickedDuringDispatch = Boolean(button)
           button?.click()
@@ -3193,7 +3258,8 @@ try {
     await check('a queued head whose dispatch has started is not discarded by a stale Delete', async () => {
       await page.waitForFunction(() => document.querySelector('.queued-turn-list li')?.textContent.includes('Failed'))
       assert.equal(await page.evaluate(() => window.__clickedDuringDispatch), true, 'Delete was not clicked during dispatch')
-      assert.equal(requested(/\/turns$/).length, 1)
+      assert.equal(requested(/\/queue$/).length, 1)
+      assert.equal(requested(/\/turns$/).length, 0)
       assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
         'the dispatched turn\'s file was deleted')
       assert.equal(await page.locator('.queued-turn-list li').count(), 1)
@@ -3201,6 +3267,125 @@ try {
     })
     await context.close()
   })
+
+  sections.add(async () => {
+    // The server-side queue seen from two pages of one account (two tabs, or two devices): what one queues the other
+    // shows, edits and deletes, and the run's end sends the next message with neither page doing anything.
+    const active = run(uuid(304), alpha, 'running', 9)
+    runs[alpha].push(active)
+    const server = queueFixture(alpha, active)
+    const file = { id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file', previewable: false, byteLength: 5,
+      sha256: createHash('sha256').update('hello').digest('hex'), workspacePath: `inbox/${uuid(500)}/pasted.txt`, createdAt: stamp(9) }
+    server.files.set(file.id, file)
+    const first = await open(), second = await open()
+    for (const tab of [first, second]) {
+      server.attach(tab.page, tab.state)
+      await tab.page.goto(origin)
+      await tab.page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+      await tab.page.getByRole('button', { name: 'Queue', exact: true }).waitFor()
+    }
+    const rows = (tab) => tab.page.locator('.queued-turn-list li')
+    const rowTexts = (tab) => rows(tab).evaluateAll((items) => items.map((item) => item.querySelector('.queued-turn-preview').textContent.trim()))
+    const eventually = async (predicate) => {
+      for (let attempt = 0; attempt < 100 && !predicate(); attempt++) await new Promise((resolve) => setTimeout(resolve, 50))
+      assert.ok(predicate())
+    }
+    const mutations = (tab) => tab.state.requests.filter((request) => request.method !== 'GET' && /\/(queue(\/[^/]+)?|turns|steer)$/.test(request.path))
+      .map((request) => `${request.method} ${request.path.split('/').slice(4).join('/')}`)
+
+    await check('a message sent during a run is queued on the server at once and shows in another tab', async () => {
+      await first.page.locator('#message').fill('Then run the tests')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(second).filter({ hasText: '1. Then run the tests' }).waitFor()
+      await rows(first).filter({ hasText: '1. Then run the tests' }).filter({ hasText: 'Waiting' }).waitFor()
+      assert.equal(server.posts.length, 1)
+      assert.equal(server.posts[0].content, 'Then run the tests')
+      assert.deepEqual(mutations(first), ['POST queue'])
+      assert.deepEqual(mutations(second), [])
+      assert.equal(await first.page.locator('#message').inputValue(), '')
+      // The server holds it: the tab keeps no copy that a closed page would lose.
+      assert.equal((JSON.parse(await first.page.evaluate((key) => sessionStorage.getItem(key), COMPOSER_SESSION_KEY) ?? '{}').queues ?? {})[alpha], undefined)
+      // What Queue does, and how Steer differs, is said beside the list in both tabs.
+      for (const tab of [first, second]) {
+        const note = await tab.page.locator('.queue-explanation').textContent()
+        assert.match(note, /sent one at a time, each as its own turn, when this work has finished, even if this page is closed/)
+        assert.match(note, /Steer puts the first one into the running work now instead/)
+        assert.match(await tab.page.getByRole('button', { name: 'Steer active run with first queued turn' }).getAttribute('title'), /instead of leaving it queued for a turn of its own/)
+      }
+    })
+
+    await check('the other tab edits a queued message in place and the first tab shows the new text', async () => {
+      await second.page.getByRole('button', { name: 'Edit queued turn 1' }).click()
+      assert.equal(await second.page.locator('#message').inputValue(), 'Then run the tests')
+      await second.page.getByText('Editing queued message 1; saving keeps its queue position.').waitFor()
+      await second.page.locator('#message').fill('Then run the tests and the linter')
+      await second.page.getByRole('button', { name: 'Update', exact: true }).click()
+      await rows(first).filter({ hasText: '1. Then run the tests and the linter' }).waitFor()
+      await rows(second).filter({ hasText: '1. Then run the tests and the linter' }).filter({ hasText: 'Waiting' }).waitFor()
+      assert.deepEqual(mutations(second), [`PUT queue/${server.entries[0].id}`])
+      assert.equal(await second.page.locator('#message').inputValue(), '')
+      assert.equal(await second.page.getByText('Editing queued message').count(), 0)
+      assert.equal(server.entries.length, 1)
+    })
+
+    await check('a queued message takes its staged files with it, and the other tab deletes it with them', async () => {
+      await first.page.locator('#message').evaluate((element) => {
+        const data = new DataTransfer(); data.items.add(new File(['hello'], 'pasted.txt', { type: 'text/plain' }))
+        element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      })
+      await first.page.getByRole('list', { name: 'Files ready to send' }).getByText('pasted.txt').waitFor()
+      await first.page.locator('#message').fill('Review this file afterwards')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(second).filter({ hasText: '2. Review this file afterwards · 1 file' }).waitFor()
+      await rows(first).filter({ hasText: '2. Review this file afterwards · 1 file' }).waitFor()
+      assert.deepEqual(server.posts[1].attachmentIds, [file.id])
+      // The file is the queued message's now, no longer one of the composer's ready files.
+      assert.equal(await first.page.getByRole('list', { name: 'Files ready to send' }).count(), 0)
+      assert.deepEqual(await rowTexts(first), await rowTexts(second))
+      // A message with files is always a turn of its own: Steer is not offered for it, only for the first, plain one.
+      assert.equal(await second.page.locator('.queue-steer').count(), 1)
+
+      const removed = server.entries[1].id
+      await second.page.getByRole('button', { name: 'Delete queued turn 2' }).click()
+      await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
+      await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
+      // The entry's deletion, then its file's removal, both by the tab that deleted it.
+      assert.deepEqual(mutations(second).slice(1), [`DELETE queue/${removed}`])
+      await eventually(() => second.state.requests.some((request) => request.method === 'DELETE' && request.path === `/api/conversations/${alpha}/attachments/${file.id}`))
+      assert.deepEqual(server.entries.map((entry) => entry.content), ['Then run the tests and the linter'])
+    })
+
+    await check('when the run ends the next queued message is sent without any tab acting', async () => {
+      const before = [mutations(first).length, mutations(second).length]
+      await first.page.locator('#message').fill('And a last one')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(second).filter({ hasText: '2. And a last one' }).waitFor()
+      const next = await server.endRun()
+      for (const tab of [first, second]) {
+        // The message is in the transcript as the new turn; the other one still waits, now first, behind that turn.
+        await tab.page.locator('[data-transcript-key]').filter({ hasText: 'Then run the tests and the linter' }).first().waitFor()
+        await tab.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 1)
+        assert.deepEqual(await rowTexts(tab), ['1. And a last one'])
+      }
+      assert.equal(server.entries[0].runId, next.id)
+      await first.page.waitForTimeout(400)
+      // Only the one message queued in this check was requested: neither tab sent a turn or queued anything again.
+      assert.deepEqual([mutations(first).length, mutations(second).length], [before[0] + 1, before[1]])
+      assert.equal(first.requested(/\/turns$/).length + second.requested(/\/turns$/).length, 0)
+      assert.equal(server.posts.length, 3)
+      // An entry that was sent meanwhile cannot be changed: the tab says so and drops the row.
+      const stale = server.entries[0].id
+      server.entries = []
+      await second.page.getByRole('button', { name: 'Delete queued turn 1' }).click()
+      await second.page.getByText('That queued message is no longer waiting: it was already sent, steered or deleted.').first().waitFor()
+      await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
+      assert.deepEqual(mutations(second).at(-1), `DELETE queue/${stale}`)
+      assert.deepEqual([...first.state.errors, ...second.state.errors], [])
+    })
+    runs[alpha].pop()
+    await first.context.close()
+    await second.context.close()
+  }, { exclusive: true }) // It adds a run to the shared fixture while it runs.
 
   sections.add(async () => {
     // Health read unavailable at startup (a database restart) is read again while the page is visible.

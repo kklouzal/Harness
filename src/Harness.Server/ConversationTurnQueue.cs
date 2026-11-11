@@ -395,20 +395,20 @@ internal sealed class ConversationTurnQueueService(
         Guid ownerUserId, Guid conversationId, Guid? entryId, CancellationToken cancellationToken)
     {
         // The second statement lists the staged files each entry still holds, in the entry's order.
-        const string waiting = """
-            FROM run_steering_requests s
-            JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')
+        const string from = "FROM run_steering_requests s JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')";
+        const string where = """
             WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
               AND s.disposition='queued' AND s.delivery_status='pending' AND (@entry IS NULL OR s.id=@entry)
             """;
         await using var command = new NpgsqlCommand($"""
-            SELECT s.id, s.request_id, s.run_id, s.content, s.created_at {waiting} ORDER BY s.created_at, s.id;
+            SELECT s.id, s.request_id, s.run_id, s.content, s.created_at {from} {where} ORDER BY s.created_at, s.id;
             SELECT s.id, a.id, a.original_file_name, a.kind, a.media_type, a.byte_length,
                    encode(a.sha256, 'hex'), a.workspace_relative_path, a.created_at, a.source_tool_execution_id
-            {waiting}
+            {from}
             CROSS JOIN LATERAL unnest(s.attachment_ids) WITH ORDINALITY listed(id, position)
             JOIN message_attachments a ON a.id=listed.id AND a.owner_user_id=s.owner_user_id
                 AND a.conversation_id=s.conversation_id AND a.message_id IS NULL AND {StagedAttachmentSql}
+            {where}
             ORDER BY s.id, listed.position;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
