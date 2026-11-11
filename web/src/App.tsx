@@ -817,6 +817,8 @@ export function App({ session }: { session: AccountSession }) {
       const job = Array.isArray(value) ? value.find((item) => isRecord(item) && item.conversationId === conversationId) : null
       if (!isRecord(job) || typeof job.id !== 'string' || selectedAgentIdRef.current !== agentId) return
       if (initialNotificationRouteRef.current?.conversationId === conversationId) initialNotificationRouteRef.current = null
+      // Cron keeps its own choice of agent: the job's agent is the one to show.
+      setCronAgentId(agentId)
       setCronHistory({ jobId: job.id, token: Date.now() })
       setActiveView('cron')
     }).catch(() => { /* Not a scheduled job's conversation, or unreadable: Chat stays as it is. */ })

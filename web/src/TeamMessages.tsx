@@ -3,6 +3,7 @@
 // at most one read in flight and one more after it; older pages load on request. No polling.
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
+import { formatDateTime } from './dateTime.ts'
 import {
   MAIN_SENDER, MAX_KEPT_TEAM_MESSAGES, decodeTeamMessagePage, teamMessageTime, teamMessagesPath, withNewestPage, withOlderPage,
   type TeamMessage, type TeamMessagePage,
@@ -34,7 +35,7 @@ function MessageItem({ message }: { message: TeamMessage }) {
           {message.replyTo !== null && <span>reply to #{message.replyTo}</span>}</>
         : <>{message.kind === 'task' && <span className="team-message-kind">Task</span>}{sender}
           <span><span aria-hidden="true">→ </span><span className="visually-hidden">to </span>{message.recipients.map(participant).join(', ')}</span></>}
-      <time dateTime={message.createdAt} title={new Date(message.createdAt).toLocaleString()}>{timeOf(message.createdAt)}</time>
+      <time dateTime={message.createdAt} title={formatDateTime(message.createdAt)}>{timeOf(message.createdAt)}</time>
     </p>
     <MessageBody body={message.body} />
   </li>
