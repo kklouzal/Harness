@@ -31,6 +31,11 @@ public sealed class SchemaChainSeventeenToTwentyThreePostgreSqlTests
             (SELECT md5(string_agg(concat(action, target_user_id, at), ',' ORDER BY at, action)) FROM account_audit_events))
         """;
 
+    // A step's time grows with the data (the message text index), so the migration job has no client-side statement limit.
+    [Fact]
+    public void TheMigrationConnectionHasNoCommandTimeout() =>
+        Assert.Equal(0, new Npgsql.NpgsqlConnectionStringBuilder(DatabaseInitializer.MigrationConnectionString("Host=db;Username=u")).CommandTimeout);
+
     [PostgreSqlFact]
     public async Task ASchemaSeventeenDatabaseWithRowsInEveryTouchedTableMigratesToTheCurrentSchemaAndBackUnchanged()
     {
