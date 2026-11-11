@@ -8,6 +8,14 @@ const stateLabels: Record<GoalHistoryState, string> = {
   all: 'All goals', active: 'Active', paused: 'Paused', satisfied: 'Satisfied', cancelled: 'Cancelled',
 }
 
+/** What a failed read of the goal list says: the cause, and that a list still shown is the earlier one (after a
+ * failed reload or filter change it stays on screen and may not match the filter now selected). */
+export function goalHistoryFailure(cause: string, listShown: boolean): string {
+  return listShown
+    ? `The goals could not be read again: ${cause} The list below is the one read before and may not match the filter; Reload goals tries again.`
+    : `The goals could not be read: ${cause} Reload goals tries again.`
+}
+
 export function GoalHistory({ conversationId, scopeId, runId }: {
   conversationId: string; scopeId: string; runId?: string | undefined
 }): ReactNode {
@@ -40,7 +48,7 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
       setPage(result)
     } catch (failure) {
       if (!controller.signal.aborted && request.current === controller)
-        setError(failure instanceof Error ? failure.message : 'Goal history could not be loaded.')
+        setError(failure instanceof Error && failure.message ? failure.message : 'The server did not answer.')
     } finally {
       if (request.current === controller) setBusy(false)
     }
@@ -66,7 +74,7 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
       } }, goalHistoryStates.map((value) => createElement('option', { key: value, value }, stateLabels[value])))),
     createElement('button', { type: 'button', disabled: busy, onClick: () => void load(null, 'reset') }, 'Reload goals'),
     busy ? createElement('span', { role: 'status' }, 'Loading goals…') : null),
-  error ? createElement('p', { role: 'alert', className: 'error' }, error) : null,
+  error ? createElement('p', { role: 'alert', className: 'error' }, goalHistoryFailure(error, page !== null)) : null,
   page ? createElement(GoalLedgerTree, { ledger: { focus: 'Saved goal history', goals: page.goals }, showFocus: false,
     emptyText: state === 'all' ? 'No goals recorded.' : `No ${stateLabels[state].toLowerCase()} goals.`,
     goalExtra: (goal) => goal.id ? createElement(GoalChanges, { key: goal.id, conversationId, scopeId, goalId: goal.id,
@@ -102,7 +110,7 @@ function GoalChanges({ conversationId, scopeId, goalId, label }: {
       setNext(page.nextCursor)
     } catch (failure) {
       if (!controller.signal.aborted && request.current === controller)
-        setError(failure instanceof Error ? failure.message : 'Goal changes could not be loaded.')
+        setError(failure instanceof Error && failure.message ? failure.message : 'The server did not answer.')
     } finally {
       if (request.current === controller) setBusy(false)
     }
@@ -116,7 +124,7 @@ function GoalChanges({ conversationId, scopeId, goalId, label }: {
     }
   } },
   createElement('summary', { 'aria-label': `Changes to ${label}` }, 'Changes'),
-  error ? createElement('p', { role: 'alert', className: 'error' }, error,
+  error ? createElement('p', { role: 'alert', className: 'error' }, `The changes to ${label} could not be read: ${error} `,
     createElement('button', { type: 'button', onClick: () => void load(revisions ? next : null) }, 'Retry')) : null,
   revisions ? createElement('ol', null, revisions.map((revision, index) =>
     createElement('li', { key: revision.revision },

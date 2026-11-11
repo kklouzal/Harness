@@ -10,6 +10,11 @@ export function GoalLedgerTree({ ledger, showFocus = true, emptyText = 'No goals
 }): ReactNode {
   const elsewhere = showFocus ? 'outside this working view' : 'not on this page'
   const goals = ledger.goals
+  // The focus sentence is shown only when it says more than the goal marked "Current focus" below it: the observer
+  // usually repeats that goal's outcome, and the inspector's closed summary already shows the sentence.
+  const sameText = (left: string, right: string) => left.trim().toLowerCase() === right.trim().toLowerCase()
+  const primary = goals.find((goal) => Boolean(goal.id) && goal.id === ledger.primaryGoalId)
+  const focusSaysMore = showFocus && (!primary || !sameText(primary.outcome, ledger.focus))
   const ids = new Set(goals.map((goal) => goal.id).filter(Boolean))
   const goalRefs = new Set(goals.map((goal) => goal.goalRef).filter(Boolean))
   const detailRefs = new Set(goals.flatMap((goal) => goal.details.map((detail) => detail.detailRef)).filter(Boolean))
@@ -55,7 +60,7 @@ export function GoalLedgerTree({ ledger, showFocus = true, emptyText = 'No goals
         : createElement(Fragment, null, createElement('div', null, ...heading), content))
   }
   return createElement(Fragment, null,
-    showFocus ? createElement('p', null, createElement('strong', null, 'Current focus'), ledger.focus) : null,
+    focusSaysMore ? createElement('p', null, createElement('strong', null, 'Current focus'), ' ', ledger.focus) : null,
     goals.length ? createElement('ol', null, roots.map(render))
       : createElement('p', null, emptyText),
     ledger.version === 3 && goals.some((goal) => goal.parentRef) ? createElement('p', null,
