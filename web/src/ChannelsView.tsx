@@ -329,7 +329,9 @@ export function ChannelSettings({
   // The server whose members the follow-target search reads: one of those this account's bindings are in.
   const [voiceFollowScope, setVoiceFollowScope] = useState('')
   // The failed work behind the runtime card's counts, read when they are non-zero or change.
-  const [failures, setFailures] = useState<{ accountId: string; items: ChannelFailure[]; limit: number } | null>(null)
+  const [failures, setFailures] = useState<{ accountId: string; items: ChannelFailure[]; total: number } | null>(null)
+  // Bumped after a dismissal, so the list shows the failures that are left.
+  const [failuresRevision, setFailuresRevision] = useState(0)
   const [failuresError, setFailuresError] = useState<string | null>(null)
   const [bindingEditRevision, setBindingEditRevision] = useState<EditRevision | null>(null)
   const [bindingWriteUnconfirmed, setBindingWriteUnconfirmed] = useState(false)
@@ -638,13 +640,13 @@ export function ChannelSettings({
     void request<unknown>(`/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/failures`, { signal: controller.signal })
       .then(decodeChannelFailures).then((value) => {
         if (controller.signal.aborted) return
-        setFailures({ accountId: selectedAccountId, items: value.failures, limit: value.limit })
+        setFailures({ accountId: selectedAccountId, items: value.failures, total: value.total })
         setFailuresError(null)
       }).catch((reason) => {
         if (!controller.signal.aborted) setFailuresError(reason instanceof Error ? reason.message : 'The failures could not be read.')
       })
     return () => controller.abort()
-  }, [accountsActive, request, selectedAccountId, failureCount])
+  }, [accountsActive, request, selectedAccountId, failureCount, failuresRevision])
 
   useEffect(() => {
     if (!active || !bindingsActive || !voiceBindingId) { setVoiceSession(null); setVoiceError(null); return }
@@ -830,14 +832,20 @@ export function ChannelSettings({
   }
 
   function dismissFailures() {
-    if (!selectedAccount) return
+    if (!selectedAccount || !failures || failures.accountId !== selectedAccount.id || failures.items.length === 0) return
+    const shown = failures.items
     void mutate(async () => {
-      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/failures/dismiss`, { method: 'POST' })
-      setFailures(null)
-      // The counts follow at the next runtime poll; show them cleared now.
-      setRuntime((current) => current && current.accountId === selectedAccount.id
-        ? { ...current, failedInbound: 0, failedOutbound: 0, indeterminateOutbound: 0 } : current)
-    }, 'Failures dismissed. Nothing was retried or deleted.')
+      // Exactly the ones listed: what the Administrator has not been shown stays.
+      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/failures/dismiss`,
+        jsonRequest({ ids: shown.map((failure) => failure.id) }, 'POST'))
+      // The counts follow at the next runtime poll; take the dismissed ones out now and read what is left.
+      const count = (match: (failure: ChannelFailure) => boolean) => shown.filter(match).length
+      setRuntime((current) => current && current.accountId === selectedAccount.id ? { ...current,
+        failedInbound: Math.max(0, current.failedInbound - count((failure) => failure.direction === 'inbound')),
+        failedOutbound: Math.max(0, current.failedOutbound - count((failure) => failure.direction === 'outbound' && failure.status !== 'indeterminate')),
+        indeterminateOutbound: Math.max(0, current.indeterminateOutbound - count((failure) => failure.status === 'indeterminate')) } : current)
+      setFailuresRevision((revision) => revision + 1)
+    }, `${shown.length === 1 ? '1 failure' : `${shown.length} failures`} dismissed. Nothing was retried or deleted.`)
   }
 
   function deleteAccount() {
@@ -1328,8 +1336,8 @@ export function ChannelSettings({
             {failuresError && <p className="error" role="status">The failures could not be listed: {failuresError}</p>}
             {failures && failures.accountId === selectedAccount.id && failures.items.length > 0 && <section aria-labelledby="channel-failures-title" className="channel-failures">
               <WorkspaceSurfaceHeader headingLevel="h4" title="What failed" titleId="channel-failures-title"
-                description={`Your most recent failures on this account${failures.items.length >= failures.limit ? ` (the newest ${failures.limit})` : ''}. Message text is not shown. Dismissing clears them from the counts; nothing is retried or deleted.`}
-                actions={<button disabled={mutation} onClick={dismissFailures} type="button">Dismiss all</button>} />
+                description={`${failures.total > failures.items.length ? `The newest ${failures.items.length} of your ${failures.total} failures on this account; dismissing these shows the next ones` : 'Your failures on this account'}. Message text is not shown. Dismissing clears them from the counts; nothing is retried or deleted.`}
+                actions={<button disabled={mutation} onClick={dismissFailures} type="button">{failures.total > failures.items.length ? `Dismiss these ${failures.items.length}` : failures.items.length === 1 ? 'Dismiss' : `Dismiss all ${failures.items.length}`}</button>} />
               <ul className="channel-failure-list">{failures.items.map((failure) => <li key={failure.id}>
                 <span><strong>{channelFailureSummary(failure)}</strong><small>{failure.bindingName ?? 'No binding'} · <time dateTime={failure.at}>{formatDateTime(failure.at)}</time></small></span>
                 {failure.detail && <small className="channel-failure-detail">{failure.detail}</small>}

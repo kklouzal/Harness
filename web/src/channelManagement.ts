@@ -829,11 +829,12 @@ export type ChannelFailure = {
   bindingName: string | null
 }
 
-export function decodeChannelFailures(value: unknown): { failures: ChannelFailure[]; limit: number } {
+export function decodeChannelFailures(value: unknown): { failures: ChannelFailure[]; limit: number; total: number } {
   const body = object(value)
-  if (!body || !Array.isArray(body.failures) || body.failures.length > 500 || !integer(body.limit))
+  if (!body || !Array.isArray(body.failures) || body.failures.length > 500 || !integer(body.limit) || !integer(body.total)
+      || body.total < body.failures.length)
     throw new Error('Channel failures are invalid.')
-  return { limit: body.limit, failures: body.failures.map((entry): ChannelFailure => {
+  return { limit: body.limit, total: body.total, failures: body.failures.map((entry): ChannelFailure => {
     const item = object(entry)
     if (!item || !string(item.id, 100) || (item.direction !== 'inbound' && item.direction !== 'outbound') || !string(item.status, 50)
         || !nullableString(item.reason, 100) || !(item.detail === null || typeof item.detail === 'string' && item.detail.length <= 1_000)

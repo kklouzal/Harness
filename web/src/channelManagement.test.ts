@@ -474,16 +474,17 @@ test('the binding tool catalog is strict, grouped in server order, and counts wh
 
 test('channel failures decode without message text and are described in words', () => {
   const at = '2026-11-08T12:00:00Z'
-  const { failures, limit } = decodeChannelFailures({ limit: 50, failures: [
+  const { failures, limit, total } = decodeChannelFailures({ limit: 50, total: 7, failures: [
     { id: 'a', direction: 'inbound', status: 'failed', reason: 'attachment_unavailable', detail: null, at, bindingName: 'Team / #general' },
     { id: 'b', direction: 'outbound', status: 'indeterminate', reason: null, detail: 'timeout', at, bindingName: null },
     { id: 'c', direction: 'outbound', status: 'rejected', reason: null, detail: '', at, bindingName: null },
     { id: 'd', direction: 'outbound', status: 'failed', reason: null, detail: null, at, bindingName: null }] })
   assert.equal(limit, 50)
+  assert.equal(total, 7)
   assert.deepEqual(failures.map(channelFailureSummary), ['A message could not be processed (attachment unavailable)',
     'A reply may not have been delivered (no confirmation)', 'A reply was refused by the channel', 'A reply could not be sent'])
   assert.equal(failures[2]!.detail, null)
-  for (const invalid of [null, { failures: [] }, { limit: 50, failures: [{ id: 'a', direction: 'sideways', status: 'failed', reason: null, detail: null, at, bindingName: null }] },
-    { limit: 50, failures: [{ id: 'a', direction: 'inbound', status: 'failed', reason: null, detail: null, at: 'never', bindingName: null }] }])
+  for (const invalid of [null, { failures: [] }, { limit: 50, total: 0, failures: [{ id: 'a', direction: 'inbound', status: 'failed', reason: null, detail: null, at, bindingName: null }] }, { limit: 50, total: 1, failures: [{ id: 'a', direction: 'sideways', status: 'failed', reason: null, detail: null, at, bindingName: null }] },
+    { limit: 50, total: 1, failures: [{ id: 'a', direction: 'inbound', status: 'failed', reason: null, detail: null, at: 'never', bindingName: null }] }])
     assert.throws(() => decodeChannelFailures(invalid), /invalid/)
 })
