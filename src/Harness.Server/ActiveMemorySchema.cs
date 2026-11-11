@@ -209,6 +209,29 @@ internal static class ActiveMemorySchema
         """;
 }
 
+/// <summary>
+/// Schema 18: "Calibrate now" (docs/memory.md#weekly-calibration). The owner's request for a calibration of one agent
+/// outside the weekly schedule is one nullable timestamp on the agent; the calibration worker clears it when the run
+/// starts (or cannot start for want of a provider). The owner scan also returns owners with a pending request, so an
+/// agent can be calibrated before active memory is turned on.
+/// </summary>
+internal static class ActiveMemoryCalibrationRequestSchema
+{
+    internal const string Sql = """
+        ALTER TABLE agents ADD COLUMN IF NOT EXISTS active_memory_calibration_requested_at timestamptz;
+        CREATE OR REPLACE FUNCTION harness_owners_with_active_memory() RETURNS SETOF uuid
+            LANGUAGE sql STABLE SECURITY DEFINER AS
+            $fn$
+            SELECT account.id FROM users account
+            WHERE account.state='active'
+              AND (EXISTS (SELECT 1 FROM agents agent WHERE agent.owner_user_id=account.id
+                    AND (agent.active_memory OR agent.active_memory_calibration_requested_at IS NOT NULL))
+                OR EXISTS (SELECT 1 FROM channel_bindings binding WHERE binding.owner_user_id=account.id AND binding.active_memory))
+            ORDER BY account.id
+            $fn$;
+        """;
+}
+
 /// <summary>What one evaluation of a user input decided (active_memory_notes.outcome).</summary>
 internal static class ActiveMemoryOutcomes
 {

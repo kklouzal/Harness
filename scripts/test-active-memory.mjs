@@ -67,7 +67,7 @@ const thresholds = (strictScore) => ({ strict: { minScore: strictScore, minMargi
 
 /** The server's active memory model for one agent: settings, a threshold history and its view. */
 function activeMemoryServer() {
-  const state = { enabled: false, summarize: true, pastConversations: false, failNext: null, previews: [],
+  const state = { enabled: false, summarize: true, pastConversations: false, failNext: null, previews: [], calibrationRequestedAt: null, calibrateRequests: 0, extraCalibrations: [],
     history: [
       { version: 2, source: 'calibration', pinned: false, thresholds: thresholds(0.9), createdAt: '2026-11-08T03:00:00Z' },
       { version: 1, source: 'override', pinned: true, thresholds: thresholds(0.85), createdAt: '2026-11-01T03:00:00Z' },
@@ -75,11 +75,11 @@ function activeMemoryServer() {
   const view = () => {
     const current = state.history[0]
     return { enabled: state.enabled, summarize: state.summarize, pastConversations: state.pastConversations,
-      bindingsEnabled: 2, nextCalibrationAt: '2099-11-15T03:00:00Z',
+      bindingsEnabled: 2, nextCalibrationAt: '2099-11-15T03:00:00Z', calibrationRequestedAt: state.calibrationRequestedAt,
       profile: { key: 'embedding:embeddinggemma2#0a1b2c3d4e5f|reranker:qwen3-reranker', calibrated: true, source: current.source,
         version: current.version, pinned: current.pinned, thresholds: current.thresholds, history: state.history },
       usage: { since: '2026-11-01T12:00:00Z', evaluated: 40, injected: 10, outcomes: { injected: 10, gated: 25, no_candidates: 5 } },
-      calibrations: [
+      calibrations: [...state.extraCalibrations,
         { id: 'c2', status: 'applied', startedAt: '2026-11-08T03:00:00Z', completedAt: '2026-11-08T03:12:00Z',
           report: { sampleSize: 100, judged: 98, positives: 31, estimatedPrecision: { strict: 0.93, summarize: 0.81 },
             firedRate: { strict: 0.12, summarize: 0.3 }, changes: [{ mode: 'strict', field: 'minScore', from: 0.85, to: 0.9 }] } },
@@ -99,6 +99,12 @@ function activeMemoryServer() {
       for (const value of Object.values(body)) assert.equal(typeof value, 'boolean')
       Object.assign(state, body)
       return { json: view() }
+    }
+    if (tail === '/calibrate' && method === 'POST') {
+      assert.equal(body, null)
+      state.calibrateRequests++
+      state.calibrationRequestedAt = stamp
+      return { status: 202, json: view() }
     }
     if (tail === '/preview' && method === 'POST') {
       assert.deepEqual(Object.keys(body), ['message'])
@@ -203,7 +209,7 @@ try {
   const memory = activeMemoryServer()
   const agentWrites = []
   await scenario('Agent editor', 'agents', (request) => {
-    const match = /^\/api\/agents\/([^/]+)\/active-memory(\/revert|\/override|\/preview)?$/.exec(request.path)
+    const match = /^\/api\/agents\/([^/]+)\/active-memory(\/revert|\/override|\/preview|\/calibrate)?$/.exec(request.path)
     if (match) { assert.equal(match[1], agentId); return memory.handle(request.method, match[2] ?? '', request.body) }
     if (request.path === `/api/agents/${agentId}` && request.method === 'PUT') { agentWrites.push(request.body); return { json: { ...agents[0], ...request.body } } }
     return null
@@ -211,7 +217,7 @@ try {
     const section = page.locator('section.agent-active-memory')
     const box = (name) => section.getByRole('checkbox', { name, exact: true })
     const memoryWrites = () => requests.filter((request) => request.method !== 'GET' && request.path.includes('/active-memory'))
-    const settingWrites = () => memoryWrites().filter((request) => !request.path.endsWith('/preview'))
+    const settingWrites = () => memoryWrites().filter((request) => !request.path.endsWith('/preview') && !request.path.endsWith('/calibrate'))
     const settled = () => page.waitForFunction(() => !document.querySelector('section.agent-active-memory input:disabled'))
     await check('the section loads the agent settings with their defaults and the help text', async () => {
       await section.getByRole('heading', { name: 'Active memory', exact: true }).waitFor()
@@ -278,6 +284,24 @@ try {
       assert.deepEqual(memory.state.previews, ['When was Neo born?', 'How do I configure the ingress?'])
       assert.deepEqual(memoryWrites().map((request) => request.path.split('/').at(-1)), ['preview', 'preview'])
       assert.deepEqual(agentWrites, [])
+    })
+    await check('Calibrate now requests one run, says it is on its way, and shows the result where the weekly one is', async () => {
+      const calibrate = section.getByRole('button', { name: 'Calibrate now', exact: true })
+      assert.equal(await calibrate.isEnabled(), true)
+      await calibrate.click()
+      await section.getByRole('status').filter({ hasText: 'Calibration requested. It starts as soon as the compaction model is idle' }).waitFor()
+      assert.equal(await calibrate.isDisabled(), true)
+      assert.equal(memory.state.calibrateRequests, 1)
+      // The worker ran it: the section re-reads itself and the result heads the calibrations, with no second request.
+      memory.state.calibrationRequestedAt = null
+      memory.state.extraCalibrations = [{ id: 'c3', status: 'failed', startedAt: stamp, completedAt: stamp, report: { reason: 'unavailable' } }]
+      await section.getByText(/No usable compaction or embedding provider, so nothing could be judged/).waitFor({ timeout: 25_000 })
+      const calibrations = await section.getByRole('list', { name: 'Calibrations' }).getByRole('listitem').allInnerTexts()
+      assert.match(calibrations[0], /^Failed/)
+      assert.equal(await calibrate.isEnabled(), true)
+      assert.equal(memory.state.calibrateRequests, 1)
+      assert.deepEqual(agentWrites, [])
+      memory.state.extraCalibrations = []
     })
     await check('each toggle saves all three settings through the active memory PUT, not the agent PUT', async () => {
       await box('Active memory').check()

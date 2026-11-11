@@ -8,6 +8,8 @@ import {
   THRESHOLD_FIELDS,
   THRESHOLD_MODES,
   calibrationChangeText,
+  calibrationInProgress,
+  canRequestCalibration,
   calibrationReasonText,
   calibrationStatusLabels,
   decodeActiveMemoryPreview,
@@ -30,6 +32,8 @@ import {
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { formatDateTime } from './dateTime.ts'
+
+const CALIBRATION_POLL_MILLISECONDS = 15_000
 
 const date = (value: string) => formatDateTime(value)
 
@@ -174,6 +178,19 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   const rate = view ? firedRate(view.usage) : null
   const outcomes = view ? outcomeRows(view.usage.outcomes) : []
   const nextCalibration = view ? nextCalibrationText(view, Date.now()) : null
+  const inProgress = view ? calibrationInProgress(view) : false
+  // A requested or running calibration finishes by itself: re-read the report until its result is there. A write in
+  // progress owns the view, so a tick during one is skipped.
+  useEffect(() => {
+    if (!inProgress) return
+    const timer = window.setInterval(() => {
+      if (busyRef.current) return
+      api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory`)
+        .then((value) => { if (mountedRef.current && !busyRef.current) setView(decodeActiveMemoryView(value)) })
+        .catch(() => { /* The next tick, or the user's next action, reads it again. */ })
+    }, CALIBRATION_POLL_MILLISECONDS)
+    return () => window.clearInterval(timer)
+  }, [agentId, inProgress])
 
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} agent-active-memory`}>
     <WorkspaceSurfaceHeader
@@ -221,7 +238,14 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
 
       <h4>Calibrations</h4>
       <small>Once a week Harness samples this agent’s recent messages, has the compaction model judge the matches, and refits the thresholds so notes stay precise. Nothing leaves this server.</small>
-      {nextCalibration && <p className="muted">{nextCalibration}</p>}
+      {nextCalibration && <p className="muted" role={inProgress ? 'status' : undefined}>{nextCalibration}</p>}
+      {view.calibrationRequestedAt !== undefined && <div className={workspaceClasses.toolbar}>
+        <button aria-describedby={`${id}-calibrate-help`} disabled={busy || !canRequestCalibration(view)} type="button"
+          onClick={() => void mutate('/calibrate', { method: 'POST' }, 'Calibration requested.')}>Calibrate now</button>
+        <small id={`${id}-calibrate-help`}>{view.profile === null
+          ? 'Needs an embedding provider.'
+          : 'Runs the weekly calibration now, also before active memory is switched on: about 500 short calls to the compaction model, when it is idle.'}</small>
+      </div>}
       {view.calibrations.length === 0
         ? <p className="muted">No weekly calibration has run for this agent yet.</p>
         : <ul aria-label="Calibrations" className="active-memory-calibrations">{view.calibrations.map((run) => {

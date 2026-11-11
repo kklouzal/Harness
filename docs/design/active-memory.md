@@ -157,6 +157,9 @@ bindings have active memory on, and **Try a message** runs sections 5 to 8 for o
 anything (`POST /api/agents/{agentId}/active-memory/preview`), so a threshold or setting can be judged without waiting
 for the weekly report.
 
+Added in schema 18: **Calibrate now** requests this same job for one agent at once
+(`agents.active_memory_calibration_requested_at`, cleared when the run starts), whether or not active memory is on.
+
 ## 11. Data, release and rollback
 
 Schema version 8: agent settings columns; binding settings columns (defaulted off, forced off for multi-user); the Wiki
