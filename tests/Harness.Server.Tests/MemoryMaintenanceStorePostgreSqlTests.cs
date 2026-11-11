@@ -113,13 +113,26 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     }
 
     // Ages a message as Dreaming sees it: relative to the shared test clock's local day start,
-    // the instant every run of that day judges evidence at.
+    // the instant every run of that day judges evidence at. The target is one fixed instant, so two
+    // messages of a conversation aged alike would tie and fall back to their random ids for transcript
+    // order (created_at, id): callers give each message a distinct age, and a tie fails here.
     private static async Task AgeMessageAsync(
         string connectionString,
         Guid messageId,
         TimeSpan age)
-        => await SetMessageCreatedAtAsync(
+    {
+        await SetMessageCreatedAtAsync(
             connectionString, messageId, MaintenanceTestClock.Shared.DayStart - age);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var ties = new NpgsqlCommand("""
+            SELECT count(*) FROM messages other JOIN messages aged ON aged.id=@message
+            WHERE other.conversation_id=aged.conversation_id AND other.id<>aged.id
+              AND other.created_at=aged.created_at;
+            """, connection);
+        ties.Parameters.AddWithValue("message", messageId);
+        Assert.Equal(0L, await ties.ExecuteScalarAsync());
+    }
 
     private static async Task SetMessageCreatedAtAsync(
         string connectionString,
@@ -836,8 +849,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                         $"/api/conversations/{conversation.Id}/messages", new { content });
                     posted.Add((await response.Content.ReadFromJsonAsync<MessageResponse>())!);
                 }
-                foreach (var message in posted)
-                    await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
+                // Distinct ages keep transcript order.
+                for (var index = 0; index < posted.Count; index++)
+                    await AgeMessageAsync(connectionString, posted[index].Id,
+                        MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(posted.Count - index));
 
                 var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
