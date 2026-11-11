@@ -164,6 +164,8 @@ public sealed class ProviderCredentialTests
                 new ProviderSpeechToTextRequest(new MemoryStream([1, 2, 3]), "audio/wav"), CancellationToken.None)),
             ("text to speech", () => new OpenAiSpeechTransport(factory).SynthesizeAsync(tts,
                 new ProviderTextToSpeechRequest("hello"), "alloy", new MemoryStream(), CancellationToken.None)),
+            ("speech to text health", () => new OpenAiSpeechTransport(factory).GetHealthAsync(stt, CancellationToken.None)),
+            ("text to speech health", () => new OpenAiSpeechTransport(factory).GetHealthAsync(tts, CancellationToken.None)),
             ("images", () => new Automatic1111Transport(factory).ListModelsAsync(images, CancellationToken.None)),
         };
         foreach (var (name, call) in transports)

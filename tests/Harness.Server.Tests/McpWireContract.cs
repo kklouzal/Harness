@@ -302,6 +302,8 @@ internal static partial class McpWireContract
         Server(Field(body, "server", "body"));
         Assert.Equal(serverId, body.GetProperty("server").GetProperty("id").GetGuid());
         ToolList(body);
+        // Why the attempt failed, or null when it listed the server.
+        Text(body, "error", "body", 4000, nullable: true);
     }
 
     internal static void Selection(JsonElement body)
@@ -461,13 +463,23 @@ internal static partial class McpWireContract
     internal static void BadRequest(JsonElement body, string? field)
     {
         Text(body, "error", "body", 4000, nullable: false);
+        Code(body, null);
         var named = Field(body, "field", "body");
         Assert.Equal(field, named.ValueKind == JsonValueKind.Null ? null : named.GetString());
     }
 
-    internal static void Conflict(JsonElement body)
+    /// <summary>A refusal other than 400: <c>{error, code}</c>, the code being the stable reason the web branches on.</summary>
+    internal static void Conflict(JsonElement body, string? code = null)
     {
         Text(body, "error", "body", 4000, nullable: false);
-        Assert.Single(body.EnumerateObject());
+        Code(body, code);
+        Assert.Equal(2, body.EnumerateObject().Count());
+    }
+
+    private static void Code(JsonElement body, string? expected)
+    {
+        var code = Text(body, "code", "body", 64, nullable: false)!;
+        Assert.Matches("^[a-z][a-z_]*$", code);
+        if (expected is not null) Assert.Equal(expected, code);
     }
 }

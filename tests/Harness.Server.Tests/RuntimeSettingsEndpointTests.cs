@@ -465,6 +465,45 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(0, handler.RequestCount);
     }
 
+    [Fact]
+    public async Task OnlyAChangedHeadroomAsksTheChatDefaultForItsContextWindow()
+    {
+        var store = new MemoryRuntimeSettingsStore();
+        var handler = new MetadataHandler { Failing = true };
+        await using var factory = new SettingsFactory(store, handler);
+        using var client = factory.CreateClient();
+
+        // Another setting with the stored headroom: saved without asking the provider anything.
+        using var other = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            expectedRevision = 0
+        });
+        Assert.Equal(HttpStatusCode.OK, other.StatusCode);
+        Assert.Equal(1200, (await other.Content.ReadFromJsonAsync<RuntimeSettings>())?.ForegroundExecTimeoutSeconds);
+        Assert.Equal(0, handler.RequestCount);
+
+        // A changed headroom is the one case that asks for the context window. This provider type reports an
+        // unreachable server as an unknown window, so the save goes through without a maximum to check against.
+        using var headroom = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 2048,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            expectedRevision = 1
+        });
+        Assert.Equal(HttpStatusCode.OK, headroom.StatusCode);
+        Assert.True(handler.RequestCount > 0);
+    }
+
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
     {
         private RuntimeSettings _value = new(4096, 900, 3600, 3, 4096, 8192, 0);
@@ -514,6 +553,8 @@ public sealed class RuntimeSettingsEndpointTests
     {
         private readonly object _gate = new();
         internal int RequestCount { get; private set; }
+        /// <summary>The provider cannot be reached at all: every request fails to connect.</summary>
+        internal bool Failing { get; init; }
 
         protected override Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
@@ -524,6 +565,7 @@ public sealed class RuntimeSettingsEndpointTests
                 RequestCount++;
                 Requests.Add(request.RequestUri!);
             }
+            if (Failing) throw new HttpRequestException("Connection refused", new System.Net.Sockets.SocketException(111));
             var body = request.RequestUri!.AbsolutePath switch
             {
                 "/current/props" => "{\"default_generation_settings\":{\"n_ctx\":5000}}",

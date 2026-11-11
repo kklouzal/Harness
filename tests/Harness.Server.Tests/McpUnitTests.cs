@@ -20,6 +20,15 @@ public sealed class McpUnitTests
     }
 
     [Fact]
+    public void TheMcpCommandShowsTokenEstimatesAsThePanelDoes()
+    {
+        // The web's examples (mcp.test.ts "token estimates are shown approximately"), including its rounding of halves.
+        int[] tokens = [0, 1, 999, 1000, 1049, 1050, 1150, 1250, 3140, 12_345, 99_949, 99_950, 100_499, 100_500, 250_000];
+        Assert.Equal(["~0 tokens", "~1 token", "~999 tokens", "~1k tokens", "~1k tokens", "~1.1k tokens", "~1.2k tokens", "~1.3k tokens", "~3.1k tokens",
+            "~12.3k tokens", "~99.9k tokens", "~100k tokens", "~100k tokens", "~101k tokens", "~250k tokens"], tokens.Select(McpCommands.ApproximateTokens));
+    }
+
+    [Fact]
     public void NamesAreSanitizedPrefixedAndBoundedWithAHash()
     {
         Assert.Equal("github__create_issue", McpToolNaming.HarnessName("github", "create_issue"));

@@ -716,7 +716,7 @@ internal sealed class ChannelInboxWorker(
             await DiscardAttachmentsAsync(receipt, cancellationToken);
             await store.FinishWithResponseAsync(receipt, "failed",
                 "provider_unavailable",
-                "Harness could not create this sub-conversation because the binding's chat provider is unavailable.",
+                "Harness could not create this sub-conversation because the binding's chat provider is disabled. The binding's owner can choose another provider for the binding under Channels.",
                 cancellationToken);
             return;
         }
@@ -850,8 +850,7 @@ internal sealed class ChannelInboxWorker(
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
                 await FailWithResponseAsync(receipt,
-                    "provider_unavailable",
-                    "Harness could not accept that message because the bound agent has no available chat provider.",
+                    "provider_unavailable", admission.RefusedProvider!.ChannelMessage(admission.Status),
                     cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.AttachmentConflict:

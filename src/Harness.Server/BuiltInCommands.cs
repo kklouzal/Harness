@@ -227,7 +227,7 @@ internal sealed class BuiltInCommands(
                 ChannelConversationRotationStatus.Busy => CommandResult.Failed("conversation_busy",
                     "The current Harness conversation is still running. Try /new again when it finishes."),
                 ChannelConversationRotationStatus.ProviderUnavailable => CommandResult.Failed("provider_unavailable",
-                    "A fresh Harness conversation could not be started because its agent has no available chat provider."),
+                    "A fresh Harness conversation could not be started because this conversation's chat provider is disabled. The binding's owner can choose another provider for the binding under Channels."),
                 ChannelConversationRotationStatus.SubconversationRequired => CommandResult.Failed("invalid_subconversation",
                     "Start a fresh conversation from inside an individual sub-conversation."),
                 ChannelConversationRotationStatus.DeniedOrNotFound => CommandResult.Denied(),

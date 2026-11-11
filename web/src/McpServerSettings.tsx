@@ -13,11 +13,15 @@ import {
   listedMcpTools,
   mcpAuthNeedsSecret,
   mcpCapabilityLabel,
+  mcpConnectionOutcome,
   mcpDefaultTotals,
   mcpDefinitionDiff,
   mcpEffectiveCredentialAction,
   mcpResourceCountLabel,
   mcpResourceToolSummary,
+  mcpSavedNotice,
+  mcpSavedTestOutcome,
+  mcpSaveFollowUp,
   mcpServerDraft,
   mcpServerDraftChanged,
   mcpServerErrorField,
@@ -87,11 +91,22 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   // The sign-in this page started (its authorization page can be opened again) and the paste fallback's server.
   const [flow, setFlow] = useState<McpSignInFlow | null>(null)
   const [pasting, setPasting] = useState<string | null>(null)
+  // The oauth server a save left signed out: its Sign in button takes focus once, so the next step is at hand.
+  const [leadToSignIn, setLeadToSignIn] = useState<string | null>(null)
+  // Counts the tests that followed a save: their outcome is shown at the top of the page, which the form is far below.
+  const [revealOutcome, setRevealOutcome] = useState(0)
+  const detailRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (revealOutcome > 0) detailRef.current?.querySelector('.error, .workspace-success')?.scrollIntoView({ block: 'nearest' })
+  }, [revealOutcome])
   const lifetime = useRef<AbortController | null>(null)
   const listGeneration = useRef(0)
   const toolsGeneration = useRef(0)
   const promptsGeneration = useRef(0)
   const busyRef = useRef(false)
+  // The server whose tools and prompts are shown: a result for another server (a test or sign-in that finished
+  // after the Administrator chose a different one) must not replace them.
+  const shownRef = useRef<string | null>(null)
 
   // Reads default to the registry's lifetime; there is none while inactive or after unmount, and then nothing is read.
   async function loadServers(signal = lifetime.current?.signal, announce = false) {
@@ -110,7 +125,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   }
 
   async function loadTools(serverId: string, signal = lifetime.current?.signal) {
-    if (!signal) return
+    if (!signal || shownRef.current !== serverId) return
     const isCurrent = latestRequestGuard(toolsGeneration, signal)
     setTools(current => ({ serverId, tools: current?.serverId === serverId ? current.tools : null, loading: true, error: null }))
     try {
@@ -123,7 +138,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   }
 
   async function loadPrompts(serverId: string, signal = lifetime.current?.signal) {
-    if (!signal) return
+    if (!signal || shownRef.current !== serverId) return
     const isCurrent = latestRequestGuard(promptsGeneration, signal)
     setPrompts(current => ({ serverId, prompts: current?.serverId === serverId ? current.prompts : null, loading: true, error: null }))
     try {
@@ -147,6 +162,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
 
   const selectedId = selection.kind === 'server' ? selection.id : null
   useEffect(() => {
+    shownRef.current = selectedId
     if (!active || selectedId === null) return
     void loadTools(selectedId)
     void loadPrompts(selectedId)
@@ -179,7 +195,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     if (flowServer === null) return
     if (flowServer.status === 'connected') {
       setNotice(`${flowServer.name}: signed in and connected.`); setError(null)
+      // The sign-in published the server's whole listing.
       void loadTools(flowServer.id)
+      void loadPrompts(flowServer.id)
     } else if (!flowServer.oauth?.signedIn) setError(`${flowServer.name}: sign-in did not finish${flowServer.lastError ? `: ${flowServer.lastError}` : '.'}`)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flowSettled])
@@ -227,19 +245,27 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     const result = await mutate(saved ? 'save' : 'create',
       async signal => readMcpServer(await request<unknown>(saved ? mcpPaths.server(saved.id) : mcpPaths.servers,
         { ...jsonRequest(mcpServerRequestBody(draft, saved), saved ? 'PUT' : 'POST'), signal })),
-      server => saved ? `${server.name}: settings saved.` : `${server.name} added. Test the connection to list its tools.`,
+      server => mcpSavedNotice(saved === null, server, mcpSaveFollowUp(draft, saved, server)),
       failure => {
         rejection = failure
         if (mcpServerErrorField(failure) !== null) return null
         const text = failureText(failure, 'The server could not be saved.')
         return failure instanceof ApiError && failure.status === 409 && saved
-          ? `${text} Reload the server to see its current settings before saving again.` : text
+          ? `${text} Its current settings are being loaded; review them and make your change again.` : text
       })
-    if (result === null) throw rejection
+    if (result === null) {
+      // Another Administrator changed or deleted the server: show what is there now (the form then offers to load it).
+      if (saved && rejection instanceof ApiError && (rejection.status === 409 || rejection.status === 404)) void loadServers()
+      throw rejection
+    }
     adoptServer(result)
     // Offering prompts decides their command names and errors.
     if (saved && saved.offerPrompts !== result.offerPrompts) void loadPrompts(result.id)
     if (!saved) setSelection({ kind: 'server', id: result.id })
+    // A new server, or one whose connection settings changed, is tested (or led to its sign-in) without another click.
+    const followUp = mcpSaveFollowUp(draft, saved, result)
+    if (followUp === 'test') void connect(result, 'test', saved === null ? 'created' : 'saved')
+    else if (followUp === 'sign-in') setLeadToSignIn(result.id)
     return result
   }
 
@@ -253,19 +279,27 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     } else void loadServers()
   }
 
-  async function connect(server: McpServer, kind: 'test' | 'refresh') {
+  /** `after`: the test follows a save of this server, whose notice it completes. */
+  async function connect(server: McpServer, kind: 'test' | 'refresh', after?: 'created' | 'saved') {
     const result = await mutate(kind, async signal => readMcpConnectionResult(await request<unknown>(kind === 'test' ? mcpPaths.test(server.id)
       : mcpPaths.refresh(server.id), { ...jsonRequest({ expectedRevision: server.revision }), signal }), server.id),
-    value => kind === 'test'
-      ? value.server.status === 'connected' ? `${value.server.name}: connected, ${toolCount(listedMcpTools(value.tools).length)} listed.` : null
-      : `${value.server.name}: tool list refreshed.`,
+    value => after ? mcpSavedTestOutcome(after === 'created', value).notice : mcpConnectionOutcome(kind, value).notice,
     failure => failureText(failure, kind === 'test' ? 'The connection test failed.' : 'The tool list could not be refreshed.'))
+    // The save itself succeeded, whatever became of its test.
+    if (after && !result && !lifetime.current?.signal.aborted) setNotice(mcpSavedNotice(after === 'created', server, null))
+    if (after && !lifetime.current?.signal.aborted) setRevealOutcome(count => count + 1)
     if (result) {
       adoptServer(result.server)
-      toolsGeneration.current += 1
-      setTools({ serverId: server.id, tools: result.tools, loading: false, error: null })
-      // The connection also re-listed the server's prompts.
-      void loadPrompts(server.id)
+      // After a save, why the test failed; otherwise a failure the server's status does not show (a listing that
+      // failed on a connected session).
+      const failed = after ? mcpSavedTestOutcome(after === 'created', result).error : mcpConnectionOutcome(kind, result).error
+      if (failed !== null) setError(failed)
+      if (shownRef.current === server.id) {
+        toolsGeneration.current += 1
+        setTools({ serverId: server.id, tools: result.tools, loading: false, error: null })
+        // The connection also re-listed the server's prompts.
+        void loadPrompts(server.id)
+      }
     } else {
       // The attempt may have changed the recorded status.
       void loadServers()
@@ -318,6 +352,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
 
   const choose = (next: Selection) => {
     setSelection(next); setNotice(null); setError(null); onSelect()
+    // The list may be minutes old: an opened server shows its current status and revision.
+    if (next.kind === 'server') void loadServers()
   }
   const messages = <>
     {error && <p className="error" role="alert">{error}</p>}
@@ -341,7 +377,6 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         </button>
         <div className="provider-badges">
           <span>{mcpTransportLabels[server.transport]}</span>
-          {!server.enabled && <span>Disabled</span>}
           {server.defaultEnabled && <span>On by default</span>}
           {server.allowPrivateNetwork && <span>Private network</span>}
         </div>
@@ -350,7 +385,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   </>
 
   const busyAny = busy !== null
-  const detail = <div className="settings-group mcp-settings">
+  const detail = <div className="settings-group mcp-settings" ref={detailRef}>
     {loadError && servers !== null && <p className="error" role="alert">Servers could not be refreshed: {loadError}</p>}
     {messages}
     {selection.kind === 'none' && <McpIntroduction servers={servers} loading={loading} onAdd={() => choose({ kind: 'add' })}
@@ -359,7 +394,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       onSave={draft => saveServer(draft, null)} saved={null} />}
     {selected && <>
       <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
-      {selected.oauth && <McpOAuthSection busy={busy} flow={flow} oauth={selected.oauth} onPaste={() => setPasting(selected.id)}
+      {selected.oauth && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
+        onLed={() => setLeadToSignIn(null)} onPaste={() => setPasting(selected.id)}
         onSignIn={() => void signIn(selected)} onSignOut={() => void signOut(selected)} server={selected} />}
       {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
         onCompleted={server => { adoptServer(server); setPasting(null) }} />}
@@ -423,7 +459,11 @@ function McpServerStatus({ server, busy, onConnect }: {
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
     {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
       {server.authKind === 'oauth' ? ' Sign in under Sign-in below.' : ' Check its credential below.'}</p>}
-    {server.status === 'disabled' && <p className="muted">Disabled{server.lastError ? `: ${server.lastError}` : '.'} Test the connection to reconnect it.</p>}
+    {server.status === 'disabled' && <>
+      <p className="storage-warning" role="note">Disabled for every account: no conversation can use this server. Turn on “Enabled for every account” in the
+        server settings below to allow it. You can still test the connection here.</p>
+      {server.lastError && <p className="error">The last connection attempt failed: {server.lastError}</p>}
+    </>}
     {server.status === null && <p className="muted">Not contacted yet. Test the connection to list its tools.</p>}
     <dl className="provider-detail-grid mcp-facts">
       <div><dt>Last checked</dt><dd>{server.lastCheckedAt ? when(server.lastCheckedAt) : 'Never'}</dd></div>
@@ -442,16 +482,29 @@ function McpServerStatus({ server, busy, onConnect }: {
 }
 
 /** An oauth server's sign-in: state, the granted access, and Sign in / Sign out. */
-function McpOAuthSection({ server, oauth, flow, busy, onSignIn, onSignOut, onPaste }: {
+function McpOAuthSection({ server, oauth, flow, busy, lead, onLed, onSignIn, onSignOut, onPaste }: {
   server: McpServer
   oauth: NonNullable<McpServer['oauth']>
   flow: McpSignInFlow | null
   busy: string | null
+  /** A save just left this server signed out: bring the section into view and focus Sign in, once. */
+  lead: boolean
+  onLed: () => void
   onSignIn: () => void
   onSignOut: () => void
   onPaste: () => void
 }) {
   const available = oauth.redirectUri !== null
+  const signInButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    // The button is disabled while the save is still reported as busy.
+    if (!lead || busy !== null) return
+    signInButton.current?.closest('section')?.scrollIntoView({ block: 'nearest' })
+    signInButton.current?.scrollIntoView({ block: 'nearest' })
+    signInButton.current?.focus({ preventScroll: true })
+    onLed()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lead, busy])
   const pending = oauth.pendingFlow !== null
   const chip = pending ? <span className="status-chip checking">Waiting for sign-in</span>
     : oauth.signedIn && server.status !== 'sign_in_required' ? <span className="status-chip reachable">Signed in</span>
@@ -460,7 +513,7 @@ function McpOAuthSection({ server, oauth, flow, busy, onSignIn, onSignOut, onPas
     <WorkspaceSurfaceHeader title="Sign-in" titleId="mcp-oauth-title" meta={chip}
       description="OAuth: you approve access in the server’s own sign-in page; Harness keeps the tokens encrypted and refreshes them."
       actions={<>
-        <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} type="button" onClick={onSignIn}>
+        <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} ref={signInButton} type="button" onClick={onSignIn}>
           {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn || pending ? 'Sign in again' : 'Sign in'}</button>
         {(oauth.signedIn || pending) && <button disabled={busy !== null} type="button" onClick={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</button>}
       </>} />

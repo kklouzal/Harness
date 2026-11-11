@@ -252,7 +252,27 @@ internal static partial class ProviderConfiguration
         ProviderConfigurationFieldDescriptor field,
         out NormalizedProviderConfiguration? normalized,
         out string? error) =>
-        Fail($"Provider configuration field '{field.Label}' is invalid.", out normalized, out error);
+        Fail($"Provider configuration field '{field.Label}' is invalid: {Expectation(field)}.", out normalized, out error);
+
+    // What the field accepts, so the refusal says how to correct the value.
+    private static string Expectation(ProviderConfigurationFieldDescriptor field) => field.Type switch
+    {
+        ProviderConfigurationFieldType.String =>
+            $"enter 1 to {field.MaximumLength ?? 4_096} characters without leading or trailing spaces",
+        ProviderConfigurationFieldType.HttpUrl =>
+            $"enter an absolute http or https URL of at most {field.MaximumLength ?? ProviderConfig.MaxBaseUrlLength} characters without credentials, query or fragment",
+        ProviderConfigurationFieldType.Integer => (field.Minimum, field.Maximum) switch
+        {
+            ({ } minimum, { } maximum) => $"enter a whole number from {minimum} to {maximum}",
+            ({ } minimum, null) => $"enter a whole number of at least {minimum}",
+            (null, { } maximum) => $"enter a whole number of at most {maximum}",
+            _ => "enter a whole number"
+        },
+        ProviderConfigurationFieldType.Boolean => "send true or false",
+        ProviderConfigurationFieldType.Choice =>
+            $"choose one of {string.Join(", ", field.Options!.Select(option => option.Value))}",
+        _ => throw new InvalidOperationException("Unknown provider configuration field type.")
+    };
 
     private static bool Fail(
         string message,

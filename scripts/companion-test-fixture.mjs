@@ -1,4 +1,4 @@
-// What a browser fixture with no devices serves for the routes the App reads on every page since the
+// What a browser fixture with no devices and no provider outage serves for the routes the App reads on every page since the
 // companion: the shapes of docs/api.md (#nodes, GET /api/https, the binding tool list and an agent's active memory
 // settings), for a Harness with nothing enrolled, HTTPS not managed and active memory at its defaults. A fixture that
 // tests these features serves its own.
@@ -33,6 +33,8 @@ export function companionFixtureBody(pathname, method = 'GET') {
   if (method !== 'GET') return null
   if (pathname === '/api/nodes') return { nodes: [harnessNode], hasActiveDevice: false }
   if (pathname === '/api/https') return unmanagedHttps
+  // Settings marks providers that are down (GET /api/provider-outages) whenever it lists providers: none here.
+  if (pathname === '/api/provider-outages') return []
   if (pathname === '/api/channel-bindings/tools') return bindingToolCatalog
   if (/^\/api\/agents\/[^/]+\/active-memory$/.test(pathname)) return defaultActiveMemoryView
   const selection = /^\/api\/conversations\/([^/]+)\/node-selection$/.exec(pathname)

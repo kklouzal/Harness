@@ -206,6 +206,7 @@ export function App({ session }: { session: AccountSession }) {
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   // Settings manages the shared catalog in full; every section consumes the visible union above.
   const [sharedProviders, setSharedProviders] = useState<ProviderRecord[]>([])
+  const [unavailableDefaultRoles, setUnavailableDefaultRoles] = useState<string[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
   // Each list has its own read generation; only Settings shows a loading state, for the shared catalog it manages.
   const providerLoadGenerationRef = useRef(0)
@@ -407,8 +408,9 @@ export function App({ session }: { session: AccountSession }) {
   })
   const loadSharedProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
-    decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins).providers,
-    setProviders: setSharedProviders, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+    decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins),
+    setProviders: (catalog) => { setSharedProviders(catalog.providers); setUnavailableDefaultRoles(catalog.unavailableDefaultRoles) },
+    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
   })
   const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
@@ -1048,6 +1050,9 @@ export function App({ session }: { session: AccountSession }) {
           providerPlugins={providerPlugins}
           providerStatus={providerStatus}
           providers={sharedProviders}
+          unavailableDefaultRoles={unavailableDefaultRoles}
+          providerOutages={providerOutages}
+          refreshProviderOutages={refreshProviderOutages}
           providersLoading={sharedProvidersLoading}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}

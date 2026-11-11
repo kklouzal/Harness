@@ -235,6 +235,26 @@ public sealed class StableAudioProviderTests
         var noRoute = new FakeGradio(SoundEffectConfig, Wave(2)) { Health = (HttpStatusCode.NotFound, "") };
         Assert.Equal(ProviderHealthState.Reachable, (await noRoute.Transport.GetHealthAsync(Provider(), StableAudioServer.SoundEffects, default)).State);
         Assert.Equal(ProviderHealthState.Unavailable, (await noRoute.Transport.GetHealthAsync(Provider(), StableAudioServer.Music, default)).State);
+        // The music server configured as the sound-effect provider answers /health, but could never make its clips.
+        Assert.Equal(ProviderHealthState.Unavailable, (await ready.Transport.GetHealthAsync(Provider(), StableAudioServer.SoundEffects, default)).State);
+    }
+
+    [Fact]
+    public async Task ConfigurationFailuresSayWhatAnAdministratorCanCheck()
+    {
+        // Not a Gradio server at all: every route answers 404.
+        var elsewhere = new FakeGradio(MusicConfig, Wave(2));
+        var provider = Provider() with { BaseUrl = new Uri("http://192.168.1.50:7862/wrong/") };
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => elsewhere.Transport.GenerateAsync(
+            provider, StableAudioServer.Music, new("Theme", AudioGenerationKind.Music, 2), CancellationToken.None));
+        Assert.Equal("Audio provider's Gradio configuration returned HTTP 404; no audio was generated. "
+            + "An Administrator can check the provider's base URL in Settings → Providers.", error.Message);
+        var refused = new FakeGradio(MusicConfig, Wave(2)) { JoinStatus = HttpStatusCode.Unauthorized };
+        Assert.Equal("Audio provider refused the request with HTTP 401; no audio was generated. "
+            + "An Administrator can check the provider's credential in Settings → Providers.",
+            (await Assert.ThrowsAsync<ProviderUnavailableException>(() => Generate(refused))).Message);
+        Assert.Contains("Medium (music)", StableAudioMusicProviderAdapter.PluginDescriptor.ConfigurationFields.Single().HelpText);
+        Assert.Contains("Small-SFX (sound effects)", StableAudioSoundEffectsProviderAdapter.PluginDescriptor.ConfigurationFields.Single().HelpText);
     }
 
     [Fact]

@@ -383,8 +383,24 @@ internal static class FeatureEndpoints
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
             || isDefaultImageGeneration || isDefaultSkillLearning
             || isDefaultMusicGeneration || isDefaultSoundEffectGeneration || isDefaultReranking || isDefaultFeedbackCuration;
+        // The roles this provider holds, in words, for a refusal that says what to change first.
+        string[] heldRoles =
+        [
+            .. new (bool Held, string Name)[]
+            {
+                (isDefaultChat, "new conversations"), (isDefaultCompaction, "compaction"), (isDefaultMemoryCurator, "memory curation"),
+                (isDefaultGoalLedger, "goal observation"), (isDefaultSkillLearning, "skill learning"),
+                (isDefaultFeedbackCuration, "feedback curation"), (isDefaultEmbedding, "embeddings"), (isDefaultReranking, "reranking"),
+                (isDefaultSpeechToText, "speech to text"), (isDefaultTextToSpeech, "text to speech"),
+                (isDefaultImageGeneration, "image generation"), (isDefaultMusicGeneration, "music generation"),
+                (isDefaultSoundEffectGeneration, "sound effects")
+            }.Where(role => role.Held).Select(role => role.Name)
+        ];
+        var chooseAnother = $"This provider is the default for {string.Join(", ", heldRoles)}. Choose another provider for "
+            + (heldRoles.Length == 1 ? "that role" : "those roles")
+            + (owner is null ? " in Settings → Connections → Default providers" : " in Account → Providers");
         if (!input!.Enabled && isDefault)
-            return Results.Conflict(new { error = "A current default provider cannot be disabled." });
+            return Results.Conflict(new { error = $"{chooseAnother} before disabling it." });
         var descriptor = providerPlugins.Get(input.Type);
         ProviderCredentialChange? credential;
         try
@@ -429,10 +445,7 @@ internal static class FeatureEndpoints
             || (isDefaultFeedbackCuration && !descriptor.Supports(ProviderPurpose.FeedbackCuration, useFor))
             || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
             || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
-            return Results.Conflict(new
-            {
-                error = "The updated provider would no longer support one of its current default purposes."
-            });
+            return Results.Conflict(new { error = $"{chooseAnother} before changing what it is used for." });
 
         var newOrder = await NormalizeProviderOrderAsync(scope, input.DisplayOrder, true, cancellationToken);
         const string moveSql = """
@@ -513,7 +526,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
             if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(2) ? null : reader.GetString(2))))
-                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
+                return Results.Conflict(new { error = PurposeNotServed });
         }
         await using var command = new NpgsqlCommand("""
             INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @id)
@@ -590,7 +603,7 @@ internal static class FeatureEndpoints
             }
             if (!providerPlugins.TryGet(provider.Type, out var descriptor)
                 || !descriptor.Supports(purpose, provider.UseFor))
-                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
+                return Results.Conflict(new { error = PurposeNotServed });
         }
         await using var command = new NpgsqlCommand(
             $"UPDATE provider_defaults SET {column}=@id, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
@@ -602,6 +615,9 @@ internal static class FeatureEndpoints
         afterCommit?.Invoke();
         return Results.NoContent();
     }
+
+    private const string PurposeNotServed =
+        "This provider cannot hold that default: its type, or its Use for setting, does not include the purpose. Change Use for on the provider, or choose another provider.";
 
     private static (string Column, string Role) DefaultColumn(ProviderPurpose purpose) => purpose switch
     {
@@ -659,6 +675,7 @@ internal static class FeatureEndpoints
         ProviderAdapterCatalog providerAdapters,
         INativeProviderMetadata nativeStatuses,
         CurrentIdentity currentIdentity,
+        HttpContext httpContext,
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
@@ -690,10 +707,16 @@ internal static class FeatureEndpoints
                            exception, cancellationToken))
                 { }
             }
+            // A provider that just answered here need not wait for its outage's next scheduled attempt (up to 90 s):
+            // the prober checks now, so runs paused for it resume and the outage list agrees with this answer.
+            if (health.State == ProviderHealthState.Reachable)
+                httpContext.RequestServices.GetService<ProviderOutageTracker>()?.ProviderChanged(providerId);
             return Results.Ok(new
             {
                 providerId,
                 status = health.Status,
+                // Why it is not reachable, for Settings (ProviderHealthStatus.Detail); null otherwise.
+                detail = health.Detail,
                 metadata
             });
         }
@@ -986,7 +1009,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
-                return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+                return Results.Conflict(new { error = ProviderUsage.NotForConversations });
             providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
@@ -1043,7 +1066,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, discoveredProvider.UseFor))
-            return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            return Results.Conflict(new { error = ProviderUsage.NotForConversations });
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
@@ -2641,7 +2664,7 @@ internal static class FeatureEndpoints
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
             cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
-        if (AdmissionFailure(outcome.Status) is { } failure) return failure;
+        if (AdmissionFailure(outcome) is { } failure) return failure;
         return Results.Json(
             await ReadAdmittedTurnAsync(configuration, currentIdentity.User.Id, outcome, cancellationToken),
             statusCode: StatusCodes.Status202Accepted);
@@ -2661,7 +2684,7 @@ internal static class FeatureEndpoints
     }
 
     // The HTTP form of a refused turn admission, shared by turns, command turns and edited turns.
-    internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
+    internal static IResult? AdmissionFailure(ConversationTurnAdmissionOutcome outcome) => outcome.Status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
         ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
@@ -2673,10 +2696,10 @@ internal static class FeatureEndpoints
         {
             error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
         }),
-        ConversationTurnAdmissionStatus.ProviderDisabled => Results.Conflict(new { error = "The selected provider is disabled." }),
-        ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
+        // Names the provider, the cause and the fix (a disabled personal default keeps applying to new conversations).
+        ConversationTurnAdmissionStatus.ProviderDisabled or ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
         {
-            error = "The selected provider does not support Harness chat orchestration."
+            error = outcome.RefusedProvider!.OwnerMessage(outcome.Status)
         }),
         ConversationTurnAdmissionStatus.Busy => Results.Conflict(new
         {

@@ -26,6 +26,9 @@ internal enum ProviderUseFor
 internal static class ProviderUsage
 {
     internal const string ConfigurationKey = "useFor";
+    /// <summary>The refusal a person gets on choosing, for a conversation, a provider that takes none.</summary>
+    internal const string NotForConversations =
+        "This provider is not used for conversations (its type, or its Use for setting in Settings → Providers). Choose another provider.";
     private const string ConversationsValue = "conversations";
     private const string EmbeddingsValue = "embeddings";
     private const string BothValue = "both";
@@ -38,10 +41,19 @@ internal static class ProviderUsage
         ProviderPurpose.GoalLedger, ProviderPurpose.SkillLearning, ProviderPurpose.FeedbackCuration
     ];
 
+    // What each choice means, in the words Settings shows under the field.
+    private const string ConversationsHelp =
+        "Conversations: the model chats; it serves conversations and the background work on a chat model (compaction, memory curation, goals, skill learning, feedback curation).";
+    private const string EmbeddingsHelp =
+        "Embeddings: the model only turns text into vectors for memory search (llama.cpp started with --embeddings); it is never offered for conversations.";
+    private const string BothHelp = "Both: one server does both.";
+    private const string RerankingHelp =
+        "Reranking: the model only scores relevance for active memory (a server started with --reranking) and is used for nothing else.";
+
     /// <summary>The setting on a type that serves conversations and embeddings.</summary>
     internal static readonly ProviderConfigurationFieldDescriptor Field = new(
         ConfigurationKey, "Use for", ProviderConfigurationFieldType.Choice,
-        HelpText: "Conversations: chat and its background work (compaction, memory curation, goals, skill learning). Embeddings: memory search vectors only, for a server started with --embeddings.",
+        HelpText: ConversationsHelp + " " + EmbeddingsHelp + " " + BothHelp,
         Projection: ProviderConfigurationProjection.UseFor,
         Options:
         [
@@ -53,7 +65,7 @@ internal static class ProviderUsage
     /// <summary>The setting on a type that also reranks (llama.cpp): <see cref="Field"/> with Reranking.</summary>
     internal static readonly ProviderConfigurationFieldDescriptor RerankingField = Field with
     {
-        HelpText = "Conversations: chat and its background work (compaction, memory curation, goals, skill learning). Embeddings: memory search vectors only, for a server started with --embeddings. Reranking: active memory's reranker only, for a server started with --reranking.",
+        HelpText = ConversationsHelp + " " + EmbeddingsHelp + " " + BothHelp + " " + RerankingHelp,
         Options = [.. Field.Options!, new(RerankingValue, "Reranking")]
     };
 

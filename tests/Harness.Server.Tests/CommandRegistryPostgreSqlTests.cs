@@ -155,8 +155,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     $"/api/command-templates/{templateId}?expectedRevision=1"), HttpStatusCode.Conflict)).GetProperty("code").GetString());
                 Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(
                     $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
-                Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync(
-                    $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
+                // A template that is already gone says so and what to do, instead of a bare 404.
+                Assert.Contains("no longer exists", (await JsonAsync(await client.DeleteAsync(
+                    $"/api/command-templates/{templateId}?expectedRevision=2"), HttpStatusCode.NotFound)).GetProperty("error").GetString());
                 listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
                 Assert.Equal("workspace", listing.GetProperty("commands").EnumerateArray()
                     .Single(command => command.GetProperty("name").GetString() == "review").GetProperty("source").GetString());

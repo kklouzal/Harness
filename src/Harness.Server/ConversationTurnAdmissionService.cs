@@ -26,7 +26,34 @@ internal sealed record ConversationTurnAdmissionOutcome(
     ConversationTurnAdmissionStatus Status,
     Guid? ConversationId = null,
     Guid? MessageId = null,
-    Guid? RunId = null);
+    Guid? RunId = null,
+    // Set with ProviderDisabled and ProviderUnsupported, for the surface that words the refusal.
+    RefusedConversationProvider? RefusedProvider = null);
+
+/// <summary>
+/// The conversation's provider that admission refused: disabled, or (after its Use for changed) no longer for
+/// conversations. <c>PersonalDefault</c>: it is the owner's own Chat preference, which keeps naming it for new
+/// conversations (harness_effective_chat_provider returns a disabled choice as it is) until the owner chooses another.
+/// </summary>
+internal sealed record RefusedConversationProvider(string Name, bool PersonalDefault)
+{
+    private static string Cause(ConversationTurnAdmissionStatus status) =>
+        status == ConversationTurnAdmissionStatus.ProviderDisabled ? "is disabled" : "is no longer used for conversations";
+
+    /// <summary>The refusal shown to the signed-in owner (web).</summary>
+    internal string OwnerMessage(ConversationTurnAdmissionStatus status) => PersonalDefault
+        ? $"Your default provider {Name} {Cause(status)}. Choose another under Account → Providers, then choose a provider for this conversation or start a new one."
+        : status == ConversationTurnAdmissionStatus.ProviderDisabled
+            ? $"This conversation's provider {Name} is disabled. Choose another provider for this conversation."
+            : $"This conversation's provider {Name} is no longer used for conversations. Choose another provider for this conversation, or ask an Administrator to change its Use for in Settings → Providers.";
+
+    /// <summary>The refusal posted to a bound channel, whose readers need not be the binding's owner.</summary>
+    internal string ChannelMessage(ConversationTurnAdmissionStatus status) =>
+        $"Harness could not accept that message because this conversation's chat provider {Name} {Cause(status)}. "
+        + (PersonalDefault
+            ? "The binding's owner can choose another provider for the binding under Channels, and another default under Account → Providers."
+            : "The binding's owner can choose another provider for the binding under Channels.");
+}
 
 internal sealed class ConversationTurnAdmissionService(
     IConfiguration configuration,
@@ -166,7 +193,8 @@ internal sealed class ConversationTurnAdmissionService(
             return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
             SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM team_members WHERE conversation_id=c.id),
-                p.configuration->>'useFor'
+                p.configuration->>'useFor', p.name,
+                EXISTS(SELECT 1 FROM provider_defaults d WHERE d.owner_user_id=c.owner_user_id AND d.default_chat_provider_id=p.id)
             FROM conversations c
             INNER JOIN providers p
                 ON p.id = c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
@@ -216,6 +244,7 @@ internal sealed class ConversationTurnAdmissionService(
             var enabled = reader.GetBoolean(0);
             var providerType = reader.GetString(1);
             var useFor = ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3));
+            var refused = new RefusedConversationProvider(reader.GetString(4), reader.GetBoolean(5));
             await reader.DisposeAsync();
             if (requestId is not null)
             {
@@ -246,10 +275,10 @@ internal sealed class ConversationTurnAdmissionService(
                 }
             }
             if (!enabled)
-                return new(ConversationTurnAdmissionStatus.ProviderDisabled);
+                return new(ConversationTurnAdmissionStatus.ProviderDisabled, RefusedProvider: refused);
             if (!providerPlugins.TryGet(providerType, out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, useFor))
-                return new(ConversationTurnAdmissionStatus.ProviderUnsupported);
+                return new(ConversationTurnAdmissionStatus.ProviderUnsupported, RefusedProvider: refused);
         }
         if (modelSelection is not null)
         {

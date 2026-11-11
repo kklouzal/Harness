@@ -119,12 +119,19 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderCapabilities.Health | ProviderCapabilities.PromptCaching |
         ProviderCapabilities.StructuredOutput | ProviderCapabilities.FunctionSubmission;
 
+    // llama.cpp and vLLM: Harness appends /v1/... itself, and ProviderConfiguration refuses a base that ends in /v1.
+    internal const string BaseUrlHelp =
+        "The server's address without /v1, for example http://192.168.1.50:8080. Harness adds /v1 and the route itself. Use http or https; put a user name, password or token under Authentication, never in the address, and leave out any query or fragment.";
+    // TensorFold's routes split at /v1 (TensorFoldEndpoint), so it takes the address with or without it.
+    internal const string TensorFoldBaseUrlHelp =
+        "The server's address, with or without /v1: http://192.168.1.50:8888 and http://192.168.1.50:8888/v1 are the same server. Use http or https; put a user name, password or token under Authentication, never in the address, and leave out any query or fragment.";
+
     internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
     [
         new(
             "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
             Required: true,
-            HelpText: "Absolute HTTP(S) endpoint without credentials, query, or fragment.",
+            HelpText: BaseUrlHelp,
             MaximumLength: ProviderConfig.MaxBaseUrlLength,
             Projection: ProviderConfigurationProjection.BaseUrl),
         new(
@@ -195,7 +202,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        return new(await statusProbe.GetStatusAsync(provider, cancellationToken));
+        return await statusProbe.GetStatusAsync(provider, cancellationToken);
     }
 
     public virtual async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(

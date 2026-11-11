@@ -63,8 +63,14 @@ internal static class ProviderDeletion
             {
                 error = "Provider removal details changed. Review the updated preview and confirm again."
             });
-        if (!await FenceSharedAsync(connectionString, providerId, identity.User.Id, preview, cancellationToken))
-            return Results.Conflict(new { error = "This provider's default roles changed. Review the updated preview and confirm again." });
+        switch (await FenceSharedAsync(connectionString, providerId, identity.User.Id, preview, cancellationToken))
+        {
+            case SharedFence.DefaultRolesChanged:
+                return Results.Conflict(new { error = "This provider's default roles changed. Review the updated preview and confirm again." });
+            // Another removal finished between this request's reads and its fence.
+            case SharedFence.ProviderGone:
+                return Results.NotFound();
+        }
 
         var outcome = await retirements.ProcessAsync(providerId, cancellationToken);
         return outcome.Completed
@@ -275,8 +281,9 @@ internal static class ProviderDeletion
         var eligible = replacementId is not null && replacementId != providerId
             && reader.GetBoolean(6) && plugins.TryGet(reader.GetString(7), out var plugin)
             && plugin.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(9) ? null : reader.GetString(9)));
+        // The only role a personal provider can hold is its owner's Chat preference, which Account → Providers changes.
         var blocker = roles.Length > 0
-            ? $"Choose a different default provider for these roles before removal: {string.Join(", ", roles)}."
+            ? "This provider is your default for new chats. Choose another default under Account → Providers, then remove it."
             : active ? "This provider or its conversations have queued or running work. Finish or cancel that work before removal."
             : count > 0 && !eligible ? "Choose an enabled default chat provider before removing this provider's conversation selections."
             : null;
@@ -368,9 +375,11 @@ internal static class ProviderDeletion
             eligible ? replacementModel : null, blocker, ProviderScope.Instance, affected, projects, preferences, retiring, ownersPending);
     }
 
+    private enum SharedFence { Fenced, DefaultRolesChanged, ProviderGone }
+
     // The fence: disabled, marked retiring and recorded, atomically, under the lock every shared-provider edit takes.
     // A retiring provider cannot gain a reference (the union triggers) and queued work on a disabled one does not dispatch.
-    private static async Task<bool> FenceSharedAsync(string connectionString, Guid providerId, Guid requester, ProviderDeletionPreview preview, CancellationToken cancellationToken)
+    private static async Task<SharedFence> FenceSharedAsync(string connectionString, Guid providerId, Guid requester, ProviderDeletionPreview preview, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(connectionString, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -386,12 +395,15 @@ internal static class ProviderDeletion
             """, connection, transaction))
         {
             defaults.Parameters.AddWithValue("id", providerId);
-            if (await defaults.ExecuteScalarAsync(cancellationToken) is true) return false;
+            if (await defaults.ExecuteScalarAsync(cancellationToken) is true) return SharedFence.DefaultRolesChanged;
         }
         await using (var fence = new NpgsqlCommand("""
-            UPDATE providers SET enabled=FALSE, retiring_at=COALESCE(retiring_at, clock_timestamp()) WHERE id=@id AND owner_user_id IS NULL;
+            WITH fenced AS (
+                UPDATE providers SET enabled=FALSE, retiring_at=COALESCE(retiring_at, clock_timestamp())
+                WHERE id=@id AND owner_user_id IS NULL
+                RETURNING id)
             INSERT INTO provider_retirements (provider_id, replacement_provider_id, replacement_model, requested_by_user_id)
-            VALUES (@id, @replacement, @model, @requester)
+            SELECT id, @replacement, @model, @requester FROM fenced
             ON CONFLICT (provider_id) DO UPDATE SET replacement_provider_id=EXCLUDED.replacement_provider_id,
                 replacement_model=EXCLUDED.replacement_model, requested_by_user_id=EXCLUDED.requested_by_user_id, blocker=NULL;
             """, connection, transaction))
@@ -400,10 +412,12 @@ internal static class ProviderDeletion
             fence.Parameters.Add(new NpgsqlParameter("replacement", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = (object?)preview.ReplacementProviderId ?? DBNull.Value });
             fence.Parameters.Add(new NpgsqlParameter("model", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)preview.ReplacementModel ?? DBNull.Value });
             fence.Parameters.AddWithValue("requester", requester);
-            await fence.ExecuteNonQueryAsync(cancellationToken);
+            // No row: a concurrent removal deleted the provider (under this same instance lock), so there is nothing to
+            // fence and the retirement's foreign key must not be reached.
+            if (await fence.ExecuteNonQueryAsync(cancellationToken) == 0) return SharedFence.ProviderGone;
         }
         await transaction.CommitAsync(cancellationToken);
-        return true;
+        return SharedFence.Fenced;
     }
 
     internal static NpgsqlCommand Command(string sql, NpgsqlConnection connection,
@@ -483,11 +497,14 @@ internal sealed class ProviderRetirementProcessor(
     private async Task<Retirement?> ReadAsync(Guid providerId, CancellationToken cancellationToken)
     {
         await using var connection = await SystemDb.OpenAsync(_connectionString, cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        // The replacement approved at the fence counts only while it can still take conversations: enabled, not itself
+        // being removed, and with a Use for that serves them. Otherwise the selections wait for a new approval.
+        await using var command = new NpgsqlCommand($"""
             SELECT r.replacement_provider_id, r.replacement_model
             FROM provider_retirements r
             JOIN providers replacement ON replacement.id=r.replacement_provider_id
             WHERE r.provider_id=@id AND replacement.owner_user_id IS NULL AND replacement.enabled AND replacement.retiring_at IS NULL
+              AND {ProviderUsage.ServesConversationsSql("replacement")}
             UNION ALL
             SELECT NULL, NULL FROM provider_retirements r WHERE r.provider_id=@id
             LIMIT 1

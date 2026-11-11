@@ -3209,7 +3209,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!currentMcpSelection || !selectedConversationId) return null
     const conversationId = selectedConversationId
     return {
-      serverId: name => currentMcpSelection.servers.find(server => server.name === name)?.serverId ?? null,
+      // A server that is off here, or known to offer no resources, would refuse every Attach: offer none.
+      serverId: name => currentMcpSelection.servers.find(server => server.name === name && server.enabled && server.capabilities?.resources !== false)?.serverId ?? null,
       attach: async (serverId, uri) => {
         const attachments = readMcpAttachResult(await api<unknown>(mcpPaths.attachResource(conversationId), jsonRequest({ serverId, uri })))
         stableStageMcpAttachments(conversationId, attachments)

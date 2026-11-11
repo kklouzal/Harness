@@ -1375,6 +1375,8 @@ try {
   const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
   let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
+    // Project names for rule scopes (RulesSettings); this fixture has none.
+    if (request.path === '/api/projects') return { json: [] }
     if (request.path === '/api/rules' && request.method === 'GET') {
       if (!holdRules) return { json: ruleList() }
       holdRules = false

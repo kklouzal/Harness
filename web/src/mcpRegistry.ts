@@ -7,7 +7,7 @@ import { isOneOf } from './jsonValues.ts'
 import {
   badRequestField, browserUrl, capabilities, count, fail, flag, HARNESS_NAME_PATTERN, MAX_MESSAGE, MAX_PROMPT_NAME, MAX_TITLE, MAX_TOOL_NAME, MAX_URL,
   MCP_MAX_TOOL_DESCRIPTION, MCP_SERVER_NAME_PATTERN, optionalText, pattern, readMcpPromptArguments,
-  record, status, text, timestamp, toolKind, UUID_PATTERN,
+  record, status, text, timestamp, toolCount, toolKind, UUID_PATTERN,
   type McpCapabilities, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpPromptArgument,
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
@@ -156,8 +156,9 @@ export type McpTool = McpToolDefinition & {
   lastSeenAt: string
   removedAt: string | null
 }
-/** `POST .../test` and `POST .../refresh`: the server's new status and its tool list. */
-export type McpConnectionResult = { server: McpServer; tools: McpTool[] }
+/** `POST .../test` and `POST .../refresh`: the server's new status and its tool list, and why the attempt failed
+ * (null when it listed the server; a listing can fail on a session that stays connected). */
+export type McpConnectionResult = { server: McpServer; tools: McpTool[]; error: string | null }
 
 export type McpPrompt = {
   /** The server's prompt name. */
@@ -326,7 +327,53 @@ export function readMcpConnectionResult(value: unknown, serverId: string): McpCo
   const body = record(value, 'body')
   const server = readMcpServer(body.server)
   if (server.id !== serverId) fail('server.id')
-  return { server, tools: readTools(body.tools, 'tools') }
+  // Absent from servers older than the field.
+  return { server, tools: readTools(body.tools, 'tools'), error: body.error === undefined ? null : optionalText(body.error, MAX_MESSAGE, 'error') }
+}
+
+/**
+ * What a finished Test or Refresh tells the Administrator: a success notice, or the failure when the server's own
+ * status does not already show it (`lastError`, in the Connection section). A disabled server can be tested; it
+ * stays `disabled`, and its `lastError` is then the failed attempt's.
+ */
+export function mcpConnectionOutcome(kind: 'test' | 'refresh', result: McpConnectionResult): { notice: string | null; error: string | null } {
+  const { server } = result
+  const reached = result.error === null && (server.status === 'connected' || (server.status === 'disabled' && server.lastError === null))
+  if (!reached) return { notice: null, error: result.error !== null && server.lastError === null ? result.error : null }
+  const tools = `${toolCount(listedMcpTools(result.tools).length)} listed`
+  const disabled = server.status === 'disabled' ? ' It stays disabled for every account until you enable it.' : ''
+  return { notice: `${server.name}: ${kind === 'test' ? `connected, ${tools}` : `tool list refreshed, ${tools}`}.${disabled}`, error: null }
+}
+
+/**
+ * What follows a saved server without another click: `test` after a new server or a change to what the connection
+ * uses (URL, transport, authentication, credential, private-network allowance), `sign-in` when that leaves an oauth
+ * server signed out, nothing after any other change. The follow-up reads; the save stays the edit's one revision.
+ */
+export function mcpSaveFollowUp(draft: McpServerDraft, saved: McpServer | null, result: McpServer): 'test' | 'sign-in' | null {
+  const connectionChanged = saved === null || result.url !== saved.url || result.transport !== saved.transport
+    || result.authKind !== saved.authKind || result.allowPrivateNetwork !== saved.allowPrivateNetwork
+    || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
+  if (!connectionChanged) return null
+  return result.oauth !== null && !result.oauth.signedIn ? 'sign-in' : 'test'
+}
+
+/** The notice for a saved server. A following test replaces it with `mcpSavedTestOutcome` when it ends. */
+export function mcpSavedNotice(created: boolean, server: McpServer, followUp: 'test' | 'sign-in' | null): string {
+  const saved = created ? `${server.name} added.` : `${server.name}: settings saved.`
+  if (followUp === 'test') return saved
+  if (followUp === 'sign-in') return server.oauth?.redirectUri == null ? `${saved} Sign-in is unavailable; the Sign-in section below says why.`
+    : `${saved} Sign in below to ${created ? 'list' : 'use'} its tools.`
+  return created ? `${saved} Test the connection to list its tools.` : saved
+}
+
+/** The outcome of the test that follows a save: the save is confirmed either way, and a failed test says why. */
+export function mcpSavedTestOutcome(created: boolean, result: McpConnectionResult): { notice: string; error: string | null } {
+  const { server } = result
+  const saved = created ? `${server.name} added.` : `${server.name}: settings saved.`
+  const outcome = mcpConnectionOutcome('test', result)
+  if (outcome.notice !== null) return { notice: `${saved} Connection test: ${outcome.notice.slice(server.name.length + 2)}`, error: null }
+  return { notice: saved, error: outcome.error ?? `The connection test failed${server.lastError ? `: ${server.lastError}` : '.'} Check the URL and authentication below, then test again.` }
 }
 
 /** `POST .../oauth/start`. All three flow fields are set together; null means the server connected without a browser step. */
@@ -624,6 +671,10 @@ export function withMcpToolEnabled(draft: McpSelectionDraft, server: McpConversa
   const current = entry(draft, server)
   return { ...draft, [server.serverId]: { ...current, tools: { ...current.tools, [tool.name]: enabled } } }
 }
+/** An Administrator disabled or removed the server: nothing of it can be switched on (the server refuses it);
+ * switching off always works. */
+export const mcpServerFenced = (server: McpConversationServer) => server.status === 'disabled'
+
 /** The per-server "All" and "None" shortcuts: every listed tool's checkbox. */
 export function withAllMcpTools(draft: McpSelectionDraft, server: McpConversationServer, enabled: boolean): McpSelectionDraft {
   return { ...draft, [server.serverId]: { ...entry(draft, server), tools: Object.fromEntries(server.tools.map(tool => [tool.name, enabled])) } }
@@ -642,14 +693,19 @@ export function mcpSelectionTotals(draft: McpSelectionDraft, selection: McpConve
   }, { enabledTools: 0, tokenEstimate: 0 })
 }
 
-/** The partial `PUT /api/conversations/{id}/mcp` body: changed servers with their changed tools, or null when unchanged. */
+/**
+ * The partial `PUT /api/conversations/{id}/mcp` body: changed servers with their changed tools, or null when unchanged.
+ * `enabled` is sent only when the switch changed: the server refuses `enabled: true` for a server an Administrator
+ * disabled or removed, and unchecking one of its tools must still work.
+ */
 export function mcpSelectionChanges(selection: McpConversationSelection, draft: McpSelectionDraft):
-  { servers: Array<{ serverId: string; enabled: boolean; tools: Array<{ name: string; enabled: boolean }> }> } | null {
+  { servers: Array<{ serverId: string; enabled?: boolean; tools: Array<{ name: string; enabled: boolean }> }> } | null {
   const servers = selection.servers.flatMap(server => {
     const enabled = mcpDraftServerEnabled(draft, server)
     const tools = server.tools.filter(tool => mcpDraftToolEnabled(draft, server, tool) !== tool.enabled)
       .map(tool => ({ name: tool.name, enabled: !tool.enabled }))
-    return enabled !== server.enabled || tools.length > 0 ? [{ serverId: server.serverId, enabled, tools }] : []
+    return enabled !== server.enabled || tools.length > 0
+      ? [{ serverId: server.serverId, ...(enabled !== server.enabled ? { enabled } : {}), tools }] : []
   })
   return servers.length > 0 ? { servers } : null
 }
