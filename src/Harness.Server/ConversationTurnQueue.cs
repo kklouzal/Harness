@@ -351,12 +351,14 @@ internal sealed class ConversationTurnQueueService(
 
     /// <summary>
     /// For the deletion of a conversation that has messages waiting (DELETE /api/conversations/{id}?discardQueue=true):
-    /// stops its active run and discards everything pending behind it (the queued messages, and steering not yet
-    /// delivered) in one commit under the run's row lock, so that run's end sends nothing and the conversation is idle.
-    /// False, with nothing changed, when no message is queued: an active run alone refuses deletion as before. The
-    /// files the discarded messages held are staged files of the conversation again until it is deleted.
+    /// stops its active run and keeps everything pending behind it unsent, in one commit under the run's row lock
+    /// (<see cref="RunSteeringStore.HoldSetting"/>), so that run's end sends nothing and the conversation is idle.
+    /// Nothing is discarded here: the deletion's own commit takes the queue with the conversation, and a deletion that
+    /// is then refused leaves every message waiting (listed as held, <see cref="ReadHoldAsync"/>), for the retry or for
+    /// the person. Steering not yet delivered joins the queue, so it is listed and removable like the rest. False,
+    /// with nothing changed, when no run is active or no message is queued: an active run alone refuses deletion.
     /// </summary>
-    internal async Task<bool> StopAndDiscardAsync(Guid ownerUserId, Guid conversationId,
+    internal async Task<bool> StopAndHoldAsync(Guid ownerUserId, Guid conversationId,
         RunCancellationCoordinator cancellationCoordinator, CancellationToken cancellationToken)
     {
         Guid runId;
@@ -377,18 +379,23 @@ internal sealed class ConversationTurnQueueService(
                 runId = active;
             }
             // Under the lock: rows still pending on this run are exactly what its end would send.
-            await using (var discard = new NpgsqlCommand("""
-                WITH discarded AS (
-                    DELETE FROM run_steering_requests
-                    WHERE run_id=@run AND delivery_status='pending' AND disposition IN ('queued','boundary')
+            await using (var keep = new NpgsqlCommand($"""
+                WITH held AS (
+                    UPDATE run_steering_requests SET disposition='queued'
+                    WHERE run_id=@run AND delivery_status='pending' AND disposition='boundary'
                       AND EXISTS (SELECT 1 FROM run_steering_requests waiting
-                          WHERE waiting.run_id=@run AND waiting.disposition='queued' AND waiting.delivery_status='pending')
+                          WHERE waiting.conversation_id=@conversation AND waiting.disposition='queued'
+                            AND waiting.delivery_status='pending')
                     RETURNING 1)
-                SELECT count(*) FROM discarded;
+                SELECT EXISTS (SELECT 1 FROM run_steering_requests waiting
+                        WHERE waiting.conversation_id=@conversation AND waiting.disposition='queued'
+                          AND waiting.delivery_status='pending'),
+                    (SELECT count(*) FROM held), set_config('{RunSteeringStore.HoldSetting}', 'on', true);
                 """, connection, transaction))
             {
-                discard.Parameters.AddWithValue("run", runId);
-                if ((long)(await discard.ExecuteScalarAsync(cancellationToken))! == 0) return false;
+                keep.Parameters.AddWithValue("run", runId);
+                keep.Parameters.AddWithValue("conversation", conversationId);
+                if (await keep.ExecuteScalarAsync(cancellationToken) is not true) return false;
             }
             // The user's Stop, as POST /api/runs/{id}/cancel records it.
             if (await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, ownerUserId, runId,
