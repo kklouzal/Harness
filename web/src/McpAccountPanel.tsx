@@ -113,6 +113,8 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
       const text = failureText(failure, fallback)
       if (failure instanceof ApiError && failure.status === 400) setFieldError(text)
       else setNotice({ text, failed: true })
+      // The server changed under this row (its revision is stale): read it again, so the next save is made against what is there now.
+      if (failure instanceof ApiError && failure.status === 409) onReload()
     } finally { setBusy(false) }
   }
 
@@ -123,7 +125,7 @@ function McpAccountServerRow({ server, request, onChanged, onReload }: {
     // Write-only: the typed values leave the page with the request, whatever its outcome.
     setToken(''); setHeaders(current => current.map(header => ({ ...header, value: '' })))
     void run(async () => {
-      onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountCredential(server.serverId), jsonRequest(built.body, 'PUT')), server.serverId))
+      onChanged(readMcpAccountServerResult(await request<unknown>(mcpPaths.accountCredential(server.serverId), jsonRequest({ ...built.body, expectedRevision: server.revision }, 'PUT')), server.serverId))
       setEditing(false); setHeaders(emptyCredentialHeaders())
       setNotice({ text: `Your ${noun(server)} for ${server.name} ${configured ? 'was replaced' : 'is saved'}. Your agents use it from their next call.`, failed: false })
     }, 'Your credential was not saved.')

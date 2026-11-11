@@ -349,8 +349,12 @@ internal static class McpEndpoints
             await HandleAsync(context, async () =>
             {
                 using var body = await ReadBodyAsync(context, token);
-                Fields(body.RootElement, ["headers", "token"]);
-                await store.SaveAccountCredentialAsync(identity.User.Id, id,
+                Fields(body.RootElement, ["headers", "token", "expectedRevision"]);
+                // The revision of the server the account saw (the account view's `revision`): a stale one stores nothing.
+                if (!body.RootElement.TryGetProperty("expectedRevision", out var revision) || revision.ValueKind != JsonValueKind.Number
+                    || !revision.TryGetInt64(out var expected) || expected <= 0)
+                    throw McpException.InvalidField("expectedRevision", "expectedRevision is required.");
+                await store.SaveAccountCredentialAsync(identity.User.Id, id, expected,
                     StringMap(body.RootElement, "headers", "headers", "headers must be an object of strings."),
                     NullableString(body.RootElement, "token"), token);
                 // The fence comes first, as for a server change: the old credential's session must not stay open.
@@ -427,6 +431,8 @@ internal static class McpEndpoints
             name = server.Config.Name,
             authKind = server.Config.AuthKind,
             enabled = server.Config.Enabled,
+            // What a credential save names as expectedRevision: the server as this account saw it.
+            revision = server.Config.Revision,
             credential = new
             {
                 configured = own is not null,

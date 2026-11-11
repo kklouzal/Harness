@@ -72,7 +72,7 @@ const withPerAccountServers = (state) => {
 /** The signed-in account's own credential state for a per-account server, as `/api/account/mcp-credentials` returns it. */
 function accountServer(state, item) {
   const own = state.own[item.id] ?? null
-  return { serverId: item.id, name: item.name, authKind: item.authKind, enabled: item.enabled,
+  return { serverId: item.id, name: item.name, authKind: item.authKind, enabled: item.enabled, revision: item.revision,
     credential: { configured: own !== null, headerNames: own?.headerNames ?? [], updatedAt: own?.updatedAt ?? null },
     oauth: item.authKind !== 'oauth' ? null : { signedIn: own !== null, issuer: own ? 'https://auth.desk.example' : null, scope: own ? 'tickets:read' : null,
       expiresAt: own ? '2026-10-26T10:40:00.000Z' : null, unavailableReason: null, pendingFlow: state.ownPending[item.id] ?? null, stepUpScope: null },
@@ -351,6 +351,9 @@ async function route(state, request) {
     if (!current) return json({ error: 'No MCP server with per-account credentials has this id.', code: 'server_not_found' }, 404)
     if (!tail && method === 'PUT') {
       const request = body()
+      // A save names the revision the account saw; one made against an earlier revision stores nothing.
+      if (request.expectedRevision !== current.revision)
+        return json({ error: `An Administrator changed MCP server '${current.name}' while you were entering your credential, so nothing was saved. Reload, check it is still the service you mean, and enter it again.`, code: 'revision_conflict' }, 409)
       if (typeof request.token === 'string' && request.token.includes('refused'))
         return json({ error: 'A bearer server needs a token of printable ASCII characters without spaces.', code: 'invalid_request', field: 'token' }, 400)
       state.own[id] = { headerNames: request.headers ? Object.keys(request.headers) : [], updatedAt: stamp(41) }
@@ -1576,11 +1579,20 @@ try {
       await row.getByLabel('Your token').fill('refused-token')
       await row.getByRole('button', { name: 'Save token' }).click()
       await row.getByText('A bearer server needs a token of printable ASCII characters without spaces.').waitFor()
+      // An Administrator changed the server while the token was being typed: nothing is saved, the row is read again,
+      // and the next save is made against the server as it is now.
+      state.servers.find(item => item.id === tickets).revision++
+      const reread = page.waitForResponse(response => new URL(response.url()).pathname === '/api/account/mcp-credentials' && response.request().method() === 'GET')
+      await row.getByLabel('Your token').fill(OWN_SECRET)
+      await row.getByRole('button', { name: 'Save token' }).click()
+      await row.getByText(/^An Administrator changed MCP server 'tickets' while you were entering your credential, so nothing was saved\./).waitFor()
+      await reread
+      assert.equal(await row.getByLabel('Your token').inputValue(), '', 'the refused token does not stay on the page')
       await row.getByLabel('Your token').fill(OWN_SECRET)
       await row.getByRole('button', { name: 'Save token' }).click()
       await row.getByText('Your token for tickets is saved. Your agents use it from their next call.').waitFor()
       await row.locator('.status-chip', { hasText: 'Credential saved' }).waitFor()
-      assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/account/mcp-credentials/${tickets}`).at(-1).body, { token: OWN_SECRET })
+      assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/account/mcp-credentials/${tickets}`).at(-1).body, { token: OWN_SECRET, expectedRevision: 2 })
       assert.equal(await row.locator('input').count(), 0, 'the saved token is not shown or prefilled')
       await row.getByRole('button', { name: 'Replace your token for tickets' }).click()
       assert.equal(await row.getByLabel('New token').inputValue(), '')

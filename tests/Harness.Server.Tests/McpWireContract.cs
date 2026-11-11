@@ -167,8 +167,9 @@ internal static partial class McpWireContract
     /// </summary>
     internal static void AccountServer(JsonElement server, string path = "server")
     {
-        Assert.Equal(new[] { "serverId", "name", "authKind", "enabled", "credential", "oauth", "status", "lastError" }.Order(),
+        Assert.Equal(new[] { "serverId", "name", "authKind", "enabled", "revision", "credential", "oauth", "status", "lastError" }.Order(),
             server.EnumerateObject().Select(property => property.Name).Order());
+        Assert.True(Field(server, "revision", path).TryGetInt64(out var revision) && revision > 0, $"{path}.revision");
         Match(server, "serverId", path, Uuid());
         Match(server, "name", path, ServerName());
         var authKind = Field(server, "authKind", path).GetString();

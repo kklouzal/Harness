@@ -1187,7 +1187,7 @@ test('a conversation’s per-account server says whether this account signed in;
 })
 
 const accountServer = (overrides: Record<string, unknown> = {}) => ({
-  serverId: id(1), name: 'tickets', authKind: 'bearer', enabled: true, credential: { configured: false, headerNames: [], updatedAt: null }, oauth: null,
+  serverId: id(1), name: 'tickets', authKind: 'bearer', enabled: true, revision: 3, credential: { configured: false, headerNames: [], updatedAt: null }, oauth: null,
   status: 'sign_in_required', lastError: 'MCP server \'tickets\' needs your own credential (Account → MCP servers).', ...overrides,
 })
 const accountOAuth = (overrides: Record<string, unknown> = {}) => ({ signedIn: false, issuer: null, scope: null, expiresAt: null, unavailableReason: null,
@@ -1203,6 +1203,9 @@ test('an account’s own credential view is decoded strictly and never carries a
     oauth: accountOAuth({ signedIn: true, issuer: 'https://auth.example', scope: 'read', expiresAt: stamp }), status: 'connected', lastError: null }))
   assert.equal(signedIn.oauth!.issuer, 'https://auth.example')
   assert.throws(() => readMcpAccountServer(accountServer({ authKind: 'none' })), /authKind/)
+  // The revision a credential save is made against.
+  assert.equal(readMcpAccountServer(accountServer()).revision, 3)
+  assert.throws(() => readMcpAccountServer(accountServer({ revision: undefined })), /revision/)
   assert.throws(() => readMcpAccountServer(accountServer({ credential: { configured: false, headerNames: ['X-Api-Key'], updatedAt: null } })), /headerNames/)
   assert.throws(() => readMcpAccountServer(accountServer({ oauth: accountOAuth() })), /oauth/)
   assert.throws(() => readMcpAccountServer(accountServer({ authKind: 'oauth', oauth: accountOAuth({ signedIn: true }) })), /signedIn/)

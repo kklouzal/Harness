@@ -727,12 +727,21 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private static McpException NotPerAccount() =>
         new("server_not_found", "No MCP server with per-account credentials has this id.");
 
-    /// <summary>Saves the account's own static credential (headers or bearer token) for a per-account server, replacing any before it.</summary>
-    internal async Task<McpAccountCredentialSummary> SaveAccountCredentialAsync(Guid owner, Guid serverId,
+    /// <summary>
+    /// Saves the account's own static credential (headers or bearer token) for a per-account server, replacing any before
+    /// it, only while the server is still the revision the account saw when it entered the credential
+    /// (<paramref name="expectedRevision"/>). A save that waited behind an Administrator's edit reads the edited row
+    /// here and is refused: a new address deletes every account's credential, and one typed for the old address must
+    /// not be stored for the new one.
+    /// </summary>
+    internal async Task<McpAccountCredentialSummary> SaveAccountCredentialAsync(Guid owner, Guid serverId, long expectedRevision,
         IReadOnlyDictionary<string, string>? headers, string? bearer, CancellationToken token)
     {
         await using var ownerDb = await BeginAsync(owner, token);
         var server = await LockAccountServerAsync(ownerDb, serverId, token) ?? throw NotPerAccount();
+        if (server.Revision != expectedRevision)
+            throw new McpException("revision_conflict",
+                $"An Administrator changed MCP server '{server.Name}' while you were entering your credential, so nothing was saved. Reload, check it is still the service you mean, and enter it again.");
         if (server.AuthKind == McpAuthKinds.OAuth)
             throw new McpException("not_static", $"MCP server '{server.Name}' uses OAuth: sign in instead of entering a token.");
         var credential = ValidateStatic(server.AuthKind, headers, bearer, "");

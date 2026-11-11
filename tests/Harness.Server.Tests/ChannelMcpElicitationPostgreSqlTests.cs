@@ -317,7 +317,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     var server = (await mcp.CreateServerAsync(other.Id, new("chanown", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
                         null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token)).Config;
                     // Another account has a credential and lists the server's tools with it; the binding's owner has none yet.
-                    await mcp.SaveAccountCredentialAsync(other.Id, server.Id, null, "other-token-0001", token);
+                    await mcp.SaveAccountCredentialAsync(other.Id, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "other-token-0001", token);
                     await connections.TestAsync(server, other.Id, token);
                     await SqlAsync("""
                         INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
@@ -356,7 +356,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     Assert.Equal("[]", without.Tools);
                     await SqlAsync("UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@id", ("id", without.Run));
 
-                    await mcp.SaveAccountCredentialAsync(fixture.OwnerId, server.Id, null, "owner-token-0001", token);
+                    await mcp.SaveAccountCredentialAsync(fixture.OwnerId, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "owner-token-0001", token);
                     var with = await RunOfAsync("second-own");
                     Assert.Contains("chanown__echo", with.Tools, StringComparison.Ordinal);
                     // The run's call, as RunWorker makes it: with the run's owner.

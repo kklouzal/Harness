@@ -287,6 +287,9 @@ export type McpAccountServer = {
   name: string
   authKind: Exclude<McpAuthKind, 'none'>
   enabled: boolean
+  /** The server's revision as this view saw it: a credential save names it, and one entered for an earlier revision
+   * (an Administrator changed the server meanwhile) is refused. */
+  revision: number
   /** This account's own credential: whether one is stored, its header names (static headers) and when it was entered. */
   credential: { configured: boolean; headerNames: string[]; updatedAt: string | null }
   /** This account's own sign-in; null unless authKind is oauth. */
@@ -329,6 +332,7 @@ export function readMcpAccountServer(value: unknown, path = 'server'): McpAccoun
     name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
     authKind,
     enabled: flag(s.enabled, `${path}.enabled`),
+    revision: count(s.revision, `${path}.revision`),
     credential: { configured, headerNames, updatedAt: optionalTimestamp(credential.updatedAt, `${path}.credential.updatedAt`) },
     oauth,
     status: status(s.status, `${path}.status`),

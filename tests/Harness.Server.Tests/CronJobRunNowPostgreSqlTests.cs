@@ -81,7 +81,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var server = (await mcp.CreateServerAsync(other.Id, new("cronown", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
                 null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token)).Config;
             // Another account has a credential and lists the server's tools with it; the job's owner has none yet.
-            await mcp.SaveAccountCredentialAsync(other.Id, server.Id, null, "other-token-0001", token);
+            await mcp.SaveAccountCredentialAsync(other.Id, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "other-token-0001", token);
             await connections.TestAsync(server, other.Id, token);
 
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
@@ -124,7 +124,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.Equal("[]", without.Tools);
             await SetRunTerminal(connectionString, without.Run);
 
-            await mcp.SaveAccountCredentialAsync(owner.Id, server.Id, null, "owner-token-0001", token);
+            await mcp.SaveAccountCredentialAsync(owner.Id, server.Id, (await mcp.GetConfigAsync(server.Id, token))!.Revision, null, "owner-token-0001", token);
             var with = await OccurrenceAsync();
             Assert.Contains("cronown__echo", with.Tools, StringComparison.Ordinal);
             // The run's call, as RunWorker makes it: with the run's owner.

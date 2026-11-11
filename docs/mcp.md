@@ -62,6 +62,8 @@ With one shared credential, every account's agents act on the remote service as 
 | While per account: a new URL, another `authKind`, or a replaced or removed OAuth client | Every account's own credential for the server: a personal credential is only sent where, and as what, its owner entered it for. |
 | The server is removed, or an account is deleted | That server's, or that account's, credentials (the foreign keys cascade; a removed server's tombstone clears them in the same transaction). |
 
+A credential belongs to the server as its owner saw it. A save names the server's revision (`expectedRevision`, from the account's own view) and is refused with `revision_conflict` when an Administrator has changed the server since, also when the save was already waiting behind that edit: a token typed for the old address is never stored for the new one. A browser sign-in is bound to the revision it started under in the same way (`sign_in_stale`). The account's page reads the server again and the credential is entered once more.
+
 A disabled account keeps its credentials (it has no sessions and no runs); deleting it removes them.
 
 ## OAuth

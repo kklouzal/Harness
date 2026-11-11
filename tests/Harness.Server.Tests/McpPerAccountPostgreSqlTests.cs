@@ -131,7 +131,15 @@ public sealed class McpPerAccountPostgreSqlTests
     }
 
     private static async Task SaveTokenAsync(HttpClient client, Guid server, string token) =>
-        McpWireContract.AccountServer((await JsonAsync(await client.PutAsJsonAsync($"{Credentials}/{server}", new { token }), HttpStatusCode.OK)).GetProperty("server"));
+        McpWireContract.AccountServer((await JsonAsync(await PutTokenAsync(client, server, token), HttpStatusCode.OK)).GetProperty("server"));
+
+    /// <summary>The account's save of its own token, made against the server revision its own view shows (1 for a server that view does not list).</summary>
+    private static async Task<HttpResponseMessage> PutTokenAsync(HttpClient client, Guid server, string token)
+    {
+        var listed = (await JsonAsync(await client.GetAsync(Credentials), HttpStatusCode.OK)).GetProperty("servers").EnumerateArray()
+            .Where(item => item.GetProperty("serverId").GetGuid() == server).Select(item => item.GetProperty("revision").GetInt64()).ToArray();
+        return await client.PutAsJsonAsync($"{Credentials}/{server}", new { token, expectedRevision = listed.Length == 1 ? listed[0] : 1 }, Token);
+    }
 
     private static Task<string> RunToolsAsync(CurrentUser owner, Guid conversation) =>
         ScalarAsync<string>("SELECT harness_mcp_run_tools(@owner, @c)::text", ("owner", owner.Id), ("c", conversation));
@@ -287,9 +295,9 @@ public sealed class McpPerAccountPostgreSqlTests
         // A User reaches its own credential routes and none of the configuration; bad input names its field.
         Assert.Equal(HttpStatusCode.Forbidden, (await aliceClient.GetAsync($"/api/mcp/servers/{id}", Token)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await aliceClient.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }, Token)).StatusCode);
-        var invalid = await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "has space" }), HttpStatusCode.BadRequest);
+        var invalid = await JsonAsync(await PutTokenAsync(aliceClient, id, "has space"), HttpStatusCode.BadRequest);
         Assert.Equal("token", invalid.GetProperty("field").GetString());
-        Assert.Equal(HttpStatusCode.NotFound, (await aliceClient.PutAsJsonAsync($"{Credentials}/{Guid.NewGuid()}", new { token = "x-token-0001" }, Token)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await PutTokenAsync(aliceClient, Guid.NewGuid(), "x-token-0001")).StatusCode);
         Assert.Equal(HttpStatusCode.Unauthorized, (await factory.CreateClient().GetAsync(Credentials, Token)).StatusCode);
     }
 
@@ -318,7 +326,7 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.False((await connections.CallAsync(shared, alice.Id, "echo", Echo, null, null, Token)).IsError);
         AssertOnly(reference, "Bearer shared-token-0001");
         // An account cannot enter its own credential for a shared server.
-        Assert.Equal(HttpStatusCode.NotFound, (await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0001" }, Token)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await PutTokenAsync(aliceClient, id, "alice-token-0001")).StatusCode);
 
         // To per-account, one revision: the shared credential is deleted, every session closes, and nothing falls back to it.
         var switched = await UpdateAsync(adminClient, id, new { credentialMode = "per_account" });
@@ -341,7 +349,7 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Equal(0L, await SharedRowsAsync(id));
 
         // The account's own credential then serves its calls.
-        await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0001" }), HttpStatusCode.OK);
+        await JsonAsync(await PutTokenAsync(aliceClient, id, "alice-token-0001"), HttpStatusCode.OK);
         Assert.False((await connections.CallAsync(perAccount, alice.Id, "echo", Echo, null, null, Token)).IsError);
         AssertOnly(reference, "Bearer alice-token-0001");
 
@@ -354,7 +362,7 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() => connections.CallAsync(moved, alice.Id, "echo", Echo, null, null, Token))).Code);
         Assert.Empty(Received(elsewhere));
         await UpdateAsync(adminClient, id, new { url = reference.Url.AbsoluteUri });
-        await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0002" }), HttpStatusCode.OK);
+        await JsonAsync(await PutTokenAsync(aliceClient, id, "alice-token-0002"), HttpStatusCode.OK);
         Assert.Equal(1L, await AccountRowsAsync(id));
 
         // Back to shared, with its credential in the same edit: every account's own credential is deleted and all use the shared one.
@@ -368,7 +376,7 @@ public sealed class McpPerAccountPostgreSqlTests
 
         // Removing a per-account server deletes its accounts' credentials with it.
         await UpdateAsync(adminClient, id, new { credentialMode = "per_account" });
-        await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0003" }), HttpStatusCode.OK);
+        await JsonAsync(await PutTokenAsync(aliceClient, id, "alice-token-0003"), HttpStatusCode.OK);
         Assert.Equal(1L, await AccountRowsAsync(id));
         Assert.Equal(HttpStatusCode.NoContent, (await adminClient.DeleteAsync($"/api/mcp/servers/{id}", Token)).StatusCode);
         Assert.Equal(0L, await AccountRowsAsync(id));
@@ -561,6 +569,105 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Empty(await PromptsAsync(alice, aliceConversation.Id));
         // The conversation's view names what the account enters: a credential here (a token), not a sign-in.
         Assert.Equal("credential", (await SelectionServerAsync(aliceClient, aliceConversation.Id, id)).GetProperty("ownCredentialKind").GetString());
+    }
+
+    // A credential is entered for the server the account saw. A save that waits behind an Administrator's edit (here a
+    // new address, which deletes every account's credential) reads the edited server when it resumes and must store
+    // nothing: otherwise a token typed for the old address would be kept for, and sent to, the new one. A sign-in that
+    // was started before an edit is refused in the same way.
+    [PostgreSqlFact]
+    public async Task ACredentialEnteredForAnEarlierRevisionOfTheServerIsNotStored()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var alice = await AccountAsync("pa-alice", AccountRoles.User);
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("echo")];
+        await using var factory = Host(admin, alice);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        var id = await ServerAsync(adminClient, reference.Url, "moving", "bearer");
+        var seen = (await OwnAsync(aliceClient, id)).GetProperty("revision").GetInt64();
+        Assert.Equal((await ServerViewAsync(adminClient, id)).GetProperty("revision").GetInt64(), seen);
+        Task<long> RowsAsync() => ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id", ("id", id));
+
+        // The barrier: an Administrator's edit holds the server's row, as McpStore.UpdateServerAsync does.
+        Task<HttpResponseMessage> saving;
+        await using (var edit = new NpgsqlConnection(Cs))
+        {
+            await edit.OpenAsync(Token);
+            await using var transaction = await edit.BeginTransactionAsync(Token);
+            await using (var hold = new NpgsqlCommand("SELECT 1 FROM mcp_servers WHERE id=@id FOR UPDATE", edit, transaction))
+            {
+                hold.Parameters.AddWithValue("id", id);
+                await hold.ExecuteScalarAsync(Token);
+            }
+            saving = aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0001", expectedRevision = seen }, Token);
+            await using (var blocked = new NpgsqlCommand(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", edit, transaction))
+            {
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
+                while (await blocked.ExecuteScalarAsync(Token) is not true)
+                {
+                    Assert.True(DateTime.UtcNow < deadline, "The save never waited on the server's row.");
+                    Assert.False(saving.IsCompleted);
+                    await Task.Delay(20, Token);
+                }
+            }
+            // The edit moves the server and clears every account's credential, in its one transaction.
+            await using (var move = new NpgsqlCommand("""
+                UPDATE mcp_servers SET url='https://moved.example/mcp', revision=revision+1, credential_generation=credential_generation+1 WHERE id=@id;
+                SELECT harness_mcp_clear_account_credentials(@id);
+                """, edit, transaction))
+            {
+                move.Parameters.AddWithValue("id", id);
+                await move.ExecuteNonQueryAsync(Token);
+            }
+            await transaction.CommitAsync(Token);
+        }
+        using (var answer = await saving)
+        {
+            var refused = await JsonAsync(answer, HttpStatusCode.Conflict);
+            Assert.Equal("revision_conflict", refused.GetProperty("code").GetString());
+            Assert.Contains("nothing was saved", refused.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        Assert.Equal(0L, await RowsAsync());
+        Assert.False((await OwnAsync(aliceClient, id)).GetProperty("credential").GetProperty("configured").GetBoolean());
+
+        // Without the revision the save is refused outright; with the current one it is stored.
+        var missing = await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0001" }, Token), HttpStatusCode.BadRequest);
+        Assert.Equal("expectedRevision", missing.GetProperty("field").GetString());
+        await JsonAsync(await aliceClient.PutAsJsonAsync($"{Credentials}/{id}", new { token = "alice-token-0001", expectedRevision = seen }, Token), HttpStatusCode.Conflict);
+        Assert.Equal(0L, await RowsAsync());
+        await SaveTokenAsync(aliceClient, id, "alice-token-0002");
+        Assert.Equal(1L, await RowsAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task ASignInStartedBeforeAnAdministratorsEditStoresNothing()
+    {
+        var admin = await AccountAsync("pa-admin", AccountRoles.Administrator);
+        var alice = await AccountAsync("pa-alice", AccountRoles.User);
+        await using var fixture = await Protected.StartAsync();
+        await using var factory = Host(admin, alice);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        var id = await ServerAsync(adminClient, fixture.Server.Url, "desk-moving", "oauth");
+        var store = factory.Services.GetRequiredService<McpStore>();
+        var before = (await store.GetConfigAsync(id, Token))!;
+
+        // Alice has approved at the authorization server; before her browser arrives, an Administrator edits the server.
+        var arrived = await StartAsync(aliceClient, id);
+        await UpdateAsync(adminClient, id, new { connectTimeoutSeconds = 11 });
+        using (var page = await aliceClient.GetAsync("/api/mcp/oauth/callback" + arrived.Query, Token))
+            Assert.Equal(HttpStatusCode.Conflict, page.StatusCode);
+        var pasted = await JsonAsync(await aliceClient.PostAsJsonAsync($"{Credentials}/{id}/oauth/complete",
+            new { callbackUrl = Redirect + arrived.Query }), HttpStatusCode.Conflict);
+        Assert.Equal("sign_in_stale", pasted.GetProperty("code").GetString());
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id", ("id", id)));
+        // The store refuses tokens of a sign-in made against the earlier revision, whatever reached it.
+        var tokens = new McpOAuthTokens("access-stale", "Bearer", "refresh-stale", 3600, "mcp:read", DateTimeOffset.UtcNow, "client", null, "none", fixture.Authorization.Issuer);
+        Assert.Null(await store.InstallSignInAsync(id, alice.Id, before.Revision, 0, alice.Id, tokens, Token));
+        Assert.Equal(0L, await ScalarAsync<long>("SELECT count(*) FROM mcp_account_credentials WHERE server_id=@id", ("id", id)));
     }
 
     [PostgreSqlFact]

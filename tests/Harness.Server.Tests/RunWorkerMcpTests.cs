@@ -246,7 +246,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var row = await store.CreateServerAsync(with.UserId, new("own", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
                     null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token);
                 var id = row.Config.Id;
-                await store.SaveAccountCredentialAsync(with.UserId, id, null, "with-token-0001", token);
+                await store.SaveAccountCredentialAsync(with.UserId, id, (await store.GetConfigAsync(id, token))!.Revision, null, "with-token-0001", token);
                 // Listing and publishing uses the acting account's own credential too.
                 await connections.TestAsync(row.Config, with.UserId, token);
                 var server = (await store.GetConfigAsync(id, token))!;
@@ -268,7 +268,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("[]", await SnapshotAsync(bare.Id));
                 // The other account enters one afterwards: the claimed run keeps its snapshot, and that token must never
                 // appear on the first account's calls below.
-                await store.SaveAccountCredentialAsync(without.UserId, id, null, "without-token-0001", token);
+                await store.SaveAccountCredentialAsync(without.UserId, id, (await store.GetConfigAsync(id, token))!.Revision, null, "without-token-0001", token);
 
                 var claim = (await RunWorker.ClaimForOwnerAsync(with.ConnectionString, with.UserId, token, null, null, null))!;
                 Assert.Equal(with.RunId, claim.Id);

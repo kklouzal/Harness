@@ -100,7 +100,7 @@ public sealed partial class SubagentStoreTests
                 var without = await ChildAsync();
                 Assert.Equal((false, 0), (without.Own, without.Offered));
                 Assert.DoesNotContain("subagent-own__echo", without.Snapshot, StringComparison.Ordinal);
-                await store.SaveAccountCredentialAsync(owner, id, null, "owner-token-0001", f.Token);
+                await store.SaveAccountCredentialAsync(owner, id, (await store.GetConfigAsync(id, f.Token))!.Revision, null, "owner-token-0001", f.Token);
                 var with = await ChildAsync();
                 Assert.Equal((true, 1), (with.Own, with.Offered));
                 Assert.Contains("subagent-own__echo", with.Snapshot, StringComparison.Ordinal);
