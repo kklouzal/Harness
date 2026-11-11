@@ -2,6 +2,7 @@ import { memo, useMemo, type FormEvent, type ReactNode } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
+import { channelConversationBadge, type ChannelConversation } from './channelConversations.ts'
 import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 
 /** The accepted bounded attention page and its navigation (owned by App). */
@@ -17,6 +18,8 @@ export type AttentionView = {
 type ConversationRailProps = {
   agents: Agent[]
   conversations: Conversation[]
+  /** The conversations a channel binding writes to, by conversation ID (empty for a User). */
+  channelConversations: ReadonlyMap<string, ChannelConversation>
   attention: AttentionView
   selectedAgent: Agent | null
   selectedConversation: Conversation | null
@@ -53,7 +56,7 @@ type ConversationRailProps = {
 /** Conversation directory and per-conversation controls. Memoized so transcript
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
-  agents, conversations, attention, selectedAgent, selectedConversation, selectedConversationId,
+  agents, conversations, channelConversations, attention, selectedAgent, selectedConversation, selectedConversationId,
   loadingAgents, loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
@@ -154,6 +157,8 @@ export const ConversationRail = memo(function ConversationRail({
                 type="button"
               >
                 <strong>{conversation.title}</strong>
+                {channelConversations.has(conversation.id) &&
+                  <span className="channel-conversation-badge">{channelConversationBadge(channelConversations.get(conversation.id)!)}</span>}
                 {pendingConversations.has(conversation.id) &&
                   <span className="needs-input-label">Needs input</span>}
                 {approvalConversations.has(conversation.id) &&

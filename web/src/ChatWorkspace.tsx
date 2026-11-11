@@ -186,6 +186,7 @@ import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
+import { channelConversationNote, useChannelConversations } from './channelConversations.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
@@ -317,6 +318,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setComposerConversations, invalidateAttention, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
+  // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
+  const channelConversations = useChannelConversations(active && openProjectRules !== null, api)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
@@ -518,6 +521,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversation.projectId === null && conversation.parentConversationId === null), [conversations])
   // The transcript's agent is the conversation's own: across an agent switch the old
   // transcript is still rendered once before the conversation state resets.
+  const selectedChannelConversation = selectedConversation ? channelConversations.get(selectedConversation.id) ?? null : null
   const conversationAgentName = selectedConversation
     ? agents.find((agent) => agent.id === selectedConversation.agentId)?.name ?? null
     : null
@@ -3247,6 +3251,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedConversationId={selectedConversationId}
       /></LazyView> : <ConversationRail
         agents={agents}
+        channelConversations={channelConversations}
         conversations={ordinaryConversations}
         attention={attention}
         selectedAgent={selectedAgent}
@@ -3289,6 +3294,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               && <TurnTimer key={timerRun.id} run={timerRun} />}
           </span>}
           titleId="messages-title"
+          meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
+            <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
             <label className="conversation-selection-field" htmlFor="conversation-provider">
               <span>Provider</span>

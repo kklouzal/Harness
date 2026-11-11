@@ -13,11 +13,13 @@ export type ChannelMemberSearchProps = {
   request: ChannelDiscoveryRequest
   onSelect: (user: ChannelDirectoryUser) => Promise<void> | void
   active?: boolean
+  /** What choosing a member does here, when it is not adding them to a list: the button's word and the notice after it. */
+  action?: { label: string; done: (name: string) => string; description: string }
 }
 
 /** Search actual profile names; identifiers remain the authority for selection. */
 export function ChannelMemberSearch({ accountId, accountRevision, scopeId, channelId, disabled, request, onSelect,
-  active = true }: ChannelMemberSearchProps) {
+  active = true, action }: ChannelMemberSearchProps) {
   const id = useId()
   // Busy/disabled is admission state, not a new search owner. Parent writes
   // toggle it while onSelect is pending; keep that operation's real receipt.
@@ -83,7 +85,7 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
     try {
       await onSelect(user)
       if (current.current === identity && started === generation.current)
-        setNotice(`Added ${channelMemberLabel(user) || user.nativeUserId}.`)
+        setNotice((action?.done ?? ((name: string) => `Added ${name}.`))(channelMemberLabel(user) || user.nativeUserId))
     } catch (reason) {
       if (current.current === identity && started === generation.current)
         setError(reason instanceof Error ? reason.message : 'The member could not be added.')
@@ -96,7 +98,7 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
   if (!active) return null
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} channel-member-search`}>
     <WorkspaceSurfaceHeader title="Find server members" titleId={`${id}-title`} headingLevel="h4"
-      description="Search by the start of a username, display name or nickname, then add the person. What is saved is their Cloak user ID." />
+      description={action?.description ?? 'Search by the start of a username, display name or nickname, then add the person. What is saved is their Cloak user ID.'} />
     <div className={workspaceClasses.toolbar}>
       <label htmlFor={`${id}-query`}>Member name prefix</label>
       <input id={`${id}-query`} value={query} maxLength={256} disabled={disabled}
@@ -117,8 +119,8 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
           {user.username && <small>Username: {user.username}</small>}
           {user.nickname && <small>Nickname: {user.nickname}</small>}
           {user.isBot && <small>Bot account</small>}</div>
-        <button type="button" aria-label={`Add member ${user.nativeUserId}`} disabled={disabled || adding || loading}
-          onClick={() => { void add(user) }}>Add</button>
+        <button type="button" aria-label={`${action?.label ?? 'Add'} member ${user.nativeUserId}`} disabled={disabled || adding || loading}
+          onClick={() => { void add(user) }}>{action?.label ?? 'Add'}</button>
       </li>)}</ul>
     </>}
   </section>
