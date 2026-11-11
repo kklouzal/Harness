@@ -84,6 +84,8 @@ function fixture() {
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
     // Branch details the list reports per row (GET /api/projects/{id}/conversations); merged branches are archived.
     counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
+    /** Conversation, and project -> the server's refusal (409) of its deletion. */
+    deleteRefusals: {}, projectRefusals: {},
     /** Conversation -> what the list reports of its work: `running` (a queued or running turn), `needsInput` (a pending question). */
     activity: {},
     rewinds: {},
@@ -455,7 +457,13 @@ async function route(state, request) {
         revision: current.revision + 1 })
       return json(current)
     }
-    if (!tail && method === 'DELETE') return json({ error: 'The project still has 3 conversations; delete them first.' }, 409)
+    if (!tail && method === 'DELETE') {
+      if (state.projectRefusals[id]) return json({ error: state.projectRefusals[id] }, 409)
+      const left = state.projectConversations[id].length
+      if (left > 0) return json({ error: `The project still has ${left} conversation(s); delete them first (their deletion settles their commands and browsers).` }, 409)
+      state.projects = state.projects.filter(item => item.id !== id)
+      return { status: 204 }
+    }
     if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
@@ -527,6 +535,18 @@ async function route(state, request) {
       kind: 'control', aliases: [], path: null, mcp: null },
     { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
   ], diagnostics: [] })
+
+  // The conversation's own settled deletion (the rail's Delete, and a project deleted with its conversations).
+  const deletedConversation = method === 'DELETE' ? /^\/api\/conversations\/([^/]+)$/.exec(p) : null
+  if (deletedConversation) {
+    const id = deletedConversation[1]
+    if (state.deleteRefusals[id]) return json({ error: state.deleteRefusals[id] }, 409)
+    for (const key of Object.keys(state.projectConversations))
+      state.projectConversations[key] = state.projectConversations[key].filter(item => item.conversationId !== id)
+    for (const key of Object.keys(state.agentConversations))
+      state.agentConversations[key] = state.agentConversations[key].filter(item => item.id !== id)
+    return { status: 204 }
+  }
 
   // Coding conversations.
   const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
@@ -1064,6 +1084,73 @@ try {
     await context.close()
   })
 
+  // 1e. A project is deleted together with its conversations: one confirmation, the conversations in order, then the
+  // project; a refused conversation stops it, and the selected conversation is no longer shown once it is gone.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+      value.deleteRefusals[c2] = 'The conversation has a running turn. Stop it first.'
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const deletes = () => state.requests.filter(r => r.method === 'DELETE').map(r => r.path)
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await rail.getByRole('button', { name: 'Settings for Harness web' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Project settings' })
+    await dialog.getByRole('tab', { name: 'Delete' }).click()
+    await check('the Delete tab names the conversations and what is lost and kept, behind one confirmation', async () => {
+      const panel = dialog.locator('.danger-panel')
+      await panel.getByText('This also deletes the project’s 3 conversations:').waitFor()
+      await panel.getByText(/their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints/).waitFor()
+      await panel.getByText(/Branches and pull requests already on GitHub stay there/).waitFor()
+      await panel.getByRole('button', { name: 'Delete project and its 3 conversations' }).click()
+      const confirm = panel.getByRole('button', { name: 'Confirm delete' })
+      assert.match(await confirm.getAttribute('title'), /^Delete “Harness web” and its 3 conversations, with their transcripts, branches, unmerged work and checkpoints/)
+      assert.deepEqual(deletes(), [], 'nothing is deleted before the confirmation')
+      await shot('desktop-delete-project-confirm')
+    })
+    await check('a refused conversation stops the deletion, is named with the server’s reason, and the project is kept', async () => {
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      const alert = dialog.getByRole('alert')
+      await alert.getByText(/“Explore the parser” was not deleted: The conversation has a running turn\. Stop it first\. 1 of 3 conversations were deleted and the project was kept\./).waitFor()
+      assert.deepEqual(deletes(), [`/api/conversations/${c1}`, `/api/conversations/${c2}`], 'in list order, stopping at the refusal')
+      // What was deleted stays deleted: the rail reads the two that are left, and the offer follows.
+      await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).waitFor()
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Explore the parser', 'Old spike'])
+      await shot('desktop-delete-project-refused')
+    })
+    await check('the selected conversation is no longer shown once it was deleted', async () => {
+      await page.waitForFunction(() => !document.querySelector('#messages-title')?.textContent?.includes('Add the coding UI'))
+      assert.equal(await page.locator('.coding-bar').count(), 0)
+      assert.equal(await rail.locator('.coding-row[aria-current="true"]').count(), 0)
+    })
+    await check('deleting again finishes: the remaining conversations in order, then the project', async () => {
+      delete state.deleteRefusals[c2]
+      await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).click()
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`])
+      await rail.getByText('Project “Harness web” deleted.').waitFor()
+      assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).count(), 0)
+      await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
+    })
+    await check('a project without conversations keeps the plain delete, and the server’s refusal of the project is shown', async () => {
+      state.projectRefusals[p2] = 'A channel binding targets this project (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
+      await rail.getByRole('button', { name: 'Settings for Scratch' }).click()
+      const scratch = page.getByRole('dialog', { name: 'Project settings' })
+      await scratch.getByRole('tab', { name: 'Delete' }).click()
+      // The project was never expanded in the rail: the tab read its conversations itself before offering anything.
+      await scratch.getByRole('button', { name: 'Delete project', exact: true }).click()
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p2}/conversations`).length, 1)
+      assert.equal(await scratch.getByText(/This also deletes/).count(), 0)
+      await scratch.getByRole('button', { name: 'Confirm delete' }).click()
+      await scratch.getByRole('alert').getByText(state.projectRefusals[p2]).waitFor()
+      assert.deepEqual(deletes().slice(5), [`/api/projects/${p2}`])
+      await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
+    })
+    await check('delete project: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
@@ -1283,7 +1370,7 @@ try {
       await dialog.waitFor({ state: 'detached' })
       delete state.upstreams[p2]
     })
-    await check('project settings: write-only token, storage quota and the server’s delete refusal', async () => {
+    await check('project settings: write-only token, storage quota and the Delete tab’s offer', async () => {
       await bar.getByRole('button', { name: 'Settings for Harness web' }).click()
       const dialog = page.getByRole('dialog', { name: 'Project settings' })
       await dialog.getByLabel('Name').waitFor()
@@ -1315,10 +1402,10 @@ try {
       await dialog.getByText('Snapshots kept').waitFor()
       await dialog.getByText(/Above the soft quota/).waitFor()
       await shot('desktop-settings-storage')
+      // The Delete tab offers the project together with its conversations (section 2d deletes them); nothing is deleted here.
       await dialog.getByRole('tab', { name: 'Delete' }).click()
-      await dialog.getByRole('button', { name: 'Delete project' }).click()
-      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
-      await dialog.getByRole('alert').getByText('The project still has 3 conversations; delete them first.').waitFor()
+      await dialog.getByRole('button', { name: 'Delete project and its 3 conversations' }).waitFor()
+      assert.deepEqual(state.requests.filter(r => r.method === 'DELETE').map(r => r.path), [])
       await dialog.getByRole('tab', { name: 'General' }).click()
       await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()
       await page.getByText('Showing the global rules and the rules of project').waitFor()

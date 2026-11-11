@@ -5,7 +5,7 @@ import {
   codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
-  type CodingCheckpoint, type CodingConversationCreated, type CodingProject, type ProjectCreated, type ProjectDraft,
+  type CodingCheckpoint, type CodingConversationCreated, type CodingConversationRow, type CodingProject, type ProjectCreated, type ProjectDraft,
   type ProjectSettingsDraft, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
 import {
@@ -480,8 +480,8 @@ const settingsTabs: readonly { id: ProjectSettingsTab; label: string }[] = [
   { id: 'general', label: 'General' }, { id: 'github', label: 'GitHub' }, { id: 'storage', label: 'Storage' }, { id: 'project', label: 'Delete' },
 ]
 
-export function ProjectSettingsDialog({ project, agents, providers, upstream, initialTab, saved, upstreamChanged, reloadUpstream, deleted,
-  openRules, storageObserved, close }: {
+export function ProjectSettingsDialog({ project, agents, providers, upstream, conversations, initialTab, saved, upstreamChanged, reloadUpstream,
+  reloadConversations, conversationsDeleted, deleted, openRules, storageObserved, close }: {
   project: CodingProject
   agents: readonly Agent[]
   /** Enabled chat providers. */
@@ -491,6 +491,11 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   saved: (project: CodingProject) => void
   upstreamChanged: (view: UpstreamView) => void
   reloadUpstream: () => void
+  /** The rail's list of the project's conversations (undefined until read), which the Delete tab offers to delete with it. */
+  conversations: Loadable<CodingConversationRow[]> | undefined
+  reloadConversations: () => void
+  /** Conversations the Delete tab deleted on the server: the page forgets them (and stops showing a selected one). */
+  conversationsDeleted: (conversations: readonly CodingConversationRow[]) => void
   deleted: (projectId: string) => void
   /** Null for a User: rules live in Settings, which only an Administrator has. */
   openRules: ((project: CodingProject) => void) | null
@@ -501,6 +506,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   const [tab, setTab] = useState(initialTab)
   const [draft, setDraft] = useState<ProjectSettingsDraft>(() => projectSettingsDraft(project))
   const [saving, setSaving] = useState(false)
+  /** The Delete tab is deleting conversations and the project: the dialog stays open on that tab until it ends. */
+  const [deleting, setDeleting] = useState(false)
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const baseId = useId()
   // The rail reads a project's upstream only once the project is expanded; settings opened from a
@@ -531,7 +538,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
     }
   }
   const savable = tab === 'general' || tab === 'storage'
-  return <Dialog busy={saving} className="project-settings" description={project.name} onClose={close} size="large" title="Project settings"
+  return <Dialog busy={saving || deleting} className="project-settings" description={project.name} onClose={close} size="large" title="Project settings"
     footer={savable ? <>
       {notice && <span className={notice.tone === 'success' ? 'dialog-footer-success' : 'dialog-footer-error'} role={notice.tone === 'error' ? 'alert' : 'status'}>
         {notice.text}</span>}
@@ -548,8 +555,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
       setTab(settingsTabs[next]!.id)
       document.getElementById(`${baseId}-${settingsTabs[next]!.id}`)?.focus()
     }}>
-      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} id={`${baseId}-${item.id}`}
-        key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
+      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} disabled={deleting && tab !== item.id}
+        id={`${baseId}-${item.id}`} key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
       {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : null} project={project}
@@ -557,7 +564,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
         saved={saved} saving={saving} setDraft={setDraft} />}
-      {tab === 'project' && <DeleteProject deleted={() => { deleted(project.id); close() }} project={project} />}
+      {tab === 'project' && <DeleteProject conversations={conversations} conversationsDeleted={conversationsDeleted}
+        deleted={() => { deleted(project.id); close() }} project={project} reloadConversations={reloadConversations} setDeleting={setDeleting} />}
     </div>
   </Dialog>
 }
@@ -1030,28 +1038,83 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
   </fieldset>
 }
 
-function DeleteProject({ project, deleted }: { project: CodingProject; deleted: () => void }) {
-  const [busy, setBusy] = useState(false)
+/**
+ * The Delete tab. A project with conversations is deleted together with them: each conversation through its own settled
+ * deletion (DELETE /api/conversations/{id}, as the rail's Delete does), one after another, then the project. A refused
+ * conversation stops it there: what was deleted stays deleted, and the project is kept.
+ */
+function DeleteProject({ project, conversations, reloadConversations, conversationsDeleted, setDeleting, deleted }: {
+  project: CodingProject
+  conversations: Loadable<CodingConversationRow[]> | undefined
+  reloadConversations: () => void
+  conversationsDeleted: (conversations: readonly CodingConversationRow[]) => void
+  setDeleting: (deleting: boolean) => void
+  deleted: () => void
+}) {
+  const [progress, setProgress] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The rail reads a project's conversations only once it is expanded; settings opened from a collapsed project read them
+  // here (the owner's reload is a per-render closure over this dialog's fixed project, so only the missing value triggers it).
+  const listKnown = conversations !== undefined
+  useEffect(() => {
+    if (!listKnown) reloadConversations()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listKnown])
+  // A list that could not be read offers the plain deletion: the server refuses a project that still has conversations.
+  const rows = conversations?.status === 'loaded' ? conversations.value : []
+  const count = rows.length
+  const busy = progress !== null
   const remove = async () => {
-    setBusy(true); setError(null)
-    try {
-      await api<unknown>(codingPaths.project(project.id), { method: 'DELETE' })
-      deleted()
-    } catch (failure) {
-      setError(failureText(failure, 'The project was not deleted.'))
-      setBusy(false)
+    setError(null)
+    setDeleting(true)
+    const removed: CodingConversationRow[] = []
+    let refusal: string | null = null
+    for (const row of rows) {
+      setProgress(`Deleting conversation ${removed.length + 1} of ${rows.length}…`)
+      try { await api<void>(`/api/conversations/${encodeURIComponent(row.conversationId)}`, { method: 'DELETE' }) } catch (failure) {
+        refusal = `“${row.title ?? 'Untitled conversation'}” was not deleted: ${failureText(failure, 'The conversation could not be deleted.')} `
+          + `${removed.length === 0 ? 'Nothing was deleted' : `${removed.length} of ${rows.length} conversations were deleted`} and the project was kept. `
+          + 'Finish or stop what that conversation is doing, then delete the project again.'
+        break
+      }
+      removed.push(row)
     }
+    if (refusal === null) {
+      setProgress('Deleting the project…')
+      try { await api<unknown>(codingPaths.project(project.id), { method: 'DELETE' }) } catch (failure) {
+        refusal = failureText(failure, 'The project was not deleted.')
+      }
+    }
+    // What is gone is forgotten whether or not the rest followed (a selected conversation among them is no longer shown).
+    if (removed.length > 0) conversationsDeleted(removed)
+    // The dialog closes with the project: no state of this tab is left to reset.
+    if (refusal === null) { deleted(); return }
+    if (removed.length > 0) reloadConversations()
+    setError(refusal)
+    setProgress(null)
+    setDeleting(false)
   }
+  const stays = project.storageKind === 'local' ? 'Branches and pull requests already on GitHub stay there.'
+    : 'Branches and pull requests already on GitHub stay there, and so do the repository and every other file on the share.'
   return <div className="danger-panel">
     <strong>Delete {project.name}</strong>
     <p>{project.storageKind === 'local'
       ? 'Deletes the repository, its worktrees, checkpoints and project rules from this server.'
-      : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness; the repository and everything else on the share stay there.'}
-      {' '}Branches already pushed to GitHub stay there. A project with conversations cannot be deleted: delete its conversations first.</p>
+      : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness.'} {stays}</p>
+    {count > 0 && <p><strong>This also deletes {count === 1 ? 'the project’s conversation' : `the project’s ${count} conversations`}:</strong>{' '}
+      {count === 1 ? 'its transcript, its branch and worktree with any work that was not merged or pushed, and its checkpoints.'
+        : 'their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints.'}
+      {' '}A conversation that is still working or has an open terminal is not deleted: the deletion stops there and names it. If a
+      Cloak channel binding targets this project, remove the project from that binding first, or the project is kept after its
+      conversations are gone.</p>}
+    {conversations?.status === 'loading' && <p role="status">Reading the project’s conversations…</p>}
+    {conversations?.status === 'failed' && <PaneError message={conversations.error} retry={reloadConversations} />}
     {error && <p className="error" role="alert">{error}</p>}
-    <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy}
-      message={`Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
-      {busy ? 'Deleting…' : 'Delete project'}</ConfirmButton>
+    {busy && <p role="status">{progress}</p>}
+    <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy || conversations === undefined || conversations.status === 'loading'}
+      message={count > 0
+        ? `Delete “${project.name}” and its ${count === 1 ? 'conversation, with its transcript, branch,' : `${count} conversations, with their transcripts, branches,`} unmerged work and checkpoints, and everything else Harness stores for the project? This cannot be undone.`
+        : `Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
+      {busy ? 'Deleting…' : count > 1 ? `Delete project and its ${count} conversations` : count === 1 ? 'Delete project and its conversation' : 'Delete project'}</ConfirmButton>
   </div>
 }
