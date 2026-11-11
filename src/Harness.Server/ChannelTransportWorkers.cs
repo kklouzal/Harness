@@ -1764,7 +1764,7 @@ internal sealed class ChannelOutboxStore(
                        e.native_thread_id,
                        CASE WHEN e.conversation_kind='direct'
                             THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, 'Harness could not complete that request.',
+                       e.native_group_id, 'Harness could not complete that request. You can send it again; the error is shown in the Harness web app.',
                        true, COALESCE(r.completed_at, r.created_at),
                        COALESCE(r.completed_at, r.created_at)
                 FROM runs r

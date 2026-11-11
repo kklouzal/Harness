@@ -498,10 +498,48 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     /stop or /cancel — stop the active response
                     /model [exact-model-id] — show or select the model
                     /think [level|default] — show or select the thinking level
-                    /status — show the current binding state
+                    /status — show this conversation's status
                     /help — show this message
                     """.ReplaceLineEndings("\n"), helpText, StringComparison.Ordinal);
                 Assert.Contains("\n/deploy — Template from .harness/commands/deploy.md", helpText, StringComparison.Ordinal);
+                // A subagent template runs in a separate conversation, which a binding refuses: channel help leaves it out.
+                Assert.DoesNotContain("/aside", helpText, StringComparison.Ordinal);
+
+                // A background command that outlives its run: /new waits for it, and both replies say what is going on.
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, provider_id, provider_name, provider_type, provider_model,
+                                provider_request_timeout_seconds, execution_scope_id, started_at, completed_at)
+                            SELECT @run, c.owner_user_id, c.id, 'succeeded', p.id, p.name, p.type, p.model, 60,
+                                (SELECT id FROM execution_scopes WHERE conversation_id=c.id AND kind='ordinary'), clock_timestamp(), clock_timestamp()
+                            FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation;
+                        INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id, status, started_at, command)
+                            VALUES (@tool, @owner, @agent, @conversation, @run, 1, 1, 'call', 'running', clock_timestamp(), 'sleep 100');
+                        INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command, status, started_at)
+                            VALUES (gen_random_uuid(), @owner, @agent, @conversation, @run, @tool, 'sleep 100', 'running', clock_timestamp());
+                        """, seed);
+                    insert.Parameters.AddWithValue("run", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("tool", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("agent", conversation.AgentId);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                Assert.EndsWith("\nRun: idle\nBackground commands: 1 running",
+                    await Response((await ProcessAsync(Command("status-background", "status"))).Id), StringComparison.Ordinal);
+                var busy = await ProcessAsync(Command("new-background", "new"));
+                Assert.Equal("conversation_busy", await Disposition(busy.Id));
+                Assert.Equal("The current Harness conversation is still working: a response is running or a background command has not finished. Try /new again when it is done.",
+                    await Response(busy.Id));
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var settle = new NpgsqlCommand("DELETE FROM exec_jobs WHERE conversation_id=@conversation", seed);
+                    settle.Parameters.AddWithValue("conversation", conversation.Id);
+                    await settle.ExecuteNonQueryAsync();
+                }
                 // Arguments for a command without one, unknown names and turn commands sent as
                 // controls are answered with help, as native argument errors are.
                 foreach (var (id, name, argument) in new[] { ("status-args", "status", "extra"), ("unknown", "nonexistent", null),

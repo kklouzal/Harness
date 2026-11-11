@@ -67,7 +67,7 @@ public sealed class CommandRegistryTests : IDisposable
             /stop or /cancel — stop the active response
             /model [exact-model-id] — show or select the model
             /think [level|default] — show or select the thinking level
-            /status — show the current binding state
+            /status — show this conversation's status
             /help — show this message
             /compact — summarize older history now
             /init [focus] — create or improve the workspace AGENTS.md

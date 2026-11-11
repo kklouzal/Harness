@@ -268,7 +268,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("decline", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 var stale = await ReceiveAndProcessAsync(fixture, Envelope("interaction:2", "allowed", "Staging") with { QuestionId = id }, token);
                 Assert.Equal("ignored/stale_mcp_elicitation", await Disposition(fixture, stale.Id));
-                Assert.Equal("That MCP request for input is no longer pending. Please use the current conversation instead.", await Reply(fixture, stale.Id));
+                Assert.Equal("That MCP request for input is no longer pending: it was already answered, or it expired or was cancelled.", await Reply(fixture, stale.Id));
                 var cancelPress = await ReceiveAndProcessAsync(fixture, Envelope("interaction:3", "allowed", "cancel") with { QuestionId = secondId }, token);
                 Assert.Equal("cancel", (await second.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, cancelPress.Id));

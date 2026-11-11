@@ -315,6 +315,8 @@ internal sealed class CommandRegistry
         var templates = await _templates.LoadAsync(route, this, cancellationToken);
         foreach (var template in templates.Templates)
         {
+            // A subagent template runs in a separate conversation, which a channel binding refuses (CommandExpansion).
+            if (surface == CommandSurface.Channel && template.Subagent) continue;
             var definition = templates.Definition(template);
             if (await IsAvailableAsync(definition, route, surface, cancellationToken))
                 available.Add(definition);

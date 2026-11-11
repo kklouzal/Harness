@@ -472,7 +472,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
 
         var item = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The reply was not released.");
         var content = item.Delivery.Content;
-        Assert.StartsWith("I wrote the files.\n\nChanged 3 file(s), +", content, StringComparison.Ordinal);
+        Assert.StartsWith("I wrote the files.\n\nChanged 3 files, +", content, StringComparison.Ordinal);
         Assert.Contains($"on {branch.BranchName} (commit {commit[..12]}).", content, StringComparison.Ordinal);
         Assert.Contains("\n- big.txt\n- odd?name.txt\n- src/app.txt", content, StringComparison.Ordinal);
         Assert.DoesNotContain('\u0001', content);
@@ -496,7 +496,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         var retry = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The retry was not claimed.");
         Assert.Equal(item.Id, retry.Id);
         Assert.Equal(content, retry.Delivery.Content);
-        Assert.Equal(1, content.Split("Changed 3 file(s)").Length - 1);
+        Assert.Equal(1, content.Split("Changed 3 files").Length - 1);
         Assert.Equal(bytes, await ReadAsync(Assert.Single(retry.Delivery.Attachments!)));
         await fixture.Outbox.CompleteAsync(retry, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-1"), Token);
 
@@ -516,7 +516,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         await CompleteRunAsync(fixture, third.Run, conversation, "Edited.");
         await hooks.CommitTurnAsync(Claim(third.Run), Token);
         var summaryOnly = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The third reply was not released.");
-        Assert.StartsWith("Edited.\n\nChanged 1 file(s), +1/-0, on ", summaryOnly.Delivery.Content, StringComparison.Ordinal);
+        Assert.StartsWith("Edited.\n\nChanged 1 file, +1/-0, on ", summaryOnly.Delivery.Content, StringComparison.Ordinal);
         Assert.EndsWith("\n- src/app.txt", summaryOnly.Delivery.Content, StringComparison.Ordinal);
         Assert.Empty(summaryOnly.Delivery.Attachments!);
         await fixture.Outbox.CompleteAsync(summaryOnly, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-3"), Token);

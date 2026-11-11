@@ -340,7 +340,7 @@ internal static partial class ChannelMcpElicitations
         static IReadOnlyList<McpElicitationField>? Fields(McpElicitationService.View view) =>
             view.Fields is { } fields ? McpElicitationForm.FromJson(fields) : null;
         static Answer Stale() => Reply("ignored", "stale_mcp_elicitation",
-            "That MCP request for input is no longer pending. Please use the current conversation instead.",
+            "That MCP request for input is no longer pending: it was already answered, or it expired or was cancelled.",
             ChannelPresentationTone.Warning, "MCP request for input");
     }
 
