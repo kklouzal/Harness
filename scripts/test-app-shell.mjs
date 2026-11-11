@@ -2854,8 +2854,11 @@ try {
         await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
         await deleting
         await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+        // The messages read follows the window-start read, so the heading can show before it is sent: count after it.
+        const betaRead = page.waitForResponse((response) => new RegExp(`/api/conversations/${beta}/messages`).test(new URL(response.url()).pathname))
         await page.locator('#chat-agent').selectOption(agentB)
         await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+        await betaRead
         await page.locator('#message').fill('Keep Beta draft')
         const betaReads = requested(new RegExp(`/api/conversations/${beta}/messages`)).length
         const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === `/api/agents/${agentA}`)
