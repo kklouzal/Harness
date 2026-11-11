@@ -1,5 +1,6 @@
 // Where tools run: Harness or one enrolled device (docs/api.md#nodes). `id: null` always means Harness.
 import { isRecord, isUuid } from './jsonValues.ts'
+import { formatDateTime } from './dateTime.ts'
 
 
 export type NodeSummary = {
@@ -108,7 +109,7 @@ export function selectedNodeNote(node: NodeSummary): string | null {
     case 'removed':
       return `${node.label} was removed. Tool calls fail until another node is chosen; nothing runs anywhere else.`
     case 'offline':
-      return `${node.label} is offline${node.lastSeenAt ? `, last seen ${new Date(node.lastSeenAt).toLocaleString()}` : ''}. Tool calls fail until it returns; nothing falls back to Harness.`
+      return `${node.label} is offline${node.lastSeenAt ? `, last seen ${formatDateTime(node.lastSeenAt)}` : ''}. Tool calls fail until it returns; nothing falls back to Harness.`
     case 'stopped':
       return `A person stopped the agent on ${node.label}. Tool calls are refused until they choose Resume Agent.`
     case 'updating':

@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 import { channelMembersPath, decodeChannelMembers, validChannelMemberQuery, channelMemberLabel, type ChannelDirectoryUser,
   type ChannelDiscoveryRequest, type ChannelMemberDirectory } from './channelDiscovery.ts'
 
@@ -110,7 +111,7 @@ export function ChannelMemberSearch({ accountId, accountRevision, scopeId, chann
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p role="status">{notice}</p>}
     {visible && <>
-      <p className="muted">Observed <time dateTime={visible.observedAt}>{new Date(visible.observedAt).toLocaleString()}</time></p>
+      <p className="muted">Observed <time dateTime={visible.observedAt}>{formatDateTime(visible.observedAt)}</time></p>
       {visible.users.length === 0 && <p role="status">No members matched this name prefix.</p>}
       <ul className={workspaceClasses.list}>{visible.users.map(user => <li className={workspaceClasses.row} key={user.nativeUserId}>
         <div><strong>{channelMemberLabel(user) || 'Profile name unavailable'}</strong> <code>{user.nativeUserId}</code>

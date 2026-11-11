@@ -27,6 +27,7 @@ import {
   useLoadedContent,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { formatDateTime } from './dateTime.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 
@@ -135,7 +136,7 @@ export const ChatTranscript = memo(function ChatTranscript({
         {hasTerminalRunError(run) && <>
         <div className="message-header">
           <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
-          {run.completedAt && <time dateTime={run.completedAt}>{new Date(run.completedAt).toLocaleString()}</time>}
+          {run.completedAt && <time dateTime={run.completedAt}>{formatDateTime(run.completedAt)}</time>}
         </div>
         <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
         </>}
@@ -207,7 +208,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
           {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
         {onEdit && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
-        <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
+        <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}

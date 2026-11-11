@@ -11,6 +11,7 @@ import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 export type ProjectSettingsTab = 'general' | 'github' | 'storage' | 'project'
 
@@ -204,7 +205,7 @@ export function CodingIssues({ violations, diagnostics, gitError, readError = nu
       key={diagnostic.id}>
       <strong>{diagnosticLabels[diagnostic.kind]}{diagnostic.occurrences > 1 ? ` · ${diagnostic.occurrences}×` : ''}</strong>
       <p>{diagnostic.message}</p>
-      <small>Last seen <time dateTime={diagnostic.lastSeenAt}>{new Date(diagnostic.lastSeenAt).toLocaleString()}</time></small>
+      <small>Last seen <time dateTime={diagnostic.lastSeenAt}>{formatDateTime(diagnostic.lastSeenAt)}</time></small>
     </li>)}
   </ul>
 }
@@ -272,14 +273,14 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
       <dl className="pr-facts">
         <div><dt>Branch on GitHub</dt><dd><code>{known.remoteBranch}</code></dd></div>
         {checks && <div><dt>Checks</dt><dd>{checks.detail}</dd></div>}
-        {known.pushedAt && <div><dt>Last push</dt><dd><time dateTime={known.pushedAt}>{new Date(known.pushedAt).toLocaleString()}</time>
+        {known.pushedAt && <div><dt>Last push</dt><dd><time dateTime={known.pushedAt}>{formatDateTime(known.pushedAt)}</time>
           {known.pushedCommit && <> · <code>{known.pushedCommit.slice(0, 10)}</code></>}</dd></div>}
       </dl>
       {known.state === 'open' && <p className="pr-note">{view.autoUpdatePullRequests
         ? 'Updated after each turn: every new turn commit is pushed and the summary refreshed.'
         : 'Automatic updates are off for this project; push new turns from here.'}</p>}
       {known.forcedAt && <p className="pr-note warning"><Icon name="warning" /> Force-updated <time dateTime={known.forcedAt}>
-        {new Date(known.forcedAt).toLocaleString()}</time>: this branch was rewritten (a rewind or sync), so Harness replaced it on GitHub
+        {formatDateTime(known.forcedAt)}</time>: this branch was rewritten (a rewind or sync), so Harness replaced it on GitHub
         with a lease. Reviewers see the new history.</p>}
       {known.pendingCommit && <p className="pr-note">A push of <code>{known.pendingCommit.slice(0, 10)}</code> is queued.</p>}
       {known.pushError && <p className="pr-note danger">Push failed: {known.pushError.message ?? known.pushError.code}</p>}

@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 import { channelDirectoryPath, decodeChannelDirectory, type ChannelDirectory,
   type ChannelDirectoryEntry, type ChannelDirectoryKind, type ChannelDiscoveryRequest } from './channelDiscovery.ts'
 
@@ -94,7 +95,7 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
     {loading && <p role="status">Loading server channels…</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {visible && <>
-      <p className="muted">Observed <time dateTime={visible.observedAt}>{new Date(visible.observedAt).toLocaleString()}</time></p>
+      <p className="muted">Observed <time dateTime={visible.observedAt}>{formatDateTime(visible.observedAt)}</time></p>
       <div className={workspaceClasses.toolbar}>
         <label htmlFor={`${id}-filter`}>Filter channel names or IDs</label>
         <input id={`${id}-filter`} value={nameFilter} maxLength={500} disabled={disabled || loading}

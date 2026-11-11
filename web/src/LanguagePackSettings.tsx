@@ -23,8 +23,9 @@ import {
 } from './languagePacks.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
-const when = (timestamp: string) => new Date(timestamp).toLocaleString()
+const when = (timestamp: string) => formatDateTime(timestamp)
 
 /** Installation-wide language packs on the shared tools volume, and the language
  * server sessions currently running from them. Unmounting stops every request. */

@@ -2,6 +2,7 @@
 import { compactByteCount } from './byteCount.ts'
 import { isRecord, isUuid } from './jsonValues.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
+import { formatDateTime } from './dateTime.ts'
 
 export type CompanionDevice = {
   id: string
@@ -223,7 +224,7 @@ export function deviceStatus(device: CompanionDevice, support: DeviceSupport | n
 
 export function lastSeenLabel(device: CompanionDevice): string {
   if (device.online) return 'Now'
-  return device.lastSeenAt ? new Date(device.lastSeenAt).toLocaleString() : 'Never connected'
+  return device.lastSeenAt ? formatDateTime(device.lastSeenAt) : 'Never connected'
 }
 
 export function updateLabel(device: CompanionDevice): string {
@@ -247,9 +248,9 @@ export function deviceProblems(device: CompanionDevice, now: number): string[] {
   if (device.companionUrlError) problems.push(`Companion hostname: ${device.companionUrlError}`)
   if (device.desktop && !device.desktop.ready && device.desktop.reason) problems.push(`Desktop: ${device.desktop.reason}`)
   const notAfter = device.certificate.notAfter ? Date.parse(device.certificate.notAfter) : null
-  if (notAfter !== null && notAfter <= now) problems.push(`Certificate expired ${new Date(notAfter).toLocaleString()}. It renews when the device next connects.`)
+  if (notAfter !== null && notAfter <= now) problems.push(`Certificate expired ${formatDateTime(notAfter)}. It renews when the device next connects.`)
   else if (notAfter !== null && device.online && notAfter - now < RENEWAL_OVERDUE_MS)
-    problems.push(`Certificate expires ${new Date(notAfter).toLocaleString()} and has not renewed.`)
+    problems.push(`Certificate expires ${formatDateTime(notAfter)} and has not renewed.`)
   return problems
 }
 

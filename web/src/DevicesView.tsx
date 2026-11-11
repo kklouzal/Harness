@@ -51,6 +51,7 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
 
@@ -60,7 +61,7 @@ const isSshPane = (pane: Pane): pane is SshPane => pane.kind === 'ssh-keys' || p
 const ADD_POLL_MS = 3_000
 const LIST_POLL_MS = 15_000
 
-const when = (value: string | null, none = 'Not reported'): string => value ? new Date(value).toLocaleString() : none
+const when = (value: string | null, none = 'Not reported'): string => value ? formatDateTime(value) : none
 
 const removalMessage = (name: string) =>
   `Remove ${name}? It can no longer connect or renew, and any work on it is cancelled. Conversations, bindings and cron jobs set to it keep pointing at it and fail until changed. This does not uninstall the companion or remove trust from that computer; adding it again makes a new device.`

@@ -25,6 +25,7 @@ import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 // Project creation -----------------------------------------------------------------------------
 
@@ -816,7 +817,7 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
       </fieldset>
     </fieldset>
     {error && <p className="error" role="alert">{error}</p>}
-    {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{new Date(view.lastFetch.at).toLocaleString()}</time>
+    {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{formatDateTime(view.lastFetch.at)}</time>
       {view.lastFetch.status ? ` · ${view.lastFetch.status.replaceAll('_', ' ')}` : ''}{view.lastFetch.error ? ` · ${view.lastFetch.error}` : ''}</p>}
     {sync && <p className={sync.status === 'diverged' ? 'coding-notice danger compact' : 'workspace-success'} role="status">{sync.message}</p>}
     {view.configured && <p className="muted dialog-note">Remove upstream also deletes the saved token and every branch record. Pull requests stay on GitHub.</p>}
@@ -894,7 +895,7 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
           <dd>{value.disk ? `${compactByteCount(value.disk.freeBytes)} of ${compactByteCount(value.disk.totalBytes)}` : '—'}</dd></div>}
       </dl>
       <p className="muted dialog-note">{measurement
-        ? <>Measured <time dateTime={measurement.measuredAt}>{new Date(measurement.measuredAt).toLocaleString()}</time>
+        ? <>Measured <time dateTime={measurement.measuredAt}>{formatDateTime(measurement.measuredAt)}</time>
           {measurement.truncated ? ' (partial: very large trees are sampled)' : ''}. Dependencies are counted inside worktrees.</>
         : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}
         {project.storageKind !== 'local' && ' The share’s free space is the file server’s; Harness does not read it.'}</p>
@@ -935,7 +936,7 @@ function ShareLocation({ project, location, check, checking, reread, saved }: {
     <p className="muted share-state" role="status">{location.state === 'online'
       ? <>The share answers{location.probeMilliseconds !== null ? ` (probe ${location.probeMilliseconds} ms)` : ''}.</>
       : <>{location.reason}</>}
-      {location.checkedAt && <> Checked <time dateTime={location.checkedAt}>{new Date(location.checkedAt).toLocaleString()}</time>.</>}</p>
+      {location.checkedAt && <> Checked <time dateTime={location.checkedAt}>{formatDateTime(location.checkedAt)}</time>.</>}</p>
     <dl className="share-facts">
       <div><dt>Location</dt><dd><code>{location.source ?? (settings ? storageSourceLabel(settings) : '—')}</code></dd></div>
       <div><dt>Your mount options</dt><dd>{settings && settings.options.length > 0

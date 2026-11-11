@@ -13,6 +13,7 @@ import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
 import { LazyView } from './ViewLoading.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 // The picker loads when it is first opened.
 const McpResourcePicker = lazy(() => import('./McpResourcePicker.tsx').then(module => ({ default: module.McpResourcePicker })))
@@ -137,7 +138,7 @@ export const ChatComposer = memo(function ChatComposer({
             onChange={(event) => setResumeRuns((current) => ({ ...current, [selectedConversationId!]: event.target.value }))}>
             {executionScopes.selectionRequired && <option value="">Choose a context</option>}
             {executionScopes.scopes.map((scope) => <option key={scope.resumeRunId} value={scope.resumeRunId}>
-              {scope.kind === 'ordinary' ? 'Ordinary conversation' : `${new Date(scope.createdAt).toLocaleString()} · ${scope.resumeRunId.slice(0, 8)}`}
+              {scope.kind === 'ordinary' ? 'Ordinary conversation' : `${formatDateTime(scope.createdAt)} · ${scope.resumeRunId.slice(0, 8)}`}
             </option>)}
           </select>
         </label>
@@ -151,7 +152,7 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       {editedTurn && (
         <div className="turn-edit-banner" role="status">
-          <span>Editing your message from {new Date(editedTurn.createdAt).toLocaleString()}. {turnEditNotice(editedTurn)}</span>
+          <span>Editing your message from {formatDateTime(editedTurn.createdAt)}. {turnEditNotice(editedTurn)}</span>
           <button disabled={sendingTurnEdit} onClick={cancelTurnEdit} type="button">Cancel edit</button>
         </div>
       )}

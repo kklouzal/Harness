@@ -51,13 +51,14 @@ import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMc
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
 export type McpRegistryView = { count: number; rail: ReactNode; detail: ReactNode; title: string; description: string }
 type Selection = { kind: 'none' } | { kind: 'add' } | { kind: 'server'; id: string }
 type ToolsState = { serverId: string; tools: McpTool[] | null; loading: boolean; error: string | null }
 type PromptsState = { serverId: string; prompts: McpPrompt[] | null; loading: boolean; error: string | null }
 
-const when = (timestamp: string) => new Date(timestamp).toLocaleString()
+const when = (timestamp: string) => formatDateTime(timestamp)
 const host = (url: string) => { try { return new URL(url).host } catch { return url } }
 
 /**

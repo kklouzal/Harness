@@ -1,5 +1,6 @@
 import { memo } from 'react'
 import { inputSpanLabel, injectionCarrierText, type ContextInjection, type ContextInputSpan } from './contextInjections.ts'
+import { formatDateTime } from './dateTime.ts'
 
 /** One recorded injection: what was added, where it went, and the request that first carried it. */
 export const ContextInjectionCard = memo(function ContextInjectionCard({ injection }: { injection: ContextInjection }) {
@@ -9,7 +10,7 @@ export const ContextInjectionCard = memo(function ContextInjectionCard({ injecti
         <span className="context-injection-tag">Injected</span>
         <strong>{injection.label}</strong>
         <small>{injectionCarrierText(injection.carrier)} · {injection.contentChars.toLocaleString()} chars
-          {injection.providerRequest > 0 ? ` · request ${injection.providerRequest}` : ''} · <time dateTime={injection.createdAt}>{new Date(injection.createdAt).toLocaleString()}</time></small>
+          {injection.providerRequest > 0 ? ` · request ${injection.providerRequest}` : ''} · <time dateTime={injection.createdAt}>{formatDateTime(injection.createdAt)}</time></small>
       </summary>
       <pre>{injection.content}</pre>
     </details>

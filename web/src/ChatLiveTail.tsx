@@ -11,6 +11,7 @@ import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInit
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -111,7 +112,7 @@ export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedge
         <div className="goal-ledger-meta">
           <span>{goalLedger.isolated ? 'Occurrence-local' : 'Conversation ledger'}</span>
           {goalLedger.revision !== null && <span>Saved revision {goalLedger.revision}</span>}
-          {goalLedger.processedThroughCreatedAt && <span>Source message through {new Date(goalLedger.processedThroughCreatedAt).toLocaleString()}</span>}
+          {goalLedger.processedThroughCreatedAt && <span>Source message through {formatDateTime(goalLedger.processedThroughCreatedAt)}</span>}
           {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
         </div>
         {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}

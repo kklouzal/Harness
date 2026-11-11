@@ -4,6 +4,7 @@ import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
+import { formatDateTime } from './dateTime.ts'
 
 export type { ExecJob, InteractiveSession } from './appTypes.ts'
 
@@ -206,10 +207,10 @@ export function RuntimeInspectorBody({
           value('Session ID', createElement('code', null, session.sessionId)),
           value('Run ID', createElement('code', null, session.runId)),
           session.nodeLabel ? value('Node', session.nodeLabel) : null,
-          value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),
+          value('Started', createElement('time', { dateTime: session.startedAt }, formatDateTime(session.startedAt))),
           value('Terminal output', `${compactByteCount(session.outputBytes)} / 1.0 MiB retained`),
           session.completedAt
-            ? value('Completed', createElement('time', { dateTime: session.completedAt }, new Date(session.completedAt).toLocaleString()))
+            ? value('Completed', createElement('time', { dateTime: session.completedAt }, formatDateTime(session.completedAt)))
             : null,
           session.exitCode !== null ? value('Exit code', session.exitCode) : null,
         ),
@@ -236,10 +237,10 @@ export function RuntimeInspectorBody({
           createElement('span', { className: `job-status ${job.status}` }, job.status),
           createElement('code', null, job.command),
           createElement('small', null,
-            `Created ${new Date(job.createdAt).toLocaleString()} · ${compactByteCount(job.stdoutBytes)} out · ${compactByteCount(job.stderrBytes)} err`,
+            `Created ${formatDateTime(job.createdAt)} · ${compactByteCount(job.stdoutBytes)} out · ${compactByteCount(job.stderrBytes)} err`,
           ),
           job.completedAt && createElement('small', { className: 'job-list-terminal' },
-            `Completed ${new Date(job.completedAt).toLocaleString()}${job.exitCode === null ? '' : ` · exit ${job.exitCode}`}`,
+            `Completed ${formatDateTime(job.completedAt)}${job.exitCode === null ? '' : ` · exit ${job.exitCode}`}`,
           ),
           ),
         )),
@@ -266,7 +267,7 @@ export function RuntimeInspectorBody({
       createElement('dl', { className: 'job-metadata' },
         value('Job ID', createElement('code', null, selectedJob.id)),
         selectedJob.nodeLabel ? value('Node', selectedJob.nodeLabel) : null,
-        value('Created', createElement('time', { dateTime: selectedJob.createdAt }, new Date(selectedJob.createdAt).toLocaleString())),
+        value('Created', createElement('time', { dateTime: selectedJob.createdAt }, formatDateTime(selectedJob.createdAt))),
         value('Readiness', execJobReadiness(selectedJob)),
         selectedJob.scheduling ? value('Lane', selectedJob.scheduling.lane === 'service' ? 'Unlimited service' : 'Finite command') : null,
         selectedJob.scheduling ? value('Lane capacity', selectedJob.scheduling.lane === 'service'
@@ -278,10 +279,10 @@ export function RuntimeInspectorBody({
         selectedJob.scheduling?.capacity.finiteQuarantined !== undefined ? value('Held finite leases', selectedJob.scheduling.capacity.finiteQuarantined) : null,
         selectedJob.scheduling?.capacity.serviceQuarantined !== undefined ? value('Held service leases', selectedJob.scheduling.capacity.serviceQuarantined) : null,
         value('Started', selectedJob.startedAt
-          ? createElement('time', { dateTime: selectedJob.startedAt }, new Date(selectedJob.startedAt).toLocaleString())
+          ? createElement('time', { dateTime: selectedJob.startedAt }, formatDateTime(selectedJob.startedAt))
           : 'Not started'),
         value('Completed', selectedJob.completedAt
-          ? createElement('time', { dateTime: selectedJob.completedAt }, new Date(selectedJob.completedAt).toLocaleString())
+          ? createElement('time', { dateTime: selectedJob.completedAt }, formatDateTime(selectedJob.completedAt))
           : 'Not completed'),
         duration ? value('Duration', duration) : null,
         selectedJob.exitCode !== null ? value('Exit code', selectedJob.exitCode) : null,

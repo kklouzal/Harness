@@ -1,4 +1,5 @@
 import type { MaintenanceFailure } from './appTypes.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const kindLabel = (kind: MaintenanceFailure['kind']) => kind === 'conversation' ? 'Conversation compaction' : 'Tool-pair maintenance'
 
@@ -10,12 +11,12 @@ export function MaintenanceFailureNotices({ failures }: { failures: MaintenanceF
         <div className="message-header"><strong>{kindLabel(failure.kind)} failed</strong><span>{failure.phase} phase</span></div>
         <p>{failure.diagnostic}</p>
         <p>This notice is not a successful compaction. Inspect recorded outcomes before retrying.</p>
-        <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{new Date(failure.lastFailedAt).toLocaleString()}</time></small>
+        <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{formatDateTime(failure.lastFailedAt)}</time></small>
       </div>
     </article>
     : <details className="compaction-bubble" key={`${failure.executionScopeId}:${failure.kind}`}>
       <summary>{kindLabel(failure.kind)} issue resolved</summary>
       <p>{failure.diagnostic}</p>
-      {failure.resolvedAt && <p>Resolved <time dateTime={failure.resolvedAt}>{new Date(failure.resolvedAt).toLocaleString()}</time>; {failure.failureCount} recorded failure{failure.failureCount === 1 ? '' : 's'}.</p>}
+      {failure.resolvedAt && <p>Resolved <time dateTime={failure.resolvedAt}>{formatDateTime(failure.resolvedAt)}</time>; {failure.failureCount} recorded failure{failure.failureCount === 1 ? '' : 's'}.</p>}
     </details>)}</>
 }

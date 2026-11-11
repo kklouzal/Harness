@@ -52,6 +52,7 @@ import { FeedbackAdmin } from './FeedbackViews.tsx'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
 export function SettingsPanel({ active, bindingsActive, settings }: {
@@ -499,9 +500,9 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           {clearingCompanion && <p className="warning-notice" role="alert">Saving with this field empty clears the companion hostname. Devices become unavailable, and registered computers cannot reach Harness until a name is saved again.</p>}
           {httpsAutomation.configured && <dl className="https-certificate-details">
             <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
-            <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
-            <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? new Date(httpsAutomation.renewAt).toLocaleString() : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
-            <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? new Date(httpsAutomation.caNotAfter).toLocaleString() : 'Issuing…'}</dd></div>
+            <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? formatDateTime(httpsAutomation.notAfter) : 'Issuing…'}</dd></div>
+            <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? formatDateTime(httpsAutomation.renewAt) : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
+            <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? formatDateTime(httpsAutomation.caNotAfter) : 'Issuing…'}</dd></div>
           </dl>}
           <CompanionHttpsStatus companion={companion} trust={httpsAutomation.trust ?? null} />
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
@@ -520,7 +521,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
   )
 }
 
-const shownDate = (value: string | null, none: string) => value ? new Date(value).toLocaleString() : none
+const shownDate = (value: string | null, none: string) => value ? formatDateTime(value) : none
 
 /** Spec 10.2/10.3: the companion endpoint's certificate, and the root's lifecycle with any failure. */
 function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionStatus | null; trust: HttpsTrustStatus | null }) {

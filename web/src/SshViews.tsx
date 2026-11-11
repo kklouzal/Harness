@@ -36,6 +36,7 @@ import {
 } from './ssh.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
 export type SshPane = { kind: 'ssh-keys' } | { kind: 'ssh-add' } | { kind: 'ssh-host'; id: string }
 type Request = typeof api
@@ -43,7 +44,7 @@ type Request = typeof api
 // Host status changes only when a call or a Test records it; the list never connects.
 const SSH_POLL_MS = 15_000
 
-const when = (value: string | null, none = 'Never'): string => value ? new Date(value).toLocaleString() : none
+const when = (value: string | null, none = 'Never'): string => value ? formatDateTime(value) : none
 
 export type SshInventoryState = {
   inventory: SshInventory | null

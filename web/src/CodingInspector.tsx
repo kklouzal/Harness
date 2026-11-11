@@ -25,6 +25,7 @@ import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
 import { TerminalPane } from './CodingTerminals.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
 
@@ -255,7 +256,7 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState }: Coding
           <code title="Branch">{branch.branch}</code>
           <small>{branch.unmerged ? `${branch.unmerged.commits} ${branch.unmerged.commits === 1 ? 'commit' : 'commits'}, `
             + `${branch.unmerged.files} ${branch.unmerged.files === 1 ? 'file' : 'files'} +${branch.unmerged.insertions} −${branch.unmerged.deletions}`
-            : 'Unmerged work'} · parked {new Date(branch.parkedAt).toLocaleString()}</small>
+            : 'Unmerged work'} · parked {formatDateTime(branch.parkedAt)}</small>
         </div>
         <div className="parked-branch-actions">
           <button aria-expanded={inspected === branch.conversationId} className="secondary-button" type="button"
@@ -543,7 +544,7 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, bl
       <span aria-hidden="true" className={`checkpoint-dot ${kindTone[group.turn?.kind ?? group.items[0]!.kind]}`} />
       <div>
         <strong>{title}</strong>
-        <small><time dateTime={time}>{new Date(time).toLocaleString()}</time>
+        <small><time dateTime={time}>{formatDateTime(time)}</time>
           {summary ? <> · {changeSummary(summary)}</> : <> · {group.items.length} {group.items.length === 1 ? 'step' : 'steps'}</>}</small>
       </div>
     </div>
@@ -629,7 +630,7 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
       onChange={() => setScope(value)} type="radio" />
     <span><strong>{title}</strong><small>{text}</small></span>
   </label>
-  return <Dialog busy={busy} description={`${checkpointKindName(checkpoint)} #${checkpoint.sequence} · ${new Date(checkpoint.createdAt).toLocaleString()}`}
+  return <Dialog busy={busy} description={`${checkpointKindName(checkpoint)} #${checkpoint.sequence} · ${formatDateTime(checkpoint.createdAt)}`}
     onClose={close} size="small" title="Rewind to this checkpoint"
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
@@ -938,8 +939,8 @@ function ProblemsSummary({ analysis, checks }: { analysis: NonNullable<ProjectPr
     <p className="problems-freshness">
       <span>Analysed <code title={analysis.commit}>{analysis.commit.slice(0, 10)}</code>
         {analysis.uncommittedChanges && ' with uncommitted changes'}{' '}
-        <time dateTime={analysis.analyzedAt} title={new Date(analysis.analyzedAt).toLocaleString()}>{relativeAge(analysis.analyzedAt, Date.now())}</time>
-        <small> ({new Date(analysis.analyzedAt).toLocaleString()})</small></span>
+        <time dateTime={analysis.analyzedAt} title={formatDateTime(analysis.analyzedAt)}>{relativeAge(analysis.analyzedAt, Date.now())}</time>
+        <small> ({formatDateTime(analysis.analyzedAt)})</small></span>
       <span className={`tone-badge tone-${freshness.tone}`}>{freshness.text}</span>
     </p>
     <p className="diff-summary">{totals === '' ? <strong>No problems</strong>
