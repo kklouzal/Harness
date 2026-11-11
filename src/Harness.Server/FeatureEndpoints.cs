@@ -986,7 +986,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
-                return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+                return Results.Conflict(new { error = ProviderUsage.CannotChatMessage });
             providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
@@ -1043,7 +1043,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, discoveredProvider.UseFor))
-            return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            return Results.Conflict(new { error = ProviderUsage.CannotChatMessage });
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
@@ -2676,7 +2676,7 @@ internal static class FeatureEndpoints
         ConversationTurnAdmissionStatus.ProviderDisabled => Results.Conflict(new { error = "The selected provider is disabled." }),
         ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
         {
-            error = "The selected provider does not support Harness chat orchestration."
+            error = ProviderUsage.CannotChatMessage
         }),
         ConversationTurnAdmissionStatus.Busy => Results.Conflict(new
         {

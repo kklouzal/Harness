@@ -307,7 +307,7 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
                 visual_input = visual is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(visual.Content),
                 audio_input = audio is null ? (JsonElement?)null : JsonSerializer.Deserialize<JsonElement>(audio.Content),
                 delivery = "Saved privately to this conversation's agent workspace. No capture was attached to an outward reply."
-            });
+            }, ModelInputJson.EscapedWithoutNulls);
             foreach (var file in created) file.Commit();
             return new(content, true, Image: visual?.Image, Video: visual?.Video, Audio: audio?.Audio, MediaPreview: visual?.MediaPreview ?? preview);
         }

@@ -130,4 +130,73 @@ public sealed class ToolResultShapeTests : IDisposable
         Assert.Equal("subagent_message_only", member["delivery"]);
         Assert.Equal("Path was normalized. " + AssistantAttachmentService.SubagentDeliveryNote, member["note"]);
     }
+
+    [Fact]
+    public void InteractiveResultStatesTheTerminalOnlyWhenItStartsOrIsResized()
+    {
+        var result = new InteractiveResult(Guid.NewGuid(), "running", null, ">>> ", 0, 4, 4, false, 40, 120, DateTime.UtcNow, null, null);
+        Assert.Equal(["session_id", "status", "output", "output_bytes", "has_more", "rows", "columns", "started_at"],
+            ExecInteractiveTool.ToProviderPayload(result).Select(property => property.Key));
+        Assert.Equal(["session_id", "status", "output", "output_bytes", "has_more"],
+            ExecInteractiveTool.ToProviderPayload(result, describeTerminal: false).Select(property => property.Key));
+        var ended = result with { Status = "exited", ExitCode = 0, CompletedAt = DateTime.UtcNow };
+        Assert.Equal(["session_id", "status", "exit_code", "output", "output_bytes", "has_more", "completed_at"],
+            ExecInteractiveTool.ToProviderPayload(ended, describeTerminal: false).Select(property => property.Key));
+    }
+
+    [Fact]
+    public void JobForTheModelKeepsEveryFactAndDropsRestatedDefaults()
+    {
+        object Job(bool truncated, bool available) => new
+        {
+            job_id = Guid.NewGuid(),
+            command = "npm test",
+            status = "running",
+            created_at = DateTime.UtcNow,
+            started_at = (DateTime?)DateTime.UtcNow,
+            completed_at = (DateTime?)null,
+            exit_code = (int?)null,
+            error = (string?)null,
+            stdout_bytes = 12L,
+            stderr_bytes = 0L,
+            stdout_tail = "running\n",
+            stderr_tail = "",
+            stdout_tail_available = available,
+            stderr_tail_available = true,
+            stdout_tail_error = available ? null : "Tracked output path does not match this job; no output was read.",
+            stderr_tail_error = (string?)null,
+            stdout_truncated = truncated,
+            stderr_truncated = false,
+            stdout_path = ".harness/exec-jobs/c/j/stdout.log",
+            stderr_path = ".harness/exec-jobs/c/j/stderr.log",
+            steer_on_complete = false,
+            scheduling = new { lane = "finite", state = "dispatched", service_ready = (bool?)null },
+            completion_notice_at_read = JsonSerializer.Deserialize<JsonElement>("{\"kind\":\"not_queued\",\"at\":null,\"run_id\":null}")
+        };
+        var whole = ExecJobStore.ForModel(Job(truncated: false, available: true));
+        Assert.Equal(["job_id", "command", "status", "created_at", "started_at", "stdout_bytes", "stderr_bytes", "stdout_tail", "stderr_tail",
+            "stdout_path", "stderr_path", "scheduling", "completion_notice_at_read"], whole.Select(property => property.Key));
+        // Readiness unknown is said by an explicit null (docs/execution.md), so that one stays.
+        Assert.True(whole["scheduling"]!.AsObject().ContainsKey("service_ready"));
+        Assert.Equal(["kind"], whole["completion_notice_at_read"]!.AsObject().Select(property => property.Key));
+
+        var cut = ExecJobStore.ForModel(Job(truncated: true, available: true));
+        Assert.True(cut["stdout_truncated"]!.GetValue<bool>());
+        Assert.False(cut.ContainsKey("stderr_truncated"));
+
+        var unread = ExecJobStore.ForModel(Job(truncated: false, available: false));
+        Assert.False(unread["stdout_tail_available"]!.GetValue<bool>());
+        Assert.Contains("no output was read", unread["stdout_tail_error"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void PlaywrightResultWritesNoNullResultOrError()
+    {
+        using var ok = JsonDocument.Parse(JsonSerializer.Serialize(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("succeeded", "close", "default", null, null))));
+        Assert.Equal(["status", "action", "session"], Names(ok.RootElement));
+        using var failed = JsonDocument.Parse(JsonSerializer.Serialize(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("execution_failed", "click", "default", null, "target does not match any elements"))));
+        Assert.Equal(["status", "action", "session", "error", "guidance"], Names(failed.RootElement));
+    }
 }

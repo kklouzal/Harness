@@ -221,7 +221,7 @@ internal static class SshTool
                     || host.Address.Contains(match, StringComparison.OrdinalIgnoreCase));
         }
         var matched = selected.ToArray();
-        return ModelInputJson.Serialize(new
+        return ModelInputJson.SerializeWithoutNulls(new
         {
             hosts = matched.Take(MaximumListed).Select(host => new
             {
@@ -266,7 +266,7 @@ internal static class SshTool
             finally { gate.Release(); }
         }));
         var ok = outcomes.Count(outcome => outcome.Status == SshStatuses.Ok);
-        var content = ModelInputJson.Serialize(new
+        var content = ModelInputJson.SerializeWithoutNulls(new
         {
             summary = new { total = outcomes.Length, ok, failed = outcomes.Length - ok },
             notes = resolution.Notes.Count == 0 ? null : resolution.Notes,

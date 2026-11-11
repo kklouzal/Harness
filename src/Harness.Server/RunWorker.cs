@@ -3831,8 +3831,8 @@ internal sealed class RunWorker(
                     call.Interactive,
                     activeSessionLimit,
                     cancellationToken);
-                content = ModelInputJson.Serialize(
-                    ExecInteractiveTool.ToProviderPayload(result));
+                content = ExecInteractiveTool.ToProviderPayload(result, describeTerminal: call.Interactive.Action == "start"
+                    || call.Interactive.Rows is not null || call.Interactive.Columns is not null).ToJsonString(ModelInputJson.Options);
                 if (context.Coding is { Mode: CodingMode.Build } coding)
                     content = await coding.AppendGuardAsync(content, cancellationToken);
                 EnsureProviderToolResultBound(content);
@@ -3927,22 +3927,17 @@ internal sealed class RunWorker(
                     cancelJobId,
                     cancellationToken);
                 if (cancellation.Found) observedExecJobId = cancelJobId;
-                var payload = cancellation.Cancelled
-                    ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
+                // Cancelling a job that already ended is not an error: the result says how it ended.
+                content = cancellation.Cancelled
+                    ? JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status })
                     : cancellation.Found
-                        ? new
+                        ? JsonSerializer.Serialize(new
                         {
                             job_id = cancelJobId,
                             status = cancellation.Status,
-                            error = (string?)"Background exec job is already terminal."
-                        }
-                        : new
-                        {
-                            job_id = cancelJobId,
-                            status = cancellation.Status,
-                            error = (string?)ExecJobStore.JobNotFoundError
-                        };
-                content = JsonSerializer.Serialize(payload);
+                            note = $"Nothing was cancelled: the job had already ended ({cancellation.Status})."
+                        })
+                        : JsonSerializer.Serialize(new { job_id = cancelJobId, status = cancellation.Status, error = ExecJobStore.JobNotFoundError });
                 status = cancellation.Found ? "succeeded" : "execution_failed";
                 error = cancellation.Found ? null : ExecJobStore.JobNotFoundError;
             }
@@ -4265,7 +4260,7 @@ internal sealed class RunWorker(
                             curation_status = stored.CurationStatus,
                             recall_suppressed = stored.RecallSuppressed
                         }
-                    })
+                    }, ModelInputJson.EscapedWithoutNulls)
                     : JsonSerializer.Serialize(rememberedId is null
                     ? new { found = false, memory = (object?)null }
                     : new
@@ -4276,7 +4271,7 @@ internal sealed class RunWorker(
                             id = MemoryTools.StableId(rememberedId.Value),
                             content = rememberedContent
                         }
-                    });
+                    }, ModelInputJson.EscapedWithoutNulls);
                 content = ToolResultNote.Append(content, call.Get.Note);
                 status = "succeeded";
                 error = null;
@@ -4565,12 +4560,12 @@ internal sealed class RunWorker(
         {
             var job = page.Jobs.SingleOrDefault();
             return job is null
-                ? JsonSerializer.Serialize(new { found = false, job = (object?)null })
+                ? JsonSerializer.Serialize(new { found = false })
                 : JsonSerializer.Serialize(new
                 {
                     found = true,
                     job = CronJobProviderPayload(job, fullPrompt: true)
-                });
+                }, ModelInputJson.EscapedWithoutNulls);
         }
 
         return JsonSerializer.Serialize(new
@@ -4578,7 +4573,7 @@ internal sealed class RunWorker(
             jobs = page.Jobs.Select(job => CronJobProviderPayload(job, fullPrompt: false)),
             has_more = page.HasMore,
             next_offset = page.HasMore ? arguments.Offset + page.Jobs.Count : (int?)null
-        });
+        }, ModelInputJson.EscapedWithoutNulls);
     }
 
     private static object CronJobProviderPayload(CronJobRecord job, bool fullPrompt)
@@ -4713,7 +4708,7 @@ internal sealed class RunWorker(
             {
                 status,
                 job = CronJobProviderPayload(job, fullPrompt: true)
-            }), note),
+            }, ModelInputJson.EscapedWithoutNulls), note),
             true,
             null);
 

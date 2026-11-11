@@ -1290,7 +1290,7 @@ public sealed class ProviderRegistryTests
             using (var refusedProject = await client.PostAsJsonAsync("/api/projects", new { name = "Use for project", defaultProviderId = embeddings.Id }))
             {
                 Assert.Equal(HttpStatusCode.Conflict, refusedProject.StatusCode);
-                Assert.Contains("does not support Harness chat orchestration", await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                Assert.Contains("cannot be used for chat", await refusedProject.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             }
             var project = Guid.NewGuid();
             await using (var connection = await OpenAsync(connectionString))
@@ -1361,7 +1361,7 @@ public sealed class ProviderRegistryTests
                 Configured(embeddings, new { baseUrl = "https://embed.invalid", embeddingDimensions = 8, useFor = "embeddings" })));
             using var turn = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/turns", new { content = "hello" });
             Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
-            Assert.Contains("does not support Harness chat orchestration", await turn.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            Assert.Contains("cannot be used for chat", await turn.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             var stored = (await ListSharedAsync(client)).Single(p => p.Id == embeddings.Id);
             Assert.Equal("embeddings", stored.UseFor);
             Assert.True(stored.IsDefaultEmbedding);

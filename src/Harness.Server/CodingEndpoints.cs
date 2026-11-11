@@ -282,7 +282,7 @@ internal static class CodingEndpoints
         return providerPlugins.TryGet(reader.GetString(0), out var descriptor)
             && descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(1) ? null : reader.GetString(1)))
             ? null
-            : Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            : Results.Conflict(new { error = ProviderUsage.CannotChatMessage });
     }
 
     private static bool ValidModel(Guid? provider, string? model, out string? normalized, out string? error)

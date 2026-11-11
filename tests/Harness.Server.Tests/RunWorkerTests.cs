@@ -4072,8 +4072,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         .GetProperty("steer_on_complete").GetBoolean());
                 using var cancellationPayload = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 Assert.Equal("cancelled", cancellationPayload.RootElement.GetProperty("status").GetString());
-                Assert.Equal(JsonValueKind.Null,
-                    cancellationPayload.RootElement.GetProperty("error").ValueKind);
+                Assert.False(cancellationPayload.RootElement.TryGetProperty("error", out _));
                 foreach (var request in requests) request.Dispose();
             }
             finally
@@ -6014,7 +6013,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "{\"results\":[],\"note\":\"2 conversation messages are still being indexed and are not searchable yet; " +
                     "retry later if older conversation details may matter.\"}",
                     executions[0].ProviderResultContent);
-                Assert.Equal("{\"found\":false,\"memory\":null}", executions[1].ProviderResultContent);
+                Assert.Equal("{\"found\":false}", executions[1].ProviderResultContent);
             }
             finally
             {
@@ -6145,7 +6144,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("succeeded", execution.Status);
                 using var result = JsonDocument.Parse(execution.ProviderResultContent!);
                 Assert.True(result.RootElement.GetProperty("found").GetBoolean());
-                Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("memory").ValueKind);
+                Assert.False(result.RootElement.TryGetProperty("memory", out _));
                 var receipt = result.RootElement.GetProperty("receipt");
                 Assert.Equal(MemoryTools.StableId(saved.Id), receipt.GetProperty("id").GetString());
                 Assert.Equal("remember", receipt.GetProperty("action").GetString());

@@ -43,3 +43,16 @@ test('other tools, results without a diff and malformed JSON render no diff', ()
   assert.equal(fileToolDiff('file_edit', 'not json'), null)
   assert.equal(fileToolDiff('file_edit', '[1]'), null)
 })
+
+// Results stored before and after the 2026-11-11 result compaction (null properties and before_sha256 left out): the
+// viewer reads only `diff`, so both render the same rows, and a conflict of either shape (diff null or absent) none.
+test('stored file_edit results of the earlier and the null-free shape render the same diff', () => {
+  const diff = { unified: '@@ -1,4 +1,4 @@\n def main():\n-    print(\'hi\')\n+    print(\'hello\')\n \n main()\n', added: 1, removed: 1, truncated: false }
+  const earlier = JSON.stringify({ outcome: 'success', code: 'edited', path: 'src/app.py', expected_sha256: null, before_sha256: 'a'.repeat(64), after_sha256: 'b'.repeat(64), strategy: 'unique_match', match: 'exact', edits: [{ match: 'exact', replacements: 1 }], edit_index: null, changed: true, old_bytes: 36, new_bytes: 39, diff, error: null, hint: null, note: null })
+  const current = JSON.stringify({ outcome: 'success', code: 'edited', path: 'src/app.py', after_sha256: 'b'.repeat(64), strategy: 'unique_match', match: 'exact', edits: [{ match: 'exact', replacements: 1 }], changed: true, old_bytes: 36, new_bytes: 39, diff })
+  const rows = fileToolDiff('file_edit', current)
+  assert.equal(rows?.lines.length, 6)
+  assert.deepEqual(fileToolDiff('file_edit', earlier), rows)
+  assert.equal(fileToolDiff('file_edit', JSON.stringify({ outcome: 'conflict', code: 'missing_match', diff: null, error: 'x', hint: 'y' })), null)
+  assert.equal(fileToolDiff('file_edit', JSON.stringify({ outcome: 'conflict', code: 'missing_match', error: 'x', hint: 'y' })), null)
+})

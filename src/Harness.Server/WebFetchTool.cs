@@ -115,6 +115,6 @@ internal sealed class WebFetchException(string code, string message, int? httpSt
     internal string Code { get; } = code;
     internal int? HttpStatus { get; } = httpStatus;
 
-    internal string ToolResult() => ModelInputJson.Serialize(new
+    internal string ToolResult() => ModelInputJson.SerializeWithoutNulls(new
     { status = "failed", code = Code, http_status = HttpStatus, error = Message });
 }

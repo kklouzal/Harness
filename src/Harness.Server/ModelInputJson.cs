@@ -17,6 +17,12 @@ internal static class ModelInputJson
         DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
+    // The same omission for results that keep the default (ASCII-escaping) encoder they were always written with.
+    internal static readonly JsonSerializerOptions EscapedWithoutNulls = new()
+    {
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
 
     internal static string SerializeWithoutNulls<T>(T value) => JsonSerializer.Serialize(value, WithoutNulls);

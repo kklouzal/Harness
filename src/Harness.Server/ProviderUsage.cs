@@ -26,6 +26,10 @@ internal enum ProviderUseFor
 internal static class ProviderUsage
 {
     internal const string ConfigurationKey = "useFor";
+
+    // Why a provider was refused for a conversation, schedule or channel, and what to do about it.
+    internal const string CannotChatMessage = "This provider cannot be used for chat: its type does not run conversations, or " +
+        "its Use for setting does not include conversations. Choose a chat provider, or change Use for in Settings → Providers.";
     private const string ConversationsValue = "conversations";
     private const string EmbeddingsValue = "embeddings";
     private const string BothValue = "both";

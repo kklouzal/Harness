@@ -430,7 +430,7 @@ internal sealed class SubagentStore(
             handle,
             state = occupied < settings.ActiveChildrenPerAgent && teamOccupied < settings.ActiveMembersPerTeam ? "starting" : "queued",
             branch
-        });
+        }, ModelInputJson.EscapedWithoutNulls);
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         conversationWake.Signal();

@@ -1805,7 +1805,7 @@ internal static partial class ChannelManagementEndpoints
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
             return SelectionInvalid(
-                "This provider does not support Harness chat orchestration.",
+                ProviderUsage.CannotChatMessage,
                 conflict: true);
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
