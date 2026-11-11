@@ -28,6 +28,10 @@ export const bindingToolCatalog = { tools: [
 export const defaultActiveMemoryView = { enabled: false, summarize: true, pastConversations: false, profile: null,
   usage: { since: '2026-11-02T00:00:00Z', evaluated: 0, injected: 0, outcomes: {} }, calibrations: [] }
 
+/** An agent's instruction files read (GET /api/agents/{id}/instruction-files) for a workspace without any: what the Agents
+ * view's Instruction files section reads for every agent it shows. */
+export const noInstructionFiles = agentId => ({ available: true, workspacePath: `/workspaces/${agentId}`, deliveryLimitBytes: 32768, files: [] })
+
 /** The response body for one of these reads, or null when `pathname` is none of them. */
 export function companionFixtureBody(pathname, method = 'GET') {
   if (method !== 'GET') return null
@@ -39,6 +43,8 @@ export function companionFixtureBody(pathname, method = 'GET') {
   // Devices → device → Used by: nothing is set to the device.
   if (/^\/api\/devices\/[^/]+\/usage$/.test(pathname)) return { conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } }
   if (/^\/api\/agents\/[^/]+\/active-memory$/.test(pathname)) return defaultActiveMemoryView
+  const instructions = /^\/api\/agents\/([^/]+)\/instruction-files$/.exec(pathname)
+  if (instructions) return noInstructionFiles(decodeURIComponent(instructions[1]))
   const selection = /^\/api\/conversations\/([^/]+)\/node-selection$/.exec(pathname)
   return selection && {
     conversationId: decodeURIComponent(selection[1]), source: 'web', editable: true, reason: null, hidden: true, scope: 'any_device',

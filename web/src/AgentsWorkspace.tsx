@@ -1,6 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
 import { AgentActiveMemory } from './AgentActiveMemory.tsx'
+import { AgentInstructionFiles } from './AgentInstructionFiles.tsx'
 import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
 import { ApiError, api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
@@ -404,11 +405,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   {editAgentNameTaken && <small className="agent-name-taken" id="edit-agent-name-taken">{AGENT_NAME_TAKEN}</small>}
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent. An AGENTS.md file in the agent’s workspace is also delivered to every run as project instructions; this prompt takes precedence where they conflict." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent. It takes precedence over the instruction files below where they conflict." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                   <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                   <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                   {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
                 </section>
+                <AgentInstructionFiles agentId={editingAgent.id} key={`instructions-${editingAgent.id}`} />
                 <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
                   <WorkspaceSurfaceHeader description="Applies to new runs on providers whose tool loop Harness runs (llama.cpp, vLLM, TensorFold). The last allowed call asks for a summary of status and next steps; tools in that reply do not run." title="Run limits" titleId="agent-limits-title" />
                   <label htmlFor="edit-agent-step-limit">Step limit (provider calls per run)</label>
