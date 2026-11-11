@@ -260,6 +260,33 @@ public sealed class ProviderCompactionServiceTests
             StringComparison.Ordinal);
     }
 
+    // The compact results (2026-11-11) still carry what the sentinel reader needs: a spilled exec stream and a cut
+    // file_read page, written by the real serializers, both ask the summarizer to preserve their sentinels.
+    [Fact]
+    public async Task CompactExecAndFileReadResultsStillRequireTheirIntegritySentinels()
+    {
+        var spilled = ExecTool.ProviderContent(new ExecTool.ExecResult("succeeded", "head\n[HARNESS_SPILL path=.harness/exec-output/id/stdout.log offset=0 total_bytes=70000]",
+            "", 0, null, StdoutByteCount: 70_000, StdoutTruncated: true, StdoutSpilled: true,
+            StdoutSpillPath: ".harness/exec-output/id/stdout.log", ProcessSettlementConfirmed: true));
+        Assert.Contains("HARNESS_TRUNCATED or HARNESS_SPILL", ProviderCompactionService.BuildMessages(Source(result: spilled))[1].Content!,
+            StringComparison.Ordinal);
+
+        var workspace = Directory.CreateTempSubdirectory("harness-compact-read-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(workspace, "big.txt"), string.Concat(Enumerable.Repeat("0123456789abcdef\n", 12_000)),
+                TestContext.Current.CancellationToken);
+            Assert.True(FileTools.TryParseReadArguments("""{"path":"big.txt"}""", out var arguments, out _));
+            var cut = FileTools.ProviderContent(await FileTools.ReadAsync(arguments!, workspace, TestContext.Current.CancellationToken));
+            using var parsed = JsonDocument.Parse(cut);
+            Assert.True(parsed.RootElement.GetProperty("content_truncated").GetBoolean());
+            Assert.True(parsed.RootElement.GetProperty("returned_end_byte").GetInt32() > 0);
+            Assert.Contains("HARNESS_TRUNCATED or HARNESS_SPILL", ProviderCompactionService.BuildMessages(Source(result: cut))[1].Content!,
+                StringComparison.Ordinal);
+        }
+        finally { Directory.Delete(workspace, recursive: true); }
+    }
+
     [Fact]
     public async Task ToolPairSummaryMustPreserveIntegritySentinelsExactly()
     {

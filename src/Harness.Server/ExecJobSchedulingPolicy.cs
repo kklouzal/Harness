@@ -92,7 +92,14 @@ internal sealed record ExecJobSchedulingPolicy(
     internal sealed record Scheduling(string Lane, string State, bool Started, bool? ServiceReady,
         string Readiness, string? WaitingReason, Capacity Capacity, bool LeaseHeld, string Settlement)
     {
-        internal object ProviderPayload() => JsonSerializer.SerializeToElement(this, ProviderJson);
+        // The lane counts explain why a queued job waits (waiting_reason). Once a job is dispatched or terminal they
+        // say nothing about it, so the model's copy leaves them out (83 gemma4 tokens per job read or listed).
+        internal object ProviderPayload()
+        {
+            var payload = JsonSerializer.SerializeToNode(this, ProviderJson)!.AsObject();
+            if (State != "queued") payload.Remove("capacity");
+            return payload;
+        }
     }
 
     private static readonly JsonSerializerOptions ProviderJson = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };

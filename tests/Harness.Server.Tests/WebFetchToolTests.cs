@@ -434,7 +434,8 @@ public sealed class WebFetchToolTests
             Assert.Equal(content.Length, root.GetProperty("total_chars").GetInt32());
             Assert.Equal(next, root.GetProperty("start").GetInt32());
             rebuilt.Append(piece);
-            start = root.GetProperty("next_start").ValueKind == JsonValueKind.Null ? null : root.GetProperty("next_start").GetInt32();
+            // The last page has no next_start.
+            start = root.TryGetProperty("next_start", out var nextStart) ? nextStart.GetInt32() : null;
             if (start is not null) Assert.EndsWith("\n", piece, StringComparison.Ordinal);
             pages++;
         }

@@ -869,14 +869,15 @@ internal static partial class PlaywrightPageTool
 
     internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null)
     {
+        // A null result or error says nothing and stays in the conversation, so neither is written.
         var payload = new Dictionary<string, object?>
         {
             ["status"] = result.Status,
             ["action"] = result.Action,
-            ["session"] = result.Session,
-            ["result"] = result.Result,
-            ["error"] = result.Error
+            ["session"] = result.Session
         };
+        if (result.Result is not null) payload["result"] = result.Result;
+        if (result.Error is not null) payload["error"] = result.Error;
         var note = string.Join(" ", new[] { argumentCorrection, result.Note }
             .Where(value => !string.IsNullOrWhiteSpace(value)));
         if (note.Length > 0) payload["note"] = note;

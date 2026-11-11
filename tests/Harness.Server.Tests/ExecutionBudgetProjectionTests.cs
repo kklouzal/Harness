@@ -68,7 +68,7 @@ public sealed class ExecutionBudgetProjectionTests
         });
         var clock = new MutableTimeProvider();
         var service = new RuntimeContextStatusService(clock, new TestOwnerRuntimes(fixture.Client));
-        Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
+        Assert.DoesNotContain("Exec cgroup", await CreateAsync(service));
         await CreateAsync(service);
         Assert.Equal(1, calls);
         clock.Now += TimeSpan.FromSeconds(30);
@@ -88,7 +88,7 @@ public sealed class ExecutionBudgetProjectionTests
             Content = new StringContent(body)
         }));
         var service = new RuntimeContextStatusService(ownerRuntimes: new TestOwnerRuntimes(fixture.Client));
-        Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
+        Assert.DoesNotContain("Exec cgroup", await CreateAsync(service));
     }
 
     [Fact]
@@ -99,7 +99,7 @@ public sealed class ExecutionBudgetProjectionTests
             Content = new StringContent(new string('x', 4_097))
         }));
         var service = new RuntimeContextStatusService(ownerRuntimes: new TestOwnerRuntimes(fixture.Client));
-        Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
+        Assert.DoesNotContain("Exec cgroup", await CreateAsync(service));
     }
 
     [Fact]
@@ -115,7 +115,7 @@ public sealed class ExecutionBudgetProjectionTests
         var service = new RuntimeContextStatusService(ownerRuntimes: new TestOwnerRuntimes(fixture.Client));
         var result = await CreateAsync(service).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(cancelled);
-        Assert.Contains("Exec cgroup: unknown / unknown / unknown", result);
+        Assert.DoesNotContain("Exec cgroup", result);
     }
 
     private static Task<string> CreateAsync(RuntimeContextStatusService service, CancellationToken cancellationToken = default) =>

@@ -24,7 +24,7 @@ public sealed class FileToolsUsabilityTests : IDisposable
 
         Assert.Equal(("success", "edited"), (Text(result, "outcome"), Text(result, "code")));
         Assert.Equal("unique_match", Text(result, "strategy"));
-        Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("expected_sha256").ValueKind);
+        Assert.False(result.RootElement.TryGetProperty("expected_sha256", out _));
         Assert.Equal("const a = 1;\nconst b = 3;\n", await File.ReadAllTextAsync(Path("app.js")));
     }
 
@@ -217,7 +217,7 @@ public sealed class FileToolsUsabilityTests : IDisposable
             Assert.Equal(("error", "invalid_path"), (Text(result, "outcome"), Text(result, "code")));
             Assert.Contains($"/workspaces/{self}", Text(result, "error"), StringComparison.Ordinal);
             Assert.Contains(".tmp/", Text(result, "error"), StringComparison.Ordinal);
-            Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("note").ValueKind);
+            Assert.False(result.RootElement.TryGetProperty("note", out _));
         }
         Assert.Empty(Directory.EnumerateFileSystemEntries(_workspace));
     }

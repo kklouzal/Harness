@@ -12,7 +12,9 @@ internal static class ContextTools
 
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
-        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower
+        PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+        // An unavailable measurement is said by measurement_scope "unavailable"; its null fields add nothing.
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
     };
 
     internal static readonly HarnessToolDefinition StatusToolDefinition = new(

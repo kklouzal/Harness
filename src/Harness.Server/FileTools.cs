@@ -1630,38 +1630,37 @@ internal static class FileTools
         var content = result.Encoding == "utf8" && result.ContentTruncated && result.NextByte is int nextByte
             ? result.Content + TruncationSentinel(result, nextByte)
             : result.Content;
-        return ModelInputJson.Serialize(new
+        // What the caller asked for is in its own call, and the byte accounting matters only for a cut page or a byte
+        // read, so neither is repeated on every result; null properties are left out (ModelInputJson.WithoutNulls).
+        var bytes = result.Encoding != "utf8" || result.RequestedStartByte is not null || result.HasMore;
+        return ModelInputJson.SerializeWithoutNulls(new
         {
             outcome = result.Outcome,
             code = result.Code,
             path = result.Path,
             encoding = result.Encoding,
             content,
-            requested_start_line = result.RequestedStartLine,
-            requested_end_line = result.RequestedEndLine,
-            requested_start_byte = result.RequestedStartByte,
             returned_start_line = result.ReturnedStartLine,
             returned_end_line = result.ReturnedEndLine,
-            returned_start_byte = result.ReturnedStartByte,
-            returned_end_byte = result.ReturnedEndByte,
+            returned_start_byte = bytes ? result.ReturnedStartByte : null,
+            returned_end_byte = bytes ? result.ReturnedEndByte : null,
             has_more = result.HasMore,
             next_line = result.NextLine,
             next_byte = result.NextByte,
-            content_bytes = Encoding.UTF8.GetByteCount(result.Content),
-            provider_content_bytes = Encoding.UTF8.GetByteCount(content),
-            max_content_bytes = MaxReadContentBytes,
-            content_truncated = result.ContentTruncated,
+            content_bytes = result.ContentTruncated ? Encoding.UTF8.GetByteCount(result.Content) : (int?)null,
+            provider_content_bytes = result.ContentTruncated ? Encoding.UTF8.GetByteCount(content) : (int?)null,
+            max_content_bytes = result.ContentTruncated ? MaxReadContentBytes : (int?)null,
+            content_truncated = result.ContentTruncated ? true : (bool?)null,
             warning = result.Warning,
             metadata = result.Metadata is null ? null : new
             {
                 size_bytes = result.Metadata.SizeBytes,
-                modified_utc = result.Metadata.ModifiedUtc,
                 sha256 = result.Metadata.Sha256,
                 total_lines = result.Encoding == "utf8" ? result.Metadata.TotalLines : (int?)null,
                 final_newline = result.Encoding == "utf8" ? result.Metadata.FinalNewline : (bool?)null,
-                bom = result.Encoding == "utf8" ? result.Metadata.Bom : (bool?)null
+                bom = result.Encoding == "utf8" && result.Metadata.Bom ? true : (bool?)null
             },
-            line_numbers = result.LineNumbers,
+            line_numbers = result.LineNumbers ? true : (bool?)null,
             did_you_mean = result.Suggestions,
             error = result.Error,
             note = result.Note
@@ -1795,13 +1794,14 @@ internal static class FileTools
         $"\n[HARNESS_TRUNCATED sha256={result.Metadata!.Sha256} " +
         $"next_start_byte={nextByte} total_bytes={result.Metadata.SizeBytes}]";
 
-    internal static string ProviderContent(EditFileResult result) => ModelInputJson.Serialize(new
+    // before_sha256 is what a conflict or a stale expected_sha256 refers to; a plain successful edit has no use for it.
+    internal static string ProviderContent(EditFileResult result) => ModelInputJson.SerializeWithoutNulls(new
     {
         outcome = result.Outcome,
         code = result.Code,
         path = result.Path,
         expected_sha256 = result.ExpectedSha256,
-        before_sha256 = result.CurrentSha256,
+        before_sha256 = result.Outcome == "success" && result.ExpectedSha256 is null ? null : result.CurrentSha256,
         after_sha256 = result.NewSha256,
         strategy = result.Strategy,
         match = result.Match,
@@ -1825,7 +1825,7 @@ internal static class FileTools
         truncated = diff.Truncated
     };
 
-    internal static string ProviderContent(CreateFileResult result) => ModelInputJson.Serialize(new
+    internal static string ProviderContent(CreateFileResult result) => ModelInputJson.SerializeWithoutNulls(new
     {
         outcome = result.Outcome,
         code = result.Code,
@@ -1841,7 +1841,7 @@ internal static class FileTools
         note = result.Note
     });
 
-    internal static string ProviderContent(ListFileResult result) => ModelInputJson.Serialize(new
+    internal static string ProviderContent(ListFileResult result) => ModelInputJson.SerializeWithoutNulls(new
     {
         outcome = result.Outcome,
         code = result.Code,
@@ -1859,7 +1859,7 @@ internal static class FileTools
         note = result.Note
     });
 
-    internal static string ProviderContent(SearchFileResult result) => ModelInputJson.Serialize(new
+    internal static string ProviderContent(SearchFileResult result) => ModelInputJson.SerializeWithoutNulls(new
     {
         outcome = result.Outcome,
         code = result.Code,

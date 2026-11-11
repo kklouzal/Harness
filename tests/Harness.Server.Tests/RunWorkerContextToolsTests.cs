@@ -843,7 +843,7 @@ public sealed partial class RunWorkerContextToolsTests
                     new(new("native-status", ContextTools.StatusName, "{}"), []), CancellationToken.None);
                 Assert.False(status.ContextCheckpointRequested);
                 using var json = JsonDocument.Parse(status.Content);
-                Assert.Equal(JsonValueKind.Null, json.RootElement.GetProperty("model_capacity_tokens").ValueKind);
+                Assert.False(json.RootElement.TryGetProperty("model_capacity_tokens", out _));
                 Assert.Equal("unavailable", json.RootElement.GetProperty("measurement_scope").GetString());
                 Assert.Equal(countBefore, metrics.CountCalls);
                 return Done(native: true);

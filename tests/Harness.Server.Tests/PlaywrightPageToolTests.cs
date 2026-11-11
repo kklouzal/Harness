@@ -23,7 +23,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal(artifact.GetRawText(), payload.GetProperty("result").GetRawText());
         Assert.Contains("media_view", payload.GetProperty("guidance").GetString());
         Assert.Contains("have not been supplied", payload.GetProperty("guidance").GetString());
-        Assert.Null(payload.GetProperty("error").GetString());
+        Assert.False(payload.TryGetProperty("error", out _));
     }
 
     [Theory]
@@ -49,7 +49,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
         var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
             new PlaywrightPageResult(status, action, "default", null, null)));
         Assert.False(payload.TryGetProperty("guidance", out _));
-        Assert.Equal(5, payload.EnumerateObject().Count());
+        // status, action and session: a null result or error is not written.
+        Assert.Equal(3, payload.EnumerateObject().Count());
     }
 
     [Theory]

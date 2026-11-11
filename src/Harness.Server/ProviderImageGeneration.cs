@@ -74,7 +74,7 @@ internal sealed class ProviderImageGenerationService(
         var provider = await registry.GetDefaultImageGenerationAsync(ownerUserId, cancellationToken);
         if (provider is null || !provider.Enabled
             || !adapters.TryResolveCapability<IProviderImageGenerationCapability>(provider.Type, out var capability))
-            throw new ProviderUnavailableException("Configure an enabled image-generation default provider in Settings first.");
+            throw new ProviderUnavailableException("No image was generated: no enabled image-generation default is configured. An Administrator sets one in Settings → Providers; tell the user.");
         var image = ProviderImageGenerationContract.Validate(await capability!.GenerateAsync(provider, request, cancellationToken));
         cancellationToken.ThrowIfCancellationRequested();
         // Sanitize before any workspace file, attachment, hash, or channel sees image bytes.

@@ -616,8 +616,13 @@ public sealed class ExecToolTests : IDisposable
             var transported = JsonSerializer.Deserialize<ExecTool.ExecResult>(
                 JsonSerializer.Serialize(result, transportOptions), transportOptions)!;
             Assert.Equal(result.Environment, transported.Environment);
+            // A command that ran carries only its own output: the environment is the same for every command.
+            using var ran = JsonDocument.Parse(ExecTool.ProviderContent(transported));
+            Assert.Equal(["status", "process_settlement_confirmed", "exit_code", "stdout", "stderr"],
+                ran.RootElement.EnumerateObject().Select(property => property.Name));
+            // One that could not be run (not found, not executable, execution_failed) says where it looked.
             using var payload = JsonDocument.Parse(
-                JsonSerializer.Serialize(ExecTool.ToProviderPayload(transported)));
+                ExecTool.ProviderContent(transported with { Status = "failed", ExitCode = 127 }));
             var reportedEnvironment = payload.RootElement.GetProperty("environment");
             Assert.Equal("/bin/bash", reportedEnvironment.GetProperty("shell").GetString());
             Assert.Equal($"{toolsBin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",

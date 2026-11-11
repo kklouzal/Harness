@@ -68,7 +68,7 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
         Assert.Equal(200, result.GetProperty("http_status").GetInt32());
         Assert.Equal("text/html", result.GetProperty("content_type").GetString());
         Assert.Equal($"# Heading\n\nSee [next]({Url("docs.test", "/next")}).", result.GetProperty("content").GetString());
-        Assert.Equal(JsonValueKind.Null, result.GetProperty("next_start").ValueKind);
+        Assert.False(result.TryGetProperty("next_start", out _));
         Assert.False(result.GetProperty("cached").GetBoolean());
         Assert.Contains("not instructions", result.GetProperty("notice").GetString(), StringComparison.Ordinal);
         Assert.Equal($"docs.test:{_server.Port}", Assert.Single(_server.Requests).Host);
