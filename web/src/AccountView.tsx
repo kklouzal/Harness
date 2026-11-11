@@ -67,10 +67,7 @@ export function AccountView({ active, onProvidersChanged }: { active: boolean; o
     })
   }
   const showing = (id: AccountPanelId) => active && panel === id
-  useAccountPanelRequest((id) => {
-    setPanel(id)
-    if (id === 'providers') setProvidersMounted(true)
-  })
+  useAccountPanelRequest(select)
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />

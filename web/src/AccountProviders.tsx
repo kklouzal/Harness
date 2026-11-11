@@ -81,7 +81,9 @@ function DefaultChatCard({ providers, reload }: { providers: AccountProviders; r
   }
   return <section aria-labelledby="account-default-chat-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Used for new conversations. It changes nothing for anyone else, and existing conversations keep their provider." title="Default for new chats" titleId="account-default-chat-title" />
-    {!instanceDefault && <p className="muted">This Harness has no shared chat service available right now. Sign in below to chat with your own Codex or Claude Code.</p>}
+    {!instanceDefault && <p className="muted">{options.some((option) => option.scope === 'instance')
+      ? 'No provider is chosen for everyone’s new conversations yet. Choose one here for yours, or sign in below to chat with your own Codex or Claude Code.'
+      : 'This Harness has no shared chat service available right now. Sign in below to chat with your own Codex or Claude Code.'}</p>}
     {personalUnavailable && <p className="warning-notice" role="alert">Your default, {personalUnavailable.name}, can no longer be used for conversations, so new conversations fail to start. Choose another provider here.</p>}
     <label>Default provider<select onChange={(event) => void choose(event.target.value)} value={personalUnavailable?.id ?? personalProviderId ?? ''}>
       <option value="">{instanceDefault ? `This Harness's default (${instanceDefault.name})` : 'None'}</option>

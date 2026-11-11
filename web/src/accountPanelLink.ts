@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { viewRouteHash } from './viewRoute.ts'
 
 // A panel of the Account view, opened from elsewhere: MCP servers from where a per-account server says it needs the
@@ -28,17 +28,19 @@ export const openAccountMcpServers = (): void => openAccountPanel('mcp')
 
 /** In the Account view: selects the panel that was asked for, also before the view first mounted. */
 export function useAccountPanelRequest(select: (panel: LinkedAccountPanel) => void): void {
+  // The view's current selection step, which asks before it drops typed input (a link in the header's status menu
+  // can be used while Account itself is shown).
+  const latest = useRef(select)
+  useEffect(() => { latest.current = select })
   useEffect(() => {
     const take = () => {
       const panel = requested
       if (panel === null) return
       requested = null
-      select(panel)
+      latest.current(panel)
     }
     take()
     window.addEventListener(REQUEST, take)
     return () => window.removeEventListener(REQUEST, take)
-    // select is the view's own stable setter.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 }
