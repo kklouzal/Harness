@@ -129,7 +129,9 @@ internal sealed class ConversationTurnQueueService(
             // A run began between the two transactions: queue behind it.
             if (admission.Status != ConversationTurnAdmissionStatus.Busy) break;
         }
-        return admission!.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
+        // Every attempt found the held queue being sent (or a run beginning) under it.
+        if (admission is null) return new(TurnQueueStatus.Busy);
+        return admission.Status is ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed
             ? new(TurnQueueStatus.Turn, Admission: admission)
             : new(TurnQueueStatus.AdmissionRefused, Admission: admission);
     }

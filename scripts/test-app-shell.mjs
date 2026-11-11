@@ -128,11 +128,12 @@ function queueFixture(conversationId, activeRun) {
     await fixture.publish()
     return next
   }
-  // The working run ends and the queue is held (`hold`: 'question' or 'stopped'), or (null) that run works again.
+  // The working run ends and the queue is held (`hold`: 'question' or 'stopped'), or (null) a new turn works.
   fixture.setHold = async (hold) => {
     fixture.hold = hold
-    fixture.runs = fixture.runs.map((listed, index) => index < fixture.runs.length - 1 ? listed
-      : hold ? { ...listed, status: 'succeeded', completedAt: stamp(90) } : { ...listed, status: 'running', completedAt: null })
+    fixture.runs = hold
+      ? fixture.runs.map((listed) => listed.status === 'running' ? { ...listed, status: 'succeeded', completedAt: stamp(90) } : listed)
+      : [...fixture.runs, run(uuid(970 + fixture.runs.length), conversationId, 'running', 95)]
     await fixture.publish()
   }
   fixture.attach = (page, state) => {
