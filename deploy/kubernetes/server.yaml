@@ -171,6 +171,11 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.annotations['harness.openclaw.dev/source-commit']
+            # The node's time zone (README.md#time-zone): Dreaming and consolidation start at its local midnight.
+            # The image's /etc/localtime is a symlink to UTC, so a mount there would land on the zoneinfo file
+            # and .NET would still report UTC; TZ names the mounted file instead.
+            - name: TZ
+              value: /etc/harness/localtime
             - name: HttpsAutomation__Enabled
               value: "true"
             # A Pod here reaches only its own node's API address, so this is k8s-cp-03's (root-rotator.yaml).
@@ -417,6 +422,9 @@ spec:
             - name: harness-public-device-ca
               mountPath: /var/run/harness-device-ca
               readOnly: true
+            - name: node-localtime
+              mountPath: /etc/harness/localtime
+              readOnly: true
       securityContext:
         fsGroup: 1654
         fsGroupChangePolicy: OnRootMismatch
@@ -459,6 +467,11 @@ spec:
           hostPath:
             path: /srv/harness/native
             type: Directory
+        # The node's zone file, read once at startup (TZ above): a node zone change takes a Pod restart.
+        - name: node-localtime
+          hostPath:
+            path: /etc/localtime
+            type: File
         # Short on purpose: every control socket's whole path must fit in 107 bytes. Tmpfs, so creating it is safe.
         - name: execution-control
           hostPath:

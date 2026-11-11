@@ -123,6 +123,20 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches(@"(?s)name: Embeddings__Dimensions\s+value: \""2560\""", yaml);
     }
 
+    // Dreaming's local days follow the node's zone. The image's /etc/localtime is a symlink to UTC: a
+    // mount over it lands on the zoneinfo file and .NET still reports UTC, so TZ names a separate mount.
+    [Fact]
+    public void KubernetesServerFollowsTheNodeTimeZone()
+    {
+        var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        var server = yaml[yaml.IndexOf("        - name: server\n", StringComparison.Ordinal)..];
+
+        Assert.Matches(@"name: TZ\s+value: /etc/harness/localtime\n", server);
+        Assert.Matches(@"name: node-localtime\s+mountPath: /etc/harness/localtime\s+readOnly: true", server);
+        Assert.Matches(@"name: node-localtime\s+hostPath:\s+path: /etc/localtime\s+type: File\n", server);
+        Assert.DoesNotContain("mountPath: /etc/localtime", yaml, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ComposeMountsReadOnlyIdempotentVectorBootstrap()
     {
