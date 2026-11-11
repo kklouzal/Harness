@@ -3928,7 +3928,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                     title={`No conversations with ${selectedAgent.name} yet`}>
                     <button disabled={creatingConversation || selectedAgentMutating} onClick={stableCreateQuickConversation} type="button"><Icon name="plus" />Start a conversation</button>
                   </WorkspaceEmptyState>
-                  : <p className="muted">Choose a conversation to view its messages.</p>)}
+                  : agentsLoadFailed ? null : <p className="muted">Choose a conversation to view its messages.</p>)}
             {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
             {selectedConversation && foundMessageNotice?.conversationId === selectedConversation.id
               && <p className="muted found-message-notice" role="status">{foundMessageNotice.text}{' '}

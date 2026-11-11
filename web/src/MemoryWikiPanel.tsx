@@ -25,6 +25,7 @@ import { formatDateTime } from './dateTime.ts'
 export type MemoryWikiPanelProps = {
   agents: Agent[]
   loadingAgents: boolean
+  agentsLoadFailed: boolean
   openConversation: (agentId: string, conversationId: string) => void
   selectAgent: (agentId: string) => void
   selectedAgent: Agent | null
@@ -58,7 +59,7 @@ export type MemoryWikiPanelProps = {
 
 /** Lazily loaded Memory Wiki view; all request state is owned by MemoryWikiWorkspace. */
 export function MemoryWikiPanel({
-  agents, loadingAgents, openConversation, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, statusShown, setStatusShown, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
+  agents, loadingAgents, agentsLoadFailed, openConversation, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, statusShown, setStatusShown, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
   wikiLoading, wikiMaintenance, wikiMaintenanceUnavailable, wikiNext, wikiPageLoading, wikiPageNavigationPending,
   wikiPages, wikiQuery, wikiQueryInput, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
   setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh,
@@ -70,7 +71,7 @@ export function MemoryWikiPanel({
   const refreshMaintenance = useCallback(() => setWikiMaintenanceRefresh((value) => value + 1), [setWikiMaintenanceRefresh])
   const attention = memoryAttentionCount(wikiMaintenance)
   const shownPageId = statusShown ? null : selectedWikiPage?.id ?? selectedWikiPageId
-  const noAgents = !loadingAgents && agents.length === 0
+  const noAgents = !loadingAgents && !agentsLoadFailed && agents.length === 0
   return (
     <WorkspaceFrame
       labelledBy="memory-wiki-title"
@@ -105,7 +106,7 @@ export function MemoryWikiPanel({
           <nav aria-busy={wikiLoading} aria-label="Wiki topics" className="wiki-topic-navigator">
             <div className="wiki-topic-heading"><strong>{wikiQuery ? 'Search results' : 'Topics'}</strong><small>{wikiPages.length} {wikiPages.length === 1 ? 'page' : 'pages'}{wikiNext || wikiAfter ? ' on this page' : ''}</small></div>
             <div className={`${workspaceClasses.list} wiki-topic-list`}>
-              {!selectedAgent && !loadingAgents && <p className="muted">{noAgents ? 'No agents yet.' : 'Select an agent to browse its Wiki.'}</p>}
+              {!selectedAgent && !loadingAgents && <p className="muted">{noAgents ? 'No agents yet.' : agentsLoadFailed ? 'The agent list could not be read.' : 'Select an agent to browse its Wiki.'}</p>}
               {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
               <WikiTopicTree pages={wikiPages} selected={shownPageId} select={selectPage} />
               {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more pages.' : wikiQuery ? 'No page matches this search.' : 'No Wiki pages yet.'}</p>}
@@ -121,13 +122,13 @@ export function MemoryWikiPanel({
         </WorkspaceRail>
       )}
     >
-      <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory wiki page'}>
+      <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory Wiki page'}>
         {statusShown && selectedAgent
           ? <MemoryStatusPage agent={selectedAgent} openConversation={openConversation} openPage={navigateWikiLink} refresh={refreshMaintenance} request={api}
             status={wikiMaintenance} unavailable={wikiMaintenanceUnavailable} />
           : <>
         {wikiError && <p className="error wiki-error" role="alert">{wikiError}</p>}
-        {wikiPageLoading && <WorkspaceEmptyState><p className="muted" role="status">Loading wiki page…</p></WorkspaceEmptyState>}
+        {wikiPageLoading && <WorkspaceEmptyState><p className="muted" role="status">Loading Wiki page…</p></WorkspaceEmptyState>}
         {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
         {!wikiPageLoading && selectedWikiPage && selectedAgent && <>
           <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${formatDateTime(selectedWikiPage.updatedAt)}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
@@ -156,8 +157,8 @@ export function MemoryWikiPanel({
             <button onClick={() => setStatusShown(true)} type="button">Open Memory status</button>
           </WorkspaceEmptyState>
           : <WorkspaceEmptyState
-            description={selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
-            title={selectedAgent ? 'No wiki page selected' : loadingAgents ? 'Loading agents…' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
+            description={selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
+            title={selectedAgent ? 'No Wiki page selected' : loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
           </>}
       </WorkspaceContent>
     </WorkspaceFrame>

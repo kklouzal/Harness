@@ -21,6 +21,8 @@ type MemoryWikiWorkspaceProps = {
   active: boolean
   agents: Agent[]
   loadingAgents: boolean
+  /** The agent list failed to load (not empty). */
+  agentsLoadFailed?: boolean
   /** Seeds the Wiki's own agent when it has none; later Chat changes do not move it. */
   chatAgentId: string | null
   wikiAgentId: string | null
@@ -33,7 +35,7 @@ type MemoryWikiWorkspaceProps = {
 
 /** Owner of Memory Wiki directory, page and maintenance requests. */
 export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
-  active, agents, loadingAgents, chatAgentId, wikiAgentId: chosenAgentId, setWikiAgentId, agentPlacesRef, rememberWikiPage, openConversation,
+  active, agents, loadingAgents, agentsLoadFailed = false, chatAgentId, wikiAgentId: chosenAgentId, setWikiAgentId, agentPlacesRef, rememberWikiPage, openConversation,
 }: MemoryWikiWorkspaceProps) {
   // None until the agents have loaded, so no request can name a deleted agent. Inactive (no requests),
   // the choice is left unresolved: its first show after that takes the Chat agent of that moment.
@@ -113,6 +115,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
     <LazyView label="Memory Wiki">
       <MemoryWikiPanel
         agents={agents}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         openConversation={openConversation}
         selectAgent={setWikiAgentId}

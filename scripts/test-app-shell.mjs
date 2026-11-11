@@ -3031,7 +3031,7 @@ try {
       await viewButton('Memory Wiki').click()
       await page.waitForFunction((id) => document.querySelector('#wiki-agent')?.value === id, agentC)
       await page.getByText('No Wiki pages yet.').waitFor()
-      await page.locator('.workspace-content').getByText('Loading wiki page').waitFor({ state: 'detached' })
+      await page.locator('.workspace-content').getByText('Loading Wiki page').waitFor({ state: 'detached' })
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length, betaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/pages/`)).length, 0, 'no page of another agent is read under this agent')
       assert.equal(await page.locator('#wiki-agent option').filter({ hasText: 'Beta agent' }).count(), 0)
