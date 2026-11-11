@@ -17,6 +17,7 @@ import {
   MAX_PROVIDER_USERNAME,
   providerCredentialAction,
   providerCredentialOriginChanged,
+  defaultProviderTimeoutSeconds,
   providerDefaultRoleBadges,
   providerDefaultRoles,
   providerDefaultRoleServerName,
@@ -98,6 +99,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
     providerPlugins, providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
   const newFeedback = useFeedbackShell()?.newCount ?? 0
+  const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
   return (
       <WorkspaceRail label="Settings navigation">
     <WorkspaceHeader
@@ -167,7 +169,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
         <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
           <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
             <span><strong>{provider.name}</strong><small>{fixedProviderModels[provider.type]?.summary ?? provider.model}</small></span>
-            <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
+            <span className={`status-chip ${provider.enabled && !outages.has(provider.id) ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outages.has(provider.id) ? 'not responding' : 'enabled'}</span>
           </button>
           <div className="provider-badges">
             <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
@@ -273,6 +275,9 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
             ...providerForm,
             type,
             model: providerModelValue(type, fixedProviderModels[providerForm.type] ? '' : providerForm.model),
+            // The timeout follows the type's default until someone has typed another.
+            requestTimeoutSeconds: providerForm.requestTimeoutSeconds === defaultProviderTimeoutSeconds(providerFormPlugin)
+              ? defaultProviderTimeoutSeconds(plugin) : providerForm.requestTimeoutSeconds,
             configuration: initialProviderConfiguration(plugin),
           })
           setProviderModelCatalog(null)
@@ -429,17 +434,24 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const supportsReranking = supports('reranking')
   const supportsFeedbackCuration = supports('feedbackCuration')
   const roleBadges = providerDefaultRoleBadges(provider)
+  const outage = settings.providerOutages.find((item) => item.providerId === provider.id) ?? null
   const liveStatus = registryProviderStatus ? registryProviderStatusText(registryProviderStatus, providerServesConversations(provider.useFor)) : null
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader
-      actions={<span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>}
+      actions={<span className={`status-chip ${provider.enabled && !outage ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outage ? 'not responding' : 'enabled'}</span>}
       description="Check current reachability and assign this provider to supported workloads."
       title="Health and roles"
     />
     {roleBadges.length > 0 && <div className="provider-badges provider-detail-badges">
       {roleBadges.map((badge) => <span key={badge}>{badge}</span>)}
     </div>}
+    {outage && <p className="provider-network-warning" role="status">
+      <strong>Not responding since {new Date(outage.since).toLocaleString()}.</strong> {outage.failure ? `${outage.failure}. ` : ''}Work that needs
+      this provider is paused and resumes by itself when it answers{outage.pausedConversationIds.length > 0
+        ? `; ${outage.pausedConversationIds.length} of your conversations ${outage.pausedConversationIds.length === 1 ? 'is' : 'are'} waiting` : ''}. Harness
+      tries again at {new Date(outage.nextAttemptAt).toLocaleTimeString()}; Refresh status checks now.
+    </p>}
     <div className="provider-live-status" aria-live="polite">
       <strong>Live status</strong>
       {!hasHealth && <span>This provider type has no health check; a failed request is the first sign of a problem.</span>}

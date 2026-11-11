@@ -3,6 +3,7 @@ import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { decodeHttpsAutomationStatus, httpsConfigurationBody } from './httpsAutomation.ts'
 import { providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
+  reservePercentage,
   tokensFromPercentage,
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
@@ -34,6 +35,7 @@ import type {
   Agent,
   GoalLedgerDeploymentStatus,
   HttpsAutomationStatus,
+  ProviderOutage,
   ProviderStatus,
   RegistryProviderStatus,
   RuntimeSettings,
@@ -114,6 +116,9 @@ type SettingsWorkspaceProps = {
   providers: ProviderRecord[]
   /** Instance default roles whose former provider is gone and that have no fallback until one is chosen. */
   unavailableDefaultRoles: string[]
+  /** Shared providers that are down now (GET /api/provider-outages); read again when Settings opens. */
+  providerOutages: ProviderOutage[] | 'unavailable' | null
+  refreshProviderOutages: () => void
   providerPlugins: ProviderPluginDescriptor[]
   providersLoading: boolean
   setProvidersLoading: Dispatch<SetStateAction<boolean>>
@@ -149,6 +154,11 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
   useImperativeHandle(props.ref, () => ({ open, openProjectRules }), [open, openProjectRules])
+  // Which shared providers are down now, for their cards: read each time Settings is shown, and only when there is a
+  // provider to mark.
+  const hasProviders = props.providers.length > 0
+  const { refreshProviderOutages } = props
+  useEffect(() => { if (props.active && hasProviders) refreshProviderOutages() }, [props.active, hasProviders, refreshProviderOutages])
   useEffect(() => {
     // A direct/restored Settings route has no navigation click to call open().
     // Normal navigation already initializes synchronously through that handle.
@@ -167,8 +177,8 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
 export type SettingsController = ReturnType<typeof useSettingsController>
 
 function useSettingsController({
-  active, controls, agents, providers, unavailableDefaultRoles, providerPlugins, providersLoading, setProvidersLoading,
-  providerLoadGenerationRef, loadProviders, providerError, setProviderError, providerStatus, runtimeSettings,
+  active, controls, agents, providers, unavailableDefaultRoles, providerOutages, refreshProviderOutages, providerPlugins, providersLoading, setProvidersLoading,
+  providerLoadGenerationRef, loadProviders, providerError, setProviderError, providerStatus: shellProviderStatus, runtimeSettings,
   settingsSection, setSettingsSection, settingsRegistry, setSettingsRegistry, selectedSettingsProviderId,
   setSelectedSettingsProviderId, selectedSettingsProviderIdRef,
 }: SettingsWorkspaceProps) {
@@ -177,6 +187,32 @@ function useSettingsController({
     acknowledgeContextControlChange, openChannelConversation,
   } = controls
   const [rulesProjectFilter, setRulesProjectFilter] = useState<RulesProjectFilter | null>(null)
+  // The server checks the headroom against the context window of the instance's Chat default, which is not this
+  // Administrator's own provider when they have a personal preference. Runtime reads that window once it is shown;
+  // until the answer (or when it fails) the shell's status stands in, which is the same provider for most accounts.
+  const instanceDefaultChat = providers.find((provider) => provider.isDefaultChat) ?? null
+  // The shell's status already describes the instance default when it names the same provider and model: no second read.
+  const shellIsInstanceDefault = instanceDefaultChat !== null && shellProviderStatus !== null
+    && shellProviderStatus.provider === instanceDefaultChat.name && shellProviderStatus.model === instanceDefaultChat.model
+  const instanceDefaultChatId = shellIsInstanceDefault ? null : instanceDefaultChat?.id ?? null
+  const [instanceWindow, setInstanceWindow] = useState<{ providerId: string; maximum: number | null } | null>(null)
+  useEffect(() => {
+    if (!active || settingsSection !== 'runtime' || instanceDefaultChatId === null) return
+    const controller = new AbortController()
+    api<unknown>(`/api/providers/${encodeURIComponent(instanceDefaultChatId)}/status`, { signal: controller.signal })
+      .then((value) => {
+        if (controller.signal.aborted) return
+        const status = decodeRegistryProviderStatus(value, instanceDefaultChatId)
+        setInstanceWindow({ providerId: instanceDefaultChatId, maximum: status.metadata?.capability.contextMaximum ?? null })
+      })
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [active, settingsSection, instanceDefaultChatId])
+  const headroomMaximum = instanceDefaultChatId !== null && instanceWindow?.providerId === instanceDefaultChatId
+    ? instanceWindow.maximum : shellProviderStatus?.contextMaximum ?? null
+  /** The shell's provider status with the window the headroom is checked against. */
+  const providerStatus = shellProviderStatus === null && headroomMaximum === null ? null
+    : { ...shellProviderStatus, contextMaximum: headroomMaximum } as ProviderStatus
   // Owned here, not by the runtime form, which unmounts while Settings reloads or shows another section.
   const skillMode = useSkillModeSetting(acknowledgeContextControlChange)
   const [settingsTokens, setSettingsTokens] = useState('')
@@ -369,6 +405,9 @@ function useSettingsController({
         )) return
         // Rejects a response for another provider as well as a malformed one.
         setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
+        // A provider listed as down that answers now: the server probes its outage at once, so read the list again shortly.
+        if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId))
+          window.setTimeout(refreshProviderOutages, 2000)
       })
       .catch((error) => {
         if (controller.signal.aborted || !providerStatusRequestIsCurrent(
@@ -530,6 +569,14 @@ function useSettingsController({
     }
   }
 
+  useEffect(() => {
+    if (settingsTokens === '') return
+    const percentage = reservePercentage(Number(settingsTokens), headroomMaximum)
+    setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
+    // Only a change of the window: typing in either field keeps the other in step itself.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [headroomMaximum])
+
   function updateSettingsPercentage(value: string) {
     setSettingsPercentage(value)
     setSettingsError(null)
@@ -675,6 +722,7 @@ function useSettingsController({
     providerStatus,
     providers,
     unavailableDefaultRoles,
+    providerOutages: Array.isArray(providerOutages) ? providerOutages : [],
     providersLoading,
     refreshRegistryProviderStatus,
     registryProviderStatus,

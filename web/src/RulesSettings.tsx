@@ -152,6 +152,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   return <section aria-labelledby="rules-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
     <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
+    <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness. An Agent or Project rule applies to one of your own agents or projects; other accounts’ agents and projects get the Global rules only, and User-role accounts cannot see or add rules.</p>
     <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
     <p className="muted">Shell and path rules apply only to tools running on Harness. On a device only tool rules apply, so a rule such as the seeded force-push refusal does not cover commands run there. Devices have their own protections instead: deletes outside a device’s approved folders, writes to system or protected files and commands that could break the system ask you first (Devices → device → Approved folders).</p>
     {projectFilter && <div className="rules-filter-banner" role="status">
@@ -243,7 +244,7 @@ function RuleEditor({ agents, projects, busy, draft, error, isNew, knownTools, o
       <legend>{isNew ? 'New rule' : 'Edit rule'}</legend>
       <label>Scope
         <select value={draft.scope} onChange={event => set({ scope: event.target.value as RuleDraft['scope'] })}>
-          <option value="global">Global</option><option value="agent">Agent</option><option value="project">Project</option>
+          <option value="global">Global: every account</option><option value="agent">Agent: one of your agents</option><option value="project">Project: one of your projects</option>
         </select></label>
       {draft.scope === 'agent' && <label>Agent
         <select value={draft.agentId} onChange={event => set({ agentId: event.target.value })}>

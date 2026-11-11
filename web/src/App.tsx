@@ -968,6 +968,8 @@ export function App({ session }: { session: AccountSession }) {
           providerStatus={providerStatus}
           providers={sharedProviders}
           unavailableDefaultRoles={unavailableDefaultRoles}
+          providerOutages={providerOutages}
+          refreshProviderOutages={refreshProviderOutages}
           providersLoading={sharedProvidersLoading}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}

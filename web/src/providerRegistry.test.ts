@@ -25,6 +25,7 @@ import {
   providerDefaultRoleServerName,
   providerEligibleForRole,
   providerFormFieldGroups,
+  defaultProviderTimeoutSeconds,
   registryProviderStatusText,
   withoutProviderCredentialSecrets,
   type ProviderDraft,
@@ -465,7 +466,8 @@ test('Codex drafts use the backend local-app-server request shape', () => {
     name: 'Codex subscription',
     type: 'codex',
     model: 'gpt-5.6-codex',
-    requestTimeoutSeconds: 120,
+    // The draft's default for a conversation type (the first plugin here).
+    requestTimeoutSeconds: 900,
     enabled: true,
     displayOrder: 1,
     configuration: {},
@@ -1011,4 +1013,15 @@ test('live status is said in words and gives the reason an incompatible template
   assert.equal(decodeRegistryProviderStatus({ providerId: 'p', status: 'reachable', metadata: null }, 'p').detail, null)
   for (const bad of ['', 'two\nlines', 'x'.repeat(501), 7])
     assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p', status: 'unavailable', detail: bad, metadata: null }, 'p'), /invalid response/)
+})
+
+test('a new conversation provider starts at the 900 s timeout, any other type at 120 s', () => {
+  const byType = (type: string) => plugins.find((plugin) => plugin.type === type)
+  assert.equal(defaultProviderTimeoutSeconds(byType('llama.cpp')), '900')
+  assert.equal(defaultProviderTimeoutSeconds(byType('tensorfold')), '900')
+  assert.equal(defaultProviderTimeoutSeconds(undefined), '120')
+  const [speech] = decodeProviderPlugins([{ type: 'speech', displayName: 'Speech', capabilities: 0, capabilityNames: [], supportedPurposes: ['speechToText'], configurationFields: [] }])
+  assert.equal(defaultProviderTimeoutSeconds(speech), '120')
+  // The Add provider form opens on the first type, a conversation type here.
+  assert.equal(makeProviderDraft(undefined, plugins).requestTimeoutSeconds, '900')
 })

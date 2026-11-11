@@ -335,7 +335,7 @@ try {
   assert.deepEqual(await page.locator('form[aria-labelledby="provider-form-title"]').evaluate(form => ({
     name: form.querySelector('#provider-name').value, baseUrl: form.querySelector('#provider-configuration-baseUrl').value,
     model: form.querySelector('#provider-model').value, timeout: form.querySelector('#provider-timeout').value,
-  })), { name: 'Discovery fixture', baseUrl: 'http://old-fixture/v1', model: 'manual-model', timeout: '120' }, 'Discovery is exercised with the intended valid draft')
+  })), { name: 'Discovery fixture', baseUrl: 'http://old-fixture/v1', model: 'manual-model', timeout: '900' }, 'Discovery is exercised with the intended valid draft')
   holdCatalog = true
   await page.getByRole('button', { name: 'Discover models', exact: true }).click()
   await assertEventually(() => Boolean(heldCatalog)).catch(async failure => {

@@ -205,6 +205,9 @@ async function runScenario(index, name, view, body, configure = () => {}) {
     if (p === '/api/health/live') return json({ status: 'live' })
     if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
     if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+    // Runtime reads the instance Chat default's context window when the shell's status names another provider.
+    if (/^\/api\/providers\/[^/]+\/status$/.test(p)) return json({ providerId: p.split('/')[3], status: 'reachable', detail: null,
+      metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'compatible', detail: null } } })
     if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable',
       contextMaximum: 131072, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible',
       reservedCompletionTokens: state.settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' })

@@ -37,12 +37,15 @@ const MAX_PATTERN_LENGTH = 1000
 const MAX_NOTE_LENGTH = 2000
 const MAX_POSITION = 1_000_000
 
+/** A response the page cannot read: what happened and what to do, instead of "Invalid rules response." */
+const unreadable = 'The rules could not be read: the server’s answer was not in the expected form. Reload the page; if it keeps happening, the web app and the server are different versions.'
+
 const optionalId = (value: unknown) => value === null || isUuid(value)
 const optionalText = (value: unknown, maximum: number) => value === null || typeof value === 'string' && value.length <= maximum
 const optionalTimestamp = (value: unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
 
 export function readDenyRule(value: unknown): DenyRule {
-  if (!isRecord(value)) throw new Error('Invalid rule.')
+  if (!isRecord(value)) throw new Error(unreadable)
   const rule = value
   const valid = optionalId(rule.id) && isOneOf(scopes, rule.scope) && optionalId(rule.projectId) && optionalId(rule.agentId) &&
     isOneOf(kinds, rule.kind) && isOneOf(effects, rule.effect) &&
@@ -56,17 +59,17 @@ export function readDenyRule(value: unknown): DenyRule {
       : rule.scope === 'agent' ? rule.agentId !== null && rule.projectId === null
         : rule.projectId !== null && rule.agentId === null) &&
     (rule.source === 'project_file' || rule.id !== null)
-  if (!valid) throw new Error('Invalid rule.')
+  if (!valid) throw new Error(unreadable)
   return rule as DenyRule
 }
 
 export function readDenyRuleList(value: unknown): DenyRuleList {
   if (!isRecord(value) || !Array.isArray(value.rules) || !isRecord(value.parser) || !Array.isArray(value.knownTools))
-    throw new Error('Invalid rules response.')
+    throw new Error(unreadable)
   const parser = value.parser
   if (typeof parser.available !== 'boolean' || !optionalText(parser.error, 4000) ||
     !value.knownTools.every(tool => typeof tool === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(tool)))
-    throw new Error('Invalid rules response.')
+    throw new Error(unreadable)
   return { rules: value.rules.map(readDenyRule), parser: parser as ParserStatus, knownTools: value.knownTools as string[] }
 }
 
@@ -93,7 +96,7 @@ export function groupRules(
   projects: readonly { id: string; name: string }[] = [],
 ): RuleGroup[] {
   const groups = new Map<string, RuleGroup>()
-  groups.set('global', { key: 'global', scope: 'global', title: 'Global', description: 'Every agent and conversation.', rules: [] })
+  groups.set('global', { key: 'global', scope: 'global', title: 'Global', description: 'Every account’s agents and conversations.', rules: [] })
   const ordered = [...rules].sort((left, right) => scopes.indexOf(left.scope) - scopes.indexOf(right.scope) ||
     (left.projectId ?? left.agentId ?? '').localeCompare(right.projectId ?? right.agentId ?? '') ||
     left.position - right.position || compareCreated(left.createdAt, right.createdAt))
@@ -103,9 +106,9 @@ export function groupRules(
     if (!group) {
       const agent = agents.find(item => item.id === rule.agentId)
       group = rule.scope === 'agent'
-        ? { key, scope: 'agent', title: `Agent: ${agent?.name ?? 'unknown agent'}`, description: 'Applies only to this agent.', rules: [] }
+        ? { key, scope: 'agent', title: `Agent: ${agent?.name ?? 'unknown agent'}`, description: 'Only this agent of yours.', rules: [] }
         : { key, scope: 'project', title: `Project: ${projects.find(item => item.id === rule.projectId)?.name ?? `unknown project ${rule.projectId!.slice(0, 8)}`}`,
-          description: 'Coding conversations in this project.', rules: [] }
+          description: 'Coding conversations in this project of yours.', rules: [] }
       groups.set(key, group)
     }
     group.rules.push(rule)

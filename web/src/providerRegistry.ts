@@ -673,6 +673,14 @@ const emptyProviderCredentialDraft = (): ProviderCredentialDraft => ({
   kind: 'none', action: 'replace', username: '', password: '', token: '', headers: emptyCredentialHeaders(),
 })
 
+/**
+ * The timeout a new provider starts with. A type that serves conversations starts at the maximum: a slow local model
+ * can stay silent for minutes while it reads a long prompt, and a short limit fails turns that would have answered.
+ * Every other type (speech, images, audio) keeps two minutes.
+ */
+export const defaultProviderTimeoutSeconds = (plugin: ProviderPluginDescriptor | undefined): string =>
+  plugin?.supportedPurposes.includes('chat') ? String(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) : '120'
+
 export function providerDraft(
   provider: ProviderRecord | undefined,
   plugins: ProviderPluginDescriptor[],
@@ -693,7 +701,7 @@ export function providerDraft(
     name: '',
     type: plugins[0]?.type ?? '',
     model: providerModelValue(plugins[0]?.type ?? '', ''),
-    requestTimeoutSeconds: '120',
+    requestTimeoutSeconds: defaultProviderTimeoutSeconds(plugins[0]),
     configuration: initialProviderConfiguration(plugins[0]),
     enabled: true,
     credential: emptyProviderCredentialDraft(),
