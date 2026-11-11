@@ -253,6 +253,26 @@ public sealed partial class ChannelTransportPostgreSqlTests
             });
 
         [PostgreSqlFact]
+        public Task AToolCallBeforeTheReplysFirstWordsDoesNotLiftTheGuard() =>
+            WithLiveVoiceAsync("tool-first", async (voice, session) =>
+            {
+                // The run searches before it writes anything: the silence after its first sentence would be the reply's
+                // own, so the first sentence still waits until the second is synthesized.
+                session.ToolCall("call-1");
+                session.EndTurn(kept: true);
+                session.Write($"{First} It sits in the Hima");
+                var (_, delivery) = await session.DeliverAsync();
+                await UntilAsync(() => session.Tts.Requests.Count == 1, "the first sentence's synthesis");
+                await Task.Delay(200);
+                Assert.Empty(session.Player.Played);
+                session.Write("layas on the border of Nepal and Tibet.");
+                await voice.CompleteAsync(session.Run, $"{First} {Second}");
+                session.EndStream();
+                await delivery;
+                Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
+            });
+
+        [PostgreSqlFact]
         public Task TheStopWordCutsARunningReplyAndWhatTheRunWritesAfterwardsIsNotSpoken() =>
             WithLiveVoiceAsync("stop", async (voice, session) =>
             {

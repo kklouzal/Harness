@@ -210,6 +210,36 @@ public sealed class ChannelVoiceSpeechTests
     }
 
     [Fact]
+    public void AnAttemptIsComparedFromItsFirstVisibleCharacter()
+    {
+        // The first attempt's leading line break came in a delta of its own; the resumed run shows its partial again in one.
+        var reply = Reply();
+        Assert.False(reply.Append("\n"));
+        reply.Append("The capital of France is Paris. It is a lar");
+        reply.EndStream();
+        reply.Resumed();
+        reply.Append("\nThe capital of France is Paris. It is a lar");
+        reply.Append("ge city on the Seine.");
+        reply.EndStream();
+        reply.Finish();
+        Assert.Equal(["The capital of France is Paris.", "It is a large city on the Seine."], Drain(reply));
+    }
+
+    [Fact]
+    public void NothingTheStreamDeliversAfterTheRunsEndWasReadIsSpoken()
+    {
+        // A cancellation is durable, and the stream ended, before the run's worker has stopped its provider call.
+        var reply = Reply();
+        reply.Append("The capital of France is Paris. It is a lar");
+        reply.EndStream();
+        reply.DropTail();
+        reply.Append("ge city on the Seine. And it has many museums.");
+        reply.ToolCall("call-1");
+        Assert.False(reply.EndTurn(kept: true));
+        Assert.Equal(["The capital of France is Paris."], Drain(reply));
+    }
+
+    [Fact]
     public void ATurnThatStartsLikeMarkupIsSpokenOnlyIfTheRunKeepsIt()
     {
         var reply = Reply();
