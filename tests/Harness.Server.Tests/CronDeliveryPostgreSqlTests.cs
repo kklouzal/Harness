@@ -302,14 +302,29 @@ public sealed class CronDeliveryPostgreSqlTests
             var early = await f.RunAsync(nested.Id, "succeeded", "Still green.");
             Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
             var newest = await f.RunAsync(nested.Id, "succeeded", "Red since 14:02.");
-            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
-            Assert.Equal("nothing", (await f.DecisionAsync(early)).Delivery);
-            Assert.StartsWith("A newer result of this job was posted instead", (await f.DecisionAsync(early)).Detail, StringComparison.Ordinal);
             Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            Assert.Null((await f.DecisionAsync(early)).Delivery);
             await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE source_cron_run_id=@run", ("run", first));
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
             Assert.Equal("delivered", (await f.DecisionAsync(newest)).Delivery);
+            // The earlier one is settled once the newer one was posted, not before.
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("nothing", (await f.DecisionAsync(early)).Delivery);
+            Assert.StartsWith("A newer result of this job was posted instead", (await f.DecisionAsync(early)).Detail, StringComparison.Ordinal);
             Assert.Equal(2L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
+
+            // A newer run with nothing to report does not take a waiting result's place: the result is still posted.
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=clock_timestamp() WHERE source_cron_run_id=@run", ("run", newest));
+            var alert = await f.RunAsync(nested.Id, "succeeded", "Disk almost full.");
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            var quiet = await f.RunAsync(nested.Id, "succeeded", "NO_REPLY");
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal(("nothing", "The run had nothing to report."), await f.DecisionAsync(quiet));
+            Assert.Null((await f.DecisionAsync(alert)).Delivery);
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("delivered", (await f.DecisionAsync(alert)).Delivery);
             await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
 
             // A job that posts to a multi-user channel without memory lookups cannot look memory up either.
@@ -325,7 +340,7 @@ public sealed class CronDeliveryPostgreSqlTests
             var unreachable = await f.RunAsync(nested.Id, "succeeded", "Green again.");
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
             Assert.Equal(("unavailable", "The channel that created this job is disabled, removed or bound elsewhere."), await f.DecisionAsync(unreachable));
-            Assert.Equal(2L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
+            Assert.Equal(3L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
 
             // Created in a voice session: results are never spoken.
             var voiceRun = Guid.NewGuid();
