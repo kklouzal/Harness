@@ -13,8 +13,9 @@ internal static class YieldUntilTool
         "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"
     ];
 
-    // An explicit RFC 3339 numeric offset names exactly one instant, so converting it
-    // to UTC cannot change the requested wake time. Offset-less local times stay invalid.
+    // An explicit RFC 3339 numeric offset names exactly one instant. A time without Z or an offset is read on the
+    // instance's clock (InstanceTimeZone.TryParseWallClock): gemma4 writes the digits its status snapshot shows, and
+    // wrote them with a Z while the parameter asked for UTC (tools.md, Round 3).
     private static readonly string[] OffsetTimestampFormats =
     [
         "yyyy-MM-dd'T'HH:mm:sszzz",
@@ -25,7 +26,7 @@ internal static class YieldUntilTool
         Name,
         "Call it to check back later or act at a set time: waits until that future check without " +
         "sleeping/polling in exec; saying you will check later schedules nothing. Final tool: stop; Harness " +
-        "resumes eligible work. Exactly one of delay_seconds/wake_at_utc plus reason. cron_edit is for " +
+        "resumes eligible work. Exactly one of delay_seconds/wake_at plus reason. cron_edit is for " +
         "recurring work.",
         JsonSerializer.SerializeToElement(new
         {
@@ -39,10 +40,10 @@ internal static class YieldUntilTool
                     maximum = MaximumDelaySeconds,
                     description = "Relative delay in seconds."
                 },
-                wake_at_utc = new
+                wake_at = new
                 {
                     type = "string",
-                    description = "Future RFC 3339 UTC time ending in Z."
+                    description = "Future time on your status snapshot's clock: YYYY-MM-DDTHH:MM:SS, no Z."
                 },
                 reason = new
                 {
@@ -59,7 +60,8 @@ internal static class YieldUntilTool
     internal static bool TryParseArguments(
         string json,
         out Arguments? arguments,
-        out string? error)
+        out string? error,
+        InstanceTimeZone.Value? timeZone = null)
     {
         arguments = null;
         error = null;
@@ -76,9 +78,9 @@ internal static class YieldUntilTool
             if (root.ValueKind != JsonValueKind.Object
                 || root.EnumerateObject().Any(property =>
                     !names.Add(property.Name)
-                    || property.Name is not ("delay_seconds" or "wake_at_utc" or "reason")))
+                    || property.Name is not ("delay_seconds" or "wake_at" or LegacyWakeAt or "reason")))
             {
-                error = "yield_until arguments must be one JSON object containing only delay_seconds, wake_at_utc, and reason.";
+                error = "yield_until arguments must be one JSON object containing only delay_seconds, wake_at, and reason.";
                 return false;
             }
 
@@ -96,8 +98,19 @@ internal static class YieldUntilTool
             }
 
             DateTime? wakeAtUtc = null;
-            string? note = null;
-            if (root.TryGetProperty("wake_at_utc", out var wakeValue))
+            // wake_at_utc is the parameter's name up to schema 23: calls in older history use it, so it stays accepted
+            // (Z or an offset only, as it always was) and is not advertised.
+            var named = root.TryGetProperty("wake_at", out var wakeValue);
+            if (root.TryGetProperty(LegacyWakeAt, out var legacyValue))
+            {
+                if (named)
+                {
+                    error = "yield_until takes wake_at once; remove wake_at_utc.";
+                    return false;
+                }
+                wakeValue = legacyValue;
+            }
+            if (named || wakeValue.ValueKind != JsonValueKind.Undefined)
             {
                 var text = wakeValue.ValueKind == JsonValueKind.String ? wakeValue.GetString()?.Trim() : null;
                 if (DateTime.TryParseExact(
@@ -117,12 +130,15 @@ internal static class YieldUntilTool
                         out var offsetWakeAt))
                 {
                     wakeAtUtc = offsetWakeAt.UtcDateTime;
-                    note = $"Converted wake_at_utc to {FormatUtc(wakeAtUtc.Value)}; send UTC times ending in Z.";
+                }
+                else if (named && InstanceTimeZone.TryParseWallClock(text, timeZone ?? InstanceTimeZone.Current, out var wallWakeAt))
+                {
+                    wakeAtUtc = wallWakeAt;
                 }
                 else
                 {
-                    error = "yield_until wake_at_utc must be a real RFC 3339 UTC timestamp ending in Z, " +
-                        "for example 2026-01-31T14:30:00Z; or use delay_seconds for a relative wait.";
+                    error = "yield_until wake_at must be a real time on your status snapshot's clock, for example " +
+                        "2026-01-31T14:30:00 (RFC 3339 with Z or an offset also works); or use delay_seconds for a relative wait.";
                     return false;
                 }
             }
@@ -130,8 +146,8 @@ internal static class YieldUntilTool
             if ((delaySeconds is null) == (wakeAtUtc is null))
             {
                 error = delaySeconds is null
-                    ? "yield_until requires delay_seconds (for example 300) or wake_at_utc (for example 2026-01-31T14:30:00Z)."
-                    : "yield_until accepts only one of delay_seconds or wake_at_utc; remove the other.";
+                    ? "yield_until requires delay_seconds (for example 300) or wake_at (for example 2026-01-31T14:30:00)."
+                    : "yield_until accepts only one of delay_seconds or wake_at; remove the other.";
                 return false;
             }
             // Surrounding whitespace carries no meaning in the resumed reason.
@@ -146,7 +162,7 @@ internal static class YieldUntilTool
                 return false;
             }
 
-            arguments = new(delaySeconds, wakeAtUtc, reason, note);
+            arguments = new(delaySeconds, wakeAtUtc, reason);
             return true;
         }
         catch (JsonException)
@@ -165,7 +181,8 @@ internal static class YieldUntilTool
         Arguments arguments,
         DateTime utcNow,
         out DateTime wakeAtUtc,
-        out string? error)
+        out string? error,
+        InstanceTimeZone.Value? timeZone = null)
     {
         utcNow = DateTime.SpecifyKind(utcNow, DateTimeKind.Utc);
         wakeAtUtc = arguments.DelaySeconds is int delay
@@ -173,26 +190,36 @@ internal static class YieldUntilTool
             : arguments.WakeAtUtc!.Value;
         if (wakeAtUtc <= utcNow)
         {
-            error = $"yield_until wake time must be in the future; current Harness UTC time is {FormatUtc(utcNow)}.";
+            error = $"yield_until wake time must be in the future; {Now(utcNow, timeZone)}.";
             return false;
         }
         if (wakeAtUtc > utcNow.AddSeconds(MaximumDelaySeconds))
         {
-            error = $"yield_until wake time must be no more than {MaximumDelaySeconds} seconds in the future; current Harness UTC time is {FormatUtc(utcNow)}.";
+            error = $"yield_until wake time must be no more than {MaximumDelaySeconds} seconds in the future; {Now(utcNow, timeZone)}.";
             return false;
         }
         error = null;
         return true;
     }
 
-    internal static string ProviderResult(Guid wakeId, DateTime wakeAtUtc, string? note = null) =>
-        ToolResultNote.Append(JsonSerializer.Serialize(new
+    internal const string LegacyWakeAt = "wake_at_utc";
+
+    /// <summary>"it is now 2026-11-11 14:05 MST on your clock (2026-11-11T21:05:00.000Z)": what a refused time is measured against.</summary>
+    internal static string Now(DateTime utcNow, InstanceTimeZone.Value? timeZone = null) =>
+        $"it is now {RuntimeContextStatusService.LocalDateTime(new DateTimeOffset(DateTime.SpecifyKind(utcNow, DateTimeKind.Utc)), timeZone ?? InstanceTimeZone.Current)} " +
+        $"on your clock ({FormatUtc(utcNow)})";
+
+    // wake_at is the time on the clock the model was shown, so it can see that Harness read its time as it meant it.
+    internal static string ProviderResult(Guid wakeId, DateTime wakeAtUtc, InstanceTimeZone.Value? timeZone = null) =>
+        JsonSerializer.Serialize(new
         {
             status = "scheduled",
             wake_id = wakeId,
+            wake_at = RuntimeContextStatusService.LocalDateTime(
+                new DateTimeOffset(DateTime.SpecifyKind(wakeAtUtc.ToUniversalTime(), DateTimeKind.Utc)), timeZone ?? InstanceTimeZone.Current),
             wake_at_utc = FormatUtc(wakeAtUtc),
             instruction = "Stop now. Harness will wake this conversation at the scheduled time."
-        }), note);
+        });
 
     // The reply people read in the web app, a channel or a voice call: the wake time in the instance's time zone (the
     // one the status frame's snapshot uses), then the exact UTC instant the tool result carries.
@@ -217,5 +244,5 @@ internal static class YieldUntilTool
     internal static string FormatUtc(DateTime value) =>
         value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
-    internal sealed record Arguments(int? DelaySeconds, DateTime? WakeAtUtc, string Reason, string? Note = null);
+    internal sealed record Arguments(int? DelaySeconds, DateTime? WakeAtUtc, string Reason);
 }

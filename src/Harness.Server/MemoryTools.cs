@@ -19,9 +19,11 @@ internal static class MemoryTools
 
     /// <summary>
     /// What memory_edit queued. remember is saved and searchable at once; revise and forget change nothing until
-    /// curation applies them, so they say applied false and how to check (memory_get with the id).
+    /// curation applies them, so they say applied false and how to check (memory_get with the id). canRead false: the
+    /// conversation has no memory_get (a multi-user channel without memory lookups, or a binding that switched it off),
+    /// so the receipt names no tool the call would be refused for.
     /// </summary>
-    internal static string EditReceipt(MemoryEditAction edit, string curationStatus, Guid id)
+    internal static string EditReceipt(MemoryEditAction edit, string curationStatus, Guid id, bool canRead = true)
     {
         var action = edit.ToContractValue();
         return edit == MemoryEditAction.Remember
@@ -34,9 +36,17 @@ internal static class MemoryTools
             searchable_now = false,
             curation_status = curationStatus,
             id = StableId(id),
-            note = $"Nothing has changed yet: the {action} request is applied by curation. Check it with memory_get and this id."
+            note = $"Nothing has changed yet: the {action} request is applied by curation. " + (canRead
+                ? "Check it with memory_get and this id."
+                : "This conversation cannot read memory back, so it cannot be checked from here.")
         });
     }
+
+    /// <summary>memory_edit threw: the write may or may not have happened. The check it names exists in this conversation.</summary>
+    internal static string EditFailure(bool canRead) =>
+        "Memory operation failed. A failed response does not prove that a write made no changes. " + (canRead
+            ? "Check the known memory/receipt with memory_get before retrying an edit; report uncertainty if it cannot be read."
+            : "This conversation cannot read memory back to check; do not retry the edit, and report the uncertainty.");
     internal const int MaxProviderResponseBytes = 1_048_576;
     // memory_search waits this long for its query embedding: a hung embedding server then costs the call this much, not the
     // provider timeout, and the Wiki is searched lexically with a coverage note (review/active-memory/implementation.md, R9).

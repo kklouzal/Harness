@@ -182,7 +182,12 @@ internal static partial class PlaywrightPageTool
     internal static bool TryParseArguments(string toolName, string argumentsJson, out Arguments? arguments,
         out string? error)
     {
-        if (!TryParseArguments(argumentsJson, out arguments, out error)) return false;
+        if (!TryParseArguments(argumentsJson, out arguments, out error))
+        {
+            // The three tools share one parser, whose texts name the first; an error names the tool that was called.
+            if (toolName != Name && error != UnsupportedAction) error = error?.Replace(Name + " ", toolName + " ", StringComparison.Ordinal);
+            return false;
+        }
         var owner = ToolOf(arguments!.Action);
         if (owner == toolName) return true;
         error = $"{arguments.Action} is a {owner} action: call {owner} with these arguments.";
@@ -447,7 +452,7 @@ internal static partial class PlaywrightPageTool
             if (paths is not null && paths.Any(candidate => !ValidWorkspacePath(candidate)))
                 return Fail("playwright_page upload 'paths' must be workspace-relative without empty, '.' or '..' segments.");
             if (path is not null && !ValidActionPath(action, path))
-                return Fail($"playwright_page action '{action}' does not accept the file extension in 'path'.");
+                return Fail($"playwright_page action '{action}' does not accept the file extension in 'path'; use {ActionPathExtensions(action)}.");
 
             var allowed = AllowedFields(action);
             var irrelevant = seen.FirstOrDefault(name => !allowed.Contains(name));
@@ -1074,19 +1079,20 @@ internal static partial class PlaywrightPageTool
         return parts.All(part => part.Length > 0 && part is not ("." or ".."));
     }
 
-    private static bool ValidActionPath(string action, string path)
+    private static string[]? PathExtensions(string action) => action switch
     {
-        var extension = Path.GetExtension(path).ToLowerInvariant();
-        return action switch
-        {
-            "screenshot" => extension is ".png" or ".jpg" or ".jpeg" or ".webp",
-            "pdf" => extension == ".pdf",
-            "snapshot" => extension is ".md" or ".txt" or ".yml" or ".yaml",
-            "state_save" or "state_load" => extension == ".json",
-            "video_start" => extension == ".webm",
-            _ => true
-        };
-    }
+        "screenshot" => [".png", ".jpg", ".jpeg", ".webp"],
+        "pdf" => [".pdf"],
+        "snapshot" => [".md", ".txt", ".yml", ".yaml"],
+        "state_save" or "state_load" => [".json"],
+        "video_start" => [".webm"],
+        _ => null
+    };
+
+    private static bool ValidActionPath(string action, string path) =>
+        PathExtensions(action) is not { } extensions || extensions.Contains(Path.GetExtension(path).ToLowerInvariant());
+
+    private static string ActionPathExtensions(string action) => string.Join(", ", PathExtensions(action) ?? []);
 
     private static string Bound(string value) =>
         TextBounds.BoundDiagnostic(value, 100);

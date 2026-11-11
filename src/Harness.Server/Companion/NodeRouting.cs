@@ -206,7 +206,7 @@ internal static class NodeReceipts
 
     internal static NodeReceipt RegistrationRemoved(string node, IReadOnlyList<string> available) => new(
         Unavailable, CompanionProtocol.Errors.RegistrationRemoved, node, NotExecuted, false, null, available,
-        $"Node {node} was removed from Harness; nothing was run, and nothing ran anywhere else. The owner must change this conversation's selection in the web UI. Tell the user.");
+        $"Node {node} was removed from Harness; nothing was run, and nothing ran anywhere else. The owner must select another node in the web UI (the conversation's, its channel binding's or its scheduled job's node). Tell the user.");
 
     internal static NodeReceipt Offline(string node, DateTimeOffset? lastSeen, DateTimeOffset now, IReadOnlyList<string> available) => new(
         Unavailable, NodeErrors.DeviceOffline, node, NotExecuted, true, lastSeen, available,

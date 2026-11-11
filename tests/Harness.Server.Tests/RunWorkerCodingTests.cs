@@ -158,6 +158,38 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task TheUsersOwnMilestoneIsNotedAtTheNextTurnsInputOnce()
+        {
+            Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+            var fixture = await CreateFixture();
+            var token = TestContext.Current.CancellationToken;
+            try
+            {
+                using var rig = await CodingRigAsync(fixture);
+                await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
+                // The user edits a file themselves and saves a milestone in the Checkpoints pane, between turns.
+                await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "notes.md"), "# Notes\n\nBy the user.\n", token);
+                var saved = (await rig.Service.SaveUserMilestoneAsync(fixture.UserId, fixture.ConversationId, "Before the refactor", token))!;
+                string Input(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
+                    .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+
+                await QueueRunAsync(fixture, "Continue");
+                var first = Input(await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "status", GitTools.InspectName, new { action = "status" })));
+                Assert.StartsWith($"[Harness coding notice]\nThe user saved a milestone outside a turn (checkpoint {saved.Sequence}, " +
+                    $"\"Before the refactor\", commit {saved.CommitSha[..12]}, ", first);
+                Assert.Contains("the 1 file(s) that were uncommitted are committed on this branch. No file content changed.\n[/Harness coding notice]", first);
+                Assert.EndsWith("Continue", first);
+
+                await QueueRunAsync(fixture, "Next step");
+                Assert.DoesNotContain("saved a milestone", Input(await RunCodingTurnAsync(fixture, rig, null,
+                    FunctionCall(0, "status", GitTools.InspectName, new { action = "status" }))));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        [PostgreSqlFact]
         public async Task CodingRunsAdvertiseGitToolsCheckpointMutatingGroupsCommitTheTurnAndRefuseWritesInPlanMode()
         {
             Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");

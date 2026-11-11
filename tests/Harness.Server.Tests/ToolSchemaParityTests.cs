@@ -111,7 +111,7 @@ public sealed class ToolSchemaParityTests
             $$"""{"action":"edit","job_id":"{{Id}}","expected_revision":1,"prompt":"Weekly report."}""",
             $$"""{"action":"remove","job_id":"{{Id}}","expected_revision":1}""",
             """{"action":"create","prompt":"Stand-up reminder.","at":"09:00","days":"weekdays","deliver":true}""",
-            """{"action":"create","prompt":"Run this.","interval_seconds":86400,"one_shot":true,"first_run_at":"2099-01-31T17:00:00Z"}""",
+            """{"action":"create","prompt":"Run this.","interval_seconds":86400,"one_shot":true,"first_run_at":"2099-01-31T17:00:00"}""",
             $$"""{"action":"pause","job_id":"{{Id}}","expected_revision":1}""",
             $$"""{"action":"resume","job_id":"{{Id}}","expected_revision":1}""",
             $$"""{"action":"run_now","job_id":"{{Id}}","expected_revision":1}"""
@@ -119,7 +119,7 @@ public sealed class ToolSchemaParityTests
         ["yield_until"] =
         [
             """{"delay_seconds":60,"reason":"Check the remote result."}""",
-            """{"wake_at_utc":"2099-01-01T00:00:00Z","reason":"Check the remote result."}"""
+            """{"wake_at":"2099-01-01T00:00:00","reason":"Check the remote result."}"""
         ],
         ["ask_user"] =
         [

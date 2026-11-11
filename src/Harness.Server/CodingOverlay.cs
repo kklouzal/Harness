@@ -146,23 +146,34 @@ internal static class CodingOverlay
 
     internal sealed record FileRewindNote(Guid Id, int Sequence, string Kind, DateTime CreatedAt, int RestoredPaths);
 
+    /// <summary>
+    /// A checkpoint the user made outside any run, not yet noted: their own "Sync with base" (kind sync, label
+    /// "Synced with BASE") or "Save milestone" (kind milestone, the label they typed, the files it committed).
+    /// </summary>
+    internal sealed record UserCheckpointNote(Guid Id, int Sequence, string Kind, string? Label, string CommitSha, DateTime CreatedAt,
+        int FilesChanged);
+
     /// <summary>Where a forked conversation's branch started: the source conversation and its checkpoint.</summary>
     internal sealed record ForkNote(string? SourceTitle, int Sequence, string Kind, string? Label, string CommitSha);
 
     /// <summary>
     /// The coding notice due at a turn's input, or null: a mode notice when the mode differs from
     /// the last notice in this context window (no notice means Build), so Plan mode is announced
-    /// again after every compaction; a note for each files-only user rewind not yet noted; and, once,
+    /// again after every compaction; a note for each files-only user rewind and each sync or milestone the user made
+    /// outside a turn that is not yet noted (oldest first: a sync moves files and commit IDs underneath the earlier
+    /// messages, a milestone commits what was uncommitted and moves no file); and, once,
     /// where a forked conversation started (its files come from another conversation's checkpoint
     /// while its transcript starts empty). A subagent member (member) has no ask_user: its Plan-mode notice tells it to
     /// report the plan to its parent, the user's liaison; the root's text is unchanged.
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
-        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false)
+        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null, bool member = false,
+        IReadOnlyList<UserCheckpointNote>? checkpoints = null)
     {
+        checkpoints ??= [];
         var current = CodingModes.Name(mode);
         var modeDue = current != (lastNoticedMode ?? "build");
-        if (!modeDue && rewinds.Count == 0 && fork is null) return null;
+        if (!modeDue && rewinds.Count == 0 && checkpoints.Count == 0 && fork is null) return null;
         var builder = new StringBuilder();
         if (modeDue && mode == CodingMode.Plan)
             builder.Append("[Harness coding notice: Plan mode]\n")
@@ -192,13 +203,24 @@ internal static class CodingOverlay
                 .Append("). This branch and its files start from that checkpoint, but that conversation's messages are not part of ")
                 .Append("this transcript; use git_inspect (history, diff) to see what the branch already contains.\n");
         }
-        foreach (var rewind in rewinds)
+        static string At(DateTime time) => time.ToString("u", System.Globalization.CultureInfo.InvariantCulture);
+        var events = rewinds.Select(rewind => (rewind.CreatedAt,
+                Text: $"The user restored this conversation's files to checkpoint {rewind.Sequence} ({rewind.Kind}, {At(rewind.CreatedAt)}): " +
+                    $"{rewind.RestoredPaths} file(s) changed underneath the earlier messages. Re-read files " +
+                    "before relying on what earlier messages say about them.\n"))
+            .Concat(checkpoints.Select(point => (point.CreatedAt, Text: point.Kind == "sync"
+                // The label of a sync is "Synced with BASE" (CodingService.SyncAsync).
+                ? $"The user synced this branch outside a turn (checkpoint {point.Sequence}, {point.Label ?? "sync"}, {At(point.CreatedAt)}): it was " +
+                    "rebased onto its base branch, so files changed underneath the earlier messages and this branch's own commits have " +
+                    "new IDs. Re-read files before relying on what earlier messages say about them.\n"
+                : $"The user saved a milestone outside a turn (checkpoint {point.Sequence}" +
+                    (point.Label is null ? "" : $", \"{point.Label}\"") + $", commit {point.CommitSha[..12]}, {At(point.CreatedAt)}): " +
+                    $"the {point.FilesChanged} file(s) that were uncommitted are committed on this branch. No file content changed.\n")))
+            .OrderBy(note => note.CreatedAt);
+        foreach (var note in events)
         {
             if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
-            builder.Append("The user restored this conversation's files to checkpoint ").Append(rewind.Sequence).Append(" (")
-                .Append(rewind.Kind).Append(", ").Append(rewind.CreatedAt.ToString("u", System.Globalization.CultureInfo.InvariantCulture))
-                .Append("): ").Append(rewind.RestoredPaths).Append(" file(s) changed underneath the earlier messages. Re-read files ")
-                .Append("before relying on what earlier messages say about them.\n");
+            builder.Append(note.Text);
         }
         builder.Append("[/Harness coding notice]");
         var content = builder.ToString();
@@ -252,14 +274,34 @@ internal static class CodingOverlay
         return notes;
     }
 
+    internal static async Task<IReadOnlyList<UserCheckpointNote>> PendingUserCheckpointNotesAsync(string connectionString, Guid ownerUserId,
+        Guid codingConversationId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        var connection = ownerDb.Connection;
+        await using var command = new NpgsqlCommand("""
+            SELECT k.id, k.sequence, k.kind, k.label, k.commit_sha, k.created_at, k.files_changed
+            FROM coding_checkpoints k
+            WHERE k.conversation_id = @conversation AND k.run_id IS NULL AND k.kind IN ('sync', 'milestone') AND k.noted_at IS NULL
+            ORDER BY k.sequence LIMIT 5;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", codingConversationId);
+        var notes = new List<UserCheckpointNote>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            notes.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                reader.GetString(4), reader.GetDateTime(5), reader.GetInt32(6)));
+        return notes;
+    }
+
     /// <summary>
-    /// Records the notice at the run's durable input and marks its rewind notes (and the fork note,
+    /// Records the notice at the run's durable input and marks its rewind and user-checkpoint notes (and the fork note,
     /// when <paramref name="forkNoted"/>) delivered, in one statement under the run's execution
     /// authority. False when the run lost authority (nothing is then sent).
     /// </summary>
     internal static async Task<bool> RecordFrameAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId,
         string windowKey, Guid anchorMessageId, CodingMode mode, string content, IReadOnlyList<Guid> notedRewinds,
-        bool forkNoted, CancellationToken cancellationToken)
+        bool forkNoted, CancellationToken cancellationToken, IReadOnlyList<Guid>? notedCheckpoints = null)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, claim.OwnerUserId, cancellationToken);
         var connection = ownerDb.Connection;
@@ -282,6 +324,9 @@ internal static class CodingOverlay
             ), noted AS (
                 UPDATE coding_rewinds SET noted_at=clock_timestamp()
                 WHERE id=ANY(@rewinds) AND noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
+            ), checkpoints_noted AS (
+                UPDATE coding_checkpoints SET noted_at=clock_timestamp()
+                WHERE id=ANY(@checkpoints) AND noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
             ), fork_noted AS (
                 UPDATE coding_conversations SET fork_noted_at=clock_timestamp()
                 WHERE conversation_id=@conversation AND @fork AND fork_noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
@@ -297,6 +342,7 @@ internal static class CodingOverlay
         command.Parameters.AddWithValue("mode", CodingModes.Name(mode));
         command.Parameters.AddWithValue("content", content);
         command.Parameters.AddWithValue("rewinds", notedRewinds.ToArray());
+        command.Parameters.AddWithValue("checkpoints", (notedCheckpoints ?? []).ToArray());
         command.Parameters.AddWithValue("fork", forkNoted);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))

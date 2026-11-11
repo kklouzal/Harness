@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 23;
+    internal const int SchemaVersion = 24;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3850,6 +3850,9 @@ internal sealed class DatabaseInitializer(
         // Schema 23: per-account MCP credentials (McpSchema.PerAccountCredentialsSql), after schema 22's step.
         await using (var mcpAccountCredentials = new NpgsqlCommand(McpSchema.PerAccountCredentialsSql, connection, transaction))
             await mcpAccountCredentials.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 24: when the agent was told of the user's own sync or milestone (CodingSchema.NotedCheckpointsSql), after schema 23's step.
+        await using (var notedCheckpoints = new NpgsqlCommand(CodingSchema.NotedCheckpointsSql, connection, transaction))
+            await notedCheckpoints.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

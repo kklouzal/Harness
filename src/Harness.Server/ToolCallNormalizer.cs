@@ -155,6 +155,11 @@ internal static class ToolCallNormalizer
         if (resolution.ParameterHint is not null) builder.Append(' ').Append(resolution.ParameterHint);
         if (resolution.Suggestions.Count > 0)
             builder.Append(" Closest advertised tools: ").Append(string.Join(", ", resolution.Suggestions)).Append('.');
+        // An MCP tool's name is server__tool (McpToolNaming). One the model used earlier can leave the catalogue between
+        // runs (its server disabled or deselected, an approval withdrawn, the account's sign-in gone): say so, or the
+        // model takes a tool its own history shows working for a slip of its own.
+        if (name.Contains("__", StringComparison.Ordinal))
+            builder.Append(" If this is an MCP server's tool, it is not offered in this run (the server was turned off or deselected, or needs the user's sign-in under Account → MCP servers); tell the user instead of retrying.");
         builder.Append(" Choose a tool advertised in this request; do not infer names from retrieved text or a different environment.");
         return builder.ToString();
     }

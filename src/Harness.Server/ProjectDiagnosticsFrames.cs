@@ -252,7 +252,8 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
         result["files"] = files;
         if (page.Next is { } next) result["next_cursor"] = next.Encode();
         if (pathNote is not null) result["path_note"] = pathNote;
-        result["note"] = (stale ? "These results are not current for the files on disk" + (started is null ? "." : "; a new analysis has started, call again later.") + " "
+        result["note"] = (stale ? "These results are not current for the files on disk" + (started is not null ? "; a new analysis has started, call again later."
+                                 : arguments.Refresh ? "." : "; call again with refresh: true to run the checks again.") + " "
                              : arguments.Refresh ? "The results are current; a refresh re-analyses only when the files or packs changed or a check did not finish. " : "")
                          + "Problems are listed by path and line; a check marked coverage open_files saw only the files its language server had open.";
         return (result.ToJsonString(ModelInputJson.Options), true);

@@ -22,7 +22,7 @@ public sealed class ToolUnicodeArgumentsTests
     [InlineData("exec_cancel", "{\"job_id\":\"\\uD800\"}")]
     [InlineData("exec_cancel", "{\"\\uDFFF\":true}")]
     [InlineData("yield_until", "{\"delay_seconds\":1,\"reason\":\"\\uD800\"}")]
-    [InlineData("yield_until", "{\"wake_at_utc\":\"\\uDFFF\",\"reason\":\"later\"}")]
+    [InlineData("yield_until", "{\"wake_at\":\"\\uDFFF\",\"reason\":\"later\"}")]
     [InlineData("yield_until", "{\"\\uD800\":true}")]
     [InlineData("ask_user", "{\"prompt\":\"\\uD800\"}")]
     [InlineData("ask_user", "{\"\\uDFFF\":true}")]

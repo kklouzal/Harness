@@ -281,6 +281,22 @@ internal static partial class CodingSchema
     /// with neither is not one this step understands, and the migration stops with the table's checks in the error
     /// instead of leaving it without the rule.
     /// </summary>
+    /// <summary>
+    /// Schema 24: <c>coding_checkpoints.noted_at</c>, when the agent was told of a checkpoint the user made outside a run
+    /// (CodingOverlay.PendingUserCheckpointNotesAsync), as <c>coding_rewinds.noted_at</c> is for a files-only rewind. The
+    /// user's syncs and milestones that exist when the column is added are marked noted: turns have run since, and a
+    /// notice about them now would describe an old state as news. Idempotent (the mark is made only with the column).
+    /// </summary>
+    internal const string NotedCheckpointsSql = """
+        DO $noted_checkpoints$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema()
+                    AND table_name = 'coding_checkpoints' AND column_name = 'noted_at') THEN
+                ALTER TABLE coding_checkpoints ADD COLUMN noted_at timestamptz;
+                UPDATE coding_checkpoints SET noted_at = created_at WHERE run_id IS NULL AND kind IN ('sync', 'milestone');
+            END IF;
+        END $noted_checkpoints$;
+        """;
+
     internal const string RunlessCheckpointsSql = """
         DO $runless_checkpoints$ DECLARE old_check text; found_old boolean := FALSE; BEGIN
             FOR old_check IN SELECT conname FROM pg_constraint

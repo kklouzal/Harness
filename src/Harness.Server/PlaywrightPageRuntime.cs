@@ -111,7 +111,9 @@ internal static partial class PlaywrightPageRunner
                 if (!reply.ActionSettled)
                     return Failure("execution_failed", "Browser action completion is unconfirmed. The session and action remain owned; close this session before sending another action. Do not replay the action.");
                 if (reply.StdoutTruncated)
-                    return Failure("output_limit_exceeded", $"Playwright result exceeded {PlaywrightPageTool.MaxResultBytes} bytes. Narrow the target, use find, or reduce snapshot depth.");
+                    return Failure("output_limit_exceeded", $"Playwright result exceeded {PlaywrightPageTool.MaxResultBytes} bytes. Narrow the target, use find, or reduce snapshot depth."
+                        // An oversized open keeps its session (ExecuteAsync): opening again would only repeat it.
+                        + (arguments.Action == "open" ? " The page is open in this session: do not open it again, inspect it with find or a snapshot of one target." : ""));
                 if (reply.StderrTruncated)
                     return Failure("output_limit_exceeded", $"Playwright diagnostics exceeded {PlaywrightPageTool.MaxDiagnosticBytes} bytes.");
                 return Interpret(action, session, runtimeSession, reply.ExitCode, reply.Stdout, reply.Stderr);
