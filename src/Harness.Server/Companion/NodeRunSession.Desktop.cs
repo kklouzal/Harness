@@ -153,12 +153,12 @@ internal sealed partial class NodeRunSession
             receipt["model_can_see"] = false;
             receipt["code"] = NodeErrors.ModelLacksModality;
             receipt["warning"] = "This model cannot see images, so this capture was saved but not shown to you. Do not act on a screen you cannot see; tell the user.";
-            return new(new(receipt.ToJsonString(ModelInputJson.Options), success), success ? null : "The desktop action failed; see the receipt.");
+            return new(new(ModelInputJson.WithoutNullProperties(receipt), success), success ? null : "The desktop action failed; see the receipt.");
         }
         receipt["model_can_see"] = true;
         var visual = MediaAdmission.WithPreviewRule(await MediaViewTool.ReadSnapshotAsync(relative!, bytes!, true, false, cancellationToken, maximumBytes: MediaLimits.CeilingBytes));
         if (visual.MediaPreview is null) receipt["preview_saved"] = false;
-        return new(new(receipt.ToJsonString(ModelInputJson.Options), success, Image: visual.Image, MediaPreview: visual.MediaPreview),
+        return new(new(ModelInputJson.WithoutNullProperties(receipt), success, Image: visual.Image, MediaPreview: visual.MediaPreview),
             success ? null : "The desktop action failed; see the receipt.");
     }
 
@@ -251,15 +251,17 @@ internal sealed partial class NodeRunSession
         if (result.Capture is { } frame)
             return await FrameOutcomeAsync(target, frame, request, receipt, book, true, cancellationToken);
         receipt["node"] = target.Label;
-        return NodeToolOutcome.Succeeded(receipt.ToJsonString(ModelInputJson.Options));
+        return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(receipt));
     }
 
-    private static JsonObject BatchProgress(CompanionPerformResult result) => new()
+    // Inside a failure receipt: a batch with no failed index or no notes says nothing about them.
+    private static JsonObject BatchProgress(CompanionPerformResult result)
     {
-        ["completed"] = result.Completed,
-        ["failed_index"] = result.FailedIndex,
-        ["notes"] = JsonSerializer.SerializeToNode(result.Notes)
-    };
+        var progress = new JsonObject { ["completed"] = result.Completed };
+        if (result.FailedIndex is { } failed) progress["failed_index"] = failed;
+        if (result.Notes is not null) progress["notes"] = JsonSerializer.SerializeToNode(result.Notes);
+        return progress;
+    }
 
     // The batch's own durations plus typing time, within the RPC ceiling; the device refuses a batch it
     // cannot finish inside this before doing anything.
@@ -322,7 +324,7 @@ internal sealed partial class NodeRunSession
                         new CompanionRecordingParams(id), stop ? request.ExecutionId : Guid.Empty, TimeSpan.FromSeconds(60), cancellationToken);
                     if (!outcome.IsOk) return NodeToolOutcome.Failed(ToReceipt(target, outcome, book, NodeTools.DesktopRecordName));
                     var result = outcome.ResultAs<CompanionRecordingResult>() ?? throw new ProviderProtocolException("The device returned no recording state.");
-                    if (!stop || result.State == "recording") return NodeToolOutcome.Succeeded(RecordingReceipt(target, result, null, null).ToJsonString(ModelInputJson.Options));
+                    if (!stop || result.State == "recording") return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(RecordingReceipt(target, result, null, null)));
                     _recordings.TryRemove(id, out _);
                     return await RecordingOutcomeAsync(target, result, request, book, cancellationToken);
                 }
@@ -369,11 +371,11 @@ internal sealed partial class NodeRunSession
         {
             receipt["code"] = NodeErrors.ModelLacksModality;
             receipt["warning"] = "This model cannot see video, so the recording was saved but not shown to you. It stays available to the user and to attach_file.";
-            return NodeToolOutcome.Succeeded(receipt.ToJsonString(ModelInputJson.Options));
+            return NodeToolOutcome.Succeeded(ModelInputJson.WithoutNullProperties(receipt));
         }
         var admitted = await Service.Media.AdmitAsync(new(Claim.OwnerUserId, relative!, bytes!, request.Limits, false, true, request.SupportsAudio, Claim, request.ExecutionId), cancellationToken);
         var inner = JsonNode.Parse(admitted.Content)!.AsObject();
         foreach (var (key, value) in receipt) inner[key] = value?.DeepClone();
-        return new(admitted with { Content = inner.ToJsonString(ModelInputJson.Options) }, null);
+        return new(admitted with { Content = ModelInputJson.WithoutNullProperties(inner) }, null);
     }
 }

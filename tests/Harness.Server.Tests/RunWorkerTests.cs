@@ -5811,11 +5811,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(MemoryTools.StableId(page.Id), memory.GetProperty("id").GetString());
                 Assert.Equal("The alpha editor preference is modal editing.",
                     memory.GetProperty("content").GetString());
-                // A curated memory is a Wiki page: its title and path are what the Wiki and search snippets show for it,
-                // not where it is stored (no source or table name appears).
+                // The neutral contract (22efd2d2 "Unify agent memory contract", docs/memory.md): memory:<uuid> references,
+                // content and receipts, with no database tier or index internals. A curated memory's title and path are
+                // within it: they are the header its search snippet already shows and what the owner sees in the Wiki,
+                // and they name no tier (no source kind appears; curation_status already tells curated from pending).
                 Assert.Equal(["id", "title", "path", "content"], memory.EnumerateObject().Select(property => property.Name));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("title").GetString()));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("path").GetString()));
+                Assert.DoesNotContain(get.RootElement.EnumerateObject().Concat(memory.EnumerateObject()),
+                    property => property.Name is "source" or "tier" or "kind" or "table");
                 using var list = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 var recent = list.RootElement.GetProperty("memories").EnumerateArray().ToArray();
                 Assert.Equal(2, recent.Length);

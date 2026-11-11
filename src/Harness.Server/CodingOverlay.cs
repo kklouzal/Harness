@@ -22,16 +22,17 @@ internal static class CodingOverlay
     private const string BlockClose = "[/Harness coding mode]";
 
     /// <summary>
-    /// The single system-prompt derivation: agent prompt, subagent block, multi-user channel block,
-    /// coding block, MCP server instructions.
+    /// The single system-prompt derivation: agent prompt, subagent block, voice channel block, multi-user channel
+    /// block, coding block, MCP server instructions.
     /// </summary>
     // mcpInstructions is the run's framed MCP server instructions (McpRunCatalog), from its snapshot;
     // multiUserChannel is the run's multi-user channel decision (MultiUserChannel.LoadAsync).
     // delegates: a member whose depth allows it to create members (its member block says so).
     internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
-        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false)
+        string? mcpInstructions = null, bool multiUserChannel = false, bool delegates = false, bool voiceChannel = false)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.MemberSystemPrompt(delegates) : agentPrompt;
+        prompt = voiceChannel ? prompt + "\n\n" + VoiceChannel.PromptBlock : prompt;
         prompt = multiUserChannel ? prompt + "\n\n" + MultiUserChannel.PromptBlock : prompt;
         prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
         return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;
@@ -175,8 +176,10 @@ internal static class CodingOverlay
                         "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
-                .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
-                .Append("git_checkpoint and git_sync. A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
+                // A member sharing its parent's worktree has git_inspect only; the notice names no tool it may lack.
+                .Append("This conversation is now in Build mode: you may change files")
+                .Append(member ? " and run commands with write access" : ", run commands with write access and use git_checkpoint and git_sync")
+                .Append(". A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
                 .Append(".\n");
         if (fork is not null)
         {

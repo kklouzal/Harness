@@ -904,6 +904,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(2, (int)partial["partial"]!["completed"]!);
             Assert.Equal(2, (int)partial["partial"]!["failed_index"]!);
             Assert.Equal("unknown", (string)partial["executed"]!); // The first actions did run.
+            Assert.DoesNotContain(":null", results[1].Content);
             Assert.Single(rig.Router.Calls, call => call.Method == CompanionProtocol.Methods.DesktopPerform);
         }
 
@@ -935,6 +936,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.False((bool)stop["model_can_see"]!);
             Assert.Contains("attach_file", (string)stop["warning"]!);
             Assert.Contains("byte cap", (string)stop["note"]!);
+            // The device reported no digest and no reason: the receipt leaves them out instead of stating nulls.
+            Assert.DoesNotContain(":null", results[1].Content);
             Assert.Null(results[1].Video);
             Assert.True(File.Exists(Path.Combine(rig.WorkspaceOf, (string)stop["workspace_path"]!)));
         }
@@ -991,6 +994,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.True(results[0].Success, results[0].Content);
             Assert.Equal("copied", await File.ReadAllTextAsync(Path.Combine(rig.WorkspaceOf, "fetched/a.txt"), rig.Token));
             Assert.Equal(digest, (string)JsonNode.Parse(results[0].Content)!["sha256"]!);
+            Assert.DoesNotContain(":null", results[0].Content);
             // An existing destination is replaced only against its digest.
             Assert.False(results[1].Success);
             Assert.Contains("already exists", (string)JsonNode.Parse(results[1].Content)!["error"]!);

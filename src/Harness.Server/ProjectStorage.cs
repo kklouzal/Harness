@@ -619,7 +619,9 @@ internal sealed class ProjectStorageToolPolicy(IProjectTreeGate projectTrees) : 
         }
         catch (ProjectStorageOfflineException offline)
         {
-            var error = $"{operation.ToolName} was not run: {offline.Message} Tell the user (ask_user or your reply) and stop working on files until the share is back.";
+            var error = $"{operation.ToolName} was not run: {offline.Message} " +
+                (subject.Member ? "Tell your parent (team send to: parent, or your report)" : "Tell the user (ask_user or your reply)") +
+                " and stop working on files until the share is back.";
             return new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName })));
         }
     }
