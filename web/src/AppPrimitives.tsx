@@ -234,10 +234,14 @@ export function WorkspaceFrame({
   children: ReactNode
 }) {
   const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  // The pending "nothing is selected: show the rail" move. A pane the user chooses meanwhile (the pane switch, a rail
+  // item) cancels it: the timer must not undo their choice a moment later.
+  const emptySettle = useRef<number | undefined>(undefined)
+  const userChosePane = () => { window.clearTimeout(emptySettle.current); emptySettle.current = undefined }
   useEffect(() => {
     if (!selectionEmpty) return
-    const settled = window.setTimeout(() => setPane('rail'), SELECTION_EMPTY_SETTLE_MS)
-    return () => window.clearTimeout(settled)
+    emptySettle.current = window.setTimeout(() => setPane('rail'), SELECTION_EMPTY_SETTLE_MS)
+    return () => window.clearTimeout(emptySettle.current)
   }, [selectionEmpty])
   const [shownRevision, setShownRevision] = useState(contentRevision)
   if (shownRevision !== contentRevision) {
@@ -248,6 +252,7 @@ export function WorkspaceFrame({
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
     if (pane !== 'rail' || !(target instanceof Element) || !target.closest(`.${workspaceClasses.rail}`)) return
+    userChosePane()
     setPane('content')
     // The activated rail control is about to be hidden; keep focus in the shown pane.
     window.requestAnimationFrame(() => back.current?.focus())
@@ -265,6 +270,7 @@ export function WorkspaceFrame({
       {/* First in the frame so it leads either pane; it stays shown, so focus stays on it. */}
       <div className="workspace-pane-switch">
         <button onClick={() => {
+          userChosePane()
           if (pane === 'rail') {
             setPane('content')
             return
