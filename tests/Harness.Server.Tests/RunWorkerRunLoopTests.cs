@@ -19,19 +19,35 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     // Records each requested retry delay. Firing timers immediately keeps the test
-    // fast; a provider that never fires them models a pending backoff.
-    private sealed class RetryDelayTimeProvider(bool fire = true) : TimeProvider
+    // fast; a provider that never fires them models a pending backoff. A timer created
+    // unarmed is a deadline (CancellationTokenSource arms it with CancelAfter), here the
+    // provider's inactivity deadline: it runs in real time unless the test owns it
+    // (manualDeadlines), in which case it elapses only when the test says the provider
+    // has been silent that long (ElapseDeadline), however slowly the host runs.
+    private sealed class RetryDelayTimeProvider(bool fire = true, bool manualDeadlines = false) : TimeProvider
     {
         private readonly List<TimeSpan> _delays = [];
+        private Deadline? _armed;
         internal TimeSpan[] Delays { get { lock (_delays) return _delays.ToArray(); } }
         internal TaskCompletionSource FirstDelay { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
+            if (dueTime == Timeout.InfiniteTimeSpan)
+                return manualDeadlines ? new Deadline(this, callback, state) : base.CreateTimer(callback, state, dueTime, period);
             lock (_delays) _delays.Add(dueTime);
             FirstDelay.TrySetResult();
             if (fire) ThreadPool.QueueUserWorkItem(_ => callback(state));
             return new Timer();
+        }
+
+        // The armed deadline passes now. Called where the fake provider goes silent, which is after the call armed it.
+        internal void ElapseDeadline()
+        {
+            Deadline? armed;
+            lock (_delays) armed = _armed;
+            Assert.NotNull(armed);
+            armed.Fire();
         }
 
         private sealed class Timer : ITimer
@@ -39,6 +55,24 @@ public sealed partial class RunWorkerPostgreSqlTests
             public bool Change(TimeSpan dueTime, TimeSpan period) => true;
             public void Dispose() { }
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+
+        private sealed class Deadline(RetryDelayTimeProvider owner, TimerCallback callback, object? state) : ITimer
+        {
+            internal void Fire() => callback(state);
+
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                lock (owner._delays)
+                {
+                    if (dueTime != Timeout.InfiniteTimeSpan) owner._armed = this;
+                    else if (owner._armed == this) owner._armed = null;
+                }
+                return true;
+            }
+
+            public void Dispose() => Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
         }
     }
 
@@ -357,7 +391,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\n")));
                 }));
                 var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, broken);
-                var time = new RetryDelayTimeProvider();
+                var time = new RetryDelayTimeProvider(manualDeadlines: true);
                 var brokenClaim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
                 await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamUnavailableException>(() => ExecuteClaimedRunAsync(
                     fixture.ConnectionString, null, Workspace(fixture), broken, brokenClaim,
@@ -367,25 +401,29 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Contains("Partial answer", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Messages);
                 await ExecuteAsync(fixture.ConnectionString, "UPDATE runs SET status='failed', completed_at=clock_timestamp() WHERE id=@id", fixture.RunId);
 
-                // No byte arrived before the provider's inactivity deadline: retried once.
+                // No byte arrived before the provider's inactivity deadline: retried once. The deadline is the
+                // test's: it passes while a call is pending and unanswered, never during the call that answers.
                 var attempts = 0;
                 var succeedOnSecond = true;
                 using var slow = new HttpClient(new CancellableStubHandler(async (_, token) =>
                 {
-                    if (++attempts == 1 || !succeedOnSecond) await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    if (++attempts == 1 || !succeedOnSecond)
+                    {
+                        time.ElapseDeadline();
+                        await Task.Delay(Timeout.InfiniteTimeSpan, token);
+                    }
                     return Sse(HttpStatusCode.OK, TextStream("After the timeout."));
                 }));
                 (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, slow);
                 foreach (var second in new[] { true, false })
                 {
-                    (attempts, succeedOnSecond) = (0, second);
+                    (attempts, succeedOnSecond, time) = (0, second, new RetryDelayTimeProvider(manualDeadlines: true));
                     var queued = await QueueToolReplayContinuationAsync(fixture);
                     var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
                     Assert.Equal(queued, claim.Id);
-                    var run = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), slow,
-                        claim with { ProviderRequestTimeout = TimeSpan.FromMilliseconds(300) },
+                    var run = ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), slow, claim,
                         providerTurnExecutor: executor, providerPromptMetrics: metrics, providerDisplayName: label,
-                        timeProvider: new RetryDelayTimeProvider());
+                        timeProvider: time);
                     if (second)
                     {
                         await run;
