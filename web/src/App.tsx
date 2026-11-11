@@ -132,6 +132,8 @@ function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
   composer.focus()
 }
 
+const LAST_AGENT_KEY = 'harness.chat.last-agent.v1'
+
 /** Shown when the default provider status cannot be read. */
 const unavailableProviderStatus: ProviderStatus = {
   provider: 'unavailable',
@@ -342,6 +344,12 @@ export function App({ session }: { session: AccountSession }) {
   const composerSessionRef = useRef<ComposerSessionState>(composerSession)
 
   const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  // The agent last used in this browser by this account (an identifier only), for a tab opened later.
+  const lastAgentStorage = useMemo(() => scopedStorage(() => window.localStorage, session.scope), [session.scope])
+  useEffect(() => {
+    if (!selectedAgentId) return
+    try { lastAgentStorage.setItem(LAST_AGENT_KEY, selectedAgentId) } catch { /* Storage is blocked or full: nothing depends on it. */ }
+  }, [lastAgentStorage, selectedAgentId])
   // Cron's own agent choice (its rail selector), like the Wiki's: it starts as Chat's agent and never changes it.
   const [cronAgentId, setCronAgentId] = useState<string | null>(null)
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
@@ -567,7 +575,11 @@ export function App({ session }: { session: AccountSession }) {
           restored.agentId = null
           restored.conversationId = null
         }
-        const firstAgent = requestedMatch ?? restoredMatch ?? items[0]
+        // A new tab has no place of its own to restore: it opens on the agent this browser used last, not on
+        // whichever is first by name (whose list may be empty while the person's conversations are another agent's).
+        let lastUsedAgentId: string | null = null
+        try { lastUsedAgentId = lastAgentStorage.getItem(LAST_AGENT_KEY) } catch { /* Storage is blocked: the first agent. */ }
+        const firstAgent = requestedMatch ?? restoredMatch ?? items.find((agent) => agent.id === lastUsedAgentId) ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
         setWorkspaceNavigationReady(true)
       })
