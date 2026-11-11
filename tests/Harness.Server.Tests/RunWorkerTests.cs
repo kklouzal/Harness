@@ -3948,6 +3948,48 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task UnknownBackgroundJobIsAFailedLookupThatNamesExecHistory()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                using var cancellations = new ExecJobCancellationCoordinator();
+                var store = new ExecJobStore(
+                    PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                    Workspace(fixture).AgentRoots(), new ExecJobWakeSignal(), broadcaster, cancellations);
+                var unknown = JsonSerializer.Serialize(new { job_id = Guid.NewGuid() });
+                var providerCalls = 0;
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream("status_unknown", ExecStatusTool.Name, unknown)),
+                    2 => Sse(HttpStatusCode.OK, ToolStream("cancel_unknown", ExecCancelTool.Name, unknown)),
+                    _ => Sse(HttpStatusCode.OK, TextStream("done"))
+                })));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim, broadcaster,
+                    providerContextService: CreateProviderContextService(),
+                    execJobStore: store);
+
+                var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(2, executions.Length);
+                Assert.All(executions, execution =>
+                {
+                    Assert.Equal("execution_failed", execution.Status);
+                    Assert.Equal(ExecJobStore.JobNotFoundError, execution.Error);
+                    Assert.Contains("exec_history", execution.ProviderResultContent!, StringComparison.Ordinal);
+                });
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
+        [PostgreSqlFact]
         public async Task BackgroundTimeoutPoliciesAndModelCancellationAreDurable()
         {
             var fixture = await CreateFixture();
@@ -5915,6 +5957,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("memory_search could not read memory right now; nothing was changed. Retry once later, " +
                     "or continue without recalled memory and say that recall was unavailable.", failed.Error);
                 Assert.DoesNotContain("write", failed.ProviderResultContent!, StringComparison.OrdinalIgnoreCase);
+                // A tool that is not exec fails with a status and an error, not an exec result's stdout and exit code.
+                using var failure = JsonDocument.Parse(failed.ProviderResultContent!);
+                Assert.Equal(["status", "error"], failure.RootElement.EnumerateObject().Select(property => property.Name));
+                Assert.Equal("execution_failed", failure.RootElement.GetProperty("status").GetString());
             }
             finally
             {
