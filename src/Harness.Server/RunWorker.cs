@@ -3779,7 +3779,7 @@ internal sealed class RunWorker(
                     scheduled.ProviderResult,
                     Success: true,
                     TerminalContent: YieldUntilTool.AssistantContent(
-                        scheduled.WakeAtUtc, call.YieldUntil.Reason));
+                        scheduled.WakeAtUtc, call.YieldUntil.Reason, ExecTool.ConfiguredTimeZone()));
             }
 
             if (call.Command is not null)

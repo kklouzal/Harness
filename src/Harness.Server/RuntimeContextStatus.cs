@@ -162,13 +162,25 @@ internal sealed class RuntimeContextStatusService(
     /// </summary>
     internal static string LocalSnapshot(DateTimeOffset utc, string timeZoneId)
     {
-        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
-        var local = TimeZoneInfo.ConvertTime(utc, zone);
-        var abbreviation = Abbreviation(timeZoneId, zone.IsDaylightSavingTime(local))
-            ?? "UTC" + local.ToString("zzz", CultureInfo.InvariantCulture);
+        var (local, abbreviation) = Local(utc, timeZoneId);
         return $"date={local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} " +
             $"({local.ToString("dddd", CultureInfo.InvariantCulture)}) " +
             $"time={local.ToString("HH:mm", CultureInfo.InvariantCulture)} {abbreviation}";
+    }
+
+    /// <summary>"2026-11-08 14:05 MST": the snapshot's local date, time and zone name, for a time people read.</summary>
+    internal static string LocalDateTime(DateTimeOffset utc, string timeZoneId)
+    {
+        var (local, abbreviation) = Local(utc, timeZoneId);
+        return $"{local.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} {abbreviation}";
+    }
+
+    private static (DateTimeOffset Local, string Abbreviation) Local(DateTimeOffset utc, string timeZoneId)
+    {
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
+        var local = TimeZoneInfo.ConvertTime(utc, zone);
+        return (local, Abbreviation(timeZoneId, zone.IsDaylightSavingTime(local))
+            ?? "UTC" + local.ToString("zzz", CultureInfo.InvariantCulture));
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Standard, string? Daylight)?> Abbreviations = new();

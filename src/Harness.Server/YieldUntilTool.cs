@@ -194,8 +194,15 @@ internal static class YieldUntilTool
             instruction = "Stop now. Harness will wake this conversation at the scheduled time."
         }), note);
 
-    internal static string AssistantContent(DateTime wakeAtUtc, string reason) =>
-        $"Paused until {FormatUtc(wakeAtUtc)}. Harness will wake this conversation then.\n\nReason: {reason}";
+    // The reply people read in the web app, a channel or a voice call: the wake time in the instance's time zone (the
+    // one the status frame's snapshot uses), then the exact UTC instant the tool result carries.
+    internal static string AssistantContent(DateTime wakeAtUtc, string reason, string timeZoneId)
+    {
+        var utc = new DateTimeOffset(DateTime.SpecifyKind(wakeAtUtc.ToUniversalTime(), DateTimeKind.Utc));
+        return $"Paused until {RuntimeContextStatusService.LocalDateTime(utc, timeZoneId)} " +
+            $"({utc.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture)}). " +
+            $"Harness will wake this conversation then.\n\nReason: {reason}";
+    }
 
     internal static string WakeContent(Guid wakeId, DateTime wakeAtUtc, string reason) =>
         $"[Harness timer elapsed]\n" +

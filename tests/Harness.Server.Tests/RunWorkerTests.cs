@@ -5362,7 +5362,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T12:01:30.000Z. Harness will wake this conversation then.\n\n" +
+                    "Paused until 2026-09-02 05:01 MST (2026-09-02T12:01:30Z). Harness will wake this conversation then.\n\n" +
                     "Reason: Check the rollout health.",
                     state.Messages[^1]);
 
@@ -5562,7 +5562,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T14:05:00.000Z. Harness will wake this conversation then.\n\n" +
+                    "Paused until 2026-09-02 07:05 MST (2026-09-02T14:05:00Z). Harness will wake this conversation then.\n\n" +
                     "Reason: Recheck the canary.",
                     state.Messages[^1]);
                 var execution = Assert.Single(
