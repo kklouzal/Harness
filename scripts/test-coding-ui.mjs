@@ -415,6 +415,8 @@ async function route(state, request) {
   // An agent's scheduled jobs (CronJobsView); their conversations are never in the agent's conversation list.
   const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
   if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
+  // Run history's list of runs with what became of each result: none recorded here.
+  if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(p) && method === 'GET') return json({ items: [] })
   if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
   // The timer a conversation waits on after yield_until (Chat's "Paused until …" notice): none here.
   if (/^\/api\/conversations\/[^/]+\/pending-wake$/.test(p)) return json({ wake: null })
