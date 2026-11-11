@@ -318,7 +318,7 @@ internal sealed class CodingTerminalService(
         if (entry is null || entry.OwnerUserId != ownerUserId || entry.ConversationId != conversationId
             || ReadSessionId(entry) is not { } sessionId)
         {
-            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound, "Terminal was not found in this conversation.");
             return;
         }
         lock (_gate) entry.Viewers++;

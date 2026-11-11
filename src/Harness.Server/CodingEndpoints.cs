@@ -83,6 +83,11 @@ internal static class CodingEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
+    // An absent or foreign row is 404 with the error envelope every non-2xx carries (docs/api.md "Scope and errors").
+    internal static IResult ProjectNotFound() => Results.NotFound(new { error = "The project was not found." });
+
+    internal static IResult ConversationNotFound() => Results.NotFound(new { error = "The coding conversation was not found." });
+
     /// <summary>The 409 for a conversation without a worktree: <c>{ error }</c>, plus <c>code</c> when it was removed.</summary>
     internal static IResult WorktreeUnavailable(CodingWorktreeUnavailableException exception) => exception.Code is { } code
         ? Results.Conflict(new { error = exception.Message, code })
@@ -299,7 +304,7 @@ internal static class CodingEndpoints
     private static async Task<IResult> GetProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) =>
         await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is { } project
-            ? Results.Ok(ToResponse(project)) : Results.NotFound();
+            ? Results.Ok(ToResponse(project)) : ProjectNotFound();
 
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
         CurrentIdentity identity, LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins,
@@ -313,7 +318,7 @@ internal static class CodingEndpoints
         var quota = request.SoftQuotaBytes ?? 10L * 1024 * 1024 * 1024;
         if (quota is < 1024 * 1024 or > 1L << 50) return Invalid("softQuotaBytes must be between 1 MiB and 1 PiB.");
         var current = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (current is null) return Results.NotFound();
+        if (current is null) return ProjectNotFound();
         if (!ValidLanguage(request.Language, packs, out var language, out var languageError, current.Language?.Packs))
             return Invalid(languageError!);
         // A pin left unchanged is not judged again, as with the projects trigger: a provider changed since is refused at
@@ -340,7 +345,7 @@ internal static class CodingEndpoints
             await service.ValidateStorageCredentialUpdateAsync(current, credentialUpdate, cancellationToken);
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
             request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         if (request.StorageCredential is { Action: not "keep" } update)
             await service.UpdateStorageCredentialAsync(project, update, cancellationToken);
         return Results.Ok(ToResponse(project));
@@ -366,7 +371,7 @@ internal static class CodingEndpoints
 
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
-        await service.DeleteProjectAsync(identity.User.Id, projectId, cancellationToken) ? Results.NoContent() : Results.NotFound());
+        await service.DeleteProjectAsync(identity.User.Id, projectId, cancellationToken) ? Results.NoContent() : ProjectNotFound());
 
     /// <summary>
     /// The live conversations with each branch's ahead/behind against the default branch (null while
@@ -376,7 +381,7 @@ internal static class CodingEndpoints
         CurrentIdentity identity, ILogger<CodingService> logger, CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: false, cancellationToken))
             .Where(branch => branch.ConversationExists && !branch.IsMember).ToArray();
         IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
@@ -431,7 +436,7 @@ internal static class CodingEndpoints
         if (title.Length > MaxTitleLength || !TextBounds.IsPersistable(title))
             return Invalid($"title must contain at most {MaxTitleLength} characters after trimming.");
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
             request.ForkFromCheckpointId, cancellationToken);
         return Results.Created($"/api/conversations/{created.Branch.ConversationId}/coding",
@@ -444,7 +449,7 @@ internal static class CodingEndpoints
         CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-        if (branch is null || !branch.ConversationExists) return Results.NotFound();
+        if (branch is null || !branch.ConversationExists) return ConversationNotFound();
         var diagnostics = await service.Store.ListOpenDiagnosticsAsync(identity.User.Id, branch.ProjectId, branch.ConversationId, 20, cancellationToken);
         var latest = await service.Store.LatestCheckpointAsync(identity.User.Id, conversationId, cancellationToken);
         CodingPendingRewind? pendingRewind;
@@ -609,7 +614,7 @@ internal static class CodingEndpoints
         if (limit is < 1 or > 200) return Invalid("limit must be from 1 to 200.");
         if (before is < 1) return Invalid("before must be a positive checkpoint sequence.");
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-        if (branch is null) return Results.NotFound();
+        if (branch is null) return ConversationNotFound();
         var size = limit ?? 50;
         var page = await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, size + 1, before, cancellationToken);
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
@@ -811,7 +816,7 @@ internal static class CodingEndpoints
         if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
             return worktree.Refusal ?? ListWorktree(worktree.Path!, relative);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
-            return Results.NotFound();
+            return Results.NotFound(new { error = "The project was not found or is not ready." });
         var treeish = relative.Length == 0 ? resolved.Commit + "^{tree}" : $"{resolved.Commit}:{relative}";
         var result = await service.Engine.RunAsync(resolved.Root, ["ls-tree", "-z", "-l", treeish], token: cancellationToken);
         if (result.Status != "succeeded") return Results.NotFound(new { error = "The path is not a directory at this ref." });
@@ -927,7 +932,7 @@ internal static class CodingEndpoints
         if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
             return worktree.Refusal ?? await ReadWorktreeFileAsync(worktree.Path!, relative, cancellationToken);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
-            return Results.NotFound();
+            return Results.NotFound(new { error = "The project was not found or is not ready." });
         var spec = $"{resolved.Commit}:{relative}";
         var type = await service.Engine.RunAsync(resolved.Root, ["cat-file", "-t", spec], token: cancellationToken);
         if (type.Status != "succeeded" || Encoding.UTF8.GetString(type.Stdout).Trim() != "blob")
@@ -994,7 +999,7 @@ internal static class CodingEndpoints
         CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         var location = await LocationAsync(project, refresh == true, projectStorage, credentials, cancellationToken);
         await using var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;

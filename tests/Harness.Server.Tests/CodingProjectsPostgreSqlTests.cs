@@ -364,6 +364,16 @@ public sealed class CodingProjectsPostgreSqlTests
                     var text = await response.Content.ReadAsStringAsync(Token);
                     Assert.True(response.StatusCode == HttpStatusCode.NotFound, $"{method} {path}: {(int)response.StatusCode} {text}");
                     Assert.DoesNotContain("Fix the parser", text, StringComparison.Ordinal);
+                    // Every 404 carries the error envelope and says what was not found.
+                    using var envelope = JsonDocument.Parse(text);
+                    var error = envelope.RootElement.GetProperty("error").GetString();
+                    Assert.False(string.IsNullOrWhiteSpace(error), $"{method} {path}: {text}");
+                    if (method == HttpMethod.Get && path.EndsWith($"/api/projects/{project}", StringComparison.Ordinal)
+                        || path.EndsWith("/conversations", StringComparison.Ordinal) || path.EndsWith("/storage", StringComparison.Ordinal))
+                        Assert.Equal("The project was not found.", error);
+                    if (method == HttpMethod.Get && (path.EndsWith("/coding", StringComparison.Ordinal)
+                            || path.EndsWith("/checkpoints", StringComparison.Ordinal) || path.EndsWith("/project-diagnostics", StringComparison.Ordinal)))
+                        Assert.Equal("The coding conversation was not found.", error);
                 }
                 using var listing = await client.GetAsync("/api/projects", Token);
                 Assert.Empty((await Json(listing)).EnumerateArray());

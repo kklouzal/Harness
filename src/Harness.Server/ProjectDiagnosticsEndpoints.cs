@@ -26,7 +26,7 @@ internal static class ProjectDiagnosticsEndpoints
             ProjectDiagnosticsCursor? after = null;
             if (cursor is not null && (after = ProjectDiagnosticsCursor.Decode(cursor)) is null) return Invalid("cursor is not valid.");
             var branch = await coding.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-            if (branch is null || !branch.ConversationExists) return Results.NotFound();
+            if (branch is null || !branch.ConversationExists) return CodingEndpoints.ConversationNotFound();
             var activity = Activity(diagnostics.Scheduler.Activity(conversationId));
             if (!await diagnostics.AppliesAsync(branch, cancellationToken))
                 return Results.Ok(new { applies = false, activity, analysis = (object?)null, checks = Array.Empty<object>(), files = Array.Empty<object>(), nextCursor = (string?)null });
@@ -89,7 +89,7 @@ internal static class ProjectDiagnosticsEndpoints
         CurrentIdentity identity, CancellationToken cancellationToken) => CodingEndpoints.GuardAsync(async () =>
     {
         var branch = await coding.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-        if (branch is null || !branch.ConversationExists) return Results.NotFound();
+        if (branch is null || !branch.ConversationExists) return CodingEndpoints.ConversationNotFound();
         if (branch.WorktreeState is "removed" or "removing")
             return Results.Conflict(new
             {
