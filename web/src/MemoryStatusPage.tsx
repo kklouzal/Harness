@@ -190,7 +190,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
       {/* Mounted without a status too: a requeue's acknowledgement must survive a failed status refresh. */}
       <section aria-labelledby="memory-status-requests" className={`${workspaceClasses.surface} memory-status-section`}>
         <WorkspaceSurfaceHeader
-          description="Requests to remember, correct or forget something, from the agent (memory_edit) or from you, and Dreaming’s findings, are applied to the Wiki by the curator model, one batch at a time and in order."
+          description="Requests to remember, correct or forget something, from the agent or from you, and Dreaming’s findings, are applied to the Wiki by the curator model, one batch at a time and in order."
           title="Memory requests" titleId="memory-status-requests" />
         {curation
           ? <>

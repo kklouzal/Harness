@@ -755,7 +755,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
       <div className="form-actions">
         <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
-        <button className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
+        <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
       </div>
       <SkillModeSettings setting={settings.skillMode} />
     </>}

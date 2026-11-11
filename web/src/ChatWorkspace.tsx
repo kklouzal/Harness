@@ -232,6 +232,8 @@ export type ChatWorkspaceHandle = {
   /** Called only for a successful complete directory receipt, never empty UI state. */
   confirmConversationDirectory(agentId: string, conversations: readonly { id: string }[]): void
   discardPendingAttachments(conversationId: string): void
+  /** The rail's New button: an untitled conversation of the selected agent (the "Go to" action). */
+  newConversation(): void
 }
 
 type PendingUploadIdentity = { id: string; label: string; byteLength: number; attempt: number; warning: string }
@@ -3181,6 +3183,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableDiscardPendingAttachments = useStableCallback((conversationId: string) => {
     if (pendingAttachmentBatchRef.current?.conversationId === conversationId) discardAttachmentBatch()
   })
+  const stableCreateQuickConversation = useStableCallback(createQuickConversation)
   useImperativeHandle(ref, () => ({
     reloadConversation: stableReloadConversation,
     resetConversationState: stableResetConversationState,
@@ -3189,7 +3192,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setContextEstimate: (value: null) => setContextEstimate(value),
     showSubagent: (parentConversationId: string, conversationId: string) =>
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
-  }), [stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
+    newConversation: stableCreateQuickConversation,
+  }), [stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3200,7 +3204,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationEditStatus(null)
   })
   const stableCreateConversation = useStableCallback(createConversation)
-  const stableCreateQuickConversation = useStableCallback(createQuickConversation)
   const stableDeleteConversation = useStableCallback(() => void deleteConversation())
   const stableAnswerQuestion = useStableCallback(answerQuestion)
   const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })

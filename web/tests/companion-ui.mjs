@@ -289,7 +289,13 @@ try {
 
   for (const [label, width, height] of [['desktop', 1400, 1000], ['phone', 390, 844]]) {
     const phone = label === 'phone'
-    const openRail = async (page) => { if (phone) await page.locator('.workspace-pane-switch button').click() }
+    // A phone shows one pane: its switch reveals the rail, unless the view already opened on it (nothing selected yet).
+    const openRail = async (page) => {
+      if (!phone) return
+      const pane = page.locator('.workspace-pane-switch button')
+      await pane.waitFor()
+      if (!/^Hide /.test((await pane.textContent()) ?? '')) await pane.click()
+    }
 
     await check(`${label}: device list shows every required column, online state, and problems`, async () => {
       const s = state()
@@ -624,6 +630,34 @@ try {
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
       await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      // Leaving Devices for another view would drop the form with the view: the shell asks the same question, whichever
+      // way the view changes (navigation, Go to, Back), and Keep editing leaves the view, its address and the edit alone.
+      const viewButton = (name) => page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name, exact: true })
+      await viewButton('Help').click()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(new URL(page.url()).hash, '#/devices')
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      await page.keyboard.press('Control+k')
+      await page.getByRole('dialog', { name: 'Go to' }).getByRole('combobox').fill('help')
+      await page.keyboard.press('Enter')
+      await discard.getByRole('button', { name: 'Discard' }).click()
+      await page.locator('[data-view="help"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/help')
+      // Back in Devices the pane starts over; a clean view is left without a question.
+      await viewButton('Devices').click()
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.getByRole('button', { name: 'Test connection' }).waitFor()
+      await viewButton('Help').click()
+      await page.locator('[data-view="help"]').waitFor()
+      assert.equal(await discard.count(), 0)
+      await viewButton('Devices').click()
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.locator('.ssh-host-form').getByLabel('Notes').fill('Half-written note')
+      // Back would leave for Help: the address is put back while the question is open.
+      await page.goBack()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(new URL(page.url()).hash, '#/devices')
       assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       await discard.getByRole('button', { name: 'Discard' }).click()

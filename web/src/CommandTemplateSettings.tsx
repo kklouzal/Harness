@@ -1,3 +1,4 @@
+import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useId, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -30,6 +31,8 @@ export function CommandTemplateSettings({ request = api }: { request?: typeof ap
   const id = useId()
   const [templates, setTemplates] = useState<CommandTemplate[] | null>(null)
   const [editor, setEditor] = useState<Editor>(null)
+  // Settings' sections are unmounted when Settings is left: the shell asks before an open editor's text would go with it.
+  useLeaveGuard(() => editor !== null)
   // Mounting starts the initial load; never paint the failed-load recovery state first.
   const [busy, setBusy] = useState(true)
   const [message, setMessage] = useState<string | null>(null)

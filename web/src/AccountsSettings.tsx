@@ -1,5 +1,6 @@
 // Settings → Accounts (spec 5.4, 14.5): administration over metadata. No route used here can read an account's
 // private content. An activation link appears once, from memory, and is never stored.
+import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
 import {
@@ -113,6 +114,8 @@ function InvitationLink({ invitation, close }: { invitation: IssuedInvitation & 
 function CreateAccountForm({ onCreated, request }: { onCreated: (issued: IssuedInvitation, username: string) => void; request: typeof api }) {
   const [username, setUsername] = useState('')
   const [displayName, setDisplayName] = useState('')
+  // Unmounted when Settings is left: the shell asks before typed account details would go with it.
+  useLeaveGuard(() => username.trim() !== '' || displayName.trim() !== '')
   const [role, setRole] = useState<ManagedAccount['role']>('User')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)

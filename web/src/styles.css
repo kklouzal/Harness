@@ -1219,6 +1219,13 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .rail-new-conversation svg { width: 0.875rem; height: 0.875rem; }
 .jump-to-latest { position: sticky; bottom: 0; z-index: 2; display: flex; justify-content: center; height: 0; pointer-events: none; }
 .jump-to-latest button { position: absolute; border: 1px solid var(--color-border-strong); background: var(--color-surface-raised); bottom: var(--space-2); min-height: 2rem; padding: 0 var(--space-4); border-radius: 999px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.35); font-size: var(--text-xs); pointer-events: auto; }
+/* Phones: a round button at the right edge instead of a centred pill, which sat over the primary action of a
+   confirmation or question card. Its words stay as the accessible name. */
+@media (max-width: 720px) {
+  .jump-to-latest { justify-content: flex-end; }
+  .jump-to-latest button { right: var(--space-1); width: 2.5rem; min-height: 2.5rem; padding: 0; justify-content: center; font-size: var(--text-md); }
+  .jump-to-latest button > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; }
 .messages > div > .muted, .messages > .muted { margin: var(--space-6) 0; color: var(--color-muted); text-align: center; font-size: var(--text-sm); }
 .history-loader { display: grid; justify-items: center; gap: var(--space-2); padding: var(--space-2) 0 var(--space-4); text-align: center; }
@@ -1438,6 +1445,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 }
 .messages article.device-confirmation-card { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-color: var(--color-attention-border); background: var(--color-attention-bg); box-shadow: inset 2px 0 var(--color-attention), var(--shadow-md); font-size: var(--text-sm); }
 .messages article.device-confirmation-card.severe { border-color: var(--color-danger-border); background: var(--color-danger-bg); box-shadow: inset 2px 0 var(--color-danger), var(--shadow-md); }
+/* Focus moves to a card when it settles; keep it clear of the transcript's edges and anything pinned to them. */
+.messages article.device-confirmation-card { scroll-margin-block: 3.5rem var(--space-4); }
 .messages article.device-confirmation-card.settled { border-color: var(--color-border); background: var(--color-surface); box-shadow: none; }
 .device-confirmation-header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
 .device-confirmation-header > strong { color: var(--color-attention); font-size: var(--text-2xs); font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase; }
@@ -1642,7 +1651,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .copy-button span { color: inherit; }
 .copy-button[data-copy-state="copied"] { color: var(--color-positive-text); }
 .copy-button[data-copy-state="failed"] { color: var(--color-error-text); }
-.messages article .message-header .message-copy { opacity: 0.55; }
+/* Quiet until its message is pointed at, but still readable text (4.5:1) where nothing hovers. */
+.messages article .message-header .message-copy { opacity: 0.85; }
 .messages article:hover .message-header .message-copy, .messages article .message-header .message-copy:focus-visible,
 .messages article .message-header .message-copy:not([data-copy-state="idle"]) { opacity: 1; }
 .code-block { position: relative; max-width: 100%; margin: 0 0 1em; }

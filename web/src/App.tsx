@@ -40,7 +40,7 @@ import type { AttentionView } from './ConversationRail.tsx'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
-import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
+import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
   writeWorkspaceNavigation,
@@ -50,6 +50,7 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import { conversationSearchPath, decodeConversationSearch } from './conversationCreation.ts'
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import {
@@ -95,6 +96,7 @@ import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } fr
 import { FeedbackProvider } from './FeedbackDialog.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
+import { LeaveGuardContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { Dialog } from './AppPrimitives.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
@@ -114,9 +116,9 @@ const CommandPalette = lazy(loadCommandPalette)
 
 type SettingsSection = SettingsSectionId
 
-/** Settings destinations in the "Go to" palette, in the order of the Settings rail. */
+/** Settings destinations in the "Go to" palette, named and ordered as the Settings rail names them (SettingsPanel.tsx). */
 const paletteSettingsSections: readonly { section: SettingsSectionId; label: string; keywords: string }[] = [
-  { section: 'connections', label: 'Connections', keywords: 'providers https certificate' },
+  { section: 'connections', label: 'Connections', keywords: 'default providers https certificate' },
   { section: 'accounts', label: 'Accounts', keywords: 'users sign-ins roles audit invitations mail' },
   { section: 'runtime', label: 'Runtime', keywords: 'context headroom timeouts goal ledger subagents limits' },
   { section: 'web-search', label: 'Web Search', keywords: 'brave api key' },
@@ -125,7 +127,7 @@ const paletteSettingsSections: readonly { section: SettingsSectionId; label: str
   { section: 'language-packs', label: 'Language packs', keywords: 'language servers toolchains diagnostics' },
   { section: 'storage', label: 'Storage', keywords: 'retention housekeeping database usage' },
   { section: 'feedback', label: 'Feedback', keywords: 'review triage overview' },
-  { section: 'channels', label: 'Channel accounts', keywords: 'cloak adapter bot' },
+  { section: 'channels', label: 'Channels', keywords: 'cloak accounts adapter bot failed deliveries' },
   { section: 'mcp', label: 'MCP servers', keywords: 'tools remote model context protocol' },
 ]
 const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
@@ -187,9 +189,30 @@ export function App({ session }: { session: AccountSession }) {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [providerOutages, setProviderOutages] = useState<ProviderOutage[] | 'unavailable' | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
+  const [activeView, setActiveViewNow] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
+  // Leaving a view whose form is unmounted when hidden would drop an unsaved draft. Such a form registers a probe
+  // while it is mounted (useLeaveGuard: Devices' SSH host form, Account's profile forms); every way of changing the
+  // view (navigation, Go to, Back and Forward, a notification) then asks once with the shared "Discard unsaved
+  // changes?" dialog. Forms whose owners stay mounted (Agents, Settings, Channel Bindings, Cron, Chat) keep their
+  // drafts across a view change and register none.
+  const leaveGuards = useRef(new Set<() => boolean>())
+  const registerLeaveGuard = useCallback((probe: () => boolean) => {
+    leaveGuards.current.add(probe)
+    return () => { leaveGuards.current.delete(probe) }
+  }, [])
+  const activeViewRef = useRef(activeView)
+  const shownRouteRef = useRef(viewRouteHash(activeView))
+  useLayoutEffect(() => { activeViewRef.current = activeView })
+  const { confirmDiscard: confirmLeave, dialog: leaveDialog } = useDiscardConfirmation()
+  const setActiveView = useStableCallback((view: WorkspaceViewId) => {
+    const atRisk = view !== activeViewRef.current && [...leaveGuards.current].some((probe) => probe())
+    // Back/Forward already moved the address: put the shown view's address back while the question is open.
+    if (atRisk && window.location.hash !== shownRouteRef.current)
+      window.history.pushState(null, '', window.location.pathname + window.location.search + shownRouteRef.current)
+    confirmLeave(atRisk, () => setActiveViewNow(view))
+  })
   const viewRouteSyncedRef = useRef(false)
   const [accountVisited, setAccountVisited] = useState(false)
   if (activeView === 'account' && !accountVisited) setAccountVisited(true)
@@ -222,7 +245,7 @@ export function App({ session }: { session: AccountSession }) {
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
-    initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
+    routeFromHash(window.location.hash)?.settingsSection ?? initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
@@ -290,6 +313,8 @@ export function App({ session }: { session: AccountSession }) {
   // Cron's own agent choice (its rail selector), like the Wiki's: it starts as Chat's agent and never changes it.
   const [cronAgentId, setCronAgentId] = useState<string | null>(null)
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
+  const [cronCreateRequested, setCronCreateRequested] = useState(false)
+  const clearCronCreateRequest = useCallback(() => setCronCreateRequested(false), [])
   const latestToast = toasts.at(-1)
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const unsentWork = summarizeUnsentWork(
@@ -599,17 +624,18 @@ export function App({ session }: { session: AccountSession }) {
     showPage: setAttentionCursor, retry: invalidateAttention,
   }), [attentionCursor, attentionPage, attentionStale, invalidateAttention])
 
-  // Each view change made in the app adds one history entry (the first only
-  // labels the initial entry); Back/Forward re-enter the routed view.
+  // Each view change made in the app, and each Settings section opened, adds one history entry (the first only
+  // labels the initial entry); Back/Forward re-enter the routed view and section.
   useEffect(() => {
-    const hash = viewRouteHash(activeView)
+    const hash = viewRouteHash(activeView, administrator ? settingsSection : null)
+    shownRouteRef.current = hash
     const synced = viewRouteSyncedRef.current
     viewRouteSyncedRef.current = true
     if (window.location.hash === hash) return
     const url = window.location.pathname + window.location.search + hash
     if (synced) window.history.pushState(null, '', url)
     else window.history.replaceState(window.history.state, '', url)
-  }, [activeView])
+  }, [activeView, settingsSection, administrator])
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
@@ -878,8 +904,10 @@ export function App({ session }: { session: AccountSession }) {
   const stableSelectView = useStableCallback(selectView)
   useEffect(() => {
     const restoreRoutedView = () => {
-      const view = viewFromRouteHash(window.location.hash)
-      if (view) stableSelectView(view)
+      const route = routeFromHash(window.location.hash)
+      if (!route) return
+      stableSelectView(route.view)
+      if (route.settingsSection) settingsRef.current?.openSection(route.settingsSection)
     }
     window.addEventListener('popstate', restoreRoutedView)
     return () => window.removeEventListener('popstate', restoreRoutedView)
@@ -923,6 +951,10 @@ export function App({ session }: { session: AccountSession }) {
     const then = (run: () => void) => () => { run(); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) }
     return [
       ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: then(() => stableSelectView(view)) })),
+      ...(selectedAgent ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
+        run: then(() => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
+      ...(cronAgent ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
+        run: then(() => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
         keywords: conversation.projectId ? 'coding' : 'chat',
@@ -945,7 +977,13 @@ export function App({ session }: { session: AccountSession }) {
           window.requestAnimationFrame(reveal)
         }) },
     ]
-  }, [paletteOpen, views, conversations, agents, selectedAgent?.name, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent])
+  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent])
+  // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
+  const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
+    decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({
+      id: `conversation:${hit.id}`, group: 'Conversations', label: hit.title, detail: hit.agentName, keywords: hit.projectId ? 'coding' : 'chat',
+      run: () => { stableOpenChannelConversation(hit.agentId, hit.id); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) },
+    })), [stableOpenChannelConversation])
   const openToast = useCallback((notification: HarnessNotification) => {
     stableOpenChannelConversation(notification.agentId, notification.conversationId)
     setToasts((current) => current.filter((item) => item.id !== notification.id))
@@ -967,6 +1005,7 @@ export function App({ session }: { session: AccountSession }) {
 
   return (
     <FeedbackProvider administrator={administrator}>
+    <LeaveGuardContext value={registerLeaveGuard}>
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
       {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&
@@ -987,8 +1026,9 @@ export function App({ session }: { session: AccountSession }) {
         paletteShortcut={paletteShortcutLabel(applePlatform)}
         views={views}
       />
+      {leaveDialog}
       {paletteOpen && <LazyView label="Go to" wrap={(content) => <Dialog onClose={closePalette} size="small" title="Go to">{content}</Dialog>}>
-        <CommandPalette destinations={paletteDestinations} onClose={closePalette} shortcut={paletteShortcutLabel(applePlatform)} />
+        <CommandPalette destinations={paletteDestinations} onClose={closePalette} searchConversations={searchPaletteConversations} shortcut={paletteShortcutLabel(applePlatform)} />
       </LazyView>}
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
         {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
@@ -1028,6 +1068,8 @@ export function App({ session }: { session: AccountSession }) {
               providers={providers}
               request={api}
               onHistoryShown={clearCronHistory}
+              createRequested={cronCreateRequested}
+              onCreateHandled={clearCronCreateRequest}
               showHistory={cronHistory}
             />
           </LazyView>
@@ -1124,6 +1166,7 @@ export function App({ session }: { session: AccountSession }) {
       )}
       </main>
     </div>
+    </LeaveGuardContext>
     </FeedbackProvider>
   )
 }

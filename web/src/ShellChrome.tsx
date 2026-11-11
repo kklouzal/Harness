@@ -113,6 +113,9 @@ export const ShellHeader = memo(function ShellHeader({
             aria-current={activeView === viewId ? 'page' : undefined}
             key={viewId}
             onClick={() => {
+              // The phone menu closes on a choice, which hides the pressed button: focus goes to the view it opened
+              // instead of falling to <body>. The wide bar keeps its buttons, and focus stays on the one pressed.
+              if (menuOpen) window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
               setMenuOpen(false)
               selectView(viewId)
             }}

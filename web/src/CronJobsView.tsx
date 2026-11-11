@@ -57,6 +57,7 @@ import { captureEditRevision, latestRequestGuard, type EditRevision } from './ap
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 import { SubagentTranscript, type TranscriptSubject } from './SubagentViews.tsx'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { useStableCallback } from './workspaceControls.ts'
 
 /**
  * An unsaved editor draft, kept per agent while this view is not showing it. The view unmounts when the user goes to
@@ -109,6 +110,9 @@ type Props = {
   onOpenAgents: () => void
   /** Shows this job's run history (a notification or Needs input entry named its conversation); `token` distinguishes
    * repeated requests for the same job. */
+  /** Opens the Add cron job form once (the "Go to" action); `onCreateHandled` then clears the request. */
+  createRequested?: boolean
+  onCreateHandled?: () => void
   showHistory?: { jobId: string; token: number } | null
   /** The request was honoured, so the owner can drop it (a later visit to Cron then opens as usual). */
   onHistoryShown?: () => void
@@ -148,6 +152,8 @@ export function CronJobsView({
   providerPlugins,
   request,
   onOpenAgents,
+  createRequested = false,
+  onCreateHandled,
   showHistory = null,
   onHistoryShown,
 }: Props) {
@@ -436,6 +442,13 @@ export function CronJobsView({
     returnFromHistory.current = false
     document.getElementById('cron-run-history')?.focus()
   }, [historyJobId])
+
+  const requestCreate = useStableCallback(() => {
+    // Without an agent or a provider the rail's disabled button and its note explain why nothing opened.
+    if (agent && eligibleProviders.length > 0) confirmDiscard(draftAtRisk, openCreate)
+    onCreateHandled?.()
+  })
+  useEffect(() => { if (createRequested) requestCreate() }, [createRequested, requestCreate])
 
   function openCreate() {
     editorGenerationRef.current += 1

@@ -361,6 +361,13 @@ try {
         }
         return json({ error: 'Unexpected conversation route ' + tail }, 404)
       }
+      // Title search across every agent (the rail's box and Go to): the fixture's three titled conversations.
+      if (p === '/api/conversations/search') {
+        const text = (url.searchParams.get('q') ?? '').toLowerCase()
+        return json([[alpha, agentA, 'Alpha agent', 'Alpha conversation'], [empty, agentA, 'Alpha agent', 'Empty conversation'], [beta, agentB, 'Beta agent', 'Beta conversation']]
+          .filter(([, , , title]) => title.toLowerCase().includes(text))
+          .map(([id, agentId, agentName, title]) => ({ id, agentId, agentName, title, projectId: null, lastActivityAt: null })))
+      }
       if (p === '/api/agents' && request.method() === 'GET') return json(agents)
       if (p === '/api/agents' && request.method() === 'POST') {
         const created = { id: agentC, ownerUserId: 'fixture-user', ...request.postDataJSON() }
@@ -2992,6 +2999,8 @@ try {
       assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
       await page.getByRole('button', { name: 'Cron', exact: true }).click()
       await page.waitForFunction(() => window.location.hash === '#/cron')
+      // The chosen button is hidden with the menu: focus goes to the view, not to <body>.
+      await page.waitForFunction(() => document.activeElement?.id === 'workspace')
       const cronToggle = page.getByRole('button', { name: /^Navigation: Cron/ })
       assert.equal(await cronToggle.getAttribute('aria-expanded'), 'false')
       assert.equal(await nav.isVisible(), false)
@@ -3070,15 +3079,36 @@ try {
       const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
       await button.click()
       await search.fill('conversation')
+      // The action comes before the conversations; the other agent's conversation arrives from the title search.
+      assert.equal(await selected(), 'New conversationAlpha agent')
+      await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).waitFor()
+      assert.deepEqual(await palette.getByRole('group', { name: 'Conversations' }).getByRole('option').allTextContents(),
+        ['Alpha conversationAlpha agent', 'Empty conversationAlpha agent', 'Beta conversationBeta agent'], 'a found conversation is listed once')
+      await page.keyboard.press('ArrowDown')
       assert.equal(await selected(), 'Alpha conversationAlpha agent')
       await page.keyboard.press('ArrowDown')
       assert.equal(await selected(), 'Empty conversationAlpha agent')
       await page.keyboard.press('ArrowUp')
       await page.keyboard.press('ArrowUp')
-      assert.equal(await selected(), 'Empty conversationAlpha agent', 'the choice wraps')
+      await page.keyboard.press('ArrowUp')
+      assert.equal(await selected(), 'Beta conversationBeta agent', 'the choice wraps')
+      await page.keyboard.press('ArrowDown')
+      await page.keyboard.press('ArrowDown')
+      await page.keyboard.press('ArrowDown')
+      assert.equal(await selected(), 'Empty conversationAlpha agent')
       await page.keyboard.press('Enter')
       await page.getByRole('heading', { name: conversationTitle('Empty conversation') }).waitFor()
       assert.equal(new URL(page.url()).hash, '#/chat')
+      // A conversation of another agent opens with its agent.
+      await page.keyboard.press('Control+k')
+      await search.fill('beta conv')
+      await palette.getByRole('option', { name: 'Beta conversation Beta agent' }).click()
+      await page.getByRole('heading', { name: conversationTitle('Beta conversation') }).waitFor()
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
+      await page.keyboard.press('Control+k')
+      await search.fill('alpha agent')
+      await palette.getByRole('option', { name: 'Alpha agent Switch Chat to this agent' }).click()
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
       await page.keyboard.press('Control+k')
       await search.fill('beta')
       assert.equal(await selected(), 'Beta agentSwitch Chat to this agent')
@@ -3092,7 +3122,16 @@ try {
       assert.equal(await selected(), 'RuntimeSettings')
       await page.keyboard.press('Enter')
       await page.locator('[data-view="settings"]').getByRole('heading', { name: 'Runtime', exact: true }).first().waitFor()
-      assert.equal(new URL(page.url()).hash, '#/settings')
+      // A Settings section has its own address: Back returns to the section before it, and the address reopens it.
+      assert.equal(new URL(page.url()).hash, '#/settings/runtime')
+      await page.locator('.settings-navigation').getByRole('button', { name: /^Rules/ }).click()
+      await page.waitForFunction(() => window.location.hash === '#/settings/rules')
+      await page.goBack()
+      await page.waitForFunction(() => window.location.hash === '#/settings/runtime')
+      await page.locator('.settings-navigation button[aria-current="true"]').filter({ hasText: 'Runtime' }).waitFor()
+      await page.goForward()
+      await page.locator('.settings-navigation button[aria-current="true"]').filter({ hasText: 'Rules' }).waitFor()
+      await page.goBack()
       await button.focus()
       await page.keyboard.press('Enter')
       await search.fill('zzz-nothing')

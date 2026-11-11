@@ -1,5 +1,6 @@
-import { useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useState, type ReactNode } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
+import { useStableCallback } from './workspaceControls.ts'
 
 /**
  * Asks before a switch would discard an unsaved draft. `confirmDiscard(dirty, proceed)` runs `proceed`
@@ -22,4 +23,18 @@ export function useDiscardConfirmation(): { confirmDiscard: (dirty: boolean, pro
     {null}
   </Dialog>
   return { confirmDiscard, dialog }
+}
+
+/** How a form tells the shell that leaving its view would drop an unsaved draft: `register(probe)` returns its removal. */
+export const LeaveGuardContext = createContext<((probe: () => boolean) => () => void) | null>(null)
+
+/**
+ * For a form that is unmounted when its top-level view is left (Devices' SSH host form, Account's profile forms):
+ * while it is mounted the shell asks "Discard unsaved changes?" before any change of view if `atRisk()` is true.
+ * A form whose owner stays mounted keeps its draft and needs none. Outside the App (a standalone view) it does nothing.
+ */
+export function useLeaveGuard(atRisk: () => boolean): void {
+  const register = useContext(LeaveGuardContext)
+  const probe = useStableCallback(atRisk)
+  useEffect(() => register?.(probe), [register, probe])
 }

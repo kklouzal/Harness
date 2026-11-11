@@ -1,3 +1,4 @@
+import { useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { useEffect, useRef, useState } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -25,6 +26,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   const [notice, setNotice] = useState<string | null>(null)
   const [editing, setEditing] = useState<DenyRule | 'new' | null>(null)
   const [draft, setDraft] = useState<RuleDraft>(emptyRuleDraft)
+  // Settings' sections are unmounted when Settings is left: the shell asks before an open editor's text would go with it.
+  useLeaveGuard(() => editing !== null)
   const [formError, setFormError] = useState<string | null>(null)
   const [test, setTest] = useState<EvaluationDraft>({ subject: 'command', text: '', access: 'read', agentId: '' })
   const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)

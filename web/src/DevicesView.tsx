@@ -54,7 +54,7 @@ import { Icon } from './icons.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 import { formatDateTime } from './dateTime.ts'
 import { rememberFocus } from './focusRestore.ts'
@@ -87,6 +87,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   // A half-written SSH host is asked about before another pane replaces it, as Agents and Channel Bindings ask.
   const sshDirty = useRef(false)
   const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
+  // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does.
+  useLeaveGuard(() => sshDirty.current)
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
   const setPane = (next: Pane) => confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
   const [removing, setRemoving] = useState<string | null>(null)
