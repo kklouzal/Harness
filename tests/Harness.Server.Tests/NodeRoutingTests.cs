@@ -70,7 +70,7 @@ public sealed class NodeRoutingTests
         var byDefault = NodeResolver.Resolve(null, Gone, NodeScopes.AnyDevice, Book);
         Assert.Null(byDefault.Target);
         Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, byDefault.Failure!.Code);
-        Assert.Contains("owner must change", byDefault.Failure.Error);
+        Assert.Contains("owner must select another node", byDefault.Failure.Error);
         Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve("old-pc", null, NodeScopes.AnyDevice, Book).Failure!.Code);
         Assert.Equal(CompanionProtocol.Errors.RegistrationRemoved, NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book).Failure!.Code);
         Assert.Empty(NodeResolver.Resolve(null, Gone, NodeScopes.Fixed, Book).Failure!.AvailableNodes);
