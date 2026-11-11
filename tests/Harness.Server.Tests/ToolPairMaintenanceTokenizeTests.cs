@@ -19,7 +19,51 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
     [PostgreSqlFact]
     public async Task BelowTriggerMaintenanceCountsTheVoiceContextOnce()
     {
-        var factory = new TensorFoldTestHttpClientFactory(async (request, cancellationToken) =>
+        var factory = CountingTensorFold();
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "TensorFold", ProviderTypes.TensorFold,
+            new Uri("http://tensorfold.invalid/v1/"), "selected-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        var summaries = await WithVoiceConversationAsync(adapter, provider, (maintain, _) => maintain());
+
+        var exact = Assert.Single(factory.Requests, request => request.Path == "/v1/tokenize");
+        Assert.Equal(0L, summaries);
+        // The one count is the whole current context (44,908 tokens on the served gemma4
+        // tokenizer): the first and the latest turn, and every tool pair.
+        using var body = JsonDocument.Parse(exact.Body!);
+        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Contains(messages, message => message.GetProperty("content").ToString().Contains(FirstMarker, StringComparison.Ordinal));
+        Assert.Contains(messages, message => message.GetProperty("content").ToString().Contains(LatestMarker, StringComparison.Ordinal));
+        Assert.Equal(Runs, messages.Count(message => message.GetProperty("role").GetString() == "tool"));
+    }
+
+    // The tool-pair gate and conversation compaction decide one trigger
+    // (docs/configuration.md, Compaction:TriggerPercentage), so they must count the
+    // same request: the same transcript, tools and reasoning mode, byte for byte.
+    [PostgreSqlFact]
+    public async Task GateCountsTheRequestConversationCompactionCounts()
+    {
+        var factory = CountingTensorFold();
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = new ProviderConfig(Guid.NewGuid(), null, "TensorFold", ProviderTypes.TensorFold,
+            new Uri("http://tensorfold.invalid/v1/"), "selected-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+        string[] bodies = [];
+
+        await WithVoiceConversationAsync(adapter, provider, async (toolPair, compaction) =>
+        {
+            await toolPair();
+            await compaction();
+            bodies = factory.Requests.Where(request => request.Path == "/v1/tokenize").Select(request => request.Body!).ToArray();
+        });
+
+        Assert.Equal(2, bodies.Length);
+        Assert.Equal(bodies[0], bodies[1]);
+    }
+
+    private static TensorFoldTestHttpClientFactory CountingTensorFold() =>
+        new(async (request, cancellationToken) =>
             request.RequestUri!.AbsolutePath switch
             {
                 "/v1/models" => TensorFoldTestHttpClientFactory.Json("{\"data\":[{\"id\":\"selected-model\"}]}"),
@@ -35,23 +79,6 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
                 })),
                 var path => throw new InvalidOperationException($"Maintenance below the trigger must not request {path}.")
             });
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
-        var provider = new ProviderConfig(Guid.NewGuid(), null, "TensorFold", ProviderTypes.TensorFold,
-            new Uri("http://tensorfold.invalid/v1/"), "selected-model", TimeSpan.FromSeconds(30), true, 0,
-            ConfigurationJson: ThinkingTestConfiguration.Boolean);
-
-        var summaries = await WithVoiceConversationAsync(adapter, provider, maintain => maintain());
-
-        var exact = Assert.Single(factory.Requests, request => request.Path == "/v1/tokenize");
-        Assert.Equal(0L, summaries);
-        // The one count is the whole current context (44,908 tokens on the served gemma4
-        // tokenizer): the first and the latest turn, and every tool pair.
-        using var body = JsonDocument.Parse(exact.Body!);
-        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
-        Assert.Contains(messages, message => message.GetProperty("content").ToString().Contains(FirstMarker, StringComparison.Ordinal));
-        Assert.Contains(messages, message => message.GetProperty("content").ToString().Contains(LatestMarker, StringComparison.Ordinal));
-        Assert.Equal(Runs, messages.Count(message => message.GetProperty("role").GetString() == "tool"));
-    }
 
     /// <summary>
     /// Opt-in measurement against a real TensorFold (HARNESS_TEST_TOKENIZE_URL, the server root, and
@@ -71,7 +98,7 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
         var adapter = new TensorFoldProviderAdapter(new(new(factory, discovery), discovery), new(factory), new(factory, discovery));
         var provider = new ProviderConfig(Guid.NewGuid(), null, "TensorFold", ProviderTypes.TensorFold,
             new Uri(url.TrimEnd('/') + "/v1/"), model, TimeSpan.FromSeconds(120), true, 0);
-        var summaries = await WithVoiceConversationAsync(adapter, provider, async maintain =>
+        var summaries = await WithVoiceConversationAsync(adapter, provider, async (maintain, _) =>
         {
             for (var pass = 1; pass <= 3; pass++)
             {
@@ -89,7 +116,7 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
     // A voice channel's history: short spoken turns, each with one tool pair and a spoken
     // reply, under a long agent prompt; about 44k tokens in all, far below the 70% trigger.
     private static async Task<long> WithVoiceConversationAsync(TensorFoldProviderAdapter adapter, ProviderConfig provider,
-        Func<Func<Task>, Task> maintain)
+        Func<Func<Task>, Func<Task>, Task> maintain)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -155,8 +182,14 @@ public sealed class ToolPairMaintenanceTokenizeTests(ITestOutputHelper output)
                 await seed.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
             }
 
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var compaction = new ConversationCompactionMaintenance(configuration, policy, new StaticRuntimeSettingsAccessor(1024),
+                adapters, new ProviderCompactionService(policy, new ProviderRegistryStore(configuration), adapters),
+                broadcaster, NullLogger<ConversationCompactionMaintenance>.Instance);
             await maintain(() => maintenance.MaintainConversationAsync(owner.Id, conversation, provider,
-                DateTime.UtcNow, TestContext.Current.CancellationToken, activeRun));
+                    DateTime.UtcNow, TestContext.Current.CancellationToken, activeRun),
+                () => compaction.TryMaintainConversationAsync(owner.Id, conversation, activeRun, provider,
+                    TestContext.Current.CancellationToken));
             await using var summaries = new NpgsqlCommand("""
                 SELECT count(*) FROM tool_executions
                 WHERE conversation_id=@conversation AND provider_pair_summary IS NOT NULL
