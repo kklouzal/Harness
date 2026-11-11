@@ -4,7 +4,9 @@ using static Harness.Server.Tests.SchemaVersionFivePostgreSqlTests;
 namespace Harness.Server.Tests;
 
 /// <summary>
-/// Schemas 18 to 23 as one sequence over a schema-17 database that holds rows in every table the six steps touch: the
+/// Schemas 18 to 23 (and every later step: the migration runs to the current schema and the down chain starts at it,
+/// so schema 24's run announcement is applied and removed on the way) as one sequence over a schema-17 database that
+/// holds rows in every table the six steps touch: the
 /// release applies them in one migration to production data, while each SchemaVersion* class rehearses its own step
 /// over an almost empty database. The rows are written in schema 17's shape (after the whole down chain,
 /// SchemaVersionEighteenPostgreSqlTests.RestoreSchemaSeventeenSql), must come through the migration unchanged with the

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory,
+  conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory, stampConversationActivity,
 } from './conversationDirectory.ts'
 
 test('a conversations-changed event decodes to a change, and anything else to nothing', () => {
@@ -137,4 +137,27 @@ test('rereads are coalesced, and a request during a read makes it stale and owes
   refresher.request(true); refresher.supersede()
   assert.equal(waiting(), 0)
   assert.equal(runs.length, 5)
+})
+
+test('a turn started elsewhere dates its listed row, and nothing else changes', () => {
+  const event = decodeConversationDirectoryChange(JSON.stringify({ conversationId: 'c2', change: 'activity', at: '2026-11-11T12:00:00.5+00:00' }))
+  assert.deepEqual(event, { change: 'activity', conversationId: 'c2', at: '2026-11-11T12:00:00.5+00:00' })
+  // Whichever agent is listed: the event names no agent, and the list decides whether the conversation is in it.
+  assert.deepEqual(conversationDirectoryStep(event!, 'agent-1'), { kind: 'activity', conversationId: 'c2', at: '2026-11-11T12:00:00.5+00:00' })
+  assert.deepEqual(conversationDirectoryStep(event!, null), { kind: 'ignore' })
+  for (const invalid of [{ change: 'activity', conversationId: 'c2' }, { change: 'activity', conversationId: 'c2', at: 'soon' }, { change: 'activity', at: '2026-11-11T12:00:00Z' }])
+    assert.equal(decodeConversationDirectoryChange(JSON.stringify(invalid)), null)
+
+  const list = [
+    { id: 'c1', title: 'One', lastActivityAt: '2026-11-11T11:00:00Z' },
+    { id: 'c2', title: 'Two', lastActivityAt: '2026-11-10T09:00:00Z' },
+    { id: 'c3', title: 'Three', lastActivityAt: null },
+  ]
+  const stamped = stampConversationActivity(list, 'c2', '2026-11-11T12:00:00.5+00:00')
+  assert.equal(stamped[1]!.lastActivityAt, '2026-11-11T12:00:00.5+00:00')
+  assert.equal(stamped[0], list[0])
+  assert.equal(stampConversationActivity(list, 'c3', '2026-11-11T12:00:00Z')[2]!.lastActivityAt, '2026-11-11T12:00:00Z')
+  // Not listed (another agent's, a subagent's), or already known (this page sent the turn): the same list, no render.
+  assert.equal(stampConversationActivity(list, 'other', '2026-11-11T12:00:00Z'), list)
+  assert.equal(stampConversationActivity(stamped, 'c2', '2026-11-11T12:00:00Z'), stamped)
 })
