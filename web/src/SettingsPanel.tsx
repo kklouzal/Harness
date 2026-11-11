@@ -33,6 +33,7 @@ import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
 import type { GoalLedgerDeploymentStatus, HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
+import { goalLedgerDeploymentSummary } from './goalLedgerStatus.ts'
 import { rootCertificatePath, transitionRootGeneration, trustPhaseLabels } from './httpsAutomation.ts'
 import { api } from './appApi.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -566,22 +567,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
     {!goalLedgerDeployment && goalLedgerDeploymentError && <p className="muted" role="status">Goal-ledger deployment status is unavailable: {goalLedgerDeploymentError}</p>}
-    {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
-      <div>
-        <strong id="goal-ledger-deployment-title">Goal ledger</strong>
-        <span className={`status-chip${goalLedgerDeployment.mode === 'disabled' ? '' : goalLedgerDeployment.providerEligible ? ' reachable' : ' unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
-      </div>
-      <p>{goalLedgerDeployment.mode === 'disabled'
-        ? 'Observer calls and prompt projection are disabled.'
-        : goalLedgerDeployment.mode === 'shadow'
-          ? 'The observer records goals without adding new goal guidance. Observation still runs at the normal conversation boundaries.'
-          : goalLedgerDeployment.mode === 'activeCanary'
-            ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
-            : 'The observer tracks goals and supplies current goal guidance to new model calls. Observation failures remain visible and preserve accepted goals.'}</p>
-      <small>{goalLedgerDeployment.providerConfigured
-        ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · eligible' : ' · not eligible for goal observation'}`
-        : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
-    </section>}
+    {goalLedgerDeployment && <GoalLedgerDeployment status={goalLedgerDeployment} />}
     {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
     {!settingsLoading && runtimeSettings && <>
@@ -684,4 +670,16 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
         </>}
     </section>
   )
+}
+
+function GoalLedgerDeployment({ status }: { status: GoalLedgerDeploymentStatus }) {
+  const summary = goalLedgerDeploymentSummary(status)
+  return <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
+    <div>
+      <strong id="goal-ledger-deployment-title">Goal ledger</strong>
+      <span className={`status-chip${status.mode === 'disabled' ? '' : status.providerEligible ? ' reachable' : ' unavailable'}`}>{summary.chip}</span>
+    </div>
+    <p>{summary.description}</p>
+    <small className={summary.blocked ? 'goal-ledger-blocked' : undefined} role={summary.blocked ? 'alert' : undefined}>{summary.provider}</small>
+  </section>
 }

@@ -62,11 +62,24 @@ Liveness identifies the responding runtime. Readiness checks database availabili
 On **Chat**, use the **Agent** dropdown directly below **Conversations** to
 switch agents and see their conversations. The **Agents** page manages agent
 creation, editing and deletion; choosing an agent there does not change Chat or
-discard its draft. Chat keeps its selection across view changes and same-tab
+discard its draft, and **Open chat** in the editor's header goes to Chat with
+that agent selected. Chat keeps its selection across view changes and same-tab
 reloads, and returning to an agent reopens the conversation you last had open
 with it. If its selected agent is deleted, Chat selects a remaining agent, or
 shows the empty state when none remain. **Memory Wiki** has its own Agent
 dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
+
+The editor holds the agent's name, system prompt (up to 48 KiB) and optional
+[step limit](providers.md#run-loop-recovery-and-limits), and its
+[Active memory](memory.md) settings. An `AGENTS.md` in the agent's workspace is
+delivered to every run as well ([project instructions](context.md#project-instructions));
+the system prompt takes precedence where they conflict. Names need not be
+unique, but agent lists show names only, so the editor points out a name
+another agent already has. Deleting an agent removes everything stored under
+it: its conversations and their history, its memory (wiki pages and saved
+memories), its Cron jobs and its channel bindings; shared skills stay in the
+Skill Library. Deletion is refused while one of its conversations has an active
+run or an unsettled background job.
 
 ## Persistent state and backup
 
