@@ -219,3 +219,13 @@ test('pending upload metadata prevents deletion warnings from claiming no local 
   assert.deepEqual(empty, decodeComposerSession(null))
   assert.equal(JSON.stringify(empty).includes('Pending scope'), false)
 })
+
+test('leaving asks only while queued messages or unsent files would be lost', async () => {
+  const { leavingLosesUnsentWork } = await import('./unsentWork.ts')
+  assert.equal(leavingLosesUnsentWork({}, null), false)
+  assert.equal(leavingLosesUnsentWork({ a: [] }, null), false)
+  assert.equal(leavingLosesUnsentWork({ a: [], b: [{}] }, null), true)
+  const files = { agentId: 'agent', conversationId: 'a', title: 'A', fileCount: 2, byteLength: 10 }
+  assert.equal(leavingLosesUnsentWork({}, files), true)
+  assert.equal(leavingLosesUnsentWork({}, { ...files, fileCount: 0 }), false)
+})

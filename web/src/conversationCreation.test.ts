@@ -61,3 +61,28 @@ test('a newer explicit conversation navigation suppresses same-owner create-comp
     null,
   )
 })
+
+test('an untitled conversation is titled by its first message', async () => {
+  const { autoConversationTitle, DEFAULT_CONVERSATION_TITLE } = await import('./conversationCreation.ts')
+  assert.equal(DEFAULT_CONVERSATION_TITLE, 'New conversation')
+  assert.equal(autoConversationTitle('Plan a trip to Lisbon'), 'Plan a trip to Lisbon')
+  assert.equal(autoConversationTitle('\n\n  Fix   the\tbuild \nand then deploy'), 'Fix the build')
+  assert.equal(autoConversationTitle('Please review the pull request that changes the conversation rail ordering and tell me what breaks'),
+    'Please review the pull request that changes the…')
+  assert.equal(autoConversationTitle('x'.repeat(100)), `${'x'.repeat(60)}…`)
+  assert.equal(autoConversationTitle('[Harness command /review · .harness/commands/review.md]\nReview pull request 12'), '/review')
+  assert.equal(autoConversationTitle('   \n\t'), null)
+})
+
+test('the rail lists conversations by their newest turn, new ones first', async () => {
+  const { orderConversationsByActivity } = await import('./conversationCreation.ts')
+  const list = [
+    { id: 'a', title: 'Alpha', lastActivityAt: '2026-11-01T10:00:00Z' },
+    { id: 'b', title: 'Beta', lastActivityAt: '2026-11-09T10:00:00Z' },
+    { id: 'c', title: 'New conversation' },
+    { id: 'd', title: 'Delta', lastActivityAt: null },
+    { id: 'e', title: 'Echo', lastActivityAt: '2026-11-09T10:00:00Z' },
+  ]
+  assert.deepEqual(orderConversationsByActivity(list).map((item) => item.id), ['d', 'c', 'b', 'e', 'a'])
+  assert.deepEqual(list.map((item) => item.id), ['a', 'b', 'c', 'd', 'e'])
+})

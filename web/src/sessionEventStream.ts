@@ -82,6 +82,9 @@ function nextLineEnd(text: string, from: number, carriageReturns: boolean): numb
   return Math.min(lineFeed, carriageReturn)
 }
 
+/** Dispatched on a connection whose request was answered with an HTTP error; `data` is the status code. */
+export const STREAM_REFUSED_EVENT = 'stream-refused'
+
 class FetchEventSource extends EventTarget implements EventSourceConnection {
   onerror: ((event: Event) => void) | null = null
   onopen: ((event: Event) => void) | null = null
@@ -112,6 +115,10 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
         const type = response.headers.get('Content-Type') ?? ''
         if (!response.ok || !response.body || !/^text\/event-stream\b/i.test(type)) {
           void response.body?.cancel().catch(() => undefined)
+          // The refusal's status, before the failure the owner reconnects on: a stream whose resource is gone (404)
+          // will never open, and its owner can stop instead of retrying for ever.
+          if (!response.ok && !this.abort.signal.aborted)
+            this.dispatchEvent(new MessageEvent(STREAM_REFUSED_EVENT, { data: String(response.status) }))
           return
         }
         this.onopen?.(new Event('open'))

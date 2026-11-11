@@ -3,6 +3,7 @@ import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { Icon } from './icons.tsx'
 
 /** The accepted bounded attention page and its navigation (owned by App). */
 export type AttentionView = {
@@ -41,6 +42,8 @@ type ConversationRailProps = {
   setNewConversationAgentId: (value: string) => void
   updateConversation: (event: FormEvent) => void
   createConversation: (event: FormEvent) => void
+  /** Creates an untitled conversation of the selected agent in one step. */
+  createQuickConversation: () => void
   deleteConversation: () => void
   selectConversation: (conversationId: string) => void
   selectAgent: (agentId: string) => void
@@ -58,7 +61,7 @@ export const ConversationRail = memo(function ConversationRail({
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
-  setNewConversationAgentId, updateConversation, createConversation, deleteConversation,
+  setNewConversationAgentId, updateConversation, createConversation, createQuickConversation, deleteConversation,
   selectConversation, selectAgent, selectView, openChannelConversation, modeSwitch,
 }: ConversationRailProps) {
   const page = attention.page
@@ -74,7 +77,12 @@ export const ConversationRail = memo(function ConversationRail({
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
-        actions={<CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
+        actions={<>
+          <CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />
+          {selectedAgent && <button aria-label={`New conversation with ${selectedAgent.name}`} className="rail-new-conversation" disabled={creatingConversation || selectedAgentMutating}
+            onClick={createQuickConversation} title="Start a new conversation with this agent. Its first message becomes its title." type="button">
+            <Icon name="plus" /><span>New</span></button>}
+        </>}
         title="Conversations"
         titleId="conversations-title"
       />
@@ -184,7 +192,7 @@ export const ConversationRail = memo(function ConversationRail({
                   {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
                 </select>
               </label>
-              <label>Title<input disabled={creatingConversation} maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+              <label>Title<input disabled={creatingConversation} maxLength={200} placeholder="Optional: the first message titles it" value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
               <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
                 {creatingConversation ? 'Creating…' : 'Create conversation'}
               </button>

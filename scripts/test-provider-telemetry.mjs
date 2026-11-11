@@ -252,13 +252,13 @@ try {
   metrics = { ...emptyMetrics, outputTokensPerSecond: 19 }
   runStatus = 'running'
   await reload('Latest provider call · output 19 tok/s')
-  await page.getByRole('button', { name: 'Cancel run', exact: true }).click()
+  await page.getByRole('button', { name: 'Stop', exact: true }).click()
   await page.getByRole('alert').filter({ hasText: 'Cancellation accepted, but returned provider metrics are invalid; awaiting refreshed run state.' }).waitFor()
   assert.equal(cancellationCount, 1)
   assert.equal(await label.textContent(), 'Latest provider call · output 19 tok/s')
   runStatus = 'cancelled'
   await reload('Latest provider call · output 19 tok/s')
-  assert.equal(await page.getByRole('button', { name: 'Cancel run', exact: true }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0)
   assert.equal(cancellationCount, 1)
   checks.push('Accepted cancellation with invalid metrics reports acknowledgement, waits for refreshed state, and sends exactly one POST')
 

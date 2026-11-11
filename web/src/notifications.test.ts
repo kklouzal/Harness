@@ -352,3 +352,16 @@ test('push configuration follows the server contract: available exactly when a k
     { secureContextRequired: undefined }, { enabled: false, available: undefined }])
     assert.throws(() => decodePushConfiguration({ ...configured, ...invalid }), /configuration is invalid/, JSON.stringify(invalid))
 })
+
+test('a turn that ended in the conversation on screen does not toast; a question always does', async () => {
+  const { toastRepeatsVisibleChat } = await import('./notifications.ts')
+  const view = { chatActive: true, selectedConversationId: 'c1', pageVisible: true }
+  for (const kind of ['turn_completed', 'turn_failed', 'turn_cancelled'] as const) {
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, view), true, kind)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c2' }, view), false)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, { ...view, chatActive: false }), false)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, { ...view, pageVisible: false }), false)
+  }
+  assert.equal(toastRepeatsVisibleChat({ kind: 'needs_input', conversationId: 'c1' }, view), false)
+  assert.equal(toastRepeatsVisibleChat({ kind: 'needs_input_reminder', conversationId: 'c1' }, view), false)
+})

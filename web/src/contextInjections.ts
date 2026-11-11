@@ -113,8 +113,19 @@ export function placeInjections(rows: readonly PlaceableRow[], injections: reado
   return placement
 }
 
-export type ContextInjectionState = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; error: string | null }
+/** `loading`: the conversation's first read has not returned yet, so "nothing recorded" cannot be said. */
+export type ContextInjectionState = { injections: ContextInjection[]; inputSpans: ContextInputSpan[]; error: string | null; loading?: boolean }
 const EMPTY_STATE: ContextInjectionState = { injections: [], inputSpans: [], error: null }
+const LOADING_STATE: ContextInjectionState = { injections: [], inputSpans: [], error: null, loading: true }
+
+/** The one line Show Injections adds when it has no card to show, or null. */
+export function injectionsStatusText(state: ContextInjectionState): string | null {
+  if (state.error) return null
+  if (state.loading) return 'Reading injections…'
+  return state.injections.length === 0 && state.inputSpans.length === 0
+    ? 'No injections are recorded for this conversation. Cards appear from the next model request; history from before this feature has none.'
+    : null
+}
 const ACTIVE_RUN_REFRESH_MS = 5_000
 const MAX_PAGES_PER_READ = 10
 
@@ -174,5 +185,5 @@ export function useContextInjections(conversationId: string | null, enabled: boo
     // The cursor state is the read's input, not a reason to read again.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [owner, changeKey, tick])
-  return state.owner === owner && owner ? state : EMPTY_STATE
+  return state.owner === owner && owner ? state : owner ? LOADING_STATE : EMPTY_STATE
 }

@@ -21,7 +21,16 @@ export function conciseTerminalRunStatus(
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled',
   error: string | null,
 ): string | null {
-  if (status === 'failed') return error ? `Run failed: ${error}` : 'Run failed.'
+  // One line: the transcript's "Run failed" card holds the whole error.
+  if (status === 'failed') return error ? `Run failed: ${firstLine(error)}` : 'Run failed.'
   if (status === 'cancelled') return 'Run cancelled.'
   return null
+}
+
+const CONCISE_ERROR_LENGTH = 200
+
+function firstLine(error: string): string {
+  const line = error.trim().split(/\r?\n/, 1)[0]!.trim()
+  const cut = line.length > CONCISE_ERROR_LENGTH ? `${line.slice(0, CONCISE_ERROR_LENGTH - 1)}…` : line
+  return cut === error.trim() ? cut : `${cut} (the transcript has the full error)`
 }

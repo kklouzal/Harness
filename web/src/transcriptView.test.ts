@@ -227,3 +227,20 @@ test('collapses consecutive rewound rows into one keyed group and keeps visible 
   assert.ok(html.indexOf('data-message-id="hidden-next"') < html.indexOf('</details>'))
   assert.ok(html.indexOf('data-message-id="after"') > html.indexOf('</details>'))
 })
+
+test('a rewound run takes its failure card into the rewound group', async () => {
+  const { isRewoundRow, rewoundRunIds } = await import('./transcriptView.ts')
+  const rows = [
+    { kind: 'message' as const, message: { rewound: true, runId: 'run-1', runSequence: 0 } },
+    { kind: 'tool-group' as const, tools: [{ rewound: true }] },
+    { kind: 'failure' as const, run: { id: 'run-1' } },
+    { kind: 'message' as const, message: { rewound: true, runId: 'run-2', runSequence: 0 } },
+    { kind: 'message' as const, message: { runId: 'run-3', runSequence: 0 } },
+    { kind: 'failure' as const, run: { id: 'run-3' } },
+    // A run kept up to a point keeps its opening message, and so its card.
+    { kind: 'message' as const, message: { rewound: true, runId: 'run-3', runSequence: 4 } },
+  ]
+  const rewound = rewoundRunIds(rows)
+  assert.deepEqual([...rewound], ['run-1', 'run-2'])
+  assert.deepEqual(rows.map((row) => isRewoundRow(row, rewound)), [true, true, true, true, false, false, true])
+})

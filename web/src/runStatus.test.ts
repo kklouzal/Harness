@@ -29,3 +29,11 @@ test('concise run status preserves failures and cancellations without verbose ti
   assert.equal(conciseTerminalRunStatus('succeeded', null), null)
   assert.equal(conciseTerminalRunStatus('running', null), null)
 })
+
+test('the status line above the transcript carries one line of a failure; the transcript card has the rest', () => {
+  assert.equal(conciseTerminalRunStatus('failed', 'HTTP 500\n  at stack line 1\n  at stack line 2'),
+    'Run failed: HTTP 500 (the transcript has the full error)')
+  const long = 'x'.repeat(300)
+  assert.equal(conciseTerminalRunStatus('failed', long), `Run failed: ${'x'.repeat(199)}… (the transcript has the full error)`)
+  assert.equal(conciseTerminalRunStatus('failed', '  Provider disconnected.  '), 'Run failed: Provider disconnected.')
+})

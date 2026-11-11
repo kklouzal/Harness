@@ -164,4 +164,55 @@ public sealed class ExecutionScopesPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // The composer's "Context to continue" choice applies to a turn command as it does to a message: without it the
+    // command would be refused for ever once a scheduled occurrence is the latest run.
+    [PostgreSqlFact]
+    public async Task TurnCommandContinuesTheChosenContextAfterIsolatedHistory()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+            $"scope-command-{Guid.NewGuid():N}", "Scope Command User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var ordinary = Guid.NewGuid();
+            var isolated = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at)
+                VALUES(@ordinary,@owner,@conversation,'succeeded',clock_timestamp()-interval '2 minutes');
+                INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                VALUES(@isolated,@owner,@conversation,'isolated',@isolated);
+                INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,created_at)
+                VALUES(@isolated,@owner,@conversation,@isolated,'succeeded',clock_timestamp()-interval '1 minute');
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("ordinary", ordinary);
+                insert.Parameters.AddWithValue("isolated", isolated);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation.Id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            var commands = $"/api/conversations/{conversation.Id}/commands";
+            using var unscoped = await client.PostAsJsonAsync(commands, new { name = "init", requestId = "init-unscoped" });
+            Assert.Equal(HttpStatusCode.Conflict, unscoped.StatusCode);
+            Assert.Contains("scope_selection_required", await unscoped.Content.ReadAsStringAsync());
+
+            using var scoped = await client.PostAsJsonAsync(commands, new { name = "init", requestId = "init-scoped", resumeRunId = ordinary });
+            Assert.True(scoped.IsSuccessStatusCode, await scoped.Content.ReadAsStringAsync());
+            using var body = JsonDocument.Parse(await scoped.Content.ReadAsStringAsync());
+            Assert.Equal("turn", body.RootElement.GetProperty("outcome").GetString());
+            var admitted = body.RootElement.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+            await using var scope = new NpgsqlCommand("""
+                SELECT s.kind FROM runs r JOIN execution_scopes s ON s.id=r.execution_scope_id WHERE r.id=@run
+                """, connection);
+            scope.Parameters.AddWithValue("run", admitted);
+            Assert.Equal("ordinary", await scope.ExecuteScalarAsync());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
 }

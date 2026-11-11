@@ -163,19 +163,23 @@ export function composerContextStatus(
   status: ContextEstimateStatus,
   queuedTurnCount: number,
   queueError: string | null,
+  /** What the conversation is doing instead of being ready for a turn (a run, a pause, a compaction), or null. */
+  activity: string | null = null,
+  /** The server's reason for an unavailable estimate, when it gave one. */
+  unavailableReason: string | null = null,
 ): string {
   const readiness = queueError
     ? `${queuedTurnCount} queued · send failed: ${queueError}`
     : queuedTurnCount > 0
-      ? `${queuedTurnCount} queued`
-      : 'Ready'
+      ? `${activity ? `${activity} · ` : ''}${queuedTurnCount} queued`
+      : activity ?? 'Ready'
   if (estimate && estimateMatchesDurableContext) {
     const exclusion = queuedTurnCount > 0 ? '; queued turns excluded' : ''
     return `${readiness} · ${formatCurrentContextEstimate(estimate)}${exclusion}`
   }
   if (queuedTurnCount > 0) return `${readiness} · Stored context pending; queued turns excluded`
   if (status === 'loading') return `${readiness} · Stored context loading…`
-  if (status === 'unavailable') return `${readiness} · Stored context unavailable`
+  if (status === 'unavailable') return `${readiness} · Stored context unavailable${unavailableReason ? `: ${unavailableReason}` : ''}`
   return `${readiness} · Stored context pending…`
 }
 

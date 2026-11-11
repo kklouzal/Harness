@@ -1173,3 +1173,20 @@ test('the composer says how close the text is to its limit and that a paste was 
   assert.equal(composerLengthNote(18_000), '18,000 / 20,000 characters')
   assert.match(composerLengthNote(20_000)!, /20,000 character limit reached\. Text beyond it was not added/)
 })
+
+test('a finished tool call shows how long it ran', async () => {
+  const { toolBubblePresentation, toolDurationText } = await import('./appState.ts')
+  assert.equal(toolDurationText(0), '0.0 s')
+  assert.equal(toolDurationText(1234), '1.2 s')
+  assert.equal(toolDurationText(12_600), '13 s')
+  assert.equal(toolDurationText(125_000), '2 min 05 s')
+  assert.equal(toolDurationText(3_725_000), '1 h 02 min')
+  assert.equal(toolDurationText(-5), null)
+  assert.equal(toolDurationText(Number.NaN), null)
+  const tool = { status: 'failed', exitCode: 7, providerToolName: 'exec', command: 'curl example.com' }
+  assert.equal(toolBubblePresentation({ ...tool, startedAt: '2026-11-10T10:00:00Z', completedAt: '2026-11-10T10:00:02.500Z' }).summary,
+    'exec · failed · exit 7 · 2.5 s · curl example.com')
+  // Still running, or times unknown: no duration.
+  assert.equal(toolBubblePresentation({ ...tool, startedAt: '2026-11-10T10:00:00Z', completedAt: null }).summary, 'exec · failed · exit 7 · curl example.com')
+  assert.equal(toolBubblePresentation(tool).summary, 'exec · failed · exit 7 · curl example.com')
+})

@@ -476,3 +476,14 @@ export function decodePushConfiguration(value: unknown): PushConfiguration {
   return { available: value.available, publicKey: value.publicKey, reminderSeconds: value.reminderSeconds,
     secureContextRequired: value.secureContextRequired }
 }
+
+/**
+ * Whether an in-page toast would only repeat what the user is looking at: a turn that ended in the conversation shown
+ * in Chat while the page is visible (its transcript and status line already say so, and a cancellation there is the
+ * user's own Stop). A question or approval still toasts: it may sit above the scrolled position.
+ */
+export function toastRepeatsVisibleChat(notification: Pick<HarnessNotification, 'kind' | 'conversationId'>,
+  view: { chatActive: boolean; selectedConversationId: string | null; pageVisible: boolean }): boolean {
+  return notification.kind.startsWith('turn_') && view.chatActive && view.pageVisible
+    && notification.conversationId === view.selectedConversationId
+}

@@ -899,9 +899,17 @@ public sealed class FeatureEndpointTests
                 $"/api/conversations/{conversation.Id}/turns",
                 new { content = "Different content", requestId });
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal(
-                "This request ID was already used with different turn content.",
-                (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            // The refusal says what happened in the user's terms and carries a code for clients.
+            using var conflictBody = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+            Assert.Equal("request_content_conflict", conflictBody.RootElement.GetProperty("code").GetString());
+            Assert.StartsWith("An earlier attempt to send this message was already accepted with different text.",
+                conflictBody.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            // A turn for a conversation that is gone (deleted from another tab) is refused with a reason, not a bare 404.
+            using var gone = await client.PostAsJsonAsync($"/api/conversations/{Guid.NewGuid()}/turns", new { content = "Anyone there?" });
+            Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+            using var goneBody = JsonDocument.Parse(await gone.Content.ReadAsStringAsync());
+            Assert.Equal("conversation_not_found", goneBody.RootElement.GetProperty("code").GetString());
+            Assert.StartsWith("This conversation no longer exists.", goneBody.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
             Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>(
                 $"/api/conversations/{conversation.Id}/messages"))!);
             Assert.Single((await client.GetFromJsonAsync<RunResponse[]>(

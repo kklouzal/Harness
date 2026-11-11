@@ -94,6 +94,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/checkpoints/{checkpointId}/diff",
         "GET /api/conversations/{conversationId}/coding",
         "GET /api/conversations/{conversationId}/compactions",
+        "GET /api/conversations/{conversationId}/compactions/manual",
         "GET /api/conversations/{conversationId}/context-injections",
         "GET /api/conversations/{conversationId}/diff",
         "GET /api/conversations/{conversationId}/events",

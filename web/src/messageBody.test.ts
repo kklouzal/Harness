@@ -124,3 +124,10 @@ test('a parent re-render does not re-parse unchanged Markdown bodies', () => {
   const second = markdownProps({ kind: 'assistant', content: 'two' })
   for (const key of ['remarkPlugins', 'components', 'urlTransform']) assert.equal(first[key], second[key], key)
 })
+
+test('a code block carries a Copy action beside its text', () => {
+  const html = renderToStaticMarkup(createElement(MessageBody, { kind: 'assistant', content: 'Run:\n\n```sh\nnpm test\n```\n\nand `inline` code.' }))
+  assert.match(html, /<div class="code-block"><pre><code class="language-sh">npm test\n<\/code><\/pre><button aria-label="Copy code" class="copy-button code-copy" data-copy-state="idle" title="Copy code" type="button"><span aria-live="polite">Copy<\/span><\/button><\/div>/)
+  // Inline code has none.
+  assert.equal(html.match(/copy-button/g)?.length, 1)
+})

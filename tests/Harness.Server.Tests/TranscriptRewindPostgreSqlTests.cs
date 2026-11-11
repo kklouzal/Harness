@@ -671,6 +671,46 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             finally { await f.DisposeAsync(); }
         }
 
+        // The edited turn names its own (ordinary) context, so a scheduled occurrence that ran later does not make the
+        // edit ask for a context choice it has no way to give.
+        [PostgreSqlFact]
+        public async Task EditingATurnNeedsNoContextChoiceAfterAScheduledOccurrence()
+        {
+            var f = await RewindHistory.CreateAsync("edit-scope");
+            var workspace = Path.Combine(Path.GetTempPath(), "harness-edit-scope-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(f.ConnectionString, new(f.Owner, "Edit owner"), workspace);
+                using var client = factory.CreateClient();
+                var isolated = Guid.NewGuid();
+                await f.ExecuteAsync($"""
+                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                    SELECT '{isolated:D}', owner_user_id, id, 'isolated', '{isolated:D}' FROM conversations WHERE id=@conversation;
+                    INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,created_at)
+                    SELECT '{isolated:D}', owner_user_id, id, '{isolated:D}', 'succeeded', clock_timestamp()+interval '1 hour'
+                    FROM conversations WHERE id=@conversation;
+                    """);
+                // A plain turn now needs the choice ...
+                using var unscoped = await client.PostAsJsonAsync($"/api/conversations/{f.Conversation}/turns",
+                    new { content = "Which context?", requestId = "edit-scope-plain" }, f.Token);
+                Assert.Equal(HttpStatusCode.Conflict, unscoped.StatusCode);
+                Assert.Contains("scope_selection_required", await unscoped.Content.ReadAsStringAsync(f.Token));
+                // ... and the edit does not.
+                using var response = await client.PostAsJsonAsync($"/api/conversations/{f.Conversation}/edit-turn",
+                    new { runId = f.R2, content = "EDITED R2", requestId = "edit-scope" }, f.Token);
+                var text = await response.Content.ReadAsStringAsync(f.Token);
+                Assert.True(response.StatusCode == HttpStatusCode.Accepted, text);
+                using var body = JsonDocument.Parse(text);
+                var edited = body.RootElement.GetProperty("run").GetProperty("id").GetGuid();
+                Assert.Equal(f.Scope, await f.ScalarAsync($"SELECT execution_scope_id FROM runs WHERE id='{edited:D}'"));
+            }
+            finally
+            {
+                await f.DisposeAsync();
+                if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+            }
+        }
+
         [PostgreSqlFact]
         public async Task EditingATurnHidesItWithLaterRowsAndAdmitsTheEditedTextAtomically()
         {

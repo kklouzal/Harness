@@ -9,11 +9,10 @@ export function GeneratedToolImage({ tool, expanded }: {
   const [failed, setFailed] = useState(false)
   if (!expanded || tool.providerToolName !== 'image_generate' || tool.status !== 'succeeded') return null
   if (failed) return createElement('p', { className: 'tool-phase-note' }, 'Generated image preview is unavailable.')
-  return createElement('img', {
-    className: 'attachment-image', alt: 'Generated image', loading: 'lazy',
-    src: sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`),
-    onError: () => setFailed(true),
-  })
+  const source = sessionResourceUrl(`/api/tool-executions/${encodeURIComponent(tool.id)}/image`)
+  return createElement('a', { className: 'attachment-image-link', href: source, target: '_blank', rel: 'noopener noreferrer',
+    title: 'Open the generated image at full size in a new tab' },
+  createElement('img', { className: 'attachment-image', alt: 'Generated image', loading: 'lazy', src: source, onError: () => setFailed(true) }))
 }
 
 // A call that finished longer ago than this was not seen live: a reconnect's snapshot, not the run, reported it.

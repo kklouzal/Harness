@@ -32,6 +32,8 @@ export type QueuedTurnDispatchEnvironment = {
   queuedTurns: QueuedTurn[]
   /** A compaction of the conversation is pending: admission refuses turns until it ends. */
   pendingCompaction?: boolean
+  /** An answer to this question was admitted: its card must not offer Submit again while attention state catches up. */
+  onQuestionAnswered?: (questionExecutionId: string) => void
   /** Conversations with a dispatch in flight, including conflict recovery. */
   dispatchingConversationIdsRef: { readonly current: Set<string> }
   selectedConversationIdRef: { readonly current: string | null }
@@ -119,6 +121,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       ...current,
       [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
     }))
+    if (turn.answerToQuestionId) environment.onQuestionAnswered?.(turn.answerToQuestionId)
     if (selectedConversationIdRef.current === conversationId) applyAcceptedTurn(environment, conversationId, value)
   }).catch((reason: unknown) => {
     const conflict = reason instanceof ApiError && reason.status === 409

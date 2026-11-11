@@ -2,6 +2,7 @@ import { wikiLinkPath } from './wikiNavigation.ts'
 import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { CopyButton } from './CopyButton.ts'
 
 type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
 type MessageBodyProps = { content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void }
@@ -50,10 +51,17 @@ export function KeyboardScrollable({ as, label, className, contentKey, children,
   }, children)
 }
 
+/** A code block with a Copy action for its text. */
+function CodeBlock({ children, contentKey, props }: { children?: ReactNode; contentKey: unknown; props: Record<string, unknown> }): ReactNode {
+  const ref = useRef<HTMLDivElement>(null)
+  return createElement('div', { className: 'code-block', ref },
+    createElement(KeyboardScrollable, { ...props, as: 'pre', label: 'Code block', contentKey }, children),
+    createElement(CopyButton, { className: 'code-copy', label: 'Copy code', text: () => ref.current?.querySelector('pre')?.textContent ?? '' }))
+}
+
 const sharedComponents: Components = {
   img: ({ alt }) => alt || 'Image',
-  pre: ({ children, node, ...props }) => createElement(KeyboardScrollable,
-    { ...props, as: 'pre', label: 'Code block', contentKey: node?.position?.end.offset }, children),
+  pre: ({ children, node, ...props }) => createElement(CodeBlock, { contentKey: node?.position?.end.offset, props }, children),
   table: ({ children, node, ...props }) => createElement(
     KeyboardScrollable,
     { as: 'div', className: 'assistant-message-table-scroll', label: 'Table', contentKey: node?.position?.end.offset },

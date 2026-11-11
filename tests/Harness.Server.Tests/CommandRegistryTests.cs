@@ -53,6 +53,18 @@ public sealed class CommandRegistryTests : IDisposable
         ], native);
     }
 
+    // A failure is never shown as plain information, whatever its disposition is called.
+    [Fact]
+    public void AFailureWithoutANamedToneIsAWarning()
+    {
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("mcp_usage", "Usage: /mcp on <server>").Tone);
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("command_template_invalid", "Invalid.").Tone);
+        Assert.Equal(CommandTone.Error, CommandResult.Failed("mcp_prompt_failed", "Failed.").Tone);
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("coding_busy", "Busy.").Tone);
+        Assert.Equal(CommandTone.Info, CommandResult.Completed("command_status", "Idle.").Tone);
+        Assert.Equal(CommandTone.Success, CommandResult.Completed("command_compaction_started", "Started.").Tone);
+    }
+
     [Fact]
     public void HelpKeepsTheOriginalLinesFirstAndAddsLaterCommands()
     {

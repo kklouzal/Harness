@@ -19,6 +19,7 @@ import {
   unsentNavigationMatchesLoad,
   type UnsentNavigationRequest,
   type PendingAttachmentWork,
+  leavingLosesUnsentWork,
 } from './unsentWork.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
@@ -33,6 +34,7 @@ import {
   notificationText,
   type AttentionRequest,
   type HarnessNotification,
+  toastRepeatsVisibleChat,
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
@@ -234,6 +236,8 @@ export function App({ session }: { session: AccountSession }) {
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
   const selectedAgentIdRef = useRef(selectedAgentId)
+  const chatActiveRef = useRef(activeView === 'chat')
+  useEffect(() => { chatActiveRef.current = activeView === 'chat' }, [activeView])
   const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
   const conversationsRef = useRef(conversations)
@@ -289,6 +293,15 @@ export function App({ session }: { session: AccountSession }) {
     conversationsRef.current = conversations
     composerSessionRef.current = composerSession
   })
+
+  // The browser's own "leave this page?" prompt while queued messages or unsent files would be lost with the tab.
+  const leavingLosesWork = leavingLosesUnsentWork(queuedTurnsByConversation, pendingAttachmentWork)
+  useEffect(() => {
+    if (!leavingLosesWork) return
+    const ask = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', ask)
+    return () => window.removeEventListener('beforeunload', ask)
+  }, [leavingLosesWork])
 
   useEffect(() => {
     try {
@@ -508,6 +521,8 @@ export function App({ session }: { session: AccountSession }) {
       try {
         const parsed: unknown = JSON.parse((event as MessageEvent).data)
         if (!isHarnessNotification(parsed)) return
+        if (toastRepeatsVisibleChat(parsed, { chatActive: chatActiveRef.current,
+          selectedConversationId: selectedConversationIdRef.current, pageVisible: document.visibilityState === 'visible' })) return
         setToasts((current) => current.some((item) => item.id === parsed.id)
           ? current
           : [...current.slice(-3), parsed])

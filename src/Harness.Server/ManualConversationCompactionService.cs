@@ -8,6 +8,13 @@ internal sealed class ManualConversationCompactionService : BackgroundService
     internal const int MaximumAdmissions = 4;
     private readonly object gate = new();
     private readonly Dictionary<(Guid Owner, Guid Conversation), Task<ConversationCompactionOutcome>> operations = [];
+    // What each admitted operation came to, for the surface that started it: an operation can end without a compaction
+    // row (nothing eligible, not needed, deferred), and then nothing else tells the user. Process-local like the
+    // admission itself; bounded in count and age.
+    internal const int MaximumReports = 64;
+    internal static readonly TimeSpan ReportLifetime = TimeSpan.FromMinutes(10);
+    private readonly Dictionary<(Guid Owner, Guid Conversation), (ConversationCompactionOutcome Outcome, DateTime CompletedAt)> reports = [];
+    private readonly TimeProvider time = TimeProvider.System;
     private TaskCompletionSource changed = NewSignal();
     private readonly TaskCompletionSource ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly Func<Guid, Guid, ProviderConfig, CancellationToken, Task<ConversationCompactionOutcome>> compact;
@@ -43,6 +50,7 @@ internal sealed class ManualConversationCompactionService : BackgroundService
             if (operations.ContainsKey((owner, conversation))) return ManualCompactionAdmission.Duplicate;
             if (operations.Count >= MaximumAdmissions) return ManualCompactionAdmission.Capacity;
             var token = workLifetime!.Token;
+            reports.Remove((owner, conversation));
             // Registration precedes the asynchronous body. The task is retained
             // until its completion/fault is observed by the hosted supervisor.
             var registered = NewSignal();
@@ -74,6 +82,31 @@ internal sealed class ManualConversationCompactionService : BackgroundService
         }
     }
 
+    /// <summary>Whether the conversation's manual compaction is still running, and what its last one came to (null once
+    /// it is older than <see cref="ReportLifetime"/> or was never run by this process).</summary>
+    internal ManualCompactionState State(Guid owner, Guid conversation)
+    {
+        lock (gate)
+        {
+            var running = operations.ContainsKey((owner, conversation));
+            if (running || !reports.TryGetValue((owner, conversation), out var report)) return new(running, null);
+            if (time.GetUtcNow().UtcDateTime - report.CompletedAt <= ReportLifetime) return new(false, report.Outcome);
+            reports.Remove((owner, conversation));
+            return new(false, null);
+        }
+    }
+
+    // Caller holds the gate.
+    private void Report((Guid Owner, Guid Conversation) key, ConversationCompactionOutcome outcome)
+    {
+        var now = time.GetUtcNow().UtcDateTime;
+        foreach (var expired in reports.Where(report => now - report.Value.CompletedAt > ReportLifetime).Select(report => report.Key).ToArray())
+            reports.Remove(expired);
+        if (reports.Count >= MaximumReports && !reports.ContainsKey(key))
+            reports.Remove(reports.MinBy(report => report.Value.CompletedAt).Key);
+        reports[key] = (new(outcome.Status, TextBounds.BoundDiagnostic(outcome.Reason, 1000)), now);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var lifetime = new OwnedCancellationSignal(stoppingToken);
@@ -101,7 +134,11 @@ internal sealed class ManualConversationCompactionService : BackgroundService
                     if (result.Status == "failed" && logger.IsEnabled(LogLevel.Warning))
                         logger.LogWarning("Manual conversation compaction failed for {ConversationId}: {Reason}",
                             operation.Key.Conversation, TextBounds.BoundDiagnostic(result.Reason, 1000));
-                    lock (gate) operations.Remove(operation.Key);
+                    lock (gate)
+                    {
+                        operations.Remove(operation.Key);
+                        Report(operation.Key, result);
+                    }
                 }
                 // Observe the actual task completion, not a body's finally that
                 // can signal just before its Task becomes terminal.
@@ -154,6 +191,9 @@ internal sealed class CompactionFailureSettlementException(Exception primary, Ex
 internal enum ManualCompactionStartStatus { Accepted, NotFound, ProviderDisabled, Busy, Pending, Duplicate, Capacity, Stopping }
 
 // The owner-checked start of a manual compaction, shared by the HTTP route and /compact.
+/// <summary>GET /api/conversations/{id}/compactions/manual: the caller's manual compaction of the conversation.</summary>
+internal sealed record ManualCompactionState(bool Running, ConversationCompactionOutcome? Outcome);
+
 internal static class ManualCompactionStart
 {
     internal static async Task<ManualCompactionStartStatus> StartAsync(

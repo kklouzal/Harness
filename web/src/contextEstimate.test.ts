@@ -222,3 +222,13 @@ test('a tool row listed without its output has the same witness as the row with 
   blanked.tools[0] = { ...withOutput.tools[0]!, stdout: '', stderr: '' }
   assert.equal(contextEstimateSourcesEqual(captureContextEstimateSource(withOutput), captureContextEstimateSource(blanked)), false)
 })
+
+test('the composer status names what the conversation is doing instead of "Ready", and why an estimate is unavailable', () => {
+  assert.equal(composerContextStatus(null, false, 'loading', 0, null, 'Working'), 'Working · Stored context loading…')
+  assert.equal(composerContextStatus(null, false, 'pending', 2, null, 'Paused for the provider'),
+    'Paused for the provider · 2 queued · Stored context pending; queued turns excluded')
+  assert.equal(composerContextStatus(null, false, 'pending', 1, 'network error', 'Working'),
+    '1 queued · send failed: network error · Stored context pending; queued turns excluded')
+  assert.equal(composerContextStatus(null, false, 'unavailable', 0, null, null, 'The provider did not answer the token count.'),
+    'Ready · Stored context unavailable: The provider did not answer the token count.')
+})

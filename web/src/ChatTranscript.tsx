@@ -1,6 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react'
 import { ContextInjectionCard, ContextInputSpanCard } from './ContextInjectionCards.tsx'
-import { placeInjections, type ContextInjectionState } from './contextInjections.ts'
+import { injectionsStatusText, placeInjections, type ContextInjectionState } from './contextInjections.ts'
 import { COMPOSER_MAX_LENGTH } from './appState.ts'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
@@ -8,7 +8,7 @@ import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
-import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
+import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
 import type { QuestionTool } from './askUser.ts'
@@ -28,6 +28,7 @@ import {
   useLoadedContent,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { CopyButton } from './CopyButton.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 
@@ -86,6 +87,8 @@ export const ChatTranscript = memo(function ChatTranscript({
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
     editTurn, subagentLinks, mcpResourceLinks, inlineClips,
   ])
+  const rewoundRuns = useMemo(() => rewoundRunIds(rows), [rows])
+  const injectionsStatus = injections ? injectionsStatusText(injections) : null
   return renderTranscript(
     rows,
     (message) => {
@@ -155,7 +158,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       <ConversationCompactionBubble compaction={compaction} boundary />
     ),
     elements,
-    isRewoundRow,
+    (row) => isRewoundRow(row, rewoundRuns),
     placement ? (key) => {
       const before = placement.before.get(key), after = placement.after.get(key), spans = placement.spans.get(key)
       if (!before && !after && !spans) return null
@@ -167,8 +170,9 @@ export const ChatTranscript = memo(function ChatTranscript({
         </>,
       }
     } : undefined,
-    injections && (injections.error || placement?.unplaced.length) ? <div className="context-injection-outside" data-transcript-key="injections:outside" key="injections:outside">
+    injections && (injections.error || placement?.unplaced.length || injectionsStatus) ? <div className="context-injection-outside" data-transcript-key="injections:outside" key="injections:outside">
       {injections.error && <p className="error" role="alert">Injections could not be read: {injections.error}</p>}
+      {injectionsStatus && <p role="status">{injectionsStatus}</p>}
       {placement && placement.unplaced.length > 0 && <details>
         <summary>{placement.unplaced.length} {placement.unplaced.length === 1 ? 'injection' : 'injections'} from earlier history or outside any loaded message</summary>
         {placement.unplaced.map((injection) => <ContextInjectionCard injection={injection} key={injection.id} />)}
@@ -176,11 +180,6 @@ export const ChatTranscript = memo(function ChatTranscript({
     </div> : null,
   )
 })
-
-// Rows a files-and-conversation rewind hid stay in the transcript, collapsed.
-const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.message.rewound === true
-  : row.kind === 'tool-group' ? row.tools.every((tool) => tool.rewound === true)
-    : row.kind === 'reasoning' && row.reasoning.rewound === true
 
 /**
  * One durable message. SSE snapshots replace message objects with equal
@@ -206,8 +205,11 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
       <div className="message-header">
         <span className="message-label"><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>
           {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
+        <span className="message-actions">
+        <CopyButton className="message-copy" label={message.role === 'assistant' ? 'Copy reply as Markdown' : 'Copy message'} text={() => message.content} />
         {onEdit && <button className="message-edit" onClick={() => onEdit(message)} type="button"
           title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
+        </span>
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
@@ -266,7 +268,9 @@ const TranscriptReasoning = memo(function TranscriptReasoning({ id, content, con
   const loading = wanted !== null && (state === undefined || state.status === 'loading')
   return (
     <article className="reasoning-bubble" aria-busy={loading || undefined}>
-      <details open={expand ? true : undefined} onToggle={(event) => setUserOpen(event.currentTarget.open)}>
+      {/* A block the reader opened stays open when Expand Reasoning is turned off again: only their own toggles
+          (made while it is off) change what they chose. */}
+      <details open={open} onToggle={(event) => { if (!expand) setUserOpen(event.currentTarget.open) }}>
         <summary>Reasoning <span>{compactByteCount(contentBytes ?? utf8ByteLength(content ?? ''))}</span></summary>
         {open && (text !== undefined ? <MessageBody content={text} kind="plain" />
           : <LoadedContentStatus noun="reasoning" retry={() => loader?.retry(id)} state={state} />)}
