@@ -289,6 +289,8 @@ try {
 
   for (const [label, width, height] of [['desktop', 1400, 1000], ['phone', 390, 844]]) {
     const phone = label === 'phone'
+    // On a phone the conversation's provider, model, thinking and node sit in a sheet behind one button.
+    const openConversationSettings = async (page) => { if (phone) await page.locator('.conversation-settings-toggle').click() }
     // A phone shows one pane: its switch reveals the rail, unless the view already opened on it (nothing selected yet).
     const openRail = async (page) => {
       if (!phone) return
@@ -365,6 +367,11 @@ try {
       await page.getByText('Still set to it: 22 conversations, 1 channel binding and 2 cron jobs (listed under Used by); they fail until changed.').waitFor()
       await usedBy.scrollIntoViewIfNeeded()
       await shot(page, `${label}-devices-used-by`)
+      // Following a link leaves Devices, and the link with it: focus goes to the view it opened, not to the page top.
+      await usedBy.getByRole('link', { name: 'Open Cron' }).focus()
+      await page.keyboard.press('Enter')
+      await page.locator('[data-view="cron"]').waitFor()
+      await page.waitForFunction(() => document.activeElement?.id === 'workspace').catch(() => assert.fail('Focus should follow the link to the workspace'))
       await context.close()
     })
 
@@ -748,6 +755,7 @@ try {
       await page.goto(origin)
       await page.getByRole('heading', { name: 'Fixture conversation' }).waitFor()
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       assert.deepEqual(await node.locator('option').allTextContents(), ['Harness', 'dev-01 (online)', 'laptop (offline)'])
       assert.equal(await node.inputValue(), '')
@@ -766,6 +774,7 @@ try {
       removed.selection = { ...removed.selection, nodeId: offlineId, node: gone, options: [harnessNode, gone] }
       const second = await open(browser, origin, width, height, removed)
       await second.page.goto(origin)
+      await openConversationSettings(second.page)
       await second.page.locator('#conversation-node').waitFor()
       assert.equal(await second.page.locator('#conversation-node option:checked').textContent(), 'laptop (removed)')
       assert.equal(await second.page.locator('#conversation-node').isDisabled(), false, 'a removed selection can always be changed')
@@ -776,6 +785,7 @@ try {
       running.run = 'running'
       const third = await open(browser, origin, width, height, running)
       await third.page.goto(origin)
+      await openConversationSettings(third.page)
       await third.page.locator('#conversation-node').waitFor()
       await third.page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
       await third.context.close()
@@ -798,6 +808,7 @@ try {
       })
       await page.goto(origin)
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       await node.selectOption(offlineId)
       await page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
@@ -815,6 +826,7 @@ try {
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       await page.route(`**/api/conversations/${conversationId}/node-selection`, (route) => route.fulfill({ status: 503, json: { error: 'Node state unavailable.' } }))
       await forcePoll(page)
@@ -830,6 +842,7 @@ try {
       s.selection = { ...s.selection, source: 'binding', editable: false, reason: 'Change it in this binding’s settings.', scope: 'fixed', nodeId: deviceId, node: nodeOf(deviceId, 'dev-01'), options: [nodeOf(deviceId, 'dev-01')] }
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
+      await openConversationSettings(page)
       await page.locator('#conversation-node').waitFor()
       assert.equal(await page.locator('#conversation-node').isDisabled(), true)
       await page.getByText('Change it in this binding’s settings.').waitFor()
@@ -974,6 +987,7 @@ try {
       const notice = page.locator('.attachment-notice')
       await notice.filter({ hasText: /clip\.mp4 is over this model’s 1 MiB limit for video.*compressed when the model views it/ }).waitFor()
       await shot(page, `${label}-composer-notice`)
+      await openConversationSettings(page)
       await page.locator('#conversation-model').selectOption('large')
       await page.waitForFunction(() => document.querySelectorAll('.attachment-notice').length === 0)
       await page.getByRole('button', { name: 'Remove clip.mp4', exact: true }).waitFor()
