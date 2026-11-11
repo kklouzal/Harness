@@ -366,6 +366,39 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    // Before: the send was accepted, the scheduler queued an activation, the sweep cancelled it for the budget and its
+    // report woke the sender's parent (one parent activation to learn what the receipt can say at once).
+    [PostgreSqlFact]
+    public async Task ASendToAMemberOverTheTeamTokenBudgetIsRefusedInItsReceiptAndStartsNothing()
+    {
+        await WithSettings("team_token_budget=50000", async f =>
+        {
+            var finished = await f.Create("Finished part");
+            var asking = await f.Create("Asking part");
+            await f.Running(finished);
+            await f.Complete(finished, "Done.");
+            var member = await f.Running(asking);
+            // The budget is passed by the last call's usage; the sweep has not looked yet.
+            await f.Execute("UPDATE runs SET prompt_tokens=45000,completion_tokens=6000,total_tokens=51000 WHERE id=@r", ("r", finished.Id));
+            // The root to a finished member, by handle: nothing is written, the receipt says why.
+            using (var receipt = JsonDocument.Parse(await f.Send(f.Parent, finished.Handle, "One more thing.")))
+            {
+                Assert.Empty(receipt.RootElement.GetProperty("sent").EnumerateArray());
+                Assert.Equal(SubagentStore.BudgetNotSent, receipt.RootElement.GetProperty("not_sent").GetProperty(finished.Handle).GetString());
+            }
+            Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM team_messages WHERE kind='message' AND team_conversation_id=@conversation"));
+            Assert.Null(await f.Activate(finished.Conversation));
+            // A broadcast has nobody it may reach.
+            var broadcast = await Assert.ThrowsAsync<InvalidOperationException>(() => f.Send(f.Parent, "children", "Status?"));
+            Assert.Contains("token budget for this turn is used up", broadcast.Message, StringComparison.Ordinal);
+            // A member to its sibling is refused the same way; to its parent it still goes (the budget does not stop the root).
+            using (var receipt = JsonDocument.Parse(await f.Send(member, finished.Handle, "Seen this?")))
+                Assert.Equal(SubagentStore.BudgetNotSent, receipt.RootElement.GetProperty("not_sent").GetProperty(finished.Handle).GetString());
+            using (var receipt = JsonDocument.Parse(await f.Send(member, "parent", "The budget stopped me before the last file.")))
+                Assert.Equal("parent", Assert.Single(receipt.RootElement.GetProperty("sent").EnumerateArray()).GetString());
+        });
+    }
+
     [Fact]
     public void AMemberBelowTheLimitKeepsTheSubagentToolAndALeafDoesNot()
     {

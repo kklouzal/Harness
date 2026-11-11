@@ -175,7 +175,9 @@ mark is not sent after a newer one, and `project_branches.reminded_at` holds the
 row plus a `team_notice` wake under the newest parent run that authorized one of their activations (a Stop revokes it): it
 wakes an idle parent, reaches a running one at its next boundary, and is held while the parent waits in `team wait`
 (whatever ends the wait delivers it). Shared members, merged members, members with a pending message or wait, and members
-being merged are never reminded. Cost: at most three reminders per member's idle hour, only when work would otherwise be parked.
+being merged are never reminded. While the parent is in Plan mode (its own, or a coding conversation's above it) no reminder is
+sent, because `git_sync` is refused there and the wake could do nothing; the latest mark passed is sent once it is in Build mode
+again, and the branch is parked at retirement as always. Cost: at most three reminders per member's idle hour, only when work would otherwise be parked.
 
 **Retirement.** `subagent retire` refuses an isolated member with unmerged work unless `discard_unmerged: true`
 (`discarded_at`). When a member retires (requested, or at the setting) its branch becomes `parked` when work is unmerged and

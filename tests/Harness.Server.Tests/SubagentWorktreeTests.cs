@@ -421,6 +421,13 @@ public sealed partial class SubagentStoreTests
             var (diff, _, _) = await rig.Service.ParkedDiffAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, member.Conversation, 32_768, f.Token);
             Assert.Equal(2, diff.Stats.FilesChanged);
             await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");
+            // In Plan mode the user's merge is refused like their sync and milestone: nothing changes.
+            await f.Execute("UPDATE coding_conversations SET mode='plan' WHERE conversation_id=@conversation");
+            var planned = await Assert.ThrowsAsync<CodingConflictException>(() =>
+                rig.Service.MergeParkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, member.Conversation, f.Token));
+            Assert.Equal("Plan mode changes no files or history, so it cannot merge a parked branch. Switch to Build first.", planned.Message);
+            Assert.Equal("parked", await rig.Status(member.Conversation));
+            await f.Execute("UPDATE coding_conversations SET mode='build' WHERE conversation_id=@conversation");
             var merged = await rig.Service.MergeParkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, member.Conversation, f.Token);
             Assert.Equal("merged", merged.Status);
             Assert.Equal("late\n", await rig.File(f.Parent.ConversationId, "late.txt"));
@@ -500,6 +507,14 @@ public sealed partial class SubagentStoreTests
             await rig.Age(second.Conversation, 27); // Its 30-minute mark is 3 minutes away: it shares the reminder.
             await rig.Age(merged.Conversation, 31);
             await rig.Age(shared.Conversation, 31);
+            // In Plan mode the parent could not merge (git_sync is refused): no reminder wakes it, and the sweep looks again
+            // after a while. Back in Build mode the mark that passed is sent.
+            await f.Execute("UPDATE coding_conversations SET mode='plan' WHERE conversation_id=@conversation");
+            var (heldSent, heldNext) = await rig.Remind();
+            Assert.False(heldSent);
+            Assert.Empty(await rig.Notices(wake: true));
+            Assert.InRange(heldNext!.Value, TimeSpan.FromSeconds(1), SubagentStore.DeferredRetirementInterval + TimeSpan.FromSeconds(5));
+            await f.Execute("UPDATE coding_conversations SET mode='build' WHERE conversation_id=@conversation");
             var (sent, next) = await rig.Remind();
             Assert.True(sent);
             var reminder = Assert.Single(await rig.Notices(wake: true));
