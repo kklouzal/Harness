@@ -1,7 +1,7 @@
 // Account → Feedback (a submitter's own) and Settings → Feedback (every account's, for an Administrator), docs/design/feedback.md
 // sections 5 and 7. The Administrators' page has a tab per review state and the overview; the submitter sees only a status.
 // Screenshots are same-origin images the server authorizes per request.
-import { useCallback, useEffect, useId, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { api, failureText } from './appApi.ts'
 import { CountBadge, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { FeedbackDetailBody } from './FeedbackContent.tsx'
@@ -38,7 +38,8 @@ function useFeedbackList(path: (before: string | null) => string) {
     void load(null, controller.signal)
     return () => controller.abort()
   }, [load])
-  return { items, next, error, more: () => void load(next), reload: () => void load(null) }
+  const reload = useCallback(() => void load(null), [load])
+  return { items, next, error, more: () => void load(next), reload }
 }
 
 function StatusChip({ status }: { status: FeedbackStatus }) {
@@ -67,14 +68,23 @@ export function MyFeedbackPanel() {
   const list = useFeedbackList(feedbackPaths.own)
   const [selected, setSelected] = useState<string | null>(null)
   const { detail, error } = useFeedbackDetail(selected)
+  // What this page just sent belongs at the top of the list it is showing.
+  const sent = shell?.sent ?? 0
+  const shownSent = useRef(sent)
+  const { reload } = list
+  useEffect(() => {
+    if (shownSent.current === sent) return
+    shownSent.current = sent
+    reload()
+  }, [reload, sent])
   return <section aria-labelledby="my-feedback-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader title="Your feedback" titleId="my-feedback-title"
       description="Everything you sent with the Feedback button, newest first, and its status."
       actions={<>{shell && <button className="secondary-button" onClick={shell.open} type="button">Send feedback</button>}
         <button onClick={list.reload} type="button">Refresh</button></>} />
-    {list.error && <p className="error" role="alert">{list.error}</p>}
-    {list.items === null && !list.error && <p className="muted">Loading…</p>}
-    {list.items?.length === 0 && <p className="muted">You have not sent any feedback yet.</p>}
+    {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.reload} type="button">Retry</button></div>}
+    {list.items === null && !list.error && <p className="muted" role="status">Loading…</p>}
+    {list.items?.length === 0 && <p className="muted">You have not sent any feedback yet. Use Send feedback above, or the Feedback button at the top of every page.</p>}
     {list.items && list.items.length > 0 && <ul className="feedback-list">
       {list.items.map((item) => <li key={item.id}>
         <button aria-expanded={selected === item.id} className="feedback-row" onClick={() => setSelected(selected === item.id ? null : item.id)} type="button">

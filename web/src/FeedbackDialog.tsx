@@ -19,6 +19,8 @@ type FeedbackShell = Readonly<{
   /** Feedback awaiting an Administrator's review (the badge); null for a User or before the first read. */
   newCount: number | null
   refreshNewCount: () => void
+  /** How many submissions this page sent: a list of the account's own feedback rereads when it changes. */
+  sent: number
 }>
 
 const FeedbackShellContext = createContext<FeedbackShell | null>(null)
@@ -54,10 +56,12 @@ export function FeedbackProvider({ administrator, children }: { administrator: b
     devicePixelRatio: window.devicePixelRatio, colorScheme: getComputedStyle(document.documentElement).colorScheme, now: new Date(),
   })), [])
   const hasDraft = feedbackDraftHasContent(draft)
-  const shell = useMemo(() => ({ open, hasDraft, newCount, refreshNewCount }), [open, hasDraft, newCount, refreshNewCount])
+  const [sent, setSent] = useState(0)
+  const onSent = useCallback(() => { setSent((count) => count + 1); refreshNewCount() }, [refreshNewCount])
+  const shell = useMemo(() => ({ open, hasDraft, newCount, refreshNewCount, sent }), [open, hasDraft, newCount, refreshNewCount, sent])
   return <FeedbackShellContext.Provider value={shell}>
     {children}
-    {context && <FeedbackDialog context={context} draft={draft} onClose={() => setContext(null)} onSent={refreshNewCount} setDraft={setDraft} />}
+    {context && <FeedbackDialog context={context} draft={draft} onClose={() => setContext(null)} onSent={onSent} setDraft={setDraft} />}
   </FeedbackShellContext.Provider>
 }
 

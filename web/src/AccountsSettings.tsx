@@ -9,6 +9,7 @@ import {
   decodeIssuedInvitation,
   decodeMailSettings,
   decodeManagedAccounts,
+  settlementBlockerText,
   type AuditEntry,
   type AccountListEntry,
   type IssuedInvitation,
@@ -146,7 +147,7 @@ function RemovedAccountRow({ account }: { account: RemovedAccount }) {
   return <div className="accounts-row">
     <strong>Deleted account <code className="accounts-row-id">{account.id}</code></strong>
     <span className={`status-chip ${stateTones.deleting}`}>{stateLabels.deleting}</span>
-    <p className="muted" role="status">Removing its files{account.settlement.blocker ? `: waiting (${account.settlement.blocker})` : '…'}</p>
+    <p className="muted" role="status">Removing its files{account.settlement.blocker ? `: waiting, ${settlementBlockerText(account.settlement.blocker)}` : '…'}</p>
   </div>
 }
 
@@ -187,10 +188,13 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
     <div className="accounts-row-body">
       {/* What the deployment operator's --recover-account names, when no other recovery method is left (spec 5.3). */}
       <p className="muted">Account ID <code className="accounts-row-id">{account.id}</code></p>
+      {/* Whether this person can get back in alone: without it, a forgotten password is the operator's to recover. */}
+      {account.state !== 'pending' && account.state !== 'deleting' && <p className="muted">
+        {account.recoveryEmailConfirmed ? 'Recovery email confirmed: this account can reset a forgotten password by email.' : 'No recovery email confirmed: a forgotten password needs the deployment operator.'}</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p className="workspace-success" role="status">{notice}</p>}
       {accountSettling(account) && <p className="muted" role="status">
-        {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement?.blocker ? `: waiting (${account.settlement.blocker})` : '…'}
+        {account.state === 'deleting' ? 'Deleting' : 'Stopping its work'}{account.settlement?.blocker ? `: waiting, ${settlementBlockerText(account.settlement.blocker)}` : '…'}
       </p>}
       {/* Visible, not only in the Confirm tooltip, which touch devices never show: this one cannot be undone. */}
       {account.state !== 'deleting' && <p className="muted">Delete account removes everything this account owns, for good.</p>}
@@ -203,23 +207,24 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
         {account.state === 'active' && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={busy} label={`Disable ${account.username}`} message={`Disable ${account.username}? It is signed out, stops admitting work and cannot sign in until reactivated. Nothing is deleted.`}
           onConfirm={() => void act(() => post('disable'), 'The account could not be disabled.')}>Disable</ConfirmButton>}
         {account.state === 'disabled' && <button disabled={busy} onClick={() => void act(() => post('reactivate'), 'The account could not be reactivated.')} type="button">Reactivate</button>}
-        {account.state !== 'pending' && <ConfirmButton className="danger-button" confirmLabel="Confirm end sessions" disabled={busy} label={`End all sessions of ${account.username}`} message={`End every browser session of ${account.username}?${self ? ' That includes this one.' : ''} Durable work keeps running.`}
+        {(account.state === 'active' || account.state === 'disabled') && <ConfirmButton className="danger-button" confirmLabel="Confirm end sessions" disabled={busy} label={`End all sessions of ${account.username}`} message={`End every browser session of ${account.username}?${self ? ' That includes this one.' : ''} Durable work keeps running.`}
           onConfirm={() => void act(async () => {
             const { revoked } = await request<{ revoked: number }>(accountPaths.account(account.id, 'sessions/revoke'), { method: 'POST' })
             setNotice(`${revoked} ${revoked === 1 ? 'session' : 'sessions'} ended.`)
           }, 'The sessions could not be ended.')}>End all sessions</ConfirmButton>}
-        <ConfirmButton confirmLabel={`Confirm make ${account.role === 'User' ? 'Administrator' : 'User'}`} disabled={busy} label={`Change role of ${account.username}`}
+        {account.state !== 'deleting' && <ConfirmButton confirmLabel={`Confirm make ${account.role === 'User' ? 'Administrator' : 'User'}`} disabled={busy} label={`Change role of ${account.username}`}
           message={account.role === 'User'
             ? `Make ${account.username} an Administrator? It can then manage this Harness's shared configuration and accounts, though never read another account's private content.`
             : `Make ${account.username} a User? It loses Settings, Channel Bindings and administrative tools. Its bindings stop until an active Administrator owns them.`}
           onConfirm={() => void act(() => request<void>(accountPaths.account(account.id, 'role'), jsonRequest({ role: account.role === 'User' ? 'Administrator' : 'User' }, 'PUT')), 'The role could not be changed.')}>
-          Make {account.role === 'User' ? 'Administrator' : 'User'}</ConfirmButton>
+          Make {account.role === 'User' ? 'Administrator' : 'User'}</ConfirmButton>}
         {account.state !== 'deleting' && <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy} label={`Delete ${account.username}`}
           message={`Delete ${account.username} and everything it owns? Its work stops, then its conversations, agents, projects, files, native sign-ins and device registrations are removed for good. Nothing moves to another account, and this cannot be undone.`}
           onConfirm={() => void act(() => request<void>(accountPaths.accountRoot(account.id), { method: 'DELETE' }), 'The account could not be deleted.')}>Delete account</ConfirmButton>}
       </div>
-      <AllowlistForm account={account} onSaved={onChanged} request={request} />
-      {opened && <RemoteRootsForm account={account} request={request} />}
+      {/* A deleting account runs nothing and mounts nothing again, and the server refuses changes to it. */}
+      {account.state !== 'deleting' && <AllowlistForm account={account} onSaved={onChanged} request={request} />}
+      {account.state !== 'deleting' && opened && <RemoteRootsForm account={account} request={request} />}
     </div>
   </details>
 }
@@ -415,8 +420,27 @@ function MailSettingsForm({ request }: { request: typeof api }) {
   function submit(event: FormEvent) {
     event.preventDefault()
     void act(() => request<void>('/api/admin/mail-settings', jsonRequest({ host, port: Number(port), username: username || null, password: password || null, fromAddress }, 'PUT')),
-      'Mail settings saved.', 'Mail settings could not be saved.')
+      'Mail settings saved. Send a test message below to check that they work.', 'Mail settings could not be saved.')
   }
+  // Recovery mail is sent after its request returns and a failure is only logged, so the test is the one way to see these settings work.
+  const [testTo, setTestTo] = useState('')
+  const [testing, setTesting] = useState(false)
+  const [testStatus, setTestStatus] = useState<FormStatusValue | null>(null)
+  async function sendTest(event: FormEvent) {
+    event.preventDefault()
+    setTesting(true)
+    setTestStatus(null)
+    try {
+      await request<void>('/api/admin/mail-settings/test', jsonRequest({ to: testTo }))
+      setTestStatus({ text: `The mail server accepted a test message for ${testTo}. Check that it arrives.`, failed: false })
+    } catch (failure) {
+      setTestStatus({ text: failureText(failure, 'The test message could not be sent.'), failed: true })
+    } finally {
+      setTesting(false)
+    }
+  }
+  const unsaved = settings !== null && settings.configured
+    && (host !== (settings.host ?? '') || port !== String(settings.port ?? 587) || username !== (settings.username ?? '') || fromAddress !== (settings.fromAddress ?? '') || password !== '')
   return <section aria-labelledby="accounts-mail-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Optional. With a server here, people can confirm a recovery address and reset a forgotten password by email." title="Email recovery (SMTP)" titleId="accounts-mail-title"
       meta={settings ? (settings.configured ? 'Configured' : 'Not configured') : undefined} />
@@ -433,5 +457,11 @@ function MailSettingsForm({ request }: { request: typeof api }) {
           onConfirm={() => void act(() => request<void>('/api/admin/mail-settings', { method: 'DELETE' }), 'Mail settings removed.', 'Mail settings could not be removed.')}>Remove</ConfirmButton>}
       </div>
     </form>
+    {settings?.configured && <form className="accounts-mail-test" onSubmit={(event) => void sendTest(event)}>
+      <label>Send a test message to<input aria-describedby="accounts-mail-test-help" autoComplete="email" disabled={testing || busy} maxLength={254} onChange={(event) => setTestTo(event.target.value)} required type="email" value={testTo} /></label>
+      <small className="muted" id="accounts-mail-test-help">Uses the saved settings{unsaved ? ', not the unsaved changes above' : ''}, and waits up to 30 seconds for the mail server’s answer.</small>
+      <FormStatus status={testStatus} />
+      <div className="form-actions"><button className="secondary-button" disabled={testing || busy || testTo.length === 0} type="submit">{testing ? 'Sending…' : 'Send test message'}</button></div>
+    </form>}
   </section>
 }

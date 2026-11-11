@@ -37,6 +37,9 @@ function createServer() {
   return {
     account: null, context: null, token: 'token-anonymous', fresh: false, generation: 0,
     emailRecovery: false,
+    recoveryEmail: null,
+    mail: { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null },
+    mailTests: [],
     log: [],
     bootstrapHttps: null,
     pendingAntiforgeryFailure: false,
@@ -114,6 +117,8 @@ async function handle(server, route, labels) {
   }
   if (pathname === '/api/auth/activate' || pathname === '/api/auth/password-reset/complete' || pathname === '/api/auth/recovery-email/verify') {
     const body = request.postDataJSON()
+    // An activation answers with the account's username; the other two with nothing.
+    if (body.capability === 'good-capability' && pathname === '/api/auth/activate') return reply({ username: 'bob' })
     return body.capability === 'good-capability' ? empty() : reply({ error: 'This link is invalid or has expired.', code: 'capability_invalid' }, 400)
   }
   if (pathname === '/api/auth/password-reset/request') return empty()
@@ -177,13 +182,13 @@ async function handle(server, route, labels) {
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
   if (pathname === '/api/push/configuration') return reply({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (pathname === '/api/notifications/state/v2') return reply(attentionPage(url))
-  if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: false })
+  if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: server.recoveryEmail !== null, recoveryEmail: server.recoveryEmail })
   if (pathname === '/api/account/profile') {
     server.account.displayName = request.postDataJSON().displayName
     return empty()
   }
   if (pathname === '/api/account/sessions' && method === 'GET') return reply([
-    { id: 'eeeeeeee-0000-4000-8000-000000000001', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: true },
+    { id: 'eeeeeeee-0000-4000-8000-000000000001', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36', current: true },
     { id: 'eeeeeeee-0000-4000-8000-000000000002', createdAt: stamp, lastInteractiveAt: stamp, absoluteExpiresAt: '2099-01-01T00:00:00Z', clientLabel: null, current: false },
   ])
   if (pathname === '/api/devices/support') return reply({ available: false, code: 'hostname_missing', reason: 'Save a hostname in Settings > HTTPS first.', https: true, httpsUrl: null, companionUrl: null, payloadProblem: null, version: null, unsigned: true, targets: [], roots: [{ generation: 1, sha256: 'a'.repeat(64) }] })
@@ -229,7 +234,21 @@ async function handle(server, route, labels) {
     return empty()
   }
   if (pathname === '/api/admin/audit') return reply(server.audit ?? [])
-  if (pathname === '/api/admin/mail-settings') return reply({ configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null })
+  if (pathname === '/api/admin/mail-settings/test') {
+    server.mailTests.push(request.postDataJSON().to)
+    // The first test meets a server that refuses the sign-in; the next is accepted.
+    return server.mailTests.length === 1
+      ? reply({ error: 'The mail server refused the username and password: 535 5.7.8 authentication failed.', code: 'mail_delivery_failed' }, 502)
+      : empty()
+  }
+  if (pathname === '/api/admin/mail-settings') {
+    if (method === 'PUT') {
+      const body = request.postDataJSON()
+      server.mail = { configured: true, host: body.host, port: body.port, username: body.username, hasPassword: body.password !== null, fromAddress: body.fromAddress }
+      return empty()
+    }
+    return reply(server.mail)
+  }
   if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
   if (pathname === '/api/goal-ledger/status') return reply({ mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null, providerReason: null, fallback: null })
   if (pathname === '/api/https') return reply({ supported: true, configured: false, hostname: null, state: 'disabled', message: null, httpsUrl: null, externalAddress: null, notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 })
@@ -316,10 +335,17 @@ try {
     await first.getByRole('button', { name: 'Forgot password?' }).click()
     await first.getByLabel('Username').fill('someone')
     await first.getByRole('button', { name: 'Send reset link' }).click()
-    await first.getByText('If that account has a verified recovery address').waitFor()
+    await first.getByText('If that account has a confirmed recovery address').waitFor()
+    assert.equal(await first.getByText('Ask the person who operates this Harness').count(), 1, 'the sent notice says where to turn without an address')
     assert.ok(server.log.some((entry) => entry.pathname === '/api/auth/password-reset/request' && entry.antiforgery === 'token-anonymous'))
+    // The name typed on one form is there on the other.
+    await first.getByRole('button', { name: 'Back to sign in' }).click()
+    assert.equal(await first.getByLabel('Username').inputValue(), 'someone')
     server.emailRecovery = false
     await first.reload()
+    // Without mail there is no self-service way back, and the page says who can help instead of offering nothing.
+    await first.getByText('Forgot your password? Ask the person who operates this Harness for a recovery link.').waitFor()
+    assert.equal(await first.getByRole('button', { name: 'Forgot password?' }).count(), 0)
   })
 
   await check('a wrong password stays generic, and login admits the account with its token and context', async () => {
@@ -573,6 +599,15 @@ try {
     await mail.getByRole('button', { name: 'Save mail settings' }).click()
     await mail.getByText('Mail settings saved.').waitFor()
     assert.deepEqual(JSON.parse(sent('/api/admin/mail-settings').at(-1).body), { host: 'mail.example', port: 587, username: null, password: null, fromAddress: 'harness@example.test' })
+    // Saved settings can be tested: the mail server's refusal is shown as it was given, and an accepted message says so.
+    await mail.getByLabel('Send a test message to').fill('alice@example.test')
+    await mail.getByRole('button', { name: 'Send test message' }).click()
+    await mail.getByRole('alert').filter({ hasText: 'The mail server refused the username and password: 535 5.7.8 authentication failed.' }).waitFor()
+    await mail.getByRole('button', { name: 'Send test message' }).click()
+    await mail.getByText('The mail server accepted a test message for alice@example.test.').waitFor()
+    assert.deepEqual(server.mailTests, ['alice@example.test', 'alice@example.test'])
+    // An active account's row says whether its owner can recover alone.
+    await active.getByText('No recovery email confirmed: a forgotten password needs the deployment operator.').waitFor()
   })
 
   await check('Delete account states that it cannot be undone as visible text, not only in the tooltip, and deletes through its route', async () => {
@@ -586,6 +621,9 @@ try {
     // A deleting account offers no second deletion, so the note goes with the button.
     await note.waitFor({ state: 'detached' })
     assert.equal(await row.getByRole('button', { name: 'Delete carol' }).count(), 0)
+    // Nor anything else the server refuses for a deleting account: sessions, role, allowlist, remote roots.
+    assert.equal(await row.getByRole('button').count(), 0)
+    assert.equal(await row.getByRole('textbox').count(), 0)
     server.managed = server.managed.map((item) => ({ ...item, state: 'active' }))
   })
 
@@ -595,7 +633,7 @@ try {
     await first.reload()
     await first.getByRole('button', { name: /^Accounts/ }).click()
     const row = first.locator('.accounts-row', { hasText: 'removed-account-id' })
-    await row.getByText('Removing its files: waiting (share_still_mounted)').waitFor()
+    await row.getByText('Removing its files: waiting, a project share is still mounted').waitFor()
     assert.equal(await row.getByRole('button').count(), 0)
     // While a row settles the list is reread, but not while the page is hidden; becoming visible rereads at once.
     const listReads = () => server.log.filter((entry) => entry.pathname === '/api/admin/accounts' && entry.method === 'GET').length
@@ -650,6 +688,10 @@ try {
     await first.getByRole('button', { name: /^Sessions/ }).click()
     await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
     await first.getByText('This browser').waitFor()
+    // A session reads as its browser and system; the recorded user agent stays available as the hover text.
+    await first.getByText('Chrome on Linux', { exact: true }).waitFor()
+    assert.match(await first.getByText('Chrome on Linux', { exact: true }).getAttribute('title'), /^Mozilla\/5\.0 /)
+    await first.getByText('Browser session', { exact: true }).waitFor()
     await first.getByRole('button', { name: 'Sign out other sessions' }).waitFor()
     assert.equal(await first.getByRole('button', { name: /Execution/ }).count(), 0)
   })
@@ -706,6 +748,20 @@ try {
       await link.close()
     })
   }
+
+  await check('an activated account is told its username, and the sign-in form that follows starts with it', async () => {
+    const link = await tab(context, 'activated')
+    await link.goto(`${origin}/#/activate/good-capability`)
+    await link.getByLabel('New password', { exact: true }).fill('bob-long-enough-password-1')
+    await link.getByLabel('Repeat it').fill('bob-long-enough-password-1')
+    await link.getByRole('button', { name: 'Activate account' }).click()
+    await link.getByText('Your password is set. Sign in with it. Your username is bob.').waitFor()
+    await link.getByRole('button', { name: 'Continue to Harness' }).click()
+    await link.getByRole('heading', { name: 'Sign in' }).waitFor()
+    assert.equal(await link.getByLabel('Username').inputValue(), 'bob')
+    assert.equal(await link.evaluate(() => document.activeElement?.getAttribute('name')), 'password', 'the password is the next thing to type')
+    await link.close()
+  })
 
   await check('#/verify-email: an already signed-in tab redeems only on request, then continues to its application', async () => {
     server.signIn(accounts.bob)

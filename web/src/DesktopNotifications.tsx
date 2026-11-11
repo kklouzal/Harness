@@ -10,6 +10,7 @@ import {
   enablePush,
   inspectPushState,
   readPushPreferences,
+  reminderDelayText,
   reconcilePushSubscription,
   updatePushPreferences,
   writePushPreferences,
@@ -119,7 +120,7 @@ export function DesktopNotificationsCard() {
     <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
     <div>
       <strong>{state === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>
-      <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder after 15 minutes. A notification only says there is something to review: opening Harness shows what, after you sign in.</p>
+      <p>Harness always shows in-app attention badges and toasts. Web Push can also notify you when this page is closed; unanswered questions receive one reminder{configuration ? ` after ${reminderDelayText(configuration.reminderSeconds)}` : ''}. A notification only says there is something to review: opening Harness shows what, after you sign in.</p>
       {state === 'unavailable' && <p className="muted">Closed-browser notifications require the configured HTTPS Harness address and a browser with Web Push support.</p>}
       {state === 'denied' && <p className="error">Notifications are blocked in this browser’s site permissions.</p>}
       {status && <p className={state === 'error' ? 'error' : 'workspace-success'} role="status">{status}</p>}

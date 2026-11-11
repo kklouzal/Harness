@@ -2,7 +2,7 @@
 // images the server authorizes per request) and the diagnostic details.
 import { useState } from 'react'
 import { Dialog } from './AppPrimitives.tsx'
-import { formatMegabytes, type FeedbackDetail } from './feedback.ts'
+import { feedbackContextRows, formatMegabytes, type FeedbackDetail } from './feedback.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 
 function Screenshots({ detail }: { detail: FeedbackDetail }) {
@@ -38,8 +38,7 @@ export function FeedbackDetailBody({ detail }: { detail: FeedbackDetail }) {
     <Screenshots detail={detail} />
     {detail.context && <details className="feedback-context-view">
       <summary>Diagnostic details</summary>
-      <dl>{Object.entries(detail.context).map(([key, value]) => <div key={key}><dt>{key}</dt>
-        <dd>{typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)}</dd></div>)}</dl>
+      <dl>{feedbackContextRows(detail.context).map(([term, value]) => <div key={term}><dt>{term}</dt><dd>{value}</dd></div>)}</dl>
     </details>}
   </>
 }

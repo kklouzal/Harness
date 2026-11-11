@@ -2,7 +2,7 @@
 // the discussion with it, and the actions Mark ready, Decline and Reopen. The curator's text is model output: it is shown as
 // text (React escapes it) and its links only when they are http(s). While curation of it is queued or running, the thread is
 // reread every few seconds.
-import { useCallback, useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import {
@@ -92,6 +92,13 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
   const [detail, setDetail] = useState<FeedbackDetail | null>(null)
   const [review, setReview] = useState<FeedbackReview | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The panel opens below the list or the overview, usually out of sight: bring it into view and move focus to it, so
+  // opening a submission visibly does something and a keyboard continues from there.
+  const panel = useRef<HTMLElement>(null)
+  useEffect(() => {
+    panel.current?.focus({ preventScroll: true })
+    panel.current?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+  }, [])
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
@@ -172,7 +179,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
   const replyPending = review?.jobs.some((job) => job.kind === 'reply' && job.state !== 'failed') ?? false
   const latestAnalysis = review ? [...review.messages].reverse().find((item) => item.analysis !== null)?.sequence ?? null : null
   const title = detail ? `${feedbackCategoryLabel(detail.summary.category)} from ${detail.summary.submitter?.displayName ?? 'an account'}` : 'Feedback'
-  return <section aria-labelledby="feedback-review-title" className={`${workspaceClasses.surface} feedback-review`}>
+  return <section aria-labelledby="feedback-review-title" className={`${workspaceClasses.surface} feedback-review`} ref={panel} tabIndex={-1}>
     <WorkspaceSurfaceHeader title={title} titleId="feedback-review-title"
       description={detail && state ? `Sent ${formatLocalDateTime(detail.summary.createdAt)} · ${reviewStateLabel(state)}` : undefined}
       actions={<button onClick={onClose} type="button">Close</button>} />

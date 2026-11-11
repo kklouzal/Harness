@@ -352,3 +352,11 @@ test('push configuration follows the server contract: available exactly when a k
     { secureContextRequired: undefined }, { enabled: false, available: undefined }])
     assert.throws(() => decodePushConfiguration({ ...configured, ...invalid }), /configuration is invalid/, JSON.stringify(invalid))
 })
+
+test('the reminder delay is stated in the unit that gives it exactly', async () => {
+  const { reminderDelayText } = await import('./notifications.ts')
+  assert.equal(reminderDelayText(900), '15 minutes')
+  assert.equal(reminderDelayText(60), '1 minute')
+  assert.equal(reminderDelayText(7200), '2 hours')
+  assert.equal(reminderDelayText(90), '90 seconds')
+})

@@ -476,3 +476,9 @@ export function decodePushConfiguration(value: unknown): PushConfiguration {
   return { available: value.available, publicKey: value.publicKey, reminderSeconds: value.reminderSeconds,
     secureContextRequired: value.secureContextRequired }
 }
+
+/** The reminder delay the server reports, in the largest unit that states it exactly. */
+export const reminderDelayText = (seconds: number): string => {
+  const [count, unit] = seconds % 3600 === 0 ? [seconds / 3600, 'hour'] : seconds % 60 === 0 ? [seconds / 60, 'minute'] : [seconds, 'second']
+  return `${count} ${unit}${count === 1 ? '' : 's'}`
+}

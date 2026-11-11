@@ -78,7 +78,35 @@ export const feedbackDraftHasContent = (draft: FeedbackDraft): boolean =>
 export const feedbackBytes = (screenshots: readonly { blob: Pick<Blob, 'size'> }[]): number =>
   screenshots.reduce((total, screenshot) => total + screenshot.blob.size, 0)
 
-export const formatMegabytes = (bytes: number): string => `${(bytes / 1_048_576).toFixed(bytes < 1_048_576 ? 2 : 1)} MB`
+/** A size against the megabyte limits. Below 0.01 MB it is given in kB, so a small image never reads as "0.00 MB". */
+export const formatMegabytes = (bytes: number): string => bytes > 0 && bytes < 10_486
+  ? `${Math.max(1, Math.round(bytes / 1024))} kB`
+  : `${(bytes / 1_048_576).toFixed(bytes < 1_048_576 ? 2 : 1)} MB`
+
+/**
+ * A stored submission's diagnostic details as the Feedback dialog named them when they were sent ("Page", "Browser", …), in
+ * that order; a field this client does not know keeps its key, after the known ones.
+ */
+export function feedbackContextRows(context: Readonly<Record<string, unknown>>): [string, string][] {
+  const plain = (value: unknown): string => typeof value === 'object' && value !== null ? JSON.stringify(value) : String(value)
+  const viewport = context.viewport as { width?: unknown; height?: unknown } | null | undefined
+  const known: Record<string, () => [string, string]> = {
+    harnessVersion: () => ['Harness version', plain(context.harnessVersion)],
+    route: () => ['Page', plain(context.route)],
+    userAgent: () => ['Browser', plain(context.userAgent)],
+    viewport: () => ['Window', typeof viewport?.width === 'number' && typeof viewport.height === 'number'
+      ? `${viewport.width} × ${viewport.height}${typeof context.devicePixelRatio === 'number' ? ` at ${context.devicePixelRatio}× pixel ratio` : ''}`
+      : plain(context.viewport)],
+    timestamp: () => ['Time', typeof context.timestamp === 'string' && Number.isFinite(Date.parse(context.timestamp))
+      ? new Date(context.timestamp).toLocaleString() : plain(context.timestamp)],
+    theme: () => ['Theme', plain(context.theme)],
+  }
+  // `view` repeats the page's first segment, and the pixel ratio is part of Window when the window is there.
+  const folded = new Set(['view', ...('viewport' in context ? ['devicePixelRatio'] : [])])
+  const rows = Object.keys(known).filter((key) => key in context).map((key) => known[key]!())
+  for (const [key, value] of Object.entries(context)) if (!(key in known) && !folded.has(key)) rows.push([key, plain(value)])
+  return rows
+}
 
 export type FeedbackFieldErrors = Partial<Record<'category' | 'body' | 'screenshots', string>>
 

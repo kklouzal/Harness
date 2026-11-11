@@ -3,7 +3,7 @@
 // sign-in that must outlive a visit to Chat (spec 9.2.3). The other panels mount only while shown, so each visit reads afresh.
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { useAccountSession } from './AccountSessionContext.ts'
-import { accountPaths, decodeOwnProfile, decodeOwnSessions, type OwnProfile, type OwnSession } from './accountApi.ts'
+import { accountPaths, decodeOwnProfile, decodeOwnSessions, sessionClientName, type OwnProfile, type OwnSession } from './accountApi.ts'
 import { ProvidersPanel } from './AccountProviders.tsx'
 import { PASSWORD_HINT } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
@@ -96,7 +96,7 @@ function ProfilePanel() {
     {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
     <DisplayNameForm current={session.user.displayName} username={session.user.username} role={session.user.role} />
     <ChangePasswordForm username={session.user.username} />
-    {session.emailRecovery && <RecoveryEmailForm confirmed={profile?.recoveryEmailConfirmed ?? false} />}
+    {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} />}
     <section className="danger-zone">
       <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
@@ -172,7 +172,8 @@ function ChangePasswordForm({ username }: { username: string }) {
   </section>
 }
 
-function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
+/** `current` is the confirmed address. A new one replaces it only once its own confirmation link is opened. */
+function RecoveryEmailForm({ current }: { current: string | null }) {
   const [email, setEmail] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
@@ -182,7 +183,8 @@ function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
     setStatus(null)
     try {
       await api<void>('/api/account/recovery-email', jsonRequest({ email }, 'PUT'))
-      setStatus({ text: 'Check that address for a confirmation link. The change applies once you open it.', failed: false })
+      setStatus({ text: `A confirmation link is on its way to ${email}. It is valid for 24 hours, and ${current ? 'your current address stays until you open it' : 'the address applies once you open it'}.`, failed: false })
+      setEmail('')
     } catch (failure) {
       setStatus({ text: failureText(failure, 'That address could not be saved.'), failed: true })
     } finally {
@@ -190,9 +192,13 @@ function RecoveryEmailForm({ confirmed }: { confirmed: boolean }) {
     }
   }
   return <section aria-labelledby="account-recovery-title" className={workspaceClasses.surface}>
-    <WorkspaceSurfaceHeader description={confirmed ? 'A confirmed address can reset your password.' : 'No address is confirmed yet, so a forgotten password needs an Administrator.'} title="Recovery email" titleId="account-recovery-title" />
+    <WorkspaceSurfaceHeader description={current
+      ? 'A reset link for a forgotten password is sent here, from Forgot password? on the sign-in page.'
+      : 'No address is confirmed yet. Until one is, a forgotten password needs the person who operates this Harness: an Administrator cannot reset it.'}
+      title="Recovery email" titleId="account-recovery-title" />
+    {current && <p className="muted">Confirmed address: <strong>{current}</strong></p>}
     <form onSubmit={(event) => void submit(event)}>
-      <label>Address<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
+      <label>{current ? 'New address' : 'Address'}<input autoComplete="email" disabled={busy} maxLength={254} onChange={(event) => setEmail(event.target.value)} required type="email" value={email} /></label>
       <FormStatus status={status} />
       <div className="form-actions"><button disabled={busy || email.length === 0} type="submit">{busy ? 'Saving…' : 'Send confirmation'}</button></div>
     </form>
@@ -240,7 +246,7 @@ function SessionsPanel() {
       <caption className="visually-hidden">Your active sessions</caption>
       <thead><tr><th scope="col">Session</th><th scope="col">Started</th><th scope="col">Last active</th><th scope="col">Ends by</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
       <tbody>{sessions.map((session) => <tr key={session.id}>
-        <td data-label="Session">{session.clientLabel ?? 'Browser session'}{session.current && <span className="status-chip reachable"> This browser</span>}</td>
+        <td data-label="Session"><span title={session.clientLabel ?? undefined}>{sessionClientName(session.clientLabel) ?? 'Browser session'}</span>{session.current && <span className="status-chip reachable"> This browser</span>}</td>
         <td data-label="Started">{formatLocalDateTime(session.createdAt)}</td>
         <td data-label="Last active">{formatLocalDateTime(session.lastInteractiveAt)}</td>
         <td data-label="Ends by">{formatLocalDateTime(session.absoluteExpiresAt)}</td>
