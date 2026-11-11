@@ -5,7 +5,8 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// Schemas 18 to 23 (and every later step: the migration runs to the current schema and the down chain starts at it,
-/// so schema 24's run announcement is applied and removed on the way) as one sequence over a schema-17 database that
+/// so schema 24's checkpoint notice column and schema 25's run announcement are applied and removed on the way, with a
+/// stop at 24 for schema 25's own down-SQL over the same rows) as one sequence over a schema-17 database that
 /// holds rows in every table the six steps touch: the
 /// release applies them in one migration to production data, while each SchemaVersion* class rehearses its own step
 /// over an almost empty database. The rows are written in schema 17's shape (after the whole down chain,
@@ -182,8 +183,26 @@ public sealed class SchemaChainSeventeenToTwentyThreePostgreSqlTests
             "UPDATE coding_checkpoints SET run_id=NULL WHERE id=@id", ("id", turn)))).SqlState);
         await ExecuteAsync(cs, "UPDATE coding_checkpoints SET run_id=@run WHERE id=@id", ("id", milestone), ("run", codingRun));
 
-        // Down the whole chain: only what schema 17 cannot hold goes (the queued message), every other row is as it was.
+        // Schemas 24 and 25 are in place over these rows: the checkpoint notice column and the run announcement.
+        const string LaterStepsSql = """
+            SELECT concat(
+                (SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='coding_checkpoints' AND column_name='noted_at'),
+                (SELECT count(*) FROM pg_trigger WHERE tgrelid='runs'::regclass AND tgname='runs_directory_activity'))
+            """;
+        Assert.Equal("11", await ScalarAsync<string>(cs, LaterStepsSql));
+
+        // Down to 24 first: schema 25's step alone goes, every row stays, and a turn is written as before.
         var beforeDown = await ScalarAsync<string>(cs, StateSql);
+        await ExecuteAsync(cs, SchemaVersionTwentyFivePostgreSqlTests.RestoreSchemaTwentyFourSql);
+        Assert.Equal(24, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
+        Assert.Equal("10", await ScalarAsync<string>(cs, LaterStepsSql));
+        Assert.Equal(beforeDown, await ScalarAsync<string>(cs, StateSql));
+        await ExecuteAsync(cs, "INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(gen_random_uuid(),@owner,@job_conversation,'cancelled')",
+            ("owner", owner), ("job_conversation", jobConversation));
+
+        // Down the rest of the chain (it starts with schema 25's step again, which finds nothing left to remove): only
+        // what schema 17 cannot hold goes (the queued message), every other row is as it was.
+        beforeDown = await ScalarAsync<string>(cs, StateSql);
         await ExecuteAsync(cs, SchemaVersionEighteenPostgreSqlTests.RestoreSchemaSeventeenSql);
         Assert.Equal(17, await ScalarAsync<int>(cs, "SELECT version FROM harness_schema_version"));
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE request_id='queued-after'"));
