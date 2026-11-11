@@ -4,7 +4,7 @@ import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isLiveSubagent, isSubagentList, teamBudgetLabel, isSubagentTool, mainStatus,
-  subagentBranchLabel, subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
+  subagentBranchLabel, subagentConversationTitle, subagentEndReason, subagentReportIds, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel, type Subagent,
 } from './subagents.ts'
 import { decodeSubagentSettings, subagentSettingsError } from './subagentSettings.ts'
 import {
@@ -324,4 +324,16 @@ test('the team list carries the turn\'s token use against a set budget, and says
     assert.equal(isSubagentList(list(bad), parent), false, JSON.stringify(bad))
   assert.deepEqual(teamBudgetLabel({ used: 49_000, budget: 50_000 }), { text: 'turn budget 49k / 50k tok', exhausted: false })
   assert.deepEqual(teamBudgetLabel({ used: 51_200, budget: 50_000 }), { text: 'turn budget 51.2k / 50k tok', exhausted: true })
+})
+
+test('an ended member says in a few words why it stopped, when the server gave a known reason', () => {
+  const ended = (status: Subagent['status'], error: string | null) => subagentEndReason({ status, error })
+  assert.equal(ended('cancelled', 'Stopped by the user.'), 'stopped by you')
+  assert.equal(ended('cancelled', "Stopped: the team's token budget for this turn is used up."), 'token budget used up')
+  assert.equal(ended('cancelled', 'Subagent activation exceeded its time limit.'), 'time limit')
+  assert.equal(ended('cancelled', 'Cancelled by its parent.'), 'by its parent')
+  assert.equal(ended('cancelled', 'Parent run failed, was cancelled, or its execution authority was revoked.'), 'its parent stopped')
+  assert.equal(ended('failed', 'Provider returned HTTP 500.'), null)
+  assert.equal(ended('cancelled', null), null)
+  assert.equal(ended('finished', 'Stopped by the user.'), null)
 })

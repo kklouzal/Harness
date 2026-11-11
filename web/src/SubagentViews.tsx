@@ -28,7 +28,7 @@ import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
+  childRunStatus, isLiveSubagent, subagentBranchLabel, subagentEndReason, subagentStatusDescription, subagentStatusLabel, subagentTree, tokenCountLabel,
   teamBudgetLabel, waitingForLabel, type MainStatus, type Subagent, type SubagentStatus, type TeamTokenUse,
 } from './subagents.ts'
 import { TeamMessages } from './TeamMessages.tsx'
@@ -134,7 +134,9 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
         : <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
         {entries.map(entry => {
           const member = entry.member
-          const description = subagentStatusDescription(entry.status, member?.subagent ?? null)
+          // An ended member's status carries why it stopped: the server's reason as its title, and in a few words when known.
+          const description = subagentStatusDescription(entry.status, member?.subagent ?? null) ?? member?.subagent.error ?? undefined
+          const endReason = member ? subagentEndReason(member.subagent) : null
           const parent = member?.subagent.parentHandle ?? null
           return <button
             aria-current={entry.key === selectedKey ? 'true' : undefined}
@@ -153,6 +155,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
               {parent !== null && <span className={`subagent-parent${member?.orphanOf ? ' orphan' : ''}`}> · under {parent}</span>}</span>
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}
               {member?.subagent.waitingFor && <span className="subagent-waiting-for"> · {waitingForLabel(member.subagent.waitingFor)}</span>}
+              {endReason && <span className="subagent-waiting-for"> · {endReason}</span>}
               {entry.retiresAt && <span className="subagent-retires"> · retires {retirementTime(entry.retiresAt)}</span>}
               {entry.branch && <span className={`subagent-branch${entry.branch.unmerged ? ' unmerged' : ''}`}
                 title={`Own worktree on branch ${entry.branch.name}${entry.branch.unmerged ? '; not merged into the main branch yet' : ''}`}>

@@ -1481,6 +1481,10 @@ try {
       const sync = bar.getByRole('button', { name: 'Sync with main' })
       assert.equal(await sync.isDisabled(), true)
       assert.equal(await sync.getAttribute('title'), 'Plan mode changes no files: switch to Build to bring in main.')
+      // The reason is also a line of the bar (a disabled button's title reaches neither touch nor keyboard), named as the button's description.
+      const hint = bar.locator('.coding-bar-hint', { hasText: 'Plan mode changes no files: switch to Build to bring in main.' })
+      await hint.waitFor()
+      assert.equal(await sync.getAttribute('aria-describedby'), await hint.getAttribute('id'))
     })
     await check('the plan file opens from the header', async () => {
       await bar.getByRole('button', { name: 'Plan file' }).click()
@@ -2616,6 +2620,21 @@ try {
       await subagentEvents(page, childConversations.running)
       await emitState(childConversations.running, agentA)
       await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+    })
+    await check('subagents: an ended member says in the list why it stopped', async () => {
+      const original = state.subagents[plain].items[2]
+      for (const [error, status, words] of [['Stopped by the user.', 'cancelled', 'stopped by you'],
+        ["Stopped: the team's token budget for this turn is used up.", 'cancelled', 'token budget used up'],
+        ['Subagent activation exceeded its time limit.', 'cancelled', 'time limit'], ['Provider returned HTTP 500.', 'failed', null]]) {
+        state.subagents[plain].items[2] = { ...original, status, error }
+        await emitState(plain, agentA)
+        const ended = entry(page, 'Lexer tests').locator('.subagent-status')
+        await page.waitForFunction(([title]) => document.querySelector('.subagent-entry.finished .subagent-status')?.getAttribute('title') === title, [error])
+        assert.match(await ended.textContent(), words ? new RegExp(`^${status === 'failed' ? 'Failed' : 'Cancelled'} · ${words} · retires`) : /^Failed · retires/)
+      }
+      state.subagents[plain].items[2] = original
+      await emitState(plain, agentA)
+      await page.waitForFunction(() => document.querySelector('.subagent-entry.finished .subagent-status')?.getAttribute('title') === null)
     })
     await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
       const match = `/conversations/${childConversations.running}/events`

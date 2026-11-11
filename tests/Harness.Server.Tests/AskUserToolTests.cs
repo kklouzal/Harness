@@ -5,6 +5,31 @@ namespace Harness.Server.Tests;
 
 public sealed class AskUserToolTests
 {
+    // A channel has no Switch to Build control: its card for a Build-mode request says how to switch, and any other
+    // question, or one with no room left, is shown as asked.
+    [Fact]
+    public void AChannelShowsHowToSwitchForABuildModeRequestOnly()
+    {
+        var id = Guid.NewGuid();
+        AskUserTool.Arguments Parse(string prompt, bool intent)
+        {
+            var json = JsonSerializer.Serialize(new Dictionary<string, object?>
+            {
+                ["prompt"] = prompt,
+                ["choices"] = new[] { new { label = "Switch to Build" }, new { label = "Keep planning" } },
+                ["intent"] = intent ? AskUserTool.RequestBuildModeIntent : null,
+            }.Where(entry => entry.Value is not null).ToDictionary());
+            Assert.True(AskUserTool.TryParseArguments(json, out var arguments, out var error), error);
+            return arguments!;
+        }
+        Assert.Equal("The plan is ready. Switch to Build?\n\n" + AskUserTool.ChannelBuildModeHint,
+            AskUserTool.ToChannelQuestion(id, Parse("The plan is ready. Switch to Build?", true)).Prompt);
+        Assert.Equal("Which one?", AskUserTool.ToChannelQuestion(id, Parse("Which one?", false)).Prompt);
+        var full = new string('x', ChannelPresentationContract.MaxQuestionPromptCharacters);
+        Assert.Equal(full, AskUserTool.ToChannelQuestion(id, Parse(full, true)).Prompt);
+        Assert.Equal("The plan is ready. Switch to Build?", AskUserTool.ToQuestion(id, Parse("The plan is ready. Switch to Build?", true)).Prompt);
+    }
+
     [Fact]
     public void ParsesBoundedQuestionAndBuildsProviderNeutralFallback()
     {
