@@ -1824,167 +1824,88 @@ internal sealed partial class MemoryMaintenanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
-    internal async Task<MaintenanceStatus> GetStatusAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        CancellationToken cancellationToken = default)
-    {
-        var sql = $"""
-            SELECT EXISTS (SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id);
-            SELECT
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               WHERE page.owner_user_id = @owner_user_id AND page.agent_id = @agent_id),
-              (SELECT count(*) FROM messages message
-               JOIN conversations conversation
-                 ON conversation.id = message.conversation_id
-                AND conversation.owner_user_id = message.owner_user_id
-               LEFT JOIN runs run ON run.id = message.run_id
-               WHERE message.owner_user_id = @owner_user_id
-                 AND conversation.agent_id = @agent_id
-                 AND message.role IN ('user','assistant')
-                 AND {TranscriptVisibility.MessageSql("message")}
-                 AND {DreamMessageEligibleSql("message", "run", "'infinity'::timestamptz")}
-                 AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                     WHERE receipt.source_message_id = message.id AND receipt.stage=3
-                       AND receipt.projection_version=@projection_version)),
-              (SELECT max(completed_at) FROM memory_maintenance_runs
-               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-                 AND kind = 'dream' AND status = 'succeeded'),
-              (SELECT max(completed_at) FROM memory_maintenance_runs
-               WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-                 AND kind = 'consolidate' AND status = 'succeeded'),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.stage_three_completed_at IS NULL),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.stage_three_completed_at IS NULL
-                 AND page.available_at > clock_timestamp()),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
-              (SELECT count(DISTINCT conversation_id)
-               FROM memory_maintenance_runs active
-               WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
-                 AND active.kind='dream' AND active.conversation_id IS NOT NULL
-                 AND active.status IN ('pending','processing')),
-              (SELECT count(DISTINCT receipt.source_message_id) FROM memory_dream_receipts receipt
-               WHERE receipt.owner_user_id=@owner_user_id AND receipt.agent_id=@agent_id
-                 AND receipt.outcome='unprocessable'),
-              (SELECT count(*) FROM memory_write_candidates pending
-               WHERE pending.owner_user_id=@owner_user_id AND pending.agent_id=@agent_id
-                 AND pending.status IN ('pending','processing')) >= @candidate_hold,
-              (SELECT count(*) FROM memory_index_jobs job
-               JOIN messages message ON message.id=job.source_message_id
-               JOIN conversations conversation ON conversation.id=message.conversation_id
-               WHERE conversation.owner_user_id=@owner_user_id AND conversation.agent_id=@agent_id
-                 AND job.quarantined_at IS NOT NULL);
-            SELECT DISTINCT ON (kind)
-                   kind, conversation_id, status, cutoff_at, provider_calls, processed_count, skipped_count,
-                   attempts, available_at, last_error, created_at, updated_at, completed_at,
-                   target_revision, target_page_count, provider_call_limit, database_pages,
-                   candidate_count, ambiguous_count, chunk_count,
-                   consolidation_complete, embedding_unavailable
-            FROM memory_maintenance_runs
-            WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
-            ORDER BY kind, created_at DESC, id DESC;
-            SELECT conversation.id, conversation.title,
-              (SELECT count(*) FROM messages message
-               LEFT JOIN runs source_run ON source_run.id=message.run_id
-               WHERE message.owner_user_id=@owner_user_id
-                 AND message.conversation_id=conversation.id
-                 AND message.role IN ('user','assistant')
-                 AND {TranscriptVisibility.MessageSql("message")}
-                 AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
-                 AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                   WHERE receipt.source_message_id=message.id AND receipt.stage=3
-                     AND receipt.projection_version=@projection_version)),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id
-                 AND page.conversation_id=conversation.id
-                 AND page.stage_three_completed_at IS NULL),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id
-                 AND page.conversation_id=conversation.id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id
-                 AND page.conversation_id=conversation.id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
-              (SELECT count(*) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id
-                 AND page.conversation_id=conversation.id
-                 AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
-              (SELECT min(page.available_at) FROM memory_dream_pages page
-               WHERE page.owner_user_id=@owner_user_id
-                 AND page.conversation_id=conversation.id
-                 AND page.stage_three_completed_at IS NULL),
-              (SELECT max(dream.completed_at) FROM memory_maintenance_runs dream
-               WHERE dream.owner_user_id=@owner_user_id
-                 AND dream.conversation_id=conversation.id
-                 AND dream.kind='dream' AND dream.status='succeeded'),
-              (SELECT active.status FROM memory_maintenance_runs active
-               WHERE active.owner_user_id=@owner_user_id
-                 AND active.conversation_id=conversation.id
-                 AND active.kind='dream' AND active.status IN ('pending','processing')
-               ORDER BY active.created_at DESC, active.id DESC LIMIT 1),
-              fresh.messages, fresh.first_complete_at + @message_age,
-              latest.status, latest.last_error, COALESCE(latest.completed_at, latest.updated_at),
-              schedule.last_assessment_at, schedule.last_failure_at
+    // One round trip for the whole maintenance status (GetStatusAsync).
+    internal static readonly string StatusSql = $"""
+        SELECT EXISTS (SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id);
+        SELECT
+          (SELECT count(*) FROM agent_memory_wiki_pages page
+           WHERE page.owner_user_id = @owner_user_id AND page.agent_id = @agent_id),
+          -- The backlog is summed from the transcript statement's one pass over the messages.
+          0::bigint,
+          (SELECT max(completed_at) FROM memory_maintenance_runs
+           WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+             AND kind = 'dream' AND status = 'succeeded'),
+          (SELECT max(completed_at) FROM memory_maintenance_runs
+           WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+             AND kind = 'consolidate' AND status = 'succeeded'),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.stage_three_completed_at IS NULL),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.stage_three_completed_at IS NULL
+             AND page.available_at > clock_timestamp()),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
+          (SELECT count(DISTINCT conversation_id)
+           FROM memory_maintenance_runs active
+           WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
+             AND active.kind='dream' AND active.conversation_id IS NOT NULL
+             AND active.status IN ('pending','processing')),
+          (SELECT count(DISTINCT receipt.source_message_id) FROM memory_dream_receipts receipt
+           WHERE receipt.owner_user_id=@owner_user_id AND receipt.agent_id=@agent_id
+             AND receipt.outcome='unprocessable'),
+          (SELECT count(*) FROM memory_write_candidates pending
+           WHERE pending.owner_user_id=@owner_user_id AND pending.agent_id=@agent_id
+             AND pending.status IN ('pending','processing')) >= @candidate_hold,
+          (SELECT count(*) FROM memory_index_jobs job
+           JOIN messages message ON message.id=job.source_message_id
+           JOIN conversations conversation ON conversation.id=message.conversation_id
+           WHERE conversation.owner_user_id=@owner_user_id AND conversation.agent_id=@agent_id
+             AND job.quarantined_at IS NOT NULL);
+        SELECT DISTINCT ON (kind)
+               kind, conversation_id, status, cutoff_at, provider_calls, processed_count, skipped_count,
+               attempts, available_at, last_error, created_at, updated_at, completed_at,
+               target_revision, target_page_count, provider_call_limit, database_pages,
+               candidate_count, ambiguous_count, chunk_count,
+               consolidation_complete, embedding_unavailable
+        FROM memory_maintenance_runs
+        WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+        ORDER BY kind, created_at DESC, id DESC;
+        -- One pass over the agent's completed turns that the third review has not recorded gives each
+        -- conversation's backlog (the three former per-conversation walks of the same messages were this
+        -- one). The listed page of conversations is cut before the per-conversation reads below.
+        WITH pending AS MATERIALIZED (
+            SELECT message.conversation_id, count(*) AS backlog
+            FROM messages message
+            JOIN conversations scoped
+              ON scoped.id=message.conversation_id AND scoped.owner_user_id=message.owner_user_id
+            LEFT JOIN runs source_run ON source_run.id=message.run_id
+            WHERE message.owner_user_id=@owner_user_id
+              AND scoped.agent_id=@agent_id
+              AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
+              AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                WHERE receipt.source_message_id=message.id AND receipt.stage=3
+                  AND receipt.projection_version=@projection_version)
+            GROUP BY message.conversation_id
+        ), listed AS MATERIALIZED (
+            SELECT conversation.id, conversation.title, COALESCE(pending.backlog, 0) AS backlog,
+                   -- Every conversation with backlog qualifies before the limit, so this is the agent's backlog.
+                   COALESCE(sum(pending.backlog) OVER (), 0)::bigint AS agent_backlog
             FROM conversations conversation
-            -- Completed turns that no Dream page or first review holds yet: the evidence the
-            -- scheduler's message check finds, each eligible one message age after its turn.
-            LEFT JOIN LATERAL (
-                SELECT count(*) AS messages,
-                       min(GREATEST(message.created_at,
-                           COALESCE(source_run.completed_at, message.created_at))) AS first_complete_at
-                FROM messages message
-                LEFT JOIN runs source_run ON source_run.id=message.run_id
-                WHERE message.owner_user_id=@owner_user_id
-                  AND message.conversation_id=conversation.id
-                  AND message.role IN ('user','assistant')
-                  AND {TranscriptVisibility.MessageSql("message")}
-                  AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
-                  AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
-                      WHERE item.source_message_id=message.id)
-                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                      WHERE receipt.source_message_id=message.id AND receipt.stage=1)
-            ) fresh ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT run.status, run.last_error, run.completed_at, run.updated_at
-                FROM memory_maintenance_runs run
-                WHERE run.owner_user_id=@owner_user_id AND run.conversation_id=conversation.id
-                  AND run.kind='dream'
-                ORDER BY run.created_at DESC, run.id DESC LIMIT 1
-            ) latest ON TRUE
-            -- The scheduler's daily gates (EnsureDueRunsAsync).
-            LEFT JOIN LATERAL (
-                SELECT max(previous.cutoff_at) FILTER (
-                         WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
-                       max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
-                         WHERE previous.status='failed') AS last_failure_at
-                FROM memory_maintenance_runs previous
-                WHERE previous.owner_user_id=@owner_user_id AND previous.conversation_id=conversation.id
-                  AND previous.kind='dream'
-            ) schedule ON TRUE
+            LEFT JOIN pending ON pending.conversation_id=conversation.id
             WHERE conversation.owner_user_id=@owner_user_id
               AND conversation.agent_id=@agent_id
-              AND (EXISTS (SELECT 1 FROM messages message
-                    LEFT JOIN runs source_run ON source_run.id=message.run_id
-                    WHERE message.owner_user_id=@owner_user_id
-                      AND message.conversation_id=conversation.id
-                      AND message.role IN ('user','assistant')
-                      AND {TranscriptVisibility.MessageSql("message")}
-                      AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
-                      AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
-                        WHERE receipt.source_message_id=message.id AND receipt.stage=3
-                          AND receipt.projection_version=@projection_version))
+              AND (pending.conversation_id IS NOT NULL
                 OR EXISTS (SELECT 1 FROM memory_dream_pages page
                     WHERE page.owner_user_id=@owner_user_id
                       AND page.conversation_id=conversation.id
@@ -1994,50 +1915,128 @@ internal sealed partial class MemoryMaintenanceStore
                       AND active.conversation_id=conversation.id
                       AND active.kind='dream' AND active.status IN ('pending','processing')))
             ORDER BY conversation.title, conversation.id
-            LIMIT @transcript_limit + 1;
-            SELECT COALESCE(state.current_revision, 0),
-                   COALESCE(state.last_consolidated_revision, 0),
-                   state.last_full_sweep_at,
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND (indexed.page_id IS NULL OR indexed.indexed_revision <> page.revision)),
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND (indexed.page_id IS NULL
-                   OR indexed.last_reviewed_revision < page.revision
-                   OR indexed.last_reviewed_at IS NULL
-                   OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND indexed.indexed_revision=page.revision
-                 AND indexed.embedding_revision=page.revision),
-              (SELECT count(*) FROM memory_consolidation_page_state indexed
-               WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
-                 AND indexed.chunk_offset > 0),
-              (SELECT min(COALESCE(indexed.last_reviewed_at, page.created_at))
-               FROM agent_memory_wiki_pages page
-               LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND (indexed.page_id IS NULL
-                   OR indexed.last_reviewed_revision < page.revision
-                   OR indexed.last_reviewed_at IS NULL
-                   OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
-              (SELECT count(*) FROM agent_memory_wiki_pages page
-               WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
-                 AND page.updated_at >= clock_timestamp() - interval '7 days'),
-              (SELECT count(*) FROM memory_consolidation_page_state indexed
-               WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
-                 AND indexed.last_reviewed_at >= clock_timestamp() - interval '7 days')
-            FROM (SELECT 1) singleton
-            LEFT JOIN agent_memory_wiki_state state
-              ON state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id;
-            """;
+            LIMIT @transcript_limit + 1
+        )
+        SELECT conversation.id, conversation.title, conversation.backlog,
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id
+             AND page.conversation_id=conversation.id
+             AND page.stage_three_completed_at IS NULL),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id
+             AND page.conversation_id=conversation.id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=1),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id
+             AND page.conversation_id=conversation.id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=2),
+          (SELECT count(*) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id
+             AND page.conversation_id=conversation.id
+             AND page.stage_three_completed_at IS NULL AND page.current_stage=3),
+          (SELECT min(page.available_at) FROM memory_dream_pages page
+           WHERE page.owner_user_id=@owner_user_id
+             AND page.conversation_id=conversation.id
+             AND page.stage_three_completed_at IS NULL),
+          (SELECT max(dream.completed_at) FROM memory_maintenance_runs dream
+           WHERE dream.owner_user_id=@owner_user_id
+             AND dream.conversation_id=conversation.id
+             AND dream.kind='dream' AND dream.status='succeeded'),
+          (SELECT active.status FROM memory_maintenance_runs active
+           WHERE active.owner_user_id=@owner_user_id
+             AND active.conversation_id=conversation.id
+             AND active.kind='dream' AND active.status IN ('pending','processing')
+           ORDER BY active.created_at DESC, active.id DESC LIMIT 1),
+          fresh.messages, fresh.first_complete_at + @message_age,
+          latest.status, latest.last_error, COALESCE(latest.completed_at, latest.updated_at),
+          schedule.last_assessment_at, schedule.last_failure_at,
+          conversation.agent_backlog
+        FROM listed conversation
+        -- Completed turns that no Dream page or first review holds yet: the evidence the
+        -- scheduler's message check finds, each eligible one message age after its turn.
+        LEFT JOIN LATERAL (
+            SELECT count(*) AS messages,
+                   min(GREATEST(message.created_at,
+                       COALESCE(source_run.completed_at, message.created_at))) AS first_complete_at
+            FROM messages message
+            LEFT JOIN runs source_run ON source_run.id=message.run_id
+            WHERE message.owner_user_id=@owner_user_id
+              AND message.conversation_id=conversation.id
+              AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
+              AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
+                  WHERE item.source_message_id=message.id)
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                  WHERE receipt.source_message_id=message.id AND receipt.stage=1)
+        ) fresh ON TRUE
+        LEFT JOIN LATERAL (
+            SELECT run.status, run.last_error, run.completed_at, run.updated_at
+            FROM memory_maintenance_runs run
+            WHERE run.owner_user_id=@owner_user_id AND run.conversation_id=conversation.id
+              AND run.kind='dream'
+            ORDER BY run.created_at DESC, run.id DESC LIMIT 1
+        ) latest ON TRUE
+        -- The scheduler's daily gates (EnsureDueRunsAsync).
+        LEFT JOIN LATERAL (
+            SELECT max(previous.cutoff_at) FILTER (
+                     WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
+                   max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
+                     WHERE previous.status='failed') AS last_failure_at
+            FROM memory_maintenance_runs previous
+            WHERE previous.owner_user_id=@owner_user_id AND previous.conversation_id=conversation.id
+              AND previous.kind='dream'
+        ) schedule ON TRUE
+        ORDER BY conversation.title, conversation.id;
+        SELECT COALESCE(state.current_revision, 0),
+               COALESCE(state.last_consolidated_revision, 0),
+               state.last_full_sweep_at,
+          (SELECT count(*) FROM agent_memory_wiki_pages page
+           LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND (indexed.page_id IS NULL OR indexed.indexed_revision <> page.revision)),
+          (SELECT count(*) FROM agent_memory_wiki_pages page
+           LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND (indexed.page_id IS NULL
+               OR indexed.last_reviewed_revision < page.revision
+               OR indexed.last_reviewed_at IS NULL
+               OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
+          (SELECT count(*) FROM agent_memory_wiki_pages page
+           JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND indexed.indexed_revision=page.revision
+             AND indexed.embedding_revision=page.revision),
+          (SELECT count(*) FROM memory_consolidation_page_state indexed
+           WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
+             AND indexed.chunk_offset > 0),
+          (SELECT min(COALESCE(indexed.last_reviewed_at, page.created_at))
+           FROM agent_memory_wiki_pages page
+           LEFT JOIN memory_consolidation_page_state indexed ON indexed.page_id=page.id
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND (indexed.page_id IS NULL
+               OR indexed.last_reviewed_revision < page.revision
+               OR indexed.last_reviewed_at IS NULL
+               OR indexed.last_reviewed_at <= clock_timestamp() - @assurance_interval)),
+          (SELECT count(*) FROM agent_memory_wiki_pages page
+           WHERE page.owner_user_id=@owner_user_id AND page.agent_id=@agent_id
+             AND page.updated_at >= clock_timestamp() - interval '7 days'),
+          (SELECT count(*) FROM memory_consolidation_page_state indexed
+           WHERE indexed.owner_user_id=@owner_user_id AND indexed.agent_id=@agent_id
+             AND indexed.last_reviewed_at >= clock_timestamp() - interval '7 days')
+        FROM (SELECT 1) singleton
+        LEFT JOIN agent_memory_wiki_state state
+          ON state.owner_user_id=@owner_user_id AND state.agent_id=@agent_id;
+        """;
+
+    internal async Task<MaintenanceStatus> GetStatusAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        CancellationToken cancellationToken = default)
+    {
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(StatusSql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
@@ -2084,6 +2083,7 @@ internal sealed partial class MemoryMaintenanceStore
         await reader.NextResultAsync(cancellationToken);
         var transcripts = new List<DreamTranscriptStatus>();
         while (await reader.ReadAsync(cancellationToken))
+        {
             transcripts.Add(new DreamTranscriptStatus(
                 reader.GetGuid(0), reader.GetString(1), reader.GetInt64(2),
                 reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5),
@@ -2097,6 +2097,8 @@ internal sealed partial class MemoryMaintenanceStore
                 reader.IsDBNull(14) ? null : reader.GetDateTime(14),
                 reader.IsDBNull(15) ? null : reader.GetDateTime(15),
                 reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
+            backlog = reader.GetInt64(17);
+        }
         var transcriptsTruncated = transcripts.Count > MaxStatusTranscripts;
         if (transcriptsTruncated) transcripts.RemoveAt(transcripts.Count - 1);
         await reader.NextResultAsync(cancellationToken);
