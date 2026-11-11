@@ -1020,14 +1020,16 @@ export function App({ session }: { session: AccountSession }) {
   // The provider may have been added, chosen or signed in to in another view (Settings, Account) or by someone else:
   // each return to Chat while a provider hint shows reads again, so the hint leaves without a reload. A change of the
   // provider list rereads the status too, in either direction (the default was removed, or the first one was added).
+  // A reread that returns the same list (each entry to Settings reads it) is no change.
   const providerHintShown = chatSetup === 'provider' || chatSetup === 'provider-choice'
+  const providerListKey = useMemo(() => JSON.stringify(providers), [providers])
   const providerListReadsRef = useRef(0)
   useEffect(() => {
     if (!providersLoaded) return
     providerListReadsRef.current += 1
     // The first list arrives beside the bootstrap's own status read.
     if (providerListReadsRef.current > 1) refreshProviderStatus()
-  }, [providers, providersLoaded, refreshProviderStatus])
+  }, [providerListKey, providersLoaded, refreshProviderStatus])
   useEffect(() => {
     if (activeView !== 'chat' || !providerHintShown) return
     refreshProviderStatus()

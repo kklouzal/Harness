@@ -121,13 +121,13 @@ export function MemoryWikiPanel({
         </WorkspaceRail>
       )}
     >
-      <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory wiki page'}>
+      <WorkspaceContent label={statusShown ? 'Memory status' : 'Memory Wiki page'}>
         {statusShown && selectedAgent
           ? <MemoryStatusPage agent={selectedAgent} openConversation={openConversation} openPage={navigateWikiLink} refresh={refreshMaintenance} request={api}
             status={wikiMaintenance} unavailable={wikiMaintenanceUnavailable} />
           : <>
         {wikiError && <p className="error wiki-error" role="alert">{wikiError}</p>}
-        {wikiPageLoading && <WorkspaceEmptyState><p className="muted" role="status">Loading wiki page…</p></WorkspaceEmptyState>}
+        {wikiPageLoading && <WorkspaceEmptyState><p className="muted" role="status">Loading Wiki page…</p></WorkspaceEmptyState>}
         {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
         {!wikiPageLoading && selectedWikiPage && selectedAgent && <>
           <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${formatDateTime(selectedWikiPage.updatedAt)}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
@@ -157,7 +157,7 @@ export function MemoryWikiPanel({
           </WorkspaceEmptyState>
           : <WorkspaceEmptyState
             description={selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
-            title={selectedAgent ? 'No wiki page selected' : loadingAgents ? 'Loading agents…' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
+            title={selectedAgent ? 'No Wiki page selected' : loadingAgents ? 'Loading agents…' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
           </>}
       </WorkspaceContent>
     </WorkspaceFrame>

@@ -165,9 +165,15 @@ export function cronDeliveryText(run: CronRunDelivery & { status: string }, deli
 
 const lowerFirst = (text: string) => text.charAt(0).toLowerCase() + text.slice(1)
 
-/** "9:00" / "18:30" for a stored "HH:mm": the hour without its leading zero, as the schedule text says it. */
+/** A stored "HH:mm" in the browser's own clock style, as every other time is shown ("9:00 AM", "18:30"). */
 function calendarTime(localTime: string): string {
-  return `${Number(localTime.slice(0, 2))}${localTime.slice(2)}`
+  return calendarTimeFormat.format(Date.UTC(2000, 0, 1, Number(localTime.slice(0, 2)), Number(localTime.slice(3, 5))))
+}
+const calendarTimeFormat = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' })
+
+/** "day", "hour", "minute" for exactly one of them, else the compact duration ("2h 30m"). */
+function cadenceInterval(seconds: number): string {
+  return seconds === 86_400 ? 'day' : seconds === 3_600 ? 'hour' : seconds === 60 ? 'minute' : formatCronDuration(seconds)
 }
 
 /** "Weekdays", "Every day", "Mon, Wed, Fri". */
@@ -178,10 +184,10 @@ export function cronDaysText(weekdays: number): string {
   return CRON_DAY_NAMES.filter((_, index) => (weekdays & (1 << index)) !== 0).join(', ')
 }
 
-/** A job's cadence in words: "Every 30m", "Weekdays at 9:00", "One-shot". */
+/** A job's cadence in words: "Every day", "Every 30m", "Weekdays at 9:00 AM", "One-shot". */
 export function cronCadenceText(job: Pick<CronJob, 'oneShot' | 'intervalSeconds' | 'localTime' | 'weekdays'>): string {
   if (job.oneShot) return 'One-shot'
-  return job.localTime && job.weekdays ? `${cronDaysText(job.weekdays)} at ${calendarTime(job.localTime)}` : `Every ${formatCronDuration(job.intervalSeconds)}`
+  return job.localTime && job.weekdays ? `${cronDaysText(job.weekdays)} at ${calendarTime(job.localTime)}` : `Every ${cadenceInterval(job.intervalSeconds)}`
 }
 
 export function decodeCronJobs(value: unknown, agentId: string): CronJob[] {

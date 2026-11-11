@@ -219,7 +219,7 @@ try {
   await page.getByText('Each agent has its own Wiki. Create an agent in Agents first.',{exact:true}).waitFor()
   await page.getByRole('navigation',{name:'Wiki topics'}).getByText('No agents yet.',{exact:true}).waitFor()
   const emptyText=await page.locator('[data-view="memory-wiki"]').innerText()
-  assert.doesNotMatch(emptyText,/Select an agent|Choose a page|No wiki page selected/)
+  assert.doesNotMatch(emptyText,/Select an agent|Choose a page|No Wiki page selected/)
   assert.equal(await page.getByRole('button',{name:/^Memory status/}).count(),0)
   checks.push('With no agents the Wiki rail and content agree: there are no agents yet')
   assert.deepEqual(errors, [])

@@ -177,11 +177,11 @@ test('a job whose provider cannot serve it is on hold, and that is not polled as
 
 test('a list row gives cadence, next run and context mode', () => {
   const next = () => 'Nov 11, 9:00 AM'
-  assert.equal(cronScheduleSummary(scheduled, next), 'Every 1d · next Nov 11, 9:00 AM · continuous')
+  assert.equal(cronScheduleSummary(scheduled, next), 'Every day · next Nov 11, 9:00 AM · continuous')
   assert.equal(cronScheduleSummary({ ...scheduled, isolated: true, oneShot: true }, next), 'One-shot · next Nov 11, 9:00 AM · isolated')
   assert.equal(cronScheduleSummary({ ...scheduled, oneShot: true, oneShotAdmitted: true }, next), 'One-shot · no further runs · continuous')
-  assert.equal(cronScheduleSummary({ ...scheduled, held: 'provider' }, next), 'Every 1d · continuous')
-  assert.equal(cronScheduleSummary({ ...scheduled, lastRun: { ...ended, status: 'running', completedAt: null } }, next), 'Every 1d · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, held: 'provider' }, next), 'Every day · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, lastRun: { ...ended, status: 'running', completedAt: null } }, next), 'Every day · continuous')
 })
 
 test('the next-run field is a local time that must be a future instant within the longest cadence', () => {
@@ -226,18 +226,22 @@ test('a paused job says so in place of its next run and is not polled as about t
   assert.equal(cronJobStatus({ ...paused, lastRun: ended }), 'Paused')
   assert.equal(cronJobStatus({ ...paused, lastRun: { ...ended, status: 'running', completedAt: null } }), 'Running')
   assert.equal(cronNextRunText(paused, () => 'never shown'), 'Paused: no runs until it is resumed')
-  assert.equal(cronScheduleSummary(paused, () => 'never shown'), 'Every 1d · continuous')
+  assert.equal(cronScheduleSummary(paused, () => 'never shown'), 'Every day · continuous')
   assert.equal(cronJobIsSettling({ ...paused, pending: true }), false)
 })
 
 test('a calendar schedule reads as days and a time of day', () => {
-  assert.equal(cronCadenceText({ ...scheduled, localTime: '09:00', weekdays: 31 }), 'Weekdays at 9:00')
-  assert.equal(cronCadenceText({ ...scheduled, localTime: '18:30', weekdays: 127 }), 'Every day at 18:30')
-  assert.equal(cronCadenceText({ ...scheduled, localTime: '07:05', weekdays: 21 }), 'Mon, Wed, Fri at 7:05')
+  // The time of day in the browser's own clock style, as the next run beside it.
+  const clock = (hour: number, minute: number) => new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(Date.UTC(2000, 0, 1, hour, minute))
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '09:00', weekdays: 31 }), `Weekdays at ${clock(9, 0)}`)
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '18:30', weekdays: 127 }), `Every day at ${clock(18, 30)}`)
+  assert.equal(cronCadenceText({ ...scheduled, intervalSeconds: 3_600 }), 'Every hour')
+  assert.equal(cronCadenceText({ ...scheduled, intervalSeconds: 5_400 }), 'Every 1h 30m')
+  assert.equal(cronCadenceText({ ...scheduled, localTime: '07:05', weekdays: 21 }), `Mon, Wed, Fri at ${clock(7, 5)}`)
   assert.equal(cronCadenceText({ ...scheduled, localTime: '09:00', weekdays: 31, oneShot: true }), 'One-shot')
   assert.equal(cronDaysText(96), 'Weekends')
   assert.equal(cronDaysText(64), 'Sun')
-  assert.equal(cronScheduleSummary({ ...scheduled, localTime: '09:00', weekdays: 31 }, () => 'Nov 12, 9:00 AM'), 'Weekdays at 9:00 · next Nov 12, 9:00 AM · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, localTime: '09:00', weekdays: 31 }, () => 'Nov 12, 9:00 AM'), `Weekdays at ${clock(9, 0)} · next Nov 12, 9:00 AM · continuous`)
 })
 
 test('delivery is stated per run: where it went, why not, or that it is pending', () => {
