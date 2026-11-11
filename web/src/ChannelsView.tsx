@@ -63,6 +63,7 @@ import { channelMemberLabel, type ChannelDirectoryUser } from './channelDiscover
 import { ChannelDirectoryPicker } from './ChannelDirectoryPicker.tsx'
 import type { ChannelDirectoryEntry } from './channelDiscovery.ts'
 import { BindingAccessPanel } from './BindingAccessPanel.tsx'
+import { BindingVoiceActivity } from './BindingVoiceActivity.tsx'
 import { BindingToolsField } from './BindingToolsField.tsx'
 import { BindingStopWordsField } from './BindingStopWordsField.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
@@ -1440,6 +1441,7 @@ export function ChannelSettings({
                       }, 'Binding access updated.')
                       if (!saved) throw new Error('Access update was not confirmed. Review the refreshed access before trying again.')
                     }} />
+                  {binding.channelMode === 'voice' && <BindingVoiceActivity key={`activity-${binding.id}`} active={active && bindingsActive && !showBindingForm} agentName={binding.agentName} bindingId={binding.id} request={request} />}
                 </article>
               })}
               {!selectedBinding && !showBindingForm && <p className="muted">Select a binding to see its details, or add a new one.</p>}

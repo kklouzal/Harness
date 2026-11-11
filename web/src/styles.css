@@ -710,6 +710,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .channel-settings-selected-account { min-width: 0; }
 .channels-body { display: grid; align-content: start; gap: var(--space-3); }
 .channel-auth-card, .channel-voice-follow-card, .channel-runtime-card { display: grid; gap: var(--space-3); }
+.binding-voice-activity-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.binding-voice-activity-list li { display: grid; gap: 0.125rem; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.binding-voice-activity-list li.needs-attention { border-color: var(--color-danger, var(--color-border)); }
+.binding-voice-activity-list small { color: var(--color-muted); }
 .channel-failure-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .channel-failure-list li { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
 .channel-failure-list li > span { display: grid; gap: 0.125rem; }
