@@ -17,8 +17,8 @@ import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { useLeaveGuard } from './DiscardChangesDialog.tsx'
-import { rememberFocus } from './focusRestore.ts'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
+import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 
 const accountPanels = [
@@ -38,9 +38,25 @@ export function AccountView({ active }: { active: boolean }) {
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
   const [providersMounted, setProvidersMounted] = useState(false)
   const shown = accountPanels.find((item) => item.id === panel)!
+  // A typed display name, password or recovery address is asked about before another panel replaces the forms.
+  const unsaved = useRef(new Set<string>())
+  const setUnsaved = useCallback((form: string, dirty: boolean) => { if (dirty) unsaved.current.add(form); else unsaved.current.delete(form) }, [])
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  // The question ends with the visit it was asked in. This view stays mounted while another is shown (browser Back
+  // leaves it with the dialog open), and a modal dialog left open in it would keep the whole page inert.
+  const [asking, setAsking] = useState(false)
+  if (asking && !active) setAsking(false)
   const select = (id: AccountPanelId) => {
-    setPanel(id)
-    if (id === 'providers') setProvidersMounted(true)
+    if (id === panel) return
+    if (unsaved.current.size > 0) {
+      keepFocusAfterDialog()
+      setAsking(true)
+    }
+    confirmDiscard(unsaved.current.size > 0, () => {
+      unsaved.current.clear()
+      setPanel(id)
+      if (id === 'providers') setProvidersMounted(true)
+    })
   }
   const showing = (id: AccountPanelId) => active && panel === id
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
@@ -55,7 +71,7 @@ export function AccountView({ active }: { active: boolean }) {
     <WorkspaceContent labelledBy="account-content-title">
       <WorkspaceHeader eyebrow="Account" title={shown.label} titleId="account-content-title" />
       <WorkspaceBody className="settings-body">
-        {showing('profile') && <ProfilePanel />}
+        {showing('profile') && <ProfilePanel setUnsaved={setUnsaved} />}
         {showing('sessions') && <SessionsPanel />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
         {showing('notifications') && <DesktopNotificationsCard />}
@@ -63,10 +79,21 @@ export function AccountView({ active }: { active: boolean }) {
         {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
+    {asking && active && discardDialog}
   </WorkspaceFrame>
 }
 
-function ProfilePanel() {
+type SetUnsaved = (form: string, dirty: boolean) => void
+
+/** Reports whether a form holds something typed and not saved; a form that is gone holds nothing. */
+function useUnsavedReport(setUnsaved: SetUnsaved, form: string, dirty: boolean) {
+  useEffect(() => {
+    setUnsaved(form, dirty)
+    return () => setUnsaved(form, false)
+  }, [dirty, form, setUnsaved])
+}
+
+function ProfilePanel({ setUnsaved }: { setUnsaved: SetUnsaved }) {
   const { session, controller } = useAccountSession()
   const [profile, setProfile] = useState<OwnProfile | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -81,8 +108,11 @@ function ProfilePanel() {
   useEffect(() => {
     const abort = new AbortController()
     void load(abort.signal)
+    // Whether email recovery exists can change while this page is open (an Administrator saves mail settings): the
+    // session state is read again with the profile, so the Recovery card is right without a reload.
+    void controller.revalidate()
     return () => abort.abort()
-  }, [load])
+  }, [controller, load])
   const [signingOut, setSigningOut] = useState(false)
   const [signOutError, setSignOutError] = useState<string | null>(null)
   async function signOut() {
@@ -96,10 +126,15 @@ function ProfilePanel() {
     }
   }
   return <>
-    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
-    <DisplayNameForm current={session.user.displayName} username={session.user.username} role={session.user.role} />
-    <ChangePasswordForm username={session.user.username} />
-    {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} />}
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
+    <DisplayNameForm current={session.user.displayName} role={session.user.role} setUnsaved={setUnsaved} username={session.user.username} />
+    <ChangePasswordForm setUnsaved={setUnsaved} username={session.user.username} />
+    {session.emailRecovery && profile && <RecoveryEmailForm current={profile.recoveryEmail} setUnsaved={setUnsaved} />}
+    {/* Without email recovery there is nothing to set up here, and the person should know before the day they need it. */}
+    {!session.emailRecovery && <section aria-labelledby="account-recovery-none-title" className={workspaceClasses.surface}>
+      <WorkspaceSurfaceHeader description="This Harness has no email recovery. If you forget your password, the person who operates it can issue a one-time recovery link; an Administrator cannot reset it."
+        title="Recovery" titleId="account-recovery-none-title" />
+    </section>}
     <section className="danger-zone">
       <div><strong>Sign out of this browser</strong><p>Closes this page’s private content in every tab and removes this session’s unsent drafts. Durable work such as cron jobs keeps running.</p>
         {signOutError && <p className="error" role="alert">{signOutError}</p>}</div>
@@ -108,9 +143,10 @@ function ProfilePanel() {
   </>
 }
 
-function DisplayNameForm({ current, username, role }: { current: string; username: string; role: string }) {
+function DisplayNameForm({ current, username, role, setUnsaved }: { current: string; username: string; role: string; setUnsaved: SetUnsaved }) {
   const { controller } = useAccountSession()
   const [name, setName] = useState(current)
+  useUnsavedReport(setUnsaved, 'name', name !== current)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   // This panel is unmounted when Account is left: the shell asks before an edited name would go with it.
@@ -141,12 +177,13 @@ function DisplayNameForm({ current, username, role }: { current: string; usernam
   </section>
 }
 
-function ChangePasswordForm({ username }: { username: string }) {
+function ChangePasswordForm({ username, setUnsaved }: { username: string; setUnsaved: SetUnsaved }) {
   const { controller } = useAccountSession()
   const [current, setCurrent] = useState('')
   const [next, setNext] = useState('')
   const [repeat, setRepeat] = useState('')
   useLeaveGuard(() => current !== '' || next !== '' || repeat !== '')
+  useUnsavedReport(setUnsaved, 'password', current.length > 0 || next.length > 0 || repeat.length > 0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   async function submit(event: FormEvent) {
@@ -189,9 +226,10 @@ function ChangePasswordForm({ username }: { username: string }) {
 }
 
 /** `current` is the confirmed address. A new one replaces it only once its own confirmation link is opened. */
-function RecoveryEmailForm({ current }: { current: string | null }) {
+function RecoveryEmailForm({ current, setUnsaved }: { current: string | null; setUnsaved: SetUnsaved }) {
   const [email, setEmail] = useState('')
   useLeaveGuard(() => email.trim() !== '')
+  useUnsavedReport(setUnsaved, 'recovery', email.length > 0)
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
   async function submit(event: FormEvent) {
@@ -262,7 +300,7 @@ function SessionsPanel() {
   return <section aria-labelledby="account-sessions-title" className={workspaceClasses.surface} ref={sessionsPanel} tabIndex={-1}>
     <WorkspaceSurfaceHeader actions={<CountBadge count={sessions?.length ?? 0} label={`${sessions?.length ?? 0} active ${sessions?.length === 1 ? 'session' : 'sessions'}`} />}
       description="Signing a session out ends it in that browser. Durable work such as cron jobs keeps running." title="Active sessions" titleId="account-sessions-title" />
-    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
     {sessions === null && !error && <p className="muted" role="status">Loading sessions…</p>}
     {sessions?.length === 0 && <p className="muted">No active sessions are recorded.</p>}
     {sessions && sessions.length > 0 && <table className="devices-table">
@@ -306,7 +344,7 @@ function UsagePanel() {
   }, [load])
   return <section aria-labelledby="account-usage-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="What your conversations, files and wiki store on this Harness." title="Your storage" titleId="account-usage-title" />
-    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
     {!usage && !error && <p className="muted" role="status">Loading usage…</p>}
     {usage && <dl className="https-certificate-details">
       <div><dt>Messages</dt><dd>{usage.messageCount.toLocaleString()} · {compactByteCount(usage.messageBytes)}</dd></div>

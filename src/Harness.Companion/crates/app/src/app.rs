@@ -438,7 +438,7 @@ impl App {
         let _ = tokio::time::timeout(Duration::from_secs(10), self.refresh_trust()).await;
 
         // Step 5: renew or recover before control.
-        let key = self.options.keys.open()?.ok_or_else(|| Failure::new(codes::KEY_UNAVAILABLE, "The device key is missing. Remove this device on the Devices page, then add it again by running a fresh setup file with --replace."))?;
+        let key = self.options.keys.open()?.ok_or_else(|| Failure::new(codes::KEY_UNAVAILABLE, format!("The device key is missing. Remove this device on the Devices page, then add it again by running a fresh setup file with --replace. {}", platform::REPLACE_HOW)))?;
         let config = self.config.get();
         let forced = config.renew_for_device_ca.is_some();
         if forced || credentials::renewal_due(config.credential.as_ref(), now()) {
@@ -1301,12 +1301,14 @@ impl App {
             },
             desktop_permission_required: self.desktop.permission_required(),
             version: self.options.version.clone(),
-            update_state: match update.error {
-                Some(error) => format!("{}: {error}", update.state),
-                None => match update.version {
-                    Some(version) => format!("{} {version}", update.state),
-                    None => update.state,
-                },
+            update_state: {
+                // The state is a wire word such as `update_failed`; the Devices page shows it with spaces too.
+                let state = update.state.replace('_', " ");
+                match (update.error, update.version) {
+                    (Some(error), _) => format!("{state}: {error}"),
+                    (None, Some(version)) => format!("{state} {version}"),
+                    (None, None) => state,
+                }
             },
         }
     }
@@ -1421,8 +1423,8 @@ impl App {
                 self.wake.notify_one();
                 Ok("Registration accepted. The companion is registering this computer.".to_string())
             }
-            RegistrationState::Removed => Err("This computer's registration was removed. Add it as a new device by running a fresh setup file with --replace.".to_string()),
-            _ if config.instance_id != registration.instance_id => Err("This file belongs to another Harness. To replace this computer's registration, run that Harness's setup file with --replace.".to_string()),
+            RegistrationState::Removed => Err(format!("This computer's registration was removed. Add it as a new device by running a fresh setup file with --replace. {}", platform::REPLACE_HOW)),
+            _ if config.instance_id != registration.instance_id => Err(format!("This file belongs to another Harness. To replace this computer's registration, run that Harness's setup file with --replace. {}", platform::REPLACE_HOW)),
             _ => {
                 self.prove_repair_origin(&registration)?;
                 credentials::apply_verified_origin(&self.config, &registration).map_err(|f| f.message)?;

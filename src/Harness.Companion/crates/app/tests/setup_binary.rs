@@ -174,7 +174,7 @@ async fn a01_a45_a07_setup_installs_tampering_is_caught_and_a_valid_install_surv
 #[tokio::test]
 async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
     use harness_companion::failure::codes;
-    use harness_companion::install::{SetupOptions, decide_setup};
+    use harness_companion::install::{SetupDecision, SetupOptions, decide_setup};
     use harness_companion::paths::Paths;
     use harness_companion::state::{ConfigStore, RegistrationState, read_config};
     let harness = FakeHarness::start().await;
@@ -199,7 +199,28 @@ async fn setup_decisions_create_nothing_and_follow_what_is_installed_now() {
 
     // Registered with another Harness meanwhile: refused, where the decision from before would have overwritten it.
     store.update(|config| config.instance_id = "another-instance".to_owned()).unwrap();
-    assert_eq!(decide(&paths).unwrap_err().code, codes::WRONG_INSTANCE);
+    let refusal = decide(&paths).unwrap_err();
+    assert_eq!(refusal.code, codes::WRONG_INSTANCE);
+    assert!(refusal.message.contains(harness_companion::platform::REPLACE_HOW), "{}", refusal.message);
+
+    // What every message about --replace promises. Without it a removed registration stays removed, and the
+    // refusal says how to pass it; with it, a registered or removed computer gets a new identity from an
+    // unexpired file, and a computer with no registration installs as it would anyway.
+    let replace = SetupOptions { replace: true, ..SetupOptions::default() };
+    let decide_replacing = |paths: &Paths| decide_setup(&replace, &read_config(paths).unwrap(), &registration, &machine, now());
+    assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: true }, "another Harness's registration");
+    store.update(|config| {
+        config.state = RegistrationState::Removed;
+        config.instance_id = registration.instance_id.clone();
+    }).unwrap();
+    let refusal = decide(&paths).unwrap_err();
+    assert_eq!(refusal.code, codes::REGISTRATION_REMOVED);
+    assert!(refusal.message.contains("--replace") && refusal.message.contains(harness_companion::platform::REPLACE_HOW), "{}", refusal.message);
+    assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: true }, "a removed registration");
+    store.update(|config| config.state = RegistrationState::Active).unwrap();
+    assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: true }, "a registered computer");
+    store.update(|config| config.state = RegistrationState::Unconfigured).unwrap();
+    assert_eq!(decide_replacing(&paths).unwrap(), SetupDecision { repair: false, replaces_identity: false }, "nothing to replace");
 }
 
 #[tokio::test]

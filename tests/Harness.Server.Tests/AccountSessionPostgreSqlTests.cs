@@ -85,9 +85,11 @@ public sealed partial class AccountSessionPostgreSqlTests
             return json;
         }
 
-        internal async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? body = null, bool sendContext = true, bool sendToken = true)
+        internal async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, object? body = null, bool sendContext = true, bool sendToken = true,
+            params (string Name, string Value)[] headers)
         {
             using var request = new HttpRequestMessage(method, path);
+            foreach (var (name, value) in headers) request.Headers.Add(name, value);
             if (body is not null) request.Content = JsonContent.Create(body);
             if (sendToken && Token is not null) request.Headers.Add(AccountAuthentication.AntiforgeryHeaderName, Token);
             if (sendContext && Context is not null) request.Headers.Add(AccountAuthentication.SessionContextHeaderName, Context);
@@ -242,6 +244,32 @@ public sealed partial class AccountSessionPostgreSqlTests
             await CutAsync();
             _listener.Dispose();
         }
+    }
+
+    internal static async Task AssertPageAsync(HttpResponseMessage response, HttpStatusCode status, string text, string link) =>
+        AssertPage((int)response.StatusCode, response.Content.Headers.ContentType?.ToString(), response.Headers.CacheControl?.ToString(),
+            string.Join(',', response.Headers.GetValues("Content-Security-Policy")), await response.Content.ReadAsStringAsync(), (int)status, text, link);
+
+    // The refusal page: never stored, self-contained under the web proxy's policy (no script, style or other resource,
+    // deploy/nginx-security-headers.conf), a way back to the app, and nothing of the request in it.
+    internal static void AssertPage(int actualStatus, string? contentType, string? cacheControl, string? policy, string html, int status, string text, string link)
+    {
+        Assert.Equal(status, actualStatus);
+        Assert.Equal("text/html; charset=utf-8", contentType);
+        Assert.Equal("no-store", cacheControl);
+        Assert.Equal("default-src 'none'; base-uri 'none'; form-action 'none'", policy);
+        Assert.StartsWith("<!doctype html>", html, StringComparison.Ordinal);
+        Assert.Contains(text, html, StringComparison.Ordinal);
+        Assert.Contains($"<a href=\"/\">{link}</a>", html, StringComparison.Ordinal);
+        foreach (var forbidden in new[] { "<script", "<style", "style=", "<link", "<img", "src=", "http", "zzprobe" })
+            Assert.DoesNotContain(forbidden, html, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static async Task AssertJsonAsync(HttpResponseMessage response, HttpStatusCode status, string json)
+    {
+        Assert.Equal(status, response.StatusCode);
+        Assert.Equal("application/json; charset=utf-8", response.Content.Headers.ContentType?.ToString());
+        Assert.Equal(json, await response.Content.ReadAsStringAsync());
     }
 
     private static async Task AssertRefusedAsync(HttpResponseMessage response, params string[] secrets)
@@ -555,6 +583,72 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(HttpStatusCode.NoContent, confirm.StatusCode);
             using var ok = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{userId}/disable");
             Assert.Equal(HttpStatusCode.NoContent, ok.StatusCode);
+        }
+
+        // A person's browser navigation (a download or capability link, the address bar, a redirect back from another site)
+        // that is refused gets a page saying what happened; a client's request keeps the API's JSON, byte for byte.
+        [PostgreSqlFact]
+        public async Task ARefusedNavigationGetsAPageAndAnApiCallKeepsItsJson()
+        {
+            await using var fixture = await StartAsync();
+            var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            var (userId, userName) = await fixture.AccountAsync();
+            (string, string) navigate = ("Sec-Fetch-Mode", "navigate");
+            const string probe = "?probe=%3Cb%3Ezzprobe%3C%2Fb%3E";
+
+            // Not signed in: the page for a navigation, also from a browser without fetch metadata that asks for HTML first.
+            using var anonymous = fixture.Factory.NewBrowser();
+            using (var page = await anonymous.SendAsync(HttpMethod.Get, "/api/agents" + probe, headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.Unauthorized, "This browser is not signed in to Harness. Sign in to continue.", "Sign in to Harness");
+            using (var page = await anonymous.SendAsync(HttpMethod.Get, "/api/agents",
+                headers: ("Accept", "application/json;q=0.5, text/html, application/xhtml+xml, */*;q=0.8")))
+                await AssertPageAsync(page, HttpStatusCode.Unauthorized, "This browser is not signed in to Harness.", "Sign in to Harness");
+            const string signIn = """{"error":"Sign in to continue.","code":"authentication_required"}""";
+            using (var api = await anonymous.SendAsync(HttpMethod.Get, "/api/agents"))
+                await AssertJsonAsync(api, HttpStatusCode.Unauthorized, signIn);
+            // What the browser says about the request decides, not an Accept header a script chose; and JSON preferred is JSON.
+            using (var api = await anonymous.SendAsync(HttpMethod.Get, "/api/agents", headers: [("Sec-Fetch-Mode", "cors"), ("Accept", "text/html")]))
+                await AssertJsonAsync(api, HttpStatusCode.Unauthorized, signIn);
+            using (var api = await anonymous.SendAsync(HttpMethod.Get, "/api/agents", headers: ("Accept", "application/json, text/html;q=0.9")))
+                await AssertJsonAsync(api, HttpStatusCode.Unauthorized, signIn);
+            using (var api = await anonymous.SendAsync(HttpMethod.Get, "/api/agents", headers: ("Accept", "*/*")))
+                await AssertJsonAsync(api, HttpStatusCode.Unauthorized, signIn);
+
+            // A link that carries no session context, or another session's.
+            using var user = await fixture.LoggedInAsync(userName);
+            using (var page = await user.SendAsync(HttpMethod.Get, "/api/me" + probe, sendContext: false, headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.Conflict, "This link belongs to an earlier Harness session.", "Open Harness");
+            using (var api = await user.SendAsync(HttpMethod.Get, "/api/me", sendContext: false))
+                await AssertJsonAsync(api, HttpStatusCode.Conflict,
+                    """{"error":"This page belongs to an earlier session. Reload to continue.","code":"session_context_mismatch"}""");
+
+            // A form posted without the antiforgery token.
+            using (var page = await user.SendAsync(HttpMethod.Post, "/api/auth/activity", sendToken: false, headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.BadRequest, "security token is out of date. Open Harness and try again.", "Open Harness");
+            using (var api = await user.SendAsync(HttpMethod.Post, "/api/auth/activity", sendToken: false))
+                await AssertJsonAsync(api, HttpStatusCode.BadRequest,
+                    """{"error":"This page's security token is out of date. Reload and try again.","code":"antiforgery_failed"}""");
+
+            // A User on an Administrator's route.
+            using (var page = await user.SendAsync(HttpMethod.Get, "/api/admin/accounts", headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.Forbidden, "This requires an Administrator, and this browser is signed in", "Open Harness");
+            using (var api = await user.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+                await AssertJsonAsync(api, HttpStatusCode.Forbidden, """{"error":"This requires an Administrator.","code":"administrator_required"}""");
+
+            // A sensitive action after the password confirmation aged out.
+            using var admin = await fixture.LoggedInAsync(adminName);
+            fixture.Factory.Time.Advance(TimeSpan.FromMinutes(6));
+            using (var page = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{userId}/disable", headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.Forbidden, "This needs your password confirmed in the last five minutes.", "Open Harness");
+            using (var api = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{userId}/disable"))
+                await AssertJsonAsync(api, HttpStatusCode.Forbidden, """{"error":"Confirm your password to continue.","code":"fresh_authentication_required"}""");
+
+            // The session ended while the browser still holds its cookie.
+            fixture.Factory.Time.Advance(AccountSessionLimits.IdleLifetime + TimeSpan.FromMinutes(1));
+            using (var page = await user.SendAsync(HttpMethod.Get, "/api/me" + probe, headers: navigate))
+                await AssertPageAsync(page, HttpStatusCode.Unauthorized, "Your Harness session ended. Sign in again to continue.", "Sign in to Harness");
+            using (var api = await admin.SendAsync(HttpMethod.Get, "/api/me"))
+                await AssertJsonAsync(api, HttpStatusCode.Unauthorized, signIn);
         }
 
         [PostgreSqlFact]

@@ -6,6 +6,15 @@ using Npgsql;
 /// </summary>
 internal static class AccountSchema
 {
+    // Schema 22. The Accounts list reads each account's newest sign-in from the audit (AccountStore.SummarySelect). With only
+    // account_audit_events_at_idx that read walks the audit backwards until it meets one, which for an account that never
+    // signed in, or last did long ago, is the whole table (measured: 105 ms per list at 100,000 events, 1 s at 1,000,000,
+    // against 0.3 ms with this index at either size). Partial, so only sign-ins are indexed and only a sign-in maintains it.
+    internal const string LastSignInIndexSql = """
+        CREATE INDEX IF NOT EXISTS account_audit_events_sign_in_idx ON account_audit_events (target_user_id, at DESC)
+            WHERE action = 'session.login';
+        """;
+
     internal const string Sql = """
         CREATE TABLE IF NOT EXISTS harness_instance (
             singleton boolean PRIMARY KEY DEFAULT TRUE CHECK (singleton),

@@ -62,6 +62,7 @@ internal static class CompanionOwnerEndpoints
             WHERE c.owner_user_id=@owner AND c.default_node_id=@device
               AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=@owner)
               AND NOT EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=@owner)
+              AND NOT EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=@owner)
               AND NOT EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=@owner)
               AND NOT EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id)
             """;

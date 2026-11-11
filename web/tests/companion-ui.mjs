@@ -185,7 +185,7 @@ async function open(browser, origin, width, height, s) {
       conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } })
     // Device protections: the details pane reads the device's approved folders (scripts/test-device-confirmations.mjs edits them).
     if (/^\/api\/devices\/[^/]+\/approved-folders$/.test(pathname) && method === 'GET') return json({ deviceId: pathname.split('/')[3], os: 'linux', home: '/home/me',
-      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64 })
+      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64, revision: 1 })
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const id = pathname.split('/').at(-1)
       s.list = { devices: s.list.devices.filter((row) => row.id !== id), pending: s.list.pending.filter((row) => row.deviceId !== id) }
@@ -323,6 +323,9 @@ try {
       await page.getByRole('button', { name: 'Confirm remove dev-01' }).click()
       await page.getByText('No devices registered').waitFor()
       assert.deepEqual(s.writes.map((write) => `${write.method} ${write.pathname}`), [`DELETE /api/devices/${deviceId}`])
+      // The removed row's button is gone: focus goes to the rail's All devices row, or at phone width to the pane.
+      await page.waitForFunction((phone) => phone ? document.activeElement?.getAttribute('aria-labelledby') === 'devices-content-title' : document.activeElement?.hasAttribute('data-devices-all'), phone)
+        .catch(() => assert.fail('focus is kept after a removal'))
       await context.close()
       assert.deepEqual(s.errors, [])
     })
@@ -517,10 +520,14 @@ try {
       await importing.getByRole('button', { name: 'Import key' }).click()
       await importing.locator('.field-error', { hasText: 'Enter its passphrase.' }).waitFor()
       assert.equal(await importing.getByLabel(/Passphrase/).getAttribute('aria-invalid'), 'true')
+      // The field the server named takes focus.
+      await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'password' && document.activeElement.getAttribute('aria-invalid') === 'true').catch(() => assert.fail('focus moves to the passphrase'))
       assert.equal(await importing.getByLabel('Private key').inputValue() !== '', true, 'a refused import keeps what was pasted')
       await importing.getByLabel(/Passphrase/).fill('correct horse')
       await importing.getByRole('button', { name: 'Import key' }).click()
       await importing.getByText(/Key laptop imported/).waitFor()
+      // Import key was disabled while it worked: focus is back on it.
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Import key').catch(() => assert.fail('focus returns to Import key'))
       assert.deepEqual(s.writes.at(-1).body.import, { privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nENCRYPTED\n-----END OPENSSH PRIVATE KEY-----', passphrase: 'correct horse' })
       assert.equal(await importing.getByLabel('Private key').inputValue(), '', 'the private key leaves the page once imported')
       assert.equal(await importing.getByLabel(/Passphrase/).inputValue(), '')
@@ -710,6 +717,7 @@ try {
       await page.getByRole('button', { name: 'Confirm delete core' }).click()
       await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
       assert.deepEqual(s.writes.at(-1), { method: 'DELETE', pathname: `/api/devices/ssh/hosts/${sshHostId}`, body: null })
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-labelledby') === 'ssh-keys-title').catch(() => assert.fail('focus goes to the keys section after a host is deleted'))
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).waitFor({ state: 'detached' })
       await context.close()
       assert.deepEqual(s.errors, [])
@@ -745,8 +753,11 @@ try {
       assert.equal(await node.inputValue(), '')
       assert.equal(await noPageOverflow(page), true)
       await shot(page, `${label}-chat-node`)
+      await node.focus()
       await node.selectOption(offlineId)
       await page.getByText(/laptop is offline.*nothing falls back to Harness/).waitFor()
+      // The field is disabled while its choice is saved, and has focus again afterwards.
+      await page.waitForFunction(() => document.activeElement?.id === 'conversation-node').catch(() => assert.fail('focus returns to the Node field'))
       assert.deepEqual(s.writes.find((write) => write.pathname.endsWith('/node-selection'))?.body, { nodeId: offlineId })
       await context.close()
 

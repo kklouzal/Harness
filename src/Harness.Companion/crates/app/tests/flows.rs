@@ -1380,7 +1380,7 @@ async fn a_digest_mismatch_or_blocked_payload_keeps_the_current_version() {
     app.check_updates().await;
     assert!(!bed.paths.slot("3.0.0").exists(), "a digest mismatch installs nothing");
     assert!(!bed.paths.staging().join("3.0.0.part").exists());
-    assert!(app.settings_snapshot().update_state.starts_with(codes::UPDATE_FAILED));
+    assert!(app.settings_snapshot().update_state.starts_with("update failed: "), "{}", app.settings_snapshot().update_state);
 
     // It verifies but cannot run: update_blocked, remembered so there is no retry loop.
     let digest = harness_companion_trust::sha256_hex(b"#!/bin/sh\nexit 9\n");
@@ -1389,7 +1389,7 @@ async fn a_digest_mismatch_or_blocked_payload_keeps_the_current_version() {
         s.manifest = Some(serde_json::json!({ "version": "4.0.0", "sha256": digest, "size": 17, "format": "executable" }));
     });
     app.check_updates().await;
-    assert!(app.settings_snapshot().update_state.starts_with(codes::UPDATE_BLOCKED), "{}", app.settings_snapshot().update_state);
+    assert!(app.settings_snapshot().update_state.starts_with("update blocked: "), "{}", app.settings_snapshot().update_state);
     assert!(!bed.paths.slot("4.0.0").exists());
     let requests = harness.observed(|o| o.range_requests.len());
     app.check_updates().await;
@@ -1428,6 +1428,9 @@ async fn a03_a07_settings_import_repairs_but_never_adds_a_root_or_redeems() {
     let (bed, _fake, app, _session) = connected(&harness).await;
     let before = app.config.get();
     let file = bed.root.join("registration.json");
+    // Settings' Registration row says the state in words, not the enum's name.
+    assert_eq!(app.settings_snapshot().registration, format!("{}; device key in {}", RegistrationState::Active.label(), app.options.keys.backend()));
+    assert!(app.settings_snapshot().registration.starts_with("Registered; "), "{}", app.settings_snapshot().registration);
 
     // A root this computer does not trust: not applied, fingerprint named, identity intact.
     let stranger = FakeHarness::start().await;
@@ -1443,7 +1446,8 @@ async fn a03_a07_settings_import_repairs_but_never_adds_a_root_or_redeems() {
     let mut other = harness.registration(now() + 3600);
     other.instance_id = "6f3e1a44-5c0e-4f6a-9d7e-999999999999".into();
     std::fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
-    assert!(app.import_registration(&file).unwrap_err().contains("another Harness"));
+    let refusal = app.import_registration(&file).unwrap_err();
+    assert!(refusal.contains("another Harness") && refusal.contains(harness_companion::platform::REPLACE_HOW), "{refusal}");
     assert_eq!(app.config.get(), before);
 
     // Garbage.

@@ -324,18 +324,33 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         await rig.ExecAsync("UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE id=@id", ("id", session));
         registry.InvalidateSession(session);
 
-        using var scope = rig.Factory.Services.CreateScope();
-        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
-        context.Request.Method = "GET";
-        context.Request.Path = "/api/me";
-        context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = session.ToString("D");
-        context.Request.Headers.Host = "harness.example.test";
-        context.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity("test"));
-        context.Items[SessionTicketStore.AuthorityItem] = authority;
-        var reached = false;
-        await AccountRequestGate.InvokeAsync(context, _ => { reached = true; return Task.CompletedTask; });
-        Assert.False(reached);
-        Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+        // A client's request is told in the API's JSON; a person's navigation (a link, a redirect back from another site) gets a page.
+        async Task<(HttpResponse Response, string Body)> RefusedAsync(bool navigation)
+        {
+            using var scope = rig.Factory.Services.CreateScope();
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Method = "GET";
+            context.Request.Path = "/api/me";
+            context.Request.QueryString = new QueryString("?probe=zzprobe");
+            context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = session.ToString("D");
+            context.Request.Headers.Host = "harness.example.test";
+            if (navigation) context.Request.Headers["Sec-Fetch-Mode"] = "navigate";
+            context.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity("test"));
+            context.Items[SessionTicketStore.AuthorityItem] = authority;
+            using var body = new MemoryStream();
+            context.Response.Body = body;
+            var reached = false;
+            await AccountRequestGate.InvokeAsync(context, _ => { reached = true; return Task.CompletedTask; });
+            Assert.False(reached);
+            return (context.Response, System.Text.Encoding.UTF8.GetString(body.ToArray()));
+        }
+        var (api, json) = await RefusedAsync(navigation: false);
+        Assert.Equal(StatusCodes.Status401Unauthorized, api.StatusCode);
+        Assert.Equal("application/json; charset=utf-8", api.ContentType);
+        Assert.Equal("""{"error":"Sign in to continue.","code":"authentication_required"}""", json);
+        var (page, html) = await RefusedAsync(navigation: true);
+        AccountSessionPostgreSqlTests.AssertPage(page.StatusCode, page.ContentType, page.Headers.CacheControl, page.Headers.ContentSecurityPolicy, html,
+            StatusCodes.Status401Unauthorized, "Your Harness session ended. Sign in again to continue.", "Sign in to Harness");
 
         // With nothing having changed, the ordinary request costs a comparison and goes through.
         var (_, otherName) = await rig.AccountAsync();

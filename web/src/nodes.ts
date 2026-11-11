@@ -107,7 +107,7 @@ export function nodeOptionLabel(node: NodeSummary): string {
 export function selectedNodeNote(node: NodeSummary): string | null {
   switch (nodeStateLabel(node)) {
     case 'removed':
-      return `${node.label} was removed. Tool calls fail until another node is chosen; nothing runs anywhere else.`
+      return `${node.label} was removed. Its tool calls fail, and nothing runs anywhere else, until another node is chosen in this field.`
     case 'offline':
       return `${node.label} is offline${node.lastSeenAt ? `, last seen ${formatDateTime(node.lastSeenAt)}` : ''}. Tool calls fail until it returns; nothing falls back to Harness.`
     case 'stopped':

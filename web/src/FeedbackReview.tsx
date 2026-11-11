@@ -14,6 +14,7 @@ import { FeedbackDetailBody } from './FeedbackContent.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const REVIEW_POLL_MS = 5_000
 
@@ -144,6 +145,8 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
 
   async function act(action: Action, after?: () => void) {
     if (!detail) return
+    // Marking ready, declining or reopening replaces the forms: focus then goes to the panel.
+    const restoreFocus = rememberFocus(() => panel.current)
     setBusy(true)
     setStatus(null)
     try {
@@ -159,10 +162,12 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
       if (failure instanceof ApiError && failure.status === 409) await load()
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 
   async function retry(jobId: string) {
+    const restoreFocus = rememberFocus(() => panel.current)
     setBusy(true)
     try {
       await api<unknown>(feedbackPaths.retry(jobId), { method: 'POST' })
@@ -172,6 +177,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
       setStatus({ failed: true, text: failureText(failure, 'It could not be retried.') })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 

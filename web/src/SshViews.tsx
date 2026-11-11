@@ -37,7 +37,7 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
-import { rememberFocus } from './focusRestore.ts'
+import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 export type SshPane = { kind: 'ssh-keys' } | { kind: 'ssh-add' } | { kind: 'ssh-host'; id: string }
 type Request = typeof api
@@ -126,7 +126,7 @@ export function SshContent({ pane, state, request, select, setDirty }: {
   pane: SshPane; state: SshInventoryState; request: Request; select: (pane: SshPane) => void; setDirty: (dirty: boolean) => void
 }) {
   const { inventory, error, reload } = state
-  const loadError = error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void reload()} type="button">Retry</button></div>
+  const loadError = error && <div className="error" role="alert"><span>{error}</span><button onClick={keepFocusInSection(reload)} type="button">Retry</button></div>
   if (!inventory) return <>{loadError}{!error && <p className="muted" role="status">Loading SSH hosts…</p>}</>
   const notice = !inventory.available && <section aria-labelledby="ssh-unavailable-title" className={`${workspaceClasses.surface} devices-notice`}>
     <WorkspaceSurfaceHeader description={inventory.unavailableReason ?? 'SSH is not available on this Harness.'} title="SSH connections are unavailable" titleId="ssh-unavailable-title" />
@@ -308,6 +308,7 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
   async function submit(event: FormEvent) {
     event.preventDefault()
     const form = event.currentTarget as HTMLFormElement
+    const restoreFocus = rememberFocus()
     setSaving(true)
     setError(null)
     setCreated(null)
@@ -320,8 +321,11 @@ function SshGenerateKey({ available, request, reload }: { available: boolean; re
     } catch (failure) {
       const refusal = sshRefusal(failure, 'The key could not be generated.')
       setError({ message: refusal.message, field: refusal.field })
+      // Once the error is rendered: the field the server named, if it named one.
+      requestAnimationFrame(() => setTimeout(() => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0))
     } finally {
       setSaving(false)
+      restoreFocus()
     }
   }
 
@@ -357,6 +361,7 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
   async function submit(event: FormEvent) {
     event.preventDefault()
     const form = event.currentTarget as HTMLFormElement
+    const restoreFocus = rememberFocus()
     setSaving(true)
     setError(null)
     setCreated(null)
@@ -371,8 +376,11 @@ function SshImportKey({ available, request, reload }: { available: boolean; requ
     } catch (failure) {
       const refusal = sshRefusal(failure, 'The key could not be imported.')
       setError({ message: refusal.message, field: refusal.field })
+      // Once the error is rendered: the field the server named, if it named one.
+      requestAnimationFrame(() => setTimeout(() => form.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus(), 0))
     } finally {
       setSaving(false)
+      restoreFocus()
     }
   }
 
@@ -583,6 +591,8 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
   }
 
   async function remove() {
+    // The deleted host's pane is replaced by SSH keys: focus goes to that section.
+    const restoreFocus = rememberFocus(() => document.querySelector<HTMLElement>('section[aria-labelledby="ssh-keys-title"]'))
     setDeleting(true)
     setError(null)
     try {
@@ -595,6 +605,7 @@ function SshHostDetails({ host, keys, available, request, state, select, setDirt
     } finally {
       setDeleting(false)
       await state.reload()
+      restoreFocus()
     }
   }
 

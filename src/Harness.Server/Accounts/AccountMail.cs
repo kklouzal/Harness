@@ -170,7 +170,10 @@ internal sealed class AccountMailService(
             MimeKit.ParseException or FormatException => "An address is not valid",
             _ => "The message could not be sent"
         };
-        var detail = new string(exception.Message.Where(character => !char.IsControl(character)).Take(200).ToArray()).Trim();
+        // Line breaks become spaces (MailKit's certificate failures list their reasons on separate lines), runs of them one.
+        var flattened = string.Join(' ', new string(exception.Message.Select(character => char.IsControl(character) ? ' ' : character).ToArray())
+            .Split(' ', StringSplitOptions.RemoveEmptyEntries));
+        var detail = flattened.Length > 400 ? flattened[..400] : flattened;
         return detail.Length == 0 ? $"{stage}." : $"{stage}: {detail.TrimEnd('.')}.";
     }
 

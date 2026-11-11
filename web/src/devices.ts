@@ -260,7 +260,7 @@ export function setupIsUsable(setup: Pick<PendingSetup, 'state' | 'expiresAt' | 
 
 export function setupStateLabel(setup: Pick<PendingSetup, 'state' | 'expiresAt' | 'bound'>, now: number): string {
   if (setup.state === 'expired' || !setup.bound && Date.parse(setup.expiresAt) <= now) return 'Expired'
-  if (setup.bound || setup.state === 'redeeming') return 'Enrolling'
+  if (setup.bound || setup.state === 'redeeming') return 'Registering'
   return 'Waiting for install'
 }
 

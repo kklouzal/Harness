@@ -82,9 +82,9 @@ impl Registration {
             }
         }
         use base64::Engine;
-        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&self.enrollment_secret).map_err(|_| bad("The enrollment secret is not base64url.".into()))?;
+        let secret = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&self.enrollment_secret).map_err(|_| bad("The registration's secret is not base64url.".into()))?;
         if secret.len() != 32 {
-            return Err(bad("The enrollment secret is not 32 bytes.".into()));
+            return Err(bad("The registration's secret is not 32 bytes.".into()));
         }
         parse_time(&self.expires_at).map_err(|_| bad("expires_at is not an RFC 3339 time.".into()))?;
         Ok(())

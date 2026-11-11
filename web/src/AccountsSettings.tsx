@@ -25,12 +25,14 @@ import { decodeRemoteRoots, parseRemoteRootLines, remoteRootLine, remoteRootPath
 import { ConfirmButton, CountBadge, FormStatus, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-import { rememberFocus } from './focusRestore.ts'
+import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 
 const AUDIT_PAGE = 100
 /** How often the list is reread while a disablement or deletion is still settling. */
 const SETTLING_POLL_MS = 5_000
+/** And otherwise: an invitation someone redeems, or another Administrator's change, shows without a reload. */
+const LIST_POLL_MS = 15_000
 const stateLabels: Record<ManagedAccount['state'], string> = { pending: 'Invited', active: 'Active', disabled: 'Disabled', deleting: 'Deleting' }
 const stateTones: Record<ManagedAccount['state'], string> = { pending: 'checking', active: 'reachable', disabled: 'unavailable', deleting: 'unavailable' }
 
@@ -51,28 +53,34 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
     void load(abort.signal)
     return () => abort.abort()
   }, [load])
-  // A disablement or deletion settles in the background: reread the list until none is left settling, while visible.
+  // The list changes without this page acting: an invited person activates, a disablement or deletion settles in the
+  // background. Reread it while visible, quickly while something is still settling.
   const settling = accounts?.some(accountSettling) ?? false
   useEffect(() => {
-    if (!settling) return
     const abort = new AbortController()
     let skip = !document.hidden
-    pollWhileVisible(async () => { if (skip) skip = false; else await load(abort.signal) }, () => SETTLING_POLL_MS, abort.signal)
+    pollWhileVisible(async () => { if (skip) skip = false; else await load(abort.signal) }, () => settling ? SETTLING_POLL_MS : LIST_POLL_MS, abort.signal)
     return () => abort.abort()
   }, [load, settling])
   return <>
-    {invitation && <InvitationLink close={() => setInvitation(null)} invitation={invitation} />}
+    {invitation && <InvitationLink invitation={invitation} close={() => {
+      // The panel goes, and focus with it: on to the row of the account the link was for.
+      const username = invitation.username
+      setInvitation(null)
+      requestAnimationFrame(() => (document.querySelector<HTMLElement>(`.accounts-row[data-username="${CSS.escape(username)}"] > summary`)
+        ?? document.querySelector<HTMLElement>('[aria-labelledby="accounts-create-title"] input'))?.focus())
+    }} />}
     <CreateAccountForm onCreated={(issued, username) => { setInvitation({ ...issued, username }); void load() }} request={request} />
     <section aria-labelledby="accounts-list-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader actions={<CountBadge count={accounts?.length ?? 0} label={`${accounts?.length ?? 0} ${accounts?.length === 1 ? 'account' : 'accounts'}`} />} title="Accounts" titleId="accounts-list-title" />
-      {listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+      {listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
       {accounts === null && !listError && <p className="muted" role="status">Loading accounts…</p>}
       {accounts?.length === 0 && <p className="muted">No accounts exist yet.</p>}
       {accounts && accounts.length > 0 && <ul className="accounts-list">
         {accounts.map((account) => <li key={account.id}>
           {'removed' in account
             ? <RemovedAccountRow account={account} />
-            : <AccountRow account={account} onChanged={() => void load()} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />}
+            : <AccountRow account={account} onChanged={load} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />}
         </li>)}
       </ul>}
     </section>
@@ -165,7 +173,7 @@ function RemovedAccountRow({ account }: { account: RemovedAccount }) {
 
 function AccountRow({ account, onChanged, onInvitation, request }: {
   account: ManagedAccount
-  onChanged: () => void
+  onChanged: () => Promise<void>
   onInvitation: (issued: IssuedInvitation) => void
   request: typeof api
 }) {
@@ -183,7 +191,9 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
     setNotice(null)
     try {
       await work()
-      onChanged()
+      // The reread list may remove the button that acted (Delete account, Disable): the row stays busy until it is
+      // shown, so focus is not handed back to a button that is about to go.
+      await onChanged()
     } catch (failure) {
       setError(failureText(failure, fallback))
     } finally {
@@ -195,7 +205,7 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
   const name = account.displayName === account.username ? account.username : `${account.displayName} (${account.username})`
   // Read when the row is first opened, not for every account on the page.
   const [opened, setOpened] = useState(false)
-  return <details className="accounts-row" onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }} ref={row}>
+  return <details className="accounts-row" data-username={account.username} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }} ref={row}>
     <summary>
       <strong>{name}</strong>
       <span className={`status-chip ${stateTones[account.state]}`}>{stateLabels[account.state]}</span>
@@ -261,8 +271,10 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
   }
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
+  const field = useRef<HTMLTextAreaElement>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -272,15 +284,18 @@ function AllowlistForm({ account, onSaved, request }: { account: ManagedAccount;
       setReplaceOnReload(true)
       setStatus({ text: 'Network allowlist saved.', failed: false })
       onSaved()
+      // The reread list makes the draft equal the stored value, which disables Save a moment later: to the field now.
+      requestAnimationFrame(() => setTimeout(() => field.current?.focus(), 0))
     } catch (failure) {
       setStatus({ text: failureText(failure, 'The allowlist could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <form onSubmit={(event) => void submit(event)}>
     <label>Network allowlist
-      <textarea aria-describedby={`allowlist-help-${account.id}`} disabled={busy} onChange={(event) => { setRanges(event.target.value); setReplaceOnReload(false) }} rows={Math.max(2, ranges.split('\n').length)} spellCheck={false} value={ranges} />
+      <textarea aria-describedby={`allowlist-help-${account.id}`} disabled={busy} onChange={(event) => { setRanges(event.target.value); setReplaceOnReload(false) }} ref={field} rows={Math.max(2, ranges.split('\n').length)} spellCheck={false} value={ranges} />
     </label>
     <small className="muted" id={`allowlist-help-${account.id}`}>One CIDR range a line, such as 192.168.20.0/24. Empty means Internet only. Other accounts, Harness itself and cluster services stay blocked whatever is listed.</small>
     <FormStatus status={status} />
@@ -294,6 +309,7 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
   const [lines, setLines] = useState('')
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<FormStatusValue | null>(null)
+  const field = useRef<HTMLTextAreaElement>(null)
   useEffect(() => {
     const abort = new AbortController()
     request<unknown>(remoteRootPaths.account(account.id), { signal: abort.signal }).then((value) => {
@@ -309,8 +325,10 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
     const parsed = parseRemoteRootLines(lines)
     if ('error' in parsed) {
       setStatus({ text: parsed.error, failed: true })
+      field.current?.focus()
       return
     }
+    const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
     try {
@@ -323,12 +341,13 @@ function RemoteRootsForm({ account, request }: { account: ManagedAccount; reques
       setStatus({ text: failureText(failure, 'The remote roots could not be saved.'), failed: true })
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
   return <form onSubmit={(event) => void submit(event)}>
     <label>Remote roots
       <textarea aria-describedby={`remote-roots-help-${account.id}`} disabled={busy || saved === null} onChange={(event) => setLines(event.target.value)}
-        placeholder="nas.lan:/exports/alice" rows={Math.max(2, lines.split('\n').length)} spellCheck={false} value={lines} />
+        placeholder="nas.lan:/exports/alice" ref={field} rows={Math.max(2, lines.split('\n').length)} spellCheck={false} value={lines} />
     </label>
     <small className="muted" id={`remote-roots-help-${account.id}`}>Where this account may create projects on a share, one a line: <code>nas.lan:/exports/alice</code> for
       NFS or <code>//files.lan/projects/alice</code> for SMB. Two accounts’ roots cannot overlap, since the share sees the same machine for both. Removing a
@@ -370,15 +389,18 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
     void read(null, abort.signal)
     return () => { abort.abort(); older.current?.abort() }
   }, [opened, read])
+  const summary = useRef<HTMLElement>(null)
   const readOlder = (before: number) => {
     older.current = new AbortController()
-    void read(before, older.current.signal)
+    // The last page takes the button away: focus then goes to the list's heading row.
+    const restoreFocus = rememberFocus(() => summary.current)
+    void read(before, older.current.signal).finally(restoreFocus)
   }
   // An account the list names reads as its username; any other (removed, or the list not loaded) by its ID.
   const usernames = new Map(accounts?.flatMap((account) => 'removed' in account ? [] : [[account.id, account.username] as const]))
   const who = (id: string | null, none: string) => id === null ? none : usernames.get(id) ?? <code>{id}</code>
   return <details className={`${workspaceClasses.surface} accounts-audit`} onToggle={(event) => { if (event.currentTarget.open) setOpened(true) }}>
-    <summary><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
+    <summary ref={summary}><strong>Audit</strong> <small className="muted">Who changed what, without content</small></summary>
     <div className="accounts-audit-filters">
       <label>Area
         <select onChange={(event) => setArea(event.target.value)} value={area}>
@@ -393,7 +415,7 @@ function AuditList({ accounts, request }: { accounts: AccountListEntry[] | null;
         </select>
       </label>
     </div>
-    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => void read(null)} type="button">Retry</button></div>}
+    {error && <div className="error" role="alert"><span>{error}</span><button onClick={() => { const restoreFocus = rememberFocus(() => summary.current); void read(null).finally(restoreFocus) }} type="button">Retry</button></div>}
     {entries === null && !error && <p className="muted" role="status">Loading audit events…</p>}
     {entries?.length === 0 && <p className="muted">{area || account ? 'No audit events match these filters.' : 'No audit events are recorded yet.'}</p>}
     {entries && entries.length > 0 && <table className="devices-table">
@@ -444,6 +466,8 @@ function MailSettingsForm({ request }: { request: typeof api }) {
     const restoreFocus = rememberFocus()
     setBusy(true)
     setStatus(null)
+    // A test's result was about the settings as they were saved then.
+    setTestStatus(null)
     try {
       await work()
       await load()

@@ -209,7 +209,7 @@ pub async fn prove_repair_origin(trust: &TrustSource, machine: &MachinePaths, co
 pub async fn run_enrollment(http: &HttpClient, store: &ConfigStore, keys: &dyn KeyStore, facts: &DeviceFacts, now: i64) -> Result<(), Failure> {
     let config = store.get();
     let Some(pending) = config.enrollment.clone() else {
-        return Err(Failure::new(codes::REGISTRATION_REQUIRED, "No enrollment is pending."));
+        return Err(Failure::new(codes::REGISTRATION_REQUIRED, "No registration is pending."));
     };
     let key = keys.open_or_create()?;
     let (operation_id, csr_b64) = match (pending.operation_id.clone(), pending.csr_der_b64.clone()) {

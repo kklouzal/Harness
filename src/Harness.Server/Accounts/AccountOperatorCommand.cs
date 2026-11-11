@@ -18,7 +18,7 @@ internal static class AccountOperatorCommand
     {
         var options = ParseOptions(args);
         var hasTarget = options.TryGetValue("--target", out var targetText);
-        if (hasTarget && !Guid.TryParse(targetText, out _)) return Usage();
+        if (hasTarget && !Guid.TryParse(targetText, out _)) return Usage("--target takes an account ID (a UUID), as Settings → Accounts shows it on the account's row.");
 
         var links = new AccountLinks(configuration, new NoManagedHostname());
         // Before anything changes: a recovery revokes the old password and a bootstrap creates the account, and a link that
@@ -33,16 +33,17 @@ internal static class AccountOperatorCommand
         InvitationIssued? issued;
         if (args[0] == Bootstrap)
         {
-            if (!options.TryGetValue("--username", out var username) || !AccountNames.IsValidUsername(username)) return Usage();
+            if (!options.TryGetValue("--username", out var username)) return Usage("--username is required.");
+            if (!AccountNames.IsValidUsername(username)) return Usage("A username has 3 to 64 letters, digits, dots, underscores or hyphens.");
             var display = options.GetValueOrDefault("--display-name");
-            if (display is not null && !AccountNames.IsValidDisplayName(display)) return Usage();
+            if (display is not null && !AccountNames.IsValidDisplayName(display)) return Usage($"A display name has 1 to {AccountNames.MaximumDisplayNameLength} characters.");
             issued = hasTarget
                 ? await store.OperatorBootstrapAsync(Guid.Parse(targetText!), username, display, CancellationToken.None)
                 : await store.OperatorBootstrapNewInstanceAsync(username, display ?? username, CancellationToken.None);
         }
         else
         {
-            if (!hasTarget) return Usage();
+            if (!hasTarget) return Usage("--target <account ID> is required.");
             issued = await store.OperatorRecoverAsync(Guid.Parse(targetText!), CancellationToken.None);
         }
         if (issued is null)
@@ -62,8 +63,10 @@ internal static class AccountOperatorCommand
         return options;
     }
 
-    private static int Usage()
+    // What was wrong first, then the forms: a bare usage line left the operator guessing which argument it refused.
+    private static int Usage(string reason)
     {
+        Console.Error.WriteLine(reason);
         Console.Error.WriteLine($"Usage: {Bootstrap} [--target <existing owner uuid>] --username <name> [--display-name <name>] | {Recover} --target <uuid>");
         return 64;
     }

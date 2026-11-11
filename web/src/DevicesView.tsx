@@ -57,7 +57,7 @@ import { pollWhileVisible } from './visiblePolling.ts'
 import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 import { formatDateTime } from './dateTime.ts'
-import { rememberFocus } from './focusRestore.ts'
+import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
 
@@ -90,7 +90,10 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   // Leaving Devices unmounts the form: the shell asks the same question as a pane switch does.
   useLeaveGuard(() => sshDirty.current)
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
-  const setPane = (next: Pane) => confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
+  const setPane = (next: Pane) => {
+    if (sshDirty.current) keepFocusAfterDialog()
+    confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
+  }
   const [removing, setRemoving] = useState<string | null>(null)
   const paneRef = useRef(pane)
   paneRef.current = pane
@@ -130,8 +133,12 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   }, [loadList, loadSupport])
 
   async function remove(id: string) {
-    // The removed device's controls go with it: focus then goes to the rail's All devices row.
-    const restoreFocus = rememberFocus(() => document.querySelector<HTMLElement>('[data-devices-all]'))
+    // The removed device's controls go with it: focus then goes to the rail's All devices row, or, at phone width
+    // where the rail is hidden, to the pane that now lists the devices.
+    const restoreFocus = rememberFocus(() => {
+      const all = document.querySelector<HTMLElement>('[data-devices-all]')
+      return all && all.offsetParent !== null ? all : focusableByScript(document.querySelector<HTMLElement>('section[aria-labelledby="devices-content-title"]'))
+    })
     setRemoving(id)
     setActionError(null)
     try {
@@ -182,8 +189,8 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
       <WorkspaceBody className="settings-body devices-body">
         {sshPane && <SshContent pane={sshPane} request={request} select={setPane} setDirty={setSshDirty} state={ssh} />}
         {/* Device read failures belong to the device panes; SshContent reports its own. */}
-        {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={() => void loadList()} type="button">Retry</button></div>}
-        {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={() => void loadSupport()} type="button">Retry</button></div>}
+        {!sshPane && listError && <div className="error" role="alert"><span>{listError}</span><button onClick={keepFocusInSection(loadList)} type="button">Retry</button></div>}
+        {!sshPane && supportError && <div className="error" role="alert"><span>{supportError}</span><button onClick={keepFocusInSection(loadSupport)} type="button">Retry</button></div>}
         {!sshPane && actionError && <p className="error" role="alert">{actionError}</p>}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
@@ -311,7 +318,7 @@ function DeviceDetails({ device, now, support, remove, removing, request, openCo
     <section aria-labelledby="device-usage-title" className={workspaceClasses.surface}>
       <WorkspaceSurfaceHeader description="What is set to run its tools on this device. Removing the device changes none of them: their tool calls fail until each is set to another node."
         title="Used by" titleId="device-usage-title" />
-      {usageError && <div className="error" role="alert"><span>{usageError}</span><button onClick={() => void loadUsage()} type="button">Retry</button></div>}
+      {usageError && <div className="error" role="alert"><span>{usageError}</span><button onClick={keepFocusInSection(loadUsage)} type="button">Retry</button></div>}
       {!usage && !usageError && <p className="muted" role="status">Loading…</p>}
       {usage && deviceUsageTotal(usage) === 0 && <p className="muted">Nothing is set to this device. A conversation, channel binding or cron job uses it once its node is set to {device.nodeLabel}.</p>}
       {usage && deviceUsageTotal(usage) > 0 && <dl className="https-certificate-details device-usage">
@@ -428,7 +435,11 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
       : checkApprovedFolder(state.os, state.home, draft, paths)
     if (!check.ok) { setFieldError(check.error); field.current?.focus(); return }
     setFieldError(null)
-    if (await save(state, [...paths, check.path], `Added ${check.path}.`, check.path)) setDraft('')
+    if (await save(state, [...paths, check.path], `Added ${check.path}.`, check.path)) {
+      setDraft('')
+      // The new row pushes the field down, possibly out of sight.
+      requestAnimationFrame(() => field.current?.scrollIntoView({ block: 'nearest' }))
+    }
   }
 
   async function remove(path: string) {
@@ -449,7 +460,7 @@ function ApprovedFolders({ device, request }: { device: CompanionDevice; request
       ? <> ({state.defaults.map((path, index) => <span key={path}>{index > 0 && ', '}<code>{path}</code></span>)})</> : ''}.</p>
     <p className="muted">Deletes outside them ask you first, as do writes to system or protected files (shell profiles, SSH keys) and commands
       that could break the system. Unattended runs are refused instead. A guardrail against accidents, not a sandbox.</p>
-    {loadError && <div className="error" role="alert"><span>{loadError}</span><button onClick={() => void load()} type="button">Retry</button></div>}
+    {loadError && <div className="error" role="alert"><span>{loadError}</span><button onClick={keepFocusInSection(load)} type="button">Retry</button></div>}
     {saveError && <p className="error" role="alert">{saveError}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}
     {state === null
@@ -583,7 +594,7 @@ function AddDevice({ support, pending, now, request, refresh, remove, removing, 
         <button disabled={!canCreate} onClick={() => void create('installer')} type="button">{creating === 'installer' ? 'Generating…' : 'Generate installer'}</button>
         <button disabled={!canCreate} onClick={() => void create('registration')} type="button">{creating === 'registration' ? 'Generating…' : 'Already installed? Download registration file'}</button>
       </div>
-      <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options use the same enrollment and register nothing until the file is used.</p>
+      <p className="muted">A registration file is imported from the companion’s Settings, or by a generic installer. Both options create the same kind of setup, and nothing is registered until the file is used.</p>
       {support.https && target !== null && <p className="muted devices-generic-installer">Generic installer for {platformLabel(target.platform)}: <a download={target.genericInstallerFileName} href={sessionResourceUrl(target.genericInstallerPath)}>{target.genericInstallerFileName}</a>. It holds no secret and asks for a registration file when run. SHA-256 <code>{target.sha256}</code>.</p>}
     </section>
 
