@@ -1,17 +1,30 @@
 import { workspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
+import { settingsSections, type SettingsSectionId } from './workspaceNavigation.ts'
 
-// The active workspace view is addressable as a hash route (#/settings), so
-// browser Back/Forward move between views and a reload reopens the same view.
-// Selection (agent, conversation, page) stays in same-tab session restore.
+// The active workspace view is addressable as a hash route (#/cron), so browser Back/Forward move between views and
+// a reload reopens the same view. Settings also names its section (#/settings/runtime), so a section can be linked,
+// reopened after a restart and stepped through with Back. Other selection (agent, conversation, page) stays in
+// same-tab session restore.
 
-export function viewRouteHash(view: WorkspaceViewId): string {
-  return `#/${view}`
+export type ViewRoute = { view: WorkspaceViewId; settingsSection: SettingsSectionId | null }
+
+/** The route of a view; for Settings with a section, that section's. */
+export function viewRouteHash(view: WorkspaceViewId, settingsSection: SettingsSectionId | null = null): string {
+  return view === 'settings' && settingsSection ? `#/settings/${settingsSection}` : `#/${view}`
 }
 
-/** The view a location hash names, or null for any other fragment (such as an
- * in-page skip-link target), which must not change the view. */
-export function viewFromRouteHash(hash: string): WorkspaceViewId | null {
+/** The view (and Settings section) a location hash names, or null for any other fragment (such as an in-page
+ * skip-link target, or a section that does not exist), which must not change the view. */
+export function routeFromHash(hash: string): ViewRoute | null {
   if (!hash.startsWith('#/')) return null
   const name = hash.slice(2)
-  return workspaceViewIds.find((view) => view === name) ?? null
+  const view = workspaceViewIds.find((candidate) => candidate === name)
+  if (view) return { view, settingsSection: null }
+  if (!name.startsWith('settings/')) return null
+  const settingsSection = settingsSections.find((section) => section === name.slice('settings/'.length))
+  return settingsSection ? { view: 'settings', settingsSection } : null
+}
+
+export function viewFromRouteHash(hash: string): WorkspaceViewId | null {
+  return routeFromHash(hash)?.view ?? null
 }

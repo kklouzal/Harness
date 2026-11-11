@@ -45,3 +45,110 @@ test('an answer to a question that is no longer pending lets go of the question,
   await settled()
   assert.deepEqual(other.queue(), [{ ...answer, phase: 'failed', error: 'The selected provider is disabled.' }])
 })
+
+const entry = (id: string, requestId: string, content: string) =>
+  ({ id, requestId, runId: 'run-active', content, attachments: [], createdAt: '2026-11-11T10:00:00.000Z' })
+const activeRun = { id: 'run-active', status: 'running' } as NonNullable<QueuedTurnDispatchEnvironment['activeRun']>
+
+test('a plain message sent during a run is posted to the server queue at once and listed from there', async () => {
+  const turn: QueuedTurn = { id: 'queued-3', content: 'after this', attachmentIds: ['file-1'], phase: 'pending' }
+  const listed: unknown[] = []
+  const queued = environment([turn, { id: 'queued-4', content: 'and then', phase: 'pending' }],
+    async () => ({ disposition: 'queued', entry: entry('entry-1', 'queued-3', 'after this') }),
+    { activeRun, latestRun: activeRun, runs: [activeRun], onQueued: (conversation, accepted) => listed.push([conversation, accepted.id]) })
+  dispatchQueuedHead(queued.value)
+  await settled()
+  assert.deepEqual(queued.requests, [{ path: `/api/conversations/${conversationId}/queue`,
+    body: { content: 'after this', requestId: 'queued-3', attachmentIds: ['file-1'] } }])
+  // The accepted head leaves this tab's queue; the next one keeps its place behind it.
+  assert.deepEqual(queued.queue().map((item) => item.id), ['queued-4'])
+  assert.deepEqual(listed, [[conversationId, 'entry-1']])
+})
+
+test('while the server holds the queue for an open question, a plain message joins it and an answer is sent as a turn', async () => {
+  // Nothing is working: without the hold this message would be a turn, and that turn would remove the question.
+  const plain = environment([{ id: 'queued-held', content: 'typed before the question', phase: 'pending' }],
+    async () => ({ disposition: 'queued', entry: entry('entry-held', 'queued-held', 'typed before the question') }),
+    { queueHeldForQuestion: true })
+  dispatchQueuedHead(plain.value)
+  await settled()
+  assert.deepEqual(plain.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
+  assert.deepEqual(plain.queue(), [])
+  const answered: string[] = []
+  const answer = environment([{ id: 'queued-answer', content: 'Option A', answerToQuestionId: 'question-1', phase: 'pending' }],
+    async () => ({ message: { id: 'message-1' }, run: { id: 'run-1' } }),
+    { queueHeldForQuestion: true, onQuestionAnswered: (question) => answered.push(question) })
+  dispatchQueuedHead(answer.value)
+  await settled()
+  assert.deepEqual(answer.requests, [{ path: `/api/conversations/${conversationId}/turns`,
+    body: { content: 'Option A', requestId: 'queued-answer', answerToQuestionId: 'question-1' } }])
+  assert.deepEqual(answered, ['question-1'])
+})
+
+const runRow = (status: string) => ({ id: 'run-active', conversationId, ownerUserId: 'user', status, createdAt: '2026-11-11T10:00:00.000Z',
+  startedAt: '2026-11-11T10:00:00.000Z', completedAt: status === 'running' ? null : '2026-11-11T10:01:00.000Z', error: null, promptTokens: null,
+  completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-1',
+  providerName: 'Provider', providerModel: 'model', providerReasoningEffort: null })
+
+test('with no run active a message is sent as a turn; the queue answers with a turn when the run ended meanwhile', async () => {
+  const turn = { message: { id: 'message-1' }, run: { id: 'run-1' } }
+  const idle = environment([{ id: 'queued-5', content: 'now', phase: 'pending' }], async () => turn,
+    { onQueued: () => assert.fail('nothing waits') })
+  dispatchQueuedHead(idle.value)
+  await settled()
+  assert.deepEqual(idle.requests.map((request) => request.path), [`/api/conversations/${conversationId}/turns`])
+  assert.deepEqual(idle.queue(), [])
+  // The page still shows a run, the server has none: the queue route admits the message and returns the turn.
+  const published: string[] = []
+  const ended = environment([{ id: 'queued-5', content: 'now', phase: 'pending' }], async () => ({ disposition: 'turn', turn }),
+    { activeRun, latestRun: activeRun, runs: [activeRun], onQueued: () => assert.fail('nothing waits'), setChannelError: () => published.push('turn') })
+  dispatchQueuedHead(ended.value)
+  await settled()
+  assert.deepEqual(ended.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
+  assert.deepEqual(ended.queue(), [])
+  assert.deepEqual(published, ['turn'])
+  // A message bound to a question is a turn.
+  const answer = environment([{ id: 'queued-6', content: 'Yes', answerToQuestionId: 'question-1', phase: 'pending' }], async () => turn)
+  dispatchQueuedHead(answer.value)
+  await settled()
+  assert.equal(answer.requests[0]!.path, `/api/conversations/${conversationId}/turns`)
+  assert.deepEqual(answer.queue(), [])
+})
+
+test('a turn refused because a run began elsewhere is queued behind that run, under the same request ID', async () => {
+  const listed: string[] = []
+  const raced = environment([{ id: 'queued-8', content: 'raced', phase: 'pending' }], async (path) => {
+    if (path.endsWith('/turns')) throw new ApiError('This conversation already has a queued or running run.', 409, 'conversation_busy')
+    if (path.endsWith('/queue')) return { disposition: 'queued', entry: entry('entry-8', 'queued-8', 'raced') }
+    return [runRow('running')]
+  }, { onQueued: (_conversation, accepted) => listed.push(accepted.id) })
+  dispatchQueuedHead(raced.value)
+  await settled()
+  await settled()
+  assert.deepEqual(raced.requests.filter((request) => request.body).map((request) => [request.path.split('/').at(-1), (request.body as { requestId: string }).requestId]),
+    [['turns', 'queued-8'], ['queue', 'queued-8']])
+  assert.deepEqual(raced.queue(), [])
+  assert.deepEqual(listed, ['entry-8'])
+})
+
+test('a message the server cannot hold behind the running work waits here for that run, and a refusal stays retryable', async () => {
+  const turn: QueuedTurn = { id: 'queued-7', content: 'later', phase: 'pending' }
+  const unavailable = environment([turn], async (path) => {
+    if (path.endsWith('/queue')) throw new ApiError('A message cannot be queued behind it.', 409, 'queue_unavailable')
+    return [runRow('running')]
+  }, { activeRun, latestRun: activeRun, runs: [activeRun] })
+  dispatchQueuedHead(unavailable.value)
+  await settled()
+  await settled()
+  assert.deepEqual(unavailable.queue(), [{ ...turn, phase: 'waiting-for-terminal', retryAfterRunId: 'run-active' }])
+  const full = environment([turn], async () => { throw new ApiError('This conversation already has 20 queued messages.', 409, 'queue_full') },
+    { activeRun, latestRun: activeRun, runs: [activeRun] })
+  dispatchQueuedHead(full.value)
+  await settled()
+  assert.deepEqual(full.queue(), [{ ...turn, phase: 'failed', error: 'This conversation already has 20 queued messages.' }])
+  // An acknowledgement that cannot be read keeps the message: Retry sends the same request ID again.
+  const unreadable = environment([turn], async () => ({ disposition: 'queued' }), { activeRun, latestRun: activeRun, runs: [activeRun] })
+  dispatchQueuedHead(unreadable.value)
+  await settled()
+  assert.equal(unreadable.queue()[0]!.phase, 'failed')
+})

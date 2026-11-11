@@ -18,6 +18,8 @@ internal enum DenyRuleMutationStatus
     // The rule's own target is gone, which the caller can fix by choosing another; NotFound is the rule itself.
     AgentNotFound,
     ProjectNotFound,
+    // A Global rule binds every account, so only an Administrator adds, changes or deletes one.
+    GlobalNeedsAdministrator,
 }
 
 internal sealed record DenyRuleMutation(DenyRuleMutationStatus Status, DenyRule? Rule = null);
@@ -56,14 +58,18 @@ internal static class DenyRuleDefaults
 }
 
 /// <summary>
-/// Deny rules (Settings → Rules). A global rule is instance configuration with no owner (spec 9.1) and binds every
-/// account's runs; a project or agent rule belongs to its target's owner, and evaluation lets no narrower scope relax
-/// a broader deny. Rows are revisioned; defaults are seeded once for the instance and per project and remain editable
+/// Deny rules (Settings → Rules for an Administrator, Account → Rules for everyone else). A global rule is instance
+/// configuration with no owner (spec 9.1) and binds every account's runs; a project or agent rule belongs to its
+/// target's owner, and evaluation lets no narrower scope relax a broader deny. Every account reads the global rules and
+/// writes its own; only an Administrator (<c>administrator</c> on the write methods, the caller's role) writes a
+/// global one, including moving a rule into or out of the global scope. Rows are revisioned; defaults are seeded once for the instance and per project and remain editable
 /// or deletable afterwards.
 /// </summary>
 internal sealed class DenyRuleStore(IConfiguration configuration)
 {
-    // Per registry: the instance's global rules, and each owner's private ones.
+    // Per registry: the instance's global rules, and each owner's private ones. The registries are counted apart
+    // (CreateAsync counts the rows of the new rule's own registry), so no account's rules use up the instance's
+    // global allowance or another account's, and global rules use up nobody's own.
     internal const int MaxRulesPerOwner = 1000;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
@@ -213,8 +219,10 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
-    internal async Task<DenyRuleMutation> CreateAsync(Guid ownerUserId, DenyRuleInput input, CancellationToken cancellationToken)
+    internal async Task<DenyRuleMutation> CreateAsync(Guid ownerUserId, bool administrator, DenyRuleInput input,
+        CancellationToken cancellationToken)
     {
+        if (input.Scope == DenyRuleScope.Global && !administrator) return new(DenyRuleMutationStatus.GlobalNeedsAdministrator);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -253,9 +261,10 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         return new(DenyRuleMutationStatus.Succeeded, rule);
     }
 
-    internal async Task<DenyRuleMutation> UpdateAsync(Guid ownerUserId, Guid ruleId, long expectedRevision,
+    internal async Task<DenyRuleMutation> UpdateAsync(Guid ownerUserId, bool administrator, Guid ruleId, long expectedRevision,
         DenyRuleInput input, CancellationToken cancellationToken)
     {
+        if (input.Scope == DenyRuleScope.Global && !administrator) return new(DenyRuleMutationStatus.GlobalNeedsAdministrator);
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
@@ -264,6 +273,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         await LockInstanceAsync(connection, transaction, cancellationToken);
         var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken, forUpdate: true);
         if (current is null) return new(DenyRuleMutationStatus.NotFound);
+        if (current.Scope == DenyRuleScope.Global && !administrator) return new(DenyRuleMutationStatus.GlobalNeedsAdministrator);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
             return new(DenyRuleMutationStatus.AgentNotFound);
         if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
@@ -333,7 +343,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         return new(DenyRuleMutationStatus.Succeeded, rule);
     }
 
-    internal async Task<DenyRuleMutationStatus> DeleteAsync(Guid ownerUserId, Guid ruleId, long? expectedRevision,
+    internal async Task<DenyRuleMutationStatus> DeleteAsync(Guid ownerUserId, bool administrator, Guid ruleId, long? expectedRevision,
         CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken);
@@ -350,6 +360,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             shared = reader.GetBoolean(0);
             revision = reader.GetInt64(1);
         }
+        if (shared && !administrator) return DenyRuleMutationStatus.GlobalNeedsAdministrator;
         if (expectedRevision is { } expected && expected != revision) return DenyRuleMutationStatus.Conflict;
         if (shared) await ownerDb.UseInstanceContextAsync(cancellationToken);
         await using (var delete = new NpgsqlCommand("DELETE FROM deny_rules WHERE id=@id", ownerDb.Connection, ownerDb.Transaction))

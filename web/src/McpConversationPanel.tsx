@@ -2,7 +2,7 @@ import { lazy, useEffect, useRef, useState } from 'react'
 import { api, failureText } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { Dialog } from './AppPrimitives.tsx'
-import { mcpHeaderSummary, mcpPaths, mcpServerNeedsAttention, readMcpConversationSelection, type McpConversationSelection } from './mcp.ts'
+import { mcpHeaderSummary, mcpNeedsOwnCredential, mcpOwnCredentialNoun, mcpPaths, mcpServerNeedsAttention, readMcpConversationSelection, type McpConversationSelection } from './mcp.ts'
 import type { McpSelectionLoad as Loaded } from './McpSelectionDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
 
@@ -64,14 +64,19 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
   const attention = selection?.servers.some(mcpServerNeedsAttention) ?? false
   // Sign-in is the one attention state the user can fix from here, so the control names it.
   const signIn = selection?.servers.some(server => server.enabled && server.status === 'sign_in_required') ?? false
+  // A per-account server this account has not signed in to: the fix is the account's own, under Account → MCP servers.
+  const needsOwn = selection?.servers.find(server => server.enabled && mcpNeedsOwnCredential(server)) ?? null
+  const ownSignIn = needsOwn !== null
+  // Named as Account → MCP servers names it: a sign-in for an OAuth server, a credential for a token or headers.
+  const ownNoun = needsOwn ? mcpOwnCredentialNoun(needsOwn) : 'sign-in'
   const summary = selection ? mcpHeaderSummary(selection) : current.error ? 'Unavailable' : 'Loading…'
   return <>
     <button aria-haspopup="dialog" className="conversation-mcp-button" data-attention={attention ? 'true' : undefined}
       onClick={() => { setOpen(true); setOpenings(count => count + 1) }} type="button"
-      title={signIn ? 'An enabled MCP server needs sign-in' : attention ? 'An enabled MCP server needs attention' : undefined}>
+      title={ownSignIn ? `An enabled MCP server needs your own ${ownNoun} (Account → MCP servers)` : signIn ? 'An enabled MCP server needs sign-in' : attention ? 'An enabled MCP server needs attention' : undefined}>
       <span className="conversation-mcp-label">MCP</span>{' '}
       <span className="conversation-mcp-value">{summary}</span>
-      {signIn && <span className="conversation-mcp-signin"> · Sign-in required</span>}
+      {signIn && <span className="conversation-mcp-signin"> · {ownSignIn ? `Needs your ${ownNoun}` : 'Sign-in required'}</span>}
       {attention && !signIn && <span className="visually-hidden">, an enabled server needs attention</span>}
     </button>
     {open && <LazyView label="MCP tools" wrap={content => <Dialog className="mcp-dialog" onClose={() => setOpen(false)} size="large" title="MCP tools">{content}</Dialog>}>

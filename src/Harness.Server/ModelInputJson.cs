@@ -26,4 +26,12 @@ internal static class ModelInputJson
     internal static string Serialize<T>(T value) => JsonSerializer.Serialize(value, Options);
 
     internal static string SerializeWithoutNulls<T>(T value) => JsonSerializer.Serialize(value, WithoutNulls);
+
+    // The same omission for a receipt assembled as a JsonObject (its own properties, not nested objects).
+    internal static string WithoutNullProperties(System.Text.Json.Nodes.JsonObject receipt)
+    {
+        foreach (var name in receipt.Where(property => property.Value is null).Select(property => property.Key).ToArray())
+            receipt.Remove(name);
+        return receipt.ToJsonString(Options);
+    }
 }

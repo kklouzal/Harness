@@ -185,7 +185,7 @@ async function open(browser, origin, width, height, s) {
       conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } })
     // Device protections: the details pane reads the device's approved folders (scripts/test-device-confirmations.mjs edits them).
     if (/^\/api\/devices\/[^/]+\/approved-folders$/.test(pathname) && method === 'GET') return json({ deviceId: pathname.split('/')[3], os: 'linux', home: '/home/me',
-      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64 })
+      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64, revision: 1 })
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const id = pathname.split('/').at(-1)
       s.list = { devices: s.list.devices.filter((row) => row.id !== id), pending: s.list.pending.filter((row) => row.deviceId !== id) }
@@ -289,7 +289,15 @@ try {
 
   for (const [label, width, height] of [['desktop', 1400, 1000], ['phone', 390, 844]]) {
     const phone = label === 'phone'
-    const openRail = async (page) => { if (phone) await page.locator('.workspace-pane-switch button').click() }
+    // On a phone the conversation's provider, model, thinking and node sit in a sheet behind one button.
+    const openConversationSettings = async (page) => { if (phone) await page.locator('.conversation-settings-toggle').click() }
+    // A phone shows one pane: its switch reveals the rail, unless the view already opened on it (nothing selected yet).
+    const openRail = async (page) => {
+      if (!phone) return
+      const pane = page.locator('.workspace-pane-switch button')
+      await pane.waitFor()
+      if (!/^Hide /.test((await pane.textContent()) ?? '')) await pane.click()
+    }
 
     await check(`${label}: device list shows every required column, online state, and problems`, async () => {
       const s = state()
@@ -317,6 +325,9 @@ try {
       await page.getByRole('button', { name: 'Confirm remove dev-01' }).click()
       await page.getByText('No devices registered').waitFor()
       assert.deepEqual(s.writes.map((write) => `${write.method} ${write.pathname}`), [`DELETE /api/devices/${deviceId}`])
+      // The removed row's button is gone: focus goes to the rail's All devices row, or at phone width to the pane.
+      await page.waitForFunction((phone) => phone ? document.activeElement?.getAttribute('aria-labelledby') === 'devices-content-title' : document.activeElement?.hasAttribute('data-devices-all'), phone)
+        .catch(() => assert.fail('focus is kept after a removal'))
       await context.close()
       assert.deepEqual(s.errors, [])
     })
@@ -356,6 +367,11 @@ try {
       await page.getByText('Still set to it: 22 conversations, 1 channel binding and 2 cron jobs (listed under Used by); they fail until changed.').waitFor()
       await usedBy.scrollIntoViewIfNeeded()
       await shot(page, `${label}-devices-used-by`)
+      // Following a link leaves Devices, and the link with it: focus goes to the view it opened, not to the page top.
+      await usedBy.getByRole('link', { name: 'Open Cron' }).focus()
+      await page.keyboard.press('Enter')
+      await page.locator('[data-view="cron"]').waitFor()
+      await page.waitForFunction(() => document.activeElement?.id === 'workspace').catch(() => assert.fail('Focus should follow the link to the workspace'))
       await context.close()
     })
 
@@ -511,10 +527,14 @@ try {
       await importing.getByRole('button', { name: 'Import key' }).click()
       await importing.locator('.field-error', { hasText: 'Enter its passphrase.' }).waitFor()
       assert.equal(await importing.getByLabel(/Passphrase/).getAttribute('aria-invalid'), 'true')
+      // The field the server named takes focus.
+      await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'password' && document.activeElement.getAttribute('aria-invalid') === 'true').catch(() => assert.fail('focus moves to the passphrase'))
       assert.equal(await importing.getByLabel('Private key').inputValue() !== '', true, 'a refused import keeps what was pasted')
       await importing.getByLabel(/Passphrase/).fill('correct horse')
       await importing.getByRole('button', { name: 'Import key' }).click()
       await importing.getByText(/Key laptop imported/).waitFor()
+      // Import key was disabled while it worked: focus is back on it.
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Import key').catch(() => assert.fail('focus returns to Import key'))
       assert.deepEqual(s.writes.at(-1).body.import, { privateKey: '-----BEGIN OPENSSH PRIVATE KEY-----\nENCRYPTED\n-----END OPENSSH PRIVATE KEY-----', passphrase: 'correct horse' })
       assert.equal(await importing.getByLabel('Private key').inputValue(), '', 'the private key leaves the page once imported')
       assert.equal(await importing.getByLabel(/Passphrase/).inputValue(), '')
@@ -625,6 +645,34 @@ try {
       const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
       await discard.getByRole('button', { name: 'Keep editing' }).click()
       assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      // Leaving Devices for another view would drop the form with the view: the shell asks the same question, whichever
+      // way the view changes (navigation, Go to, Back), and Keep editing leaves the view, its address and the edit alone.
+      const viewButton = (name) => page.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name, exact: true })
+      await viewButton('Help').click()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(new URL(page.url()).hash, '#/devices')
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
+      await page.keyboard.press('Control+k')
+      await page.getByRole('dialog', { name: 'Go to' }).getByRole('combobox').fill('help')
+      await page.keyboard.press('Enter')
+      await discard.getByRole('button', { name: 'Discard' }).click()
+      await page.locator('[data-view="help"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/help')
+      // Back in Devices the pane starts over; a clean view is left without a question.
+      await viewButton('Devices').click()
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.getByRole('button', { name: 'Test connection' }).waitFor()
+      await viewButton('Help').click()
+      await page.locator('[data-view="help"]').waitFor()
+      assert.equal(await discard.count(), 0)
+      await viewButton('Devices').click()
+      await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).click()
+      await page.locator('.ssh-host-form').getByLabel('Notes').fill('Half-written note')
+      // Back would leave for Help: the address is put back while the question is open.
+      await page.goBack()
+      await discard.getByRole('button', { name: 'Keep editing' }).click()
+      assert.equal(new URL(page.url()).hash, '#/devices')
+      assert.equal(await page.locator('.ssh-host-form').getByLabel('Notes').inputValue(), 'Half-written note')
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^SSH keys/ }).click()
       await discard.getByRole('button', { name: 'Discard' }).click()
       await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
@@ -676,6 +724,7 @@ try {
       await page.getByRole('button', { name: 'Confirm delete core' }).click()
       await page.getByRole('heading', { name: 'Your SSH keys' }).waitFor()
       assert.deepEqual(s.writes.at(-1), { method: 'DELETE', pathname: `/api/devices/ssh/hosts/${sshHostId}`, body: null })
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-labelledby') === 'ssh-keys-title').catch(() => assert.fail('focus goes to the keys section after a host is deleted'))
       await page.getByRole('group', { name: 'SSH', exact: true }).getByRole('button', { name: /^core/ }).waitFor({ state: 'detached' })
       await context.close()
       assert.deepEqual(s.errors, [])
@@ -706,13 +755,17 @@ try {
       await page.goto(origin)
       await page.getByRole('heading', { name: 'Fixture conversation' }).waitFor()
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       assert.deepEqual(await node.locator('option').allTextContents(), ['Harness', 'dev-01 (online)', 'laptop (offline)'])
       assert.equal(await node.inputValue(), '')
       assert.equal(await noPageOverflow(page), true)
       await shot(page, `${label}-chat-node`)
+      await node.focus()
       await node.selectOption(offlineId)
       await page.getByText(/laptop is offline.*nothing falls back to Harness/).waitFor()
+      // The field is disabled while its choice is saved, and has focus again afterwards.
+      await page.waitForFunction(() => document.activeElement?.id === 'conversation-node').catch(() => assert.fail('focus returns to the Node field'))
       assert.deepEqual(s.writes.find((write) => write.pathname.endsWith('/node-selection'))?.body, { nodeId: offlineId })
       await context.close()
 
@@ -721,6 +774,7 @@ try {
       removed.selection = { ...removed.selection, nodeId: offlineId, node: gone, options: [harnessNode, gone] }
       const second = await open(browser, origin, width, height, removed)
       await second.page.goto(origin)
+      await openConversationSettings(second.page)
       await second.page.locator('#conversation-node').waitFor()
       assert.equal(await second.page.locator('#conversation-node option:checked').textContent(), 'laptop (removed)')
       assert.equal(await second.page.locator('#conversation-node').isDisabled(), false, 'a removed selection can always be changed')
@@ -731,6 +785,7 @@ try {
       running.run = 'running'
       const third = await open(browser, origin, width, height, running)
       await third.page.goto(origin)
+      await openConversationSettings(third.page)
       await third.page.locator('#conversation-node').waitFor()
       await third.page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
       await third.context.close()
@@ -753,6 +808,7 @@ try {
       })
       await page.goto(origin)
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       await node.selectOption(offlineId)
       await page.waitForFunction(() => document.querySelector('#conversation-node')?.disabled === true)
@@ -770,6 +826,7 @@ try {
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
       const node = page.locator('#conversation-node')
+      await openConversationSettings(page)
       await node.waitFor()
       await page.route(`**/api/conversations/${conversationId}/node-selection`, (route) => route.fulfill({ status: 503, json: { error: 'Node state unavailable.' } }))
       await forcePoll(page)
@@ -785,6 +842,7 @@ try {
       s.selection = { ...s.selection, source: 'binding', editable: false, reason: 'Change it in this binding’s settings.', scope: 'fixed', nodeId: deviceId, node: nodeOf(deviceId, 'dev-01'), options: [nodeOf(deviceId, 'dev-01')] }
       const { page, context } = await open(browser, origin, width, height, s)
       await page.goto(origin)
+      await openConversationSettings(page)
       await page.locator('#conversation-node').waitFor()
       assert.equal(await page.locator('#conversation-node').isDisabled(), true)
       await page.getByText('Change it in this binding’s settings.').waitFor()
@@ -929,6 +987,7 @@ try {
       const notice = page.locator('.attachment-notice')
       await notice.filter({ hasText: /clip\.mp4 is over this model’s 1 MiB limit for video.*compressed when the model views it/ }).waitFor()
       await shot(page, `${label}-composer-notice`)
+      await openConversationSettings(page)
       await page.locator('#conversation-model').selectOption('large')
       await page.waitForFunction(() => document.querySelectorAll('.attachment-notice').length === 0)
       await page.getByRole('button', { name: 'Remove clip.mp4', exact: true }).waitFor()

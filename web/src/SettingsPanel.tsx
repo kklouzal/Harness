@@ -61,6 +61,7 @@ import { AccountsSettings } from './AccountsSettings.tsx'
 import { FeedbackAdmin } from './FeedbackViews.tsx'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
+import { settingsRailSections } from './settingsSections.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
 import { formatDateTime } from './dateTime.ts'
 
@@ -116,43 +117,12 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
       titleId="settings-title"
     />
     <nav aria-label="Settings sections" className="settings-navigation">
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'connections' ? 'true' : undefined} onClick={() => openSettingsSection('connections')} type="button">
-        <span><strong>Connections</strong><small>Default providers and HTTPS</small></span>
+      {settingsRailSections.map((entry) => <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === entry.section ? 'true' : undefined}
+        key={entry.section} onClick={() => openSettingsSection(entry.section)} type="button">
+        <span><strong>{entry.label}</strong><small>{entry.hint}</small></span>
+        {entry.section === 'feedback' && newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} feedback awaiting review`} />}
         <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'accounts' ? 'true' : undefined} onClick={() => openSettingsSection('accounts')} type="button">
-        <span><strong>Accounts</strong><small>Sign-ins, roles and audit</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'runtime' ? 'true' : undefined} onClick={() => openSettingsSection('runtime')} type="button">
-        <span><strong>Runtime</strong><small>Context and command limits</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'web-search' ? 'true' : undefined} onClick={() => openSettingsSection('web-search')} type="button">
-        <span><strong>Web Search</strong><small>Brave API key and search defaults</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'rules' ? 'true' : undefined} onClick={() => openSettingsSection('rules')} type="button">
-        <span><strong>Rules</strong><small>Tool, shell and path deny rules</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'commands' ? 'true' : undefined} onClick={() => openSettingsSection('commands')} type="button">
-        <span><strong>Commands</strong><small>Slash-command templates</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'language-packs' ? 'true' : undefined} onClick={() => openSettingsSection('language-packs')} type="button">
-        <span><strong>Language packs</strong><small>Language servers and toolchains</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
-        <span><strong>Storage</strong><small>Durability and housekeeping</small></span>
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
-      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'feedback' ? 'true' : undefined} onClick={() => openSettingsSection('feedback')} type="button">
-        <span><strong>Feedback</strong><small>Review and overview</small></span>
-        {newFeedback > 0 && <CountBadge count={newFeedback} label={`${newFeedback} feedback awaiting review`} />}
-        <span className="row-arrow" aria-hidden="true">›</span>
-      </button>
+      </button>)}
     </nav>
     <nav aria-label="Settings registries" className="settings-registry-tabs">
       <button aria-current={settingsRegistry === 'providers' ? 'true' : undefined} onClick={() => openSettingsRegistry('providers')} type="button">Providers</button>
@@ -255,7 +225,7 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
 }
 
 function ProviderFormCard({ settings }: { settings: SettingsController }) {
-  const { closeProviderForm, discoverProviderModels, providerDiscoveryConnectionStatus, providerForm,
+  const { closeProviderFormAsking: closeProviderForm, discoverProviderModels, providerDiscoveryConnectionStatus, providerForm,
     providerFormMode, providerFormPlugin, providerModelCatalog, providerModelCatalogLoading, providerMutation,
     providerPlugins, saveProvider, selectedProviderFormModel, setProviderDiscoveryConnectionStatus,
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
@@ -755,7 +725,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
       <div className="form-actions">
         <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
-        <button className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
+        <button aria-describedby="runtime-settings-title" className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
       </div>
       <SkillModeSettings setting={settings.skillMode} />
     </>}

@@ -1,7 +1,7 @@
 // The Feedback overview for Administrators (docs/design/feedback.md section 7): every ready submission folded into topics by
 // the curator, with what each submission contributed and the Administrators' directions verbatim. Sort and filter to pick
 // what to build; a topic's decision (Planned, Done, Declined) reaches every ready submission in it; merge and split topics.
-import { useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, FormStatus, type FormStatusValue } from './AppPrimitives.tsx'
 import { TOPIC_STATUSES, topicStatusLabel, type TopicStatus, feedbackPaths } from './feedback.ts'
@@ -9,6 +9,7 @@ import {
   arrangeTopics, decodeTopics, isWebLink, sourceLabel, topicAreas, type FeedbackTopic, type TopicFilter, type TopicSort,
 } from './feedbackCuration.ts'
 import { formatDateTime } from './dateTime.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const CATEGORY_LABELS: Readonly<Record<string, string>> = { bug: 'Bug', enhancement: 'Enhancement', other: 'Other', mixed: 'Mixed' }
 const priorityBand = (priority: number): string => priority >= 60 ? 'High' : priority >= 30 ? 'Medium' : 'Low'
@@ -26,7 +27,7 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
   const ids = { status: useId(), merge: useId(), title: useId() }
   const member = (feedbackId: string) => topic.members.find((item) => item.feedbackId === feedbackId)
   const content = topic.content
-  return <article aria-labelledby={ids.title} className="feedback-topic-card">
+  return <article aria-labelledby={ids.title} className="feedback-topic-card" data-topic={topic.id}>
     <header>
       <h4 id={ids.title}>{content.title}</h4>
       <span className={`status-chip feedback-topic-${topic.status}`}>{topicStatusLabel(topic.status)}</span>
@@ -68,7 +69,7 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
         <label><input checked={split.has(item.feedbackId)} disabled={busy || topic.members.length < 2}
           onChange={(event) => setSplit((current) => { const next = new Set(current); if (event.target.checked) next.add(item.feedbackId); else next.delete(item.feedbackId); return next })}
           type="checkbox" /><span className="visually-hidden">Select {item.submitter}'s submission for splitting</span></label>
-        <button className="link-button" onClick={() => onOpen(item.feedbackId)} type="button">{item.excerpt || '(empty)'}</button>
+        <button className="link-button" data-feedback-open={item.feedbackId} onClick={() => onOpen(item.feedbackId)} type="button">{item.excerpt || '(empty)'}</button>
         <small> · {item.submitter} · {formatDateTime(item.createdAt)}{item.screenshotCount > 0 && ` · ${item.screenshotCount} screenshot${item.screenshotCount === 1 ? '' : 's'}`}</small>
         {item.contribution && <small className="feedback-contribution">Adds: {item.contribution}</small>}
       </li>)}
@@ -127,7 +128,13 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
   const shown = useMemo(() => topics ? arrangeTopics(topics, sort, filter) : [], [topics, sort, filter])
   const areas = useMemo(() => topics ? topicAreas(topics) : [], [topics])
 
+  const overview = useRef<HTMLDivElement>(null)
   async function act(path: string, body: object, method: string, done: string) {
+    // A changed topic is drawn again as a new card, without the control that was used: focus then goes to that
+    // topic's Decision field, or to Sort by when the topic is no longer shown.
+    const topic = document.activeElement?.closest<HTMLElement>('[data-topic]')?.dataset.topic
+    const restoreFocus = rememberFocus(() => (topic ? overview.current?.querySelector<HTMLElement>(`[data-topic="${CSS.escape(topic)}"] select`) : null)
+      ?? overview.current?.querySelector<HTMLElement>('select'))
     setBusy(true)
     setStatus(null)
     try {
@@ -139,10 +146,11 @@ export function FeedbackOverview({ configured, onOpen, onChanged }: { configured
     } finally {
       setBusy(false)
       await load()
+      restoreFocus()
     }
   }
 
-  return <div className="feedback-overview">
+  return <div className="feedback-overview" ref={overview}>
     <div className="feedback-filters">
       <div><label htmlFor={ids.sort}>Sort by</label>
         <select id={ids.sort} onChange={(event) => setSort(event.target.value as TopicSort)} value={sort}>

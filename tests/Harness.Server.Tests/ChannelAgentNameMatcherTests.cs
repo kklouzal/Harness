@@ -9,21 +9,23 @@ public sealed class ChannelAgentNameMatcherTests
     [InlineData("We are planning today.", "Ann", false)]
     [InlineData("Annette can help.", "Ann", false)]
     [InlineData("Joann can help.", "Ann", false)]
-    // An underscore, like any punctuation, separates words (the stop word reads it the same way).
-    [InlineData("Ann_2", "Ann", true)]
+    [InlineData("Ann_2", "Ann", false)]
     [InlineData("2Ann", "Ann", false)]
     [InlineData("Ann\u0301", "Ann", false)]
     [InlineData("\U00010400Ann", "Ann", false)]
     [InlineData("Ann\U00010400", "Ann", false)]
-    [InlineData("AnnⅣ", "Ann", true)]
+    [InlineData("AnnⅣ", "Ann", false)]
     [InlineData("Annette, then ANN.", "Ann", true)]
     [InlineData("Please help, Ada Lovelace!", "Ada Lovelace", true)]
-    // Punctuation and spacing between the name's words do not matter: speech-to-text adds and drops them.
-    [InlineData("Ada, Lovelace", "Ada Lovelace", true)]
-    [InlineData("Ada  Lovelace", "Ada Lovelace", true)]
+    // Punctuation or spacing the name does not have, between its words, does not name it.
+    [InlineData("Ada, Lovelace", "Ada Lovelace", false)]
+    [InlineData("Ada  Lovelace", "Ada Lovelace", false)]
     [InlineData("Lovelace Ada", "Ada Lovelace", false)]
     [InlineData("Dr Ada, what time is it?", "Dr. Ada", true)]
-    [InlineData("Dr., Ada?", "Dr. Ada", true)]
+    [InlineData("Dr., Ada?", "Dr. Ada", false)]
+    [InlineData("ask Dr.Ada now", "Dr. Ada", false)]
+    [InlineData("nova 7, status", "Nova-7", true)]
+    [InlineData("nova7", "Nova-7", false)]
     [InlineData("the renovation", "Nova", false)]
     // A name of punctuation only is matched as written, as before.
     [InlineData("hello ...", "...", true)]
@@ -48,12 +50,13 @@ public sealed class ChannelAgentNameMatcherTests
         Assert.Equal(expected, ChannelAgentNameMatcher.IsPresent(transcript, name));
     }
 
-    // The stop word and the name requirement read a name with one tokenizer: what stops the bot by name also names it.
+    // A stop command is consumed before the name requirement is asked, so the two need not accept the same
+    // utterances. What they must share is the name without its own punctuation, which is how it is said and
+    // transcribed: an utterance that stops the bot by that name, said without the stop word, also names it.
     [Theory]
     [InlineData("Dr Ada, stop", "Dr. Ada")]
-    [InlineData("Dr., Ada: stop!", "Dr. Ada")]
-    [InlineData("stop, ada   lovelace", "Ada Lovelace")]
-    [InlineData("Nova-7 stop", "Nova 7")]
+    [InlineData("hey dr ada stop it", "Dr. Ada")]
+    [InlineData("nova 7 stop", "Nova-7")]
     [InlineData("Claudia, stop.", "Claudia")]
     [InlineData("hey Claudia stop it", "Claudia")]
     public void ANameTheStopWordAcceptsAlsoNamesTheAgent(string transcript, string name)

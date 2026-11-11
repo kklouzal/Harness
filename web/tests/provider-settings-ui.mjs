@@ -128,8 +128,10 @@ try {
         models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }], configurations: state.configurations }],
         defaultChat: { personalProviderId: null, instanceDefault: { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' }, options: [] } })
       if (path === '/api/rules') return json({ rules: [{ id: id(31), scope: 'project', projectId: id(41), agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'web_fetch', note: '',
-        enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], parser: { available: true, error: null }, knownTools: ['web_fetch'] })
+        enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['web_fetch'] })
       if (path === '/api/projects') return json([{ id: id(41), name: 'Harness repo', state: 'ready' }])
+      if (path === '/api/web-search/settings') return json({ settings: { revision: '10000000-0000-0000-0000-000000000001', enabled: false, keyConfigured: true, safeSearch: 'moderate',
+        country: 'US', language: 'en', countries: ['US', 'DE'], languages: ['en', 'de'] }, availability: { state: 'disabled', checkedAt: null, detail: null, retryAt: null } })
       if (path === '/api/health/live') return json({ status: 'live' })
       if (path === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
       if (path === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
@@ -217,6 +219,8 @@ try {
       assert.equal(await advanced.evaluate((element) => element.open), true)
       assert.equal(state.writes.some((write) => write.path === `/api/providers/${id(1)}`), false)
       await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      // The form holds an edit, so closing it asks first.
+      await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
       // A provider that already uses an optional field opens with them shown.
       await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
       assert.equal(await page.locator('details.provider-advanced').evaluate((element) => element.open), true)
@@ -292,6 +296,33 @@ try {
       await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
       assert.equal(state.writes.at(-1).body.deviceCaptureRetentionDays, 30)
       assert.equal(state.settings.deviceCaptureRetentionDays, 30)
+    })
+    await check('a section switch asks before it drops a form’s edits, and only then', async () => {
+      const section = (name) => page.getByRole('navigation', { name: 'Settings sections' }).getByRole('button', { name })
+      const question = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await section(/^Web Search/).click()
+      await page.locator('#web-search-country').selectOption('DE')
+      await section(/^Storage/).click()
+      await question.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      assert.equal(await page.locator('#web-search-country').inputValue(), 'DE')
+      await section(/^Storage/).click()
+      await question.getByRole('button', { name: 'Discard', exact: true }).click()
+      await page.locator('#settings-content-title', { hasText: 'Storage' }).waitFor()
+      // An editor that was opened and not touched holds nothing: no question.
+      await section(/^Rules/).click()
+      await page.getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('group', { name: 'New rule' }).waitFor()
+      await section(/^Storage/).click()
+      await page.locator('#settings-content-title', { hasText: 'Storage' }).waitFor()
+      assert.equal(await question.count(), 0)
+      // The runtime draft is kept across sections, so it is not asked about either.
+      await section(/^Runtime/).click()
+      await page.locator('#settings-foreground-exec-seconds').fill('31')
+      await section(/^Storage/).click()
+      await page.locator('#settings-content-title', { hasText: 'Storage' }).waitFor()
+      await section(/^Runtime/).click()
+      assert.equal(await page.locator('#settings-foreground-exec-seconds').inputValue(), '31')
+      await page.getByRole('form', { name: 'Runtime settings' }).getByRole('button', { name: 'Discard changes', exact: true }).click()
     })
     await check('rules name a project scope instead of showing its ID', async () => {
       await page.getByRole('button', { name: 'Rules Tool, shell and path deny rules', exact: true }).click()

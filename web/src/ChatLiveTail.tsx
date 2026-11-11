@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import type { ConversationCompaction, ConversationGoalLedger, MaintenanceFailure, Run } from './appTypes.ts'
 import type { LiveToolCallStart } from './appState.ts'
 import { goalDeliveryLabel, goalDeliveryUsage } from './goalGuidance.ts'
@@ -36,6 +36,8 @@ type ChatLiveTailProps = {
   pausedRun: Run | null
   /** The conversation's agent, which labels the streaming response; null shows the role. */
   assistantName: string | null
+  /** The server's clock minus this page's (serverClock.ts), null while unknown: a paused run's times count against it. */
+  serverClockOffset: number | null
 }
 
 /** Live activity rendered after the durable transcript. Each streaming delta
@@ -44,6 +46,7 @@ type ChatLiveTailProps = {
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
   completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, pausedRun, assistantName,
+  serverClockOffset,
 }: ChatLiveTailProps) {
   return <>
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
@@ -61,7 +64,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
       <CompactionBubble compaction={latestFailedCompaction} />
     )}
     <MaintenanceNotices failures={maintenanceFailures} />
-    {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} wait={pausedRun.providerWait} />}
+    {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} serverClockOffset={serverClockOffset} wait={pausedRun.providerWait} />}
     {providerActivity !== null && (
       <article className="provider-activity" aria-label="Assistant working" role="status">
         <div className="message-header"><strong>Assistant working…</strong></div>
@@ -103,17 +106,21 @@ export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedge
   goalLedger: ConversationGoalLedger; conversationId: string
 }) {
   const counts = goalLedger.ledger ? goalLedgerCounts(goalLedger.ledger.goals) : null
+  const label = goalLedgerStatusLabel(goalLedger)
+  // Closed, the summary shows the current focus; open, the body shows it (on its goal, and as a sentence when that
+  // says more), so the summary shows the counts instead of the same text a third time.
+  const [open, setOpen] = useState(false)
   return (
-    <details className={`goal-ledger-inspector ${goalLedger.status}`}>
+    <details className={`goal-ledger-inspector ${goalLedger.status}`} onToggle={(event) => setOpen(event.currentTarget.open)} open={open}>
       <summary>
-        <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No goals recorded yet'}</small></span>
-        <span>{goalLedgerStatusLabel(goalLedger)}</span>
+        <span><strong>Goal ledger</strong><small>{(open ? counts : goalLedger.ledger?.focus) ?? 'No goals recorded yet'}</small></span>
+        <span>{label}</span>
       </summary>
       <div className="goal-ledger-inspector-body">
         <div className="goal-ledger-meta">
           <span>{goalLedger.isolated ? 'This scheduled occurrence only' : 'Whole conversation'}</span>
-          {goalLedger.revision !== null && <span>Saved revision {goalLedger.revision}</span>}
-          {counts && <span>{counts}</span>}
+          {/* The summary's status already reads "saved revision N" unless something else is going on. */}
+          {goalLedger.revision !== null && label !== `saved revision ${goalLedger.revision}` && <span>Saved revision {goalLedger.revision}</span>}
           {goalLedger.processedThroughCreatedAt && <span>Covers messages through {formatDateTime(goalLedger.processedThroughCreatedAt)}</span>}
           {goalLedger.providerName && <span>Observed by {goalLedger.providerName}{goalLedger.providerModel ? ` · ${goalLedger.providerModel}` : ''}</span>}
         </div>

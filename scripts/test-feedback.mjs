@@ -506,6 +506,8 @@ try {
     await review.getByRole('button', { name: 'Send', exact: true }).click()
     await review.getByRole('list', { name: 'Review thread' }).getByText('Checked: it also happens in landscape.').waitFor()
     await review.getByRole('list', { name: 'Review thread' }).getByText('Does it happen in landscape too?').waitFor()
+    // Send disabled itself (the message is empty again): keyboard focus returns to the message, not to the top of the page.
+    await page.waitForFunction(() => document.activeElement?.labels?.[0]?.textContent === 'Message to the curator').catch(() => assert.fail('focus returns to the message field'))
     const sent = admin.server.items.find((item) => item.body.startsWith('The send'))
     assert.equal(sent.reviewState, 'in_discussion')
     assert.ok(admin.server.requests.some((request) => request === `POST /api/admin/feedback/${sent.id}/messages`))
@@ -513,6 +515,8 @@ try {
     await review.getByLabel(/Your direction/).fill('Fix in the next release; keep the desktop layout.')
     await review.getByRole('button', { name: 'Mark ready' }).click()
     await review.getByText('Marked ready; it goes into the overview.').waitFor()
+    // The forms of an open review are gone: focus goes to the panel.
+    await page.waitForFunction(() => document.activeElement?.classList.contains('feedback-review')).catch(() => assert.fail('focus stays in the review panel'))
     assert.equal(sent.reviewState, 'ready')
     assert.equal(sent.direction, 'Fix in the next release; keep the desktop layout.')
     await review.getByRole('button', { name: 'Reopen' }).waitFor()
@@ -531,10 +535,17 @@ try {
     await card.getByRole('button', { name: /Fixture user \(/ }).first().waitFor()
     await card.getByText('web/src/Composer.tsx:10-20').waitFor()
     await card.getByText('Priority 60 (High)').waitFor()
+    // A submission opened from the card closes back to the link that opened it.
+    await card.locator('.feedback-topic-members').getByRole('button', { name: /The send button hides/ }).click()
+    await page.getByRole('region', { name: /^Bug from Fixture user/ }).getByRole('button', { name: 'Close' }).click()
+    await page.waitForFunction(() => document.activeElement?.closest('.feedback-topic-members') !== null).catch(() => assert.fail('Close returns to the card’s link'))
     await page.getByLabel('Sort by').selectOption('reports')
     await card.getByLabel('Decision').selectOption('planned')
     await card.getByRole('button', { name: 'Save decision' }).click()
     await page.getByText(/is Planned; its submissions show it/).waitFor()
+    // The changed topic is drawn again as a new card: focus goes to that card's Decision field.
+    await page.waitForFunction(() => document.activeElement?.tagName === 'SELECT' && document.activeElement.closest('.feedback-topic-card')?.querySelector('h4')?.textContent === 'Composer hidden on phones')
+      .catch(() => assert.fail('focus stays in the topic card'))
     assert.equal(admin.server.topics[0].status, 'planned')
     await page.getByRole('article', { name: 'Composer hidden on phones' }).getByText('Planned', { exact: true }).first().waitFor()
     // The submitter sees Planned in Account → Feedback.

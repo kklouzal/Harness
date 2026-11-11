@@ -206,8 +206,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "older receipt", "succeeded", null, CancellationToken.None);
                 var config = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
                 var identity = new CurrentIdentity(new CurrentUser(fixture.UserId, "Owner"));
-                Assert.IsType<NotFound>(await ToolMediaPreviews.MetadataAsync(toolId, new DefaultHttpContext().Response,
-                    config, identity, CancellationToken.None));
+                // The metadata route answers 404 with an error body; the status is the contract here.
+                Assert.Equal(StatusCodes.Status404NotFound, Assert.IsAssignableFrom<IStatusCodeHttpResult>(await ToolMediaPreviews.MetadataAsync(toolId,
+                    new DefaultHttpContext().Response, config, identity, CancellationToken.None)).StatusCode);
                 Assert.IsType<NotFound>(await ToolMediaPreviews.ContentAsync(toolId, false, new DefaultHttpContext().Response,
                     config, identity, CancellationToken.None));
             }

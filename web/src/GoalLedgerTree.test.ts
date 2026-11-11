@@ -89,3 +89,21 @@ test('a page of saved goals says other goals are on another page and names an em
     ledger: { focus: 'Saved goal history', goals: [] } }))
   assert.match(empty, /<p>No paused goals\.<\/p>/)
 })
+
+test('the focus sentence shows once: not when it only repeats the goal marked as the current focus', () => {
+  const goals = [{ id: 'a', outcome: 'Ship the release', state: 'active' as const, details: [] }, { id: 'b', outcome: 'Write notes', state: 'paused' as const, details: [] }]
+  const render = (focus: string, primaryGoalId?: string) => renderToStaticMarkup(createElement(GoalLedgerTree, {
+    ledger: { version: 3, scopeId: 'scope', focus, goals, ...(primaryGoalId ? { primaryGoalId } : {}) } }))
+  const count = (html: string) => html.split('Current focus').length - 1
+  // The observer repeated the goal's outcome (case and outer spaces aside): only the marker on the goal remains.
+  const same = render(' ship the release ', 'a')
+  assert.equal(count(same), 1)
+  assert.match(same, /<strong>Ship the release<\/strong> <small>Current focus<\/small>/)
+  // A sentence that says more is kept, as its own words after the label.
+  const more = render('Ship the release, then write the notes', 'a')
+  assert.equal(count(more), 2)
+  assert.match(more, /<p><strong>Current focus<\/strong> Ship the release, then write the notes<\/p>/)
+  // No goal is marked (none recorded as primary, or it is outside the working view): the sentence is the only statement.
+  assert.equal(count(render('Ship the release')), 1)
+  assert.match(render('Ship the release', 'elsewhere'), /<p><strong>Current focus<\/strong> Ship the release<\/p>/)
+})

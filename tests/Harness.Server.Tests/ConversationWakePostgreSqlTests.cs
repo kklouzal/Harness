@@ -654,6 +654,114 @@ public sealed class ConversationWakePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // Chat's "Paused until …" notice: the timer is readable with its reason by its owner only, and Cancel removes it.
+    [PostgreSqlFact]
+    public async Task ThePendingTimerIsReadWithItsReasonByItsOwnerAndCancelledOnce()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"wake-pending-{Guid.NewGuid():N}", "Wake Pending User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"wake-pending-other-{Guid.NewGuid():N}", "Other Wake User"));
+        var (agentId, conversationId, runId, executionId) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        using var wakeSignal = new ConversationWakeSignal();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await InsertRunningToolAsync(connectionString, owner.Id, agentId, conversationId, runId, executionId);
+            Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
+            var now = DateTime.UtcNow;
+            var scheduled = await new ConversationWakeStore(configuration, wakeSignal).ScheduleYieldAsync(
+                await ClaimAsync(connectionString, runId), executionId,
+                new YieldUntilTool.Arguments(3_600, null, "Check the deployment."), now, token);
+
+            var (found, wake) = await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token);
+            Assert.True(found);
+            Assert.Equal((scheduled.WakeId, "Check the deployment."), (wake!.Id, wake.Reason));
+            Assert.InRange(Math.Abs((wake.WakeAt - now.AddSeconds(3_600)).TotalMilliseconds), 0, 1);
+            // Another account sees no such conversation and cannot cancel its timer.
+            Assert.Equal((false, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, other.Id, conversationId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, other.Id, conversationId, scheduled.WakeId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, Guid.NewGuid(), scheduled.WakeId, token));
+
+            Assert.True(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
+            Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
+
+            Assert.Equal("Check it.", ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nWake reason\nReason: Check it.\n\nContinue."));
+            Assert.Null(ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nNo reason line."));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    // A queued message and a timer on one conversation (docs/api.md#the-message-queue): the queue wins. The run that
+    // paused itself ends, and that commit sends the person's queued message as the next turn, although the timer is
+    // already due; the timer is kept (still shown as "Paused until …", still cancellable) and resumes the conversation
+    // only once the queue has drained and the conversation is idle.
+    [PostgreSqlFact]
+    public async Task AQueuedMessageIsSentBeforeADueTimerWhichStaysPendingUntilTheQueueHasDrained()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"wake-queue-{Guid.NewGuid():N}", "Wake Queue User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var (agentId, conversationId, runId, executionId) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        using var wakeSignal = new ConversationWakeSignal();
+        var token = TestContext.Current.CancellationToken;
+        async Task<T> ScalarAsync<T>(string sql, params (string Name, object Value)[] parameters)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+            return (T)(await command.ExecuteScalarAsync(token))!;
+        }
+        Task<Guid> ActiveRunAsync() => ScalarAsync<Guid>(
+            "SELECT id FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running')", ("conversation", conversationId));
+        Task<long> EndAsync(Guid run) => ScalarAsync<long>(
+            "WITH ended AS (UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run RETURNING 1) SELECT count(*) FROM ended", ("run", run));
+        try
+        {
+            await InsertRunningToolAsync(connectionString, owner.Id, agentId, conversationId, runId, executionId);
+            var store = new ConversationWakeStore(configuration, wakeSignal);
+            var now = DateTime.UtcNow;
+            // The run pauses itself with a timer that is already due when it ends, and two messages wait behind it.
+            var scheduled = await store.ScheduleYieldAsync(await ClaimAsync(connectionString, runId), executionId,
+                new YieldUntilTool.Arguments(60, null, "Check the deployment."), now.AddHours(-1), token);
+            await ScalarAsync<long>("""
+                WITH queued AS (
+                    INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status,created_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,@run,entry.request_id,entry.content,'queued','pending',clock_timestamp()+entry.position*interval '1 millisecond'
+                    FROM (VALUES ('queue-1','First follow-up',1),('queue-2','Second follow-up',2)) entry(request_id,content,position)
+                    RETURNING 1)
+                SELECT count(*) FROM queued
+                """, ("owner", owner.Id), ("conversation", conversationId), ("run", runId));
+
+            foreach (var (requestId, content) in new[] { ("queue-1", "First follow-up"), ("queue-2", "Second follow-up") })
+            {
+                Assert.Equal(1L, await EndAsync(await ActiveRunAsync()));
+                // The queued message is the next turn; the due timer starts nothing while that turn is active and is not lost.
+                var next = await ActiveRunAsync();
+                Assert.Equal((requestId, false, content), (
+                    await ScalarAsync<string>("SELECT request_id FROM runs WHERE id=@run", ("run", next)),
+                    await ScalarAsync<bool>($"SELECT {(global::RunResponse.WakeSql("runs"))} FROM runs WHERE id=@run", ("run", next)),
+                    await ScalarAsync<string>("SELECT content FROM messages WHERE run_id=@run AND run_sequence=0", ("run", next))));
+                Assert.Null(await store.TryQueueDueRunAsync(owner.Id, conversationId, "llama.cpp", null, now, token));
+                var (found, pending) = await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token);
+                Assert.True(found);
+                Assert.Equal((scheduled.WakeId, "Check the deployment."), (pending!.Id, pending.Reason));
+            }
+
+            // The queue has drained: the last turn's end starts nothing, and the timer now resumes the conversation as a wake turn.
+            Assert.Equal(1L, await EndAsync(await ActiveRunAsync()));
+            Assert.Equal(0L, await ScalarAsync<long>(
+                "SELECT count(*) FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running')", ("conversation", conversationId)));
+            var resumed = Require(await store.TryQueueDueRunAsync(owner.Id, conversationId, "llama.cpp", null, now, token));
+            Assert.True(await ScalarAsync<bool>($"SELECT {(global::RunResponse.WakeSql("runs"))} FROM runs WHERE id=@run", ("run", resumed.RunId)));
+            Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task YieldIsAtomicPrioritizedAndAdmittedAsOneSilentFollowUpTurn()
     {

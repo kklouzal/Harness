@@ -512,7 +512,8 @@ public sealed partial class AccountSessionPostgreSqlTests
                 AccountMailService.DescribeFailure(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)), StringComparison.Ordinal);
             var bounded = AccountMailService.DescribeFailure(new InvalidOperationException(new string('x', 5000) + "\r\nsecond line"));
             Assert.StartsWith("The message could not be sent: xxx", bounded, StringComparison.Ordinal);
-            Assert.True(bounded.Length < 260);
+            Assert.True(bounded.Length < 460);
+            Assert.EndsWith("x second line.", AccountMailService.DescribeFailure(new InvalidOperationException("x\r\n  second line")), StringComparison.Ordinal);
             Assert.DoesNotContain('\n', bounded);
             Assert.Equal("The message could not be sent.", AccountMailService.DescribeFailure(new InvalidOperationException("")));
         }

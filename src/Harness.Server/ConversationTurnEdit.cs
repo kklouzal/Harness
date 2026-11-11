@@ -119,7 +119,7 @@ internal sealed class ConversationTurnEditService(
 
         Task<ConversationTurnAdmissionOutcome> AdmitWithinAsync(NpgsqlConnection admitting, NpgsqlTransaction within, PendingConversationRewind? rewind) =>
             admission.AdmitInTransactionAsync(admitting, within, ownerUserId, conversationId, content, requestId, [],
-                cancellationToken, editRewind: rewind);
+                cancellationToken, editRewind: rewind, editedTurn: true);
 
         async Task<T> ScalarAsync<T>(string sql, Action<NpgsqlCommand> bind)
         {
@@ -195,7 +195,7 @@ internal static class ConversationTurnEditEndpoints
         switch (outcome.Status)
         {
             case ConversationTurnEditStatus.NotFound:
-                return outcome.Message is null ? Results.NotFound() : Results.NotFound(new { error = outcome.Message });
+                return outcome.Message is null ? ApiErrors.NotFound("conversation") : Results.NotFound(new { error = outcome.Message });
             case ConversationTurnEditStatus.Busy:
                 return Results.Conflict(new { error = outcome.Message, code = "conversation_busy" });
             case ConversationTurnEditStatus.NotEditable:

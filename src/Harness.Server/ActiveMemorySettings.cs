@@ -184,6 +184,37 @@ internal static class ActiveMemoryEndpoints
             await AppendForCurrentProfileAsync(configuration, registry, identity.User.Id, agentId, "reset", false,
                 history => history.FirstOrDefault(version => version.Source == "calibration")?.Thresholds, token,
                 builtIn: true));
+        // "Calibrate now": marks the agent for the calibration worker, which runs it as soon as the compaction model is
+        // idle, whether or not active memory is on yet. The result appears among the agent's calibrations.
+        app.MapPost("/api/agents/{agentId:guid}/active-memory/calibrate", async (Guid agentId, IConfiguration configuration,
+            IProviderRegistryReader registry, ActiveMemoryCalibrationWakeSignal wake, CurrentIdentity identity, CancellationToken token) =>
+        {
+            if (await CurrentProfileAsync(registry, identity.User.Id, token) is null)
+                return Results.Conflict(new { error = "No embedding provider is configured, so there is nothing to calibrate." });
+            await using (var ownerDb = await OwnerDb.ScopeAsync(Connection(configuration), identity.User.Id, token))
+            {
+                await using var command = new NpgsqlCommand("""
+                    SELECT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=@agent
+                        AND c.status='running' AND c.lease_until>=clock_timestamp());
+                    UPDATE agents SET active_memory_calibration_requested_at=COALESCE(active_memory_calibration_requested_at, clock_timestamp())
+                    WHERE id=@agent AND owner_user_id=@owner
+                      AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=@owner AND c.agent_id=@agent
+                          AND c.status='running' AND c.lease_until>=clock_timestamp())
+                    RETURNING id;
+                    """, ownerDb.Connection);
+                command.Parameters.AddWithValue("agent", agentId);
+                command.Parameters.AddWithValue("owner", identity.User.Id);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                await reader.ReadAsync(token);
+                var running = reader.GetBoolean(0);
+                await reader.NextResultAsync(token);
+                var marked = await reader.ReadAsync(token);
+                if (running) return Results.Conflict(new { error = "A calibration of this agent is already running." });
+                if (!marked) return NotFound();
+            }
+            wake.Signal();
+            return await ReadAsync(configuration, registry, identity.User.Id, agentId, token) is { } view ? Results.Accepted(value: view) : NotFound();
+        });
         // A dry run for one message with the agent's saved settings: nothing is recorded.
         app.MapPost("/api/agents/{agentId:guid}/active-memory/preview", async (Guid agentId, PreviewRequest request,
             IConfiguration configuration, IProviderRegistryReader registry, ActiveMemoryService activeMemory, CurrentIdentity identity,
@@ -273,7 +304,9 @@ internal static class ActiveMemoryEndpoints
     // NextCalibrationAt: when the weekly job next becomes due (now when it has never run), or null while it is running
     // or while active memory is on nowhere for the agent.
     internal sealed record View(bool Enabled, bool Summarize, bool PastConversations, ProfileView? Profile, UsageView Usage,
-        IReadOnlyList<CalibrationView> Calibrations, int BindingsEnabled, DateTime? NextCalibrationAt);
+        IReadOnlyList<CalibrationView> Calibrations, int BindingsEnabled, DateTime? NextCalibrationAt,
+        // When the owner asked for a calibration that has not started yet ("Calibrate now"), else null.
+        DateTime? CalibrationRequestedAt);
 
     internal static async Task<View?> ReadAsync(IConfiguration configuration, IProviderRegistryReader registry, Guid owner, Guid agent,
         CancellationToken token)
@@ -282,9 +315,11 @@ internal static class ActiveMemoryEndpoints
         await using var ownerDb = await OwnerDb.BeginAsync(Connection(configuration), owner, token, System.Data.IsolationLevel.RepeatableRead);
         bool enabled, summarize, past;
         int bindingsEnabled;
+        DateTime? calibrationRequestedAt;
         await using (var settings = new NpgsqlCommand("""
             SELECT active_memory, active_memory_summarize, active_memory_past_conversations,
-                (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory AND b.enabled)
+                (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory AND b.enabled),
+                active_memory_calibration_requested_at
             FROM agents WHERE id=@agent AND owner_user_id=@owner
             """, ownerDb.Connection, ownerDb.Transaction))
         {
@@ -293,6 +328,7 @@ internal static class ActiveMemoryEndpoints
             await using var reader = await settings.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return null;
             (enabled, summarize, past, bindingsEnabled) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetInt32(3));
+            calibrationRequestedAt = reader.IsDBNull(4) ? null : reader.GetDateTime(4);
         }
         ProfileView? profileView = null;
         if (profile is not null)
@@ -342,6 +378,6 @@ internal static class ActiveMemoryEndpoints
             : latest.StartedAt + (latest.Status == "failed" ? ActiveMemoryCalibrationWorker.FailedRetry : ActiveMemoryCalibrationWorker.Interval);
         return new(enabled, summarize, past, profileView,
             new(since, outcomes.Values.Sum(), outcomes.GetValueOrDefault(ActiveMemoryOutcomes.Injected), outcomes), calibrations,
-            bindingsEnabled, nextCalibration);
+            bindingsEnabled, nextCalibration, calibrationRequestedAt);
     }
 }

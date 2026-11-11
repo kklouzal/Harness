@@ -16,6 +16,7 @@ import { FeedbackReviewPanel } from './FeedbackReview.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
+import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 /** One list, read a page at a time, newest first; `reload` starts again from the newest. */
 function useFeedbackList(path: (before: string | null) => string) {
@@ -40,7 +41,13 @@ function useFeedbackList(path: (before: string | null) => string) {
     return () => controller.abort()
   }, [load])
   const reload = useCallback(() => void load(null), [load])
-  return { items, next, error, more: () => void load(next), reload }
+  // The last page takes "Show older" away: focus then goes to the first row that page added.
+  const more = () => {
+    const section = document.activeElement?.closest('section'), shown = items?.length ?? 0
+    const restoreFocus = rememberFocus(() => section?.querySelectorAll<HTMLElement>('.feedback-row, [data-feedback-open]')[shown])
+    void load(next).finally(restoreFocus)
+  }
+  return { items, next, error, more, reload, retry: keepFocusInSection(() => load(null)) }
 }
 
 function StatusChip({ status }: { status: FeedbackStatus }) {
@@ -83,7 +90,7 @@ export function MyFeedbackPanel() {
       description="Everything you sent with the Feedback button, newest first, and its status."
       actions={<>{shell && <button className="secondary-button" onClick={shell.open} type="button">Send feedback</button>}
         <button onClick={list.reload} type="button">Refresh</button></>} />
-    {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.reload} type="button">Retry</button></div>}
+    {list.error && <div className="error" role="alert"><span>{list.error}</span><button onClick={list.retry} type="button">Retry</button></div>}
     {list.items === null && !list.error && <p className="muted" role="status">Loading…</p>}
     {list.items?.length === 0 && <p className="muted">You have not sent any feedback yet. Use Send feedback above, or the Feedback button at the top of every page.</p>}
     {list.items && list.items.length > 0 && <ul className="feedback-list">
@@ -129,6 +136,12 @@ export function FeedbackAdmin() {
   const [selected, setSelected] = useState<string | null>(null)
   const [summary, setSummary] = useState<FeedbackAdminSummary | null>(null)
   const [generation, setGeneration] = useState(0)
+  // The link that opened the review, in the list or on an overview card: Close returns to it.
+  const opener = useRef<HTMLElement | null>(null)
+  const open = useCallback((id: string) => {
+    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setSelected(id)
+  }, [])
   const baseId = useId()
   const categoryId = useId()
   const loadSummary = useCallback(async (signal?: AbortSignal) => {
@@ -182,18 +195,19 @@ export function FeedbackAdmin() {
       </div>
       <div aria-labelledby={`${baseId}-${tab}`} id={`${baseId}-panel`} role="tabpanel">
         {tab === 'overview'
-          ? <FeedbackOverview configured={summary?.curation.configured ?? false} key={generation} onChanged={counted} onOpen={setSelected} />
-          : <ReviewList category={category} categoryId={categoryId} key={`${tab}:${generation}`} onCategory={setCategory} onOpen={setSelected}
+          ? <FeedbackOverview configured={summary?.curation.configured ?? false} key={generation} onChanged={counted} onOpen={open} />
+          : <ReviewList category={category} categoryId={categoryId} key={`${tab}:${generation}`} onCategory={setCategory} onOpen={open}
             selected={selected} state={tab} />}
       </div>
     </section>
     {selected && <FeedbackReviewPanel configured={summary?.curation.configured ?? false} id={selected} key={selected}
       notConfiguredReason={summary?.curation.reason ?? null} onChanged={changed} onOpen={setSelected}
       onClose={() => {
-        // Back to the link that opened it, when the list still shows it.
+        // Back to the link that opened it; a list or overview drawn again since has a new link for the same submission.
         const opened = selected
         setSelected(null)
-        requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-feedback-open="${CSS.escape(opened)}"]`)?.focus())
+        requestAnimationFrame(() => (opener.current?.isConnected ? opener.current
+          : document.querySelector<HTMLElement>(`[data-feedback-open="${CSS.escape(opened)}"]`))?.focus())
       }} />}
   </>
 }

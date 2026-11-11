@@ -30,23 +30,29 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Schedule requested recurring work (\"remind us every hour\", \"every day post ...\"), or a separate " +
+        "Schedule requested recurring work (\"remind us every hour\", \"every weekday at 9 post ...\"), or a separate " +
         "one-shot job; nothing is scheduled, changed or cancelled unless you call this. create: prompt + " +
-        "interval_seconds (60..31536000), no job_id/revision; first run after one interval, repeats at that " +
-        "cadence. Inherits provider/model/thinking. edit/remove: copy job_id + revision (as " +
-        "expected_revision) from cron_list, re-read conflicts. edit sends changes only; remove sends nothing " +
-        "else. isolated separates occurrences; one_shot removes job/history after terminal work, execution " +
+        "interval_seconds (first run after one interval, or at first_run_at) or at (+ days) for a clock time; " +
+        "no job_id/revision. Each run's final reply is posted here while this text channel or web conversation " +
+        "exists; otherwise it stays in the Cron view. Inherits " +
+        "provider/model/thinking. Other actions: copy job_id + revision (as expected_revision) from cron_list, " +
+        "re-read conflicts. edit sends changes only; remove, pause, resume, run_now send nothing else. isolated " +
+        "separates occurrences; one_shot removes job/history after terminal work, execution " +
         "cleanup, continuations and pending goal observations settle.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
-                action = new { type = "string", @enum = new[] { "create", "edit", "remove" } },
-                job_id = new { type = "string", description = "edit/remove: UUID from cron_list." },
-                expected_revision = new { type = "integer", minimum = 0, description = "edit/remove: the job's revision from cron_list." },
+                action = new { type = "string", @enum = new[] { "create", "edit", "remove", "pause", "resume", "run_now" } },
+                job_id = new { type = "string", description = "All but create: UUID from cron_list." },
+                expected_revision = new { type = "integer", minimum = 0, description = "All but create: the job's revision from cron_list." },
                 prompt = new { type = "string", minLength = 1, maxLength = MaxPromptLength },
-                interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 3600 hourly, 86400 daily." },
+                interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 1800 every 30 minutes, 3600 hourly." },
+                at = new { type = "string", description = "Clock time HH:MM (24h, your status snapshot's zone) instead of interval_seconds, e.g. 09:00." },
+                days = new { type = "string", description = "With at: daily (default), weekdays, or mon,wed,fri." },
+                first_run_at = new { type = "string", description = "With interval_seconds: first run, RFC 3339 with offset." },
+                deliver = new { type = "boolean", description = "false keeps replies in the Cron view instead of posting them here." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds, not the schedule interval. create default 3600; edit omission preserves the current value." },
                 isolated = new { type = "boolean", description = "create default false; true gives each occurrence separate context. edit omission preserves the current value." },
                 one_shot = new { type = "boolean", description = "create default false; true removes job/history after terminal work, execution cleanup, continuations and pending goal observations settle. edit omission preserves the current value." }
@@ -136,15 +142,15 @@ internal static class CronTools
             if (!TryValidateProperties(
                     root,
                     ["action", "job_id", "expected_revision", "prompt", "interval_seconds",
-                        "max_run_duration_seconds", "isolated", "one_shot"],
+                        "max_run_duration_seconds", "isolated", "one_shot", "at", "days", "first_run_at", "deliver"],
                     EditName,
                     out error))
                 return false;
             if (!root.TryGetProperty("action", out var actionValue)
                 || actionValue.ValueKind != JsonValueKind.String
-                || actionValue.GetString() is not ("create" or "edit" or "remove"))
+                || actionValue.GetString() is not ("create" or "edit" or "remove" or "pause" or "resume" or "run_now"))
             {
-                error = "cron_edit action must be exactly 'create', 'edit', or 'remove'.";
+                error = "cron_edit action must be exactly 'create', 'edit', 'remove', 'pause', 'resume' or 'run_now'.";
                 return false;
             }
             var action = actionValue.GetString()!;
@@ -196,8 +202,57 @@ internal static class CronTools
                     root, "max_run_duration_seconds", CronSchedule.MinimumRunDurationSeconds,
                     CronSchedule.MaximumRunDurationSeconds, out var maxRunDurationSeconds, out error)
                 || !TryOptionalBoolean(root, "isolated", out var isolated, out error)
-                || !TryOptionalBoolean(root, "one_shot", out var oneShot, out error))
+                || !TryOptionalBoolean(root, "one_shot", out var oneShot, out error)
+                || !TryOptionalBoolean(root, "deliver", out var deliver, out error))
                 return false;
+
+            // A clock-time schedule: at (HH:MM) with days (default daily), in place of interval_seconds.
+            TimeOnly? at = null;
+            int? days = null;
+            if (root.TryGetProperty("at", out var atValue))
+            {
+                if (atValue.ValueKind != JsonValueKind.String || !CronSchedule.TryParseTime(atValue.GetString(), out var time))
+                {
+                    error = "cron_edit at must be a 24-hour clock time HH:MM, for example 09:00 or 17:30.";
+                    return false;
+                }
+                at = time;
+                days = CronSchedule.EveryDay;
+            }
+            if (root.TryGetProperty("days", out var daysValue))
+            {
+                if (at is null)
+                {
+                    error = "cron_edit days needs at (a clock time HH:MM); for a fixed interval send interval_seconds alone.";
+                    return false;
+                }
+                if (daysValue.ValueKind != JsonValueKind.String || !CronSchedule.TryParseDays(daysValue.GetString(), out var parsedDays))
+                {
+                    error = "cron_edit days must be daily, weekdays, or day names separated by commas, for example mon,wed,fri.";
+                    return false;
+                }
+                days = parsedDays;
+            }
+            if (at is not null && intervalSeconds is not null)
+            {
+                error = "cron_edit takes either interval_seconds (a fixed interval) or at (+ days, a clock time), not both.";
+                return false;
+            }
+            DateTime? firstRunAt = null;
+            if (root.TryGetProperty("first_run_at", out var firstValue))
+            {
+                if (firstValue.ValueKind != JsonValueKind.String || !ChannelTimestamps.TryParseUtc(firstValue.GetString(), out var first))
+                {
+                    error = "cron_edit first_run_at must be an RFC 3339 time with Z or a numeric offset, for example 2026-01-31T17:00:00-07:00.";
+                    return false;
+                }
+                if (at is not null)
+                {
+                    error = "cron_edit first_run_at belongs to an interval schedule; with at the first run is the next such clock time.";
+                    return false;
+                }
+                firstRunAt = first;
+            }
 
             var definitionFields = new (string Name, bool Present)[]
             {
@@ -205,7 +260,10 @@ internal static class CronTools
                 ("interval_seconds", intervalSeconds is not null),
                 ("max_run_duration_seconds", maxRunDurationSeconds is not null),
                 ("isolated", isolated is not null),
-                ("one_shot", oneShot is not null)
+                ("one_shot", oneShot is not null),
+                ("at", at is not null),
+                ("first_run_at", firstRunAt is not null),
+                ("deliver", deliver is not null)
             };
             string Missing(params (string Name, bool Present)[] fields) =>
                 string.Join(" and ", fields.Where(field => !field.Present).Select(field => field.Name));
@@ -217,14 +275,15 @@ internal static class CronTools
                         "omit them, or use action 'edit' to change an existing job.";
                     return false;
                 }
-                if (prompt is null || intervalSeconds is null)
+                if (prompt is null || (intervalSeconds is null && at is null))
                 {
-                    error = $"cron_edit create also requires {Missing(("prompt", prompt is not null), ("interval_seconds", intervalSeconds is not null))}, " +
-                        "for example {\"action\":\"create\",\"prompt\":\"Check the build.\",\"interval_seconds\":3600}.";
+                    error = $"cron_edit create also requires {Missing(("prompt", prompt is not null), ("interval_seconds or at", intervalSeconds is not null || at is not null))}, " +
+                        "for example {\"action\":\"create\",\"prompt\":\"Check the build.\",\"interval_seconds\":3600} " +
+                        "or {\"action\":\"create\",\"prompt\":\"Post the summary.\",\"at\":\"09:00\",\"days\":\"weekdays\"}.";
                     return false;
                 }
             }
-            if (action is "edit" or "remove" && (jobId is null || expectedRevision is null))
+            if (action is not "create" && (jobId is null || expectedRevision is null))
             {
                 error = $"cron_edit {action} requires {Missing(("job_id", jobId is not null), ("expected_revision", expectedRevision is not null))}; " +
                     "copy job_id and revision from cron_list.";
@@ -232,15 +291,15 @@ internal static class CronTools
             }
             if (action == "edit" && !definitionFields.Any(field => field.Present))
             {
-                error = "cron_edit edit requires at least one field to change: prompt, interval_seconds, " +
-                    "max_run_duration_seconds, isolated or one_shot.";
+                error = "cron_edit edit requires at least one field to change: prompt, interval_seconds, at, days, " +
+                    "first_run_at, deliver, max_run_duration_seconds, isolated or one_shot.";
                 return false;
             }
             // Removal is destructive, so extra definition fields are not silently
             // dropped: they may mean the caller intended an edit.
-            if (action == "remove" && definitionFields.Any(field => field.Present))
+            if (action is "remove" or "pause" or "resume" or "run_now" && definitionFields.Any(field => field.Present))
             {
-                error = "cron_edit remove accepts only action, job_id and expected_revision; drop " +
+                error = $"cron_edit {action} accepts only action, job_id and expected_revision; drop " +
                     string.Join(", ", definitionFields.Where(field => field.Present).Select(field => field.Name)) +
                     ", or use action 'edit' to change the job instead.";
                 return false;
@@ -248,7 +307,7 @@ internal static class CronTools
 
             arguments = new(
                 action, jobId, expectedRevision, prompt, intervalSeconds,
-                maxRunDurationSeconds, isolated, oneShot);
+                maxRunDurationSeconds, isolated, oneShot, at, days, firstRunAt, deliver);
             return true;
         }
     }
@@ -394,5 +453,11 @@ internal static class CronTools
         int? IntervalSeconds,
         int? MaxRunDurationSeconds,
         bool? Isolated,
-        bool? OneShot);
+        bool? OneShot,
+        // A clock-time schedule (At with Days, 1..127) in place of IntervalSeconds; the first run of an interval schedule;
+        // whether each run's reply is posted to the creating conversation.
+        TimeOnly? At = null,
+        int? Days = null,
+        DateTime? FirstRunAt = null,
+        bool? Deliver = null);
 }

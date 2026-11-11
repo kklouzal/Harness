@@ -314,6 +314,58 @@ public sealed class RunSteeringPostgreSqlTests
             Assert.Equal("Original work", await ScalarAsync<string>(cs,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", turn.Run.Id));
 
+            // The conversation's live state names what waits (a reload or another tab shows the notice from it), beside
+            // the clock its timestamps were written by.
+            async Task<(JsonElement State, JsonElement Clock)> LiveStateAsync()
+            {
+                using var stream = await client.GetAsync($"/api/conversations/{conversation.Id}/events", HttpCompletionOption.ResponseHeadersRead);
+                stream.EnsureSuccessStatusCode();
+                await using var body = await stream.Content.ReadAsStreamAsync();
+                using var reader = new StreamReader(body);
+                using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                var state = (await SseFrames.NextAsync(reader, "conversation-state", limit.Token)).Data;
+                var (clock, skipped) = await SseFrames.NextAsync(reader, "server-time", limit.Token);
+                Assert.Empty(skipped);
+                return (state, clock);
+            }
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                // A third request with a long text, accepted last.
+                await connection.OpenAsync();
+                await using var third = new NpgsqlCommand("""
+                    INSERT INTO run_steering_requests(id, owner_user_id, conversation_id, run_id, request_id, content, disposition, delivery_status, created_at)
+                    VALUES(gen_random_uuid(), @owner, @conversation, @run, 'steer-long', repeat('x', 5000), 'boundary', 'pending', clock_timestamp() + interval '1 second');
+                    """, connection);
+                third.Parameters.AddWithValue("owner", owner.Id);
+                third.Parameters.AddWithValue("conversation", conversation.Id);
+                third.Parameters.AddWithValue("run", turn.Run.Id);
+                await third.ExecuteNonQueryAsync();
+            }
+            var (waiting, clock) = await LiveStateAsync();
+            var pending = waiting.GetProperty("pendingSteering");
+            Assert.Equal(turn.Run.Id, pending.GetProperty("runId").GetGuid());
+            Assert.Equal(3, pending.GetProperty("count").GetInt32());
+            Assert.Equal(["steer-a", "steer-b", "steer-long"],
+                pending.GetProperty("requests").EnumerateArray().Select(request => request.GetProperty("requestId").GetString()!));
+            Assert.Equal(["Also check the tests", "And update the docs", new string('x', RunSteeringStore.PendingPreviewCharacters)],
+                pending.GetProperty("requests").EnumerateArray().Select(request => request.GetProperty("preview").GetString()!));
+            Assert.All(pending.GetProperty("requests").EnumerateArray(), request =>
+            {
+                Assert.NotEqual(Guid.Empty, request.GetProperty("id").GetGuid());
+                Assert.True(request.GetProperty("acceptedAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-5));
+            });
+            // The database clock, the one that wrote the run's creation time.
+            var serverNow = clock.GetProperty("now").GetDateTimeOffset().UtcDateTime;
+            Assert.InRange(serverNow, await ScalarAsync<DateTime>(cs, "SELECT created_at FROM runs WHERE id=@id", turn.Run.Id),
+                await ScalarAsync<DateTime>(cs, "SELECT clock_timestamp() + interval '1 second' FROM runs WHERE id=@id", turn.Run.Id));
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var remove = new NpgsqlCommand("DELETE FROM run_steering_requests WHERE run_id=@run AND request_id='steer-long'", connection);
+                remove.Parameters.AddWithValue("run", turn.Run.Id);
+                Assert.Equal(1, await remove.ExecuteNonQueryAsync());
+            }
+
             // The run reaches its answer with both requests still pending: at that commit
             // they become one queued next turn, in order, attributed as user input.
             await using (var connection = new NpgsqlConnection(cs))
@@ -333,6 +385,8 @@ public sealed class RunSteeringPostgreSqlTests
                 SELECT id FROM runs WHERE conversation_id=@id AND status='queued';
                 """, conversation.Id);
             Assert.Equal("steer-a", await ScalarAsync<string>(cs, "SELECT request_id FROM runs WHERE id=@id", next));
+            // Nothing waits any more: the requests are the next turn's message.
+            Assert.False((await LiveStateAsync()).State.TryGetProperty("pendingSteering", out _));
             Assert.Equal("Also check the tests\n\n[User steering follow-up]\nAnd update the docs",
                 await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user'", next));
             Assert.Equal("user_steering:steer-b", await ScalarAsync<string>(cs, """

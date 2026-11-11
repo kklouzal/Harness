@@ -40,6 +40,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var textTools = await ConversationToolCatalog.ResolveAsync(false, cs, owner.Id, text.Id, CancellationToken.None);
                 Assert.Contains(textTools, tool => tool.Name == CloakTools.CaptureName);
                 Assert.DoesNotContain(textTools, tool => tool.Name == CloakTools.MusicName);
+                // The voice conversation, and only it, is told that its replies are spoken (VoiceChannel.PromptBlock);
+                // a subagent member of it has no binding of its own and gets no block.
+                await using (var ownerDb = await OwnerDb.ScopeAsync(cs, owner.Id, CancellationToken.None))
+                {
+                    Assert.True(await VoiceChannel.LoadAsync(ownerDb.Connection, ownerDb.Transaction, owner.Id, voice.Id, false, CancellationToken.None));
+                    Assert.False(await VoiceChannel.LoadAsync(ownerDb.Connection, ownerDb.Transaction, owner.Id, voice.Id, true, CancellationToken.None));
+                    Assert.False(await VoiceChannel.LoadAsync(ownerDb.Connection, ownerDb.Transaction, owner.Id, text.Id, false, CancellationToken.None));
+                }
 
                 // The speaker of the voice turn behind the run is who asked.
                 var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();

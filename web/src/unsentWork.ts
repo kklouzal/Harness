@@ -65,6 +65,8 @@ type ConversationDeletionPolicy = {
   agentMutationInFlight: boolean
   deletionInProgress: boolean
   localQueuedTurnCount: number
+  /** Messages the server holds behind the active run (serverQueue.ts). */
+  serverQueuedTurnCount: number
 }
 
 const emptySummary = (): LocalUnsentWorkSummary => ({
@@ -76,12 +78,30 @@ const emptySummary = (): LocalUnsentWorkSummary => ({
   pendingFileBytes: 0,
 })
 
+/**
+ * A working conversation is stopped before it is deleted. With messages queued on the server Stop cannot make it idle
+ * (the next message follows the stopped run), so its deletion is offered and takes the run and the queue along
+ * (DELETE …?discardQueue=true; the confirmation says so: conversationQueueDeletionNote). The queue is discarded only
+ * by the deletion itself: one that is refused leaves every message waiting.
+ */
 export function canDeleteConversation(policy: ConversationDeletionPolicy): boolean {
   return Boolean(policy.selectedAgentId && policy.selectedConversationId)
-    && !policy.activeRun
+    && (!policy.activeRun || policy.serverQueuedTurnCount > 0)
     && !policy.conversationMutationInFlight
     && !policy.agentMutationInFlight
     && !policy.deletionInProgress
+}
+
+/**
+ * What the deletion confirmation adds for a conversation with messages queued on the server; empty for none. A held
+ * queue has no work in progress to stop.
+ */
+export function conversationQueueDeletionNote(serverQueuedTurnCount: number, activeRun = true): string {
+  if (serverQueuedTurnCount <= 0) return ''
+  const messages = serverQueuedTurnCount === 1 ? 'its 1 queued message' : `its ${serverQueuedTurnCount} queued messages`
+  return activeRun
+    ? ` The work in progress will be stopped and ${messages} discarded without being sent.`
+    : ` ${messages[0]!.toUpperCase()}${messages.slice(1)} will be discarded without being sent.`
 }
 
 function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[], pendingAttachments: PendingAttachmentWork | null): LocalUnsentWorkSummary {

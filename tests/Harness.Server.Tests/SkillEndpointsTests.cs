@@ -1,4 +1,5 @@
 using System.Net;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -159,7 +160,8 @@ public sealed class SkillEndpointsTests
                   (SELECT provider_result_content FROM tool_executions WHERE id=@tool),
                   (SELECT status FROM runs WHERE id=@run),
                   (SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@conversation),
-                  (SELECT count(*) FROM skill_source_tombstones WHERE owner_user_id=@owner AND agent_id=@agent);
+                  (SELECT count(*) FROM skill_source_tombstones WHERE owner_user_id=@owner AND agent_id=@agent),
+                  (SELECT error FROM runs WHERE id=@run);
                 """, connection);
             verify.Parameters.AddWithValue("skill", skill.Id); verify.Parameters.AddWithValue("tool", tool); verify.Parameters.AddWithValue("run", run);
             verify.Parameters.AddWithValue("conversation", conversation.Id); verify.Parameters.AddWithValue("owner", owner.Id); verify.Parameters.AddWithValue("agent", conversation.AgentId);
@@ -172,6 +174,19 @@ public sealed class SkillEndpointsTests
             if (compacted) Assert.Equal("post-compaction-thread", reader.GetString(5));
             else Assert.True(reader.IsDBNull(5));
             Assert.Equal(1L, reader.GetInt64(6));
+            // Nobody asked for the cancelled run to stop, so it says why, naming the skill as the Library did;
+            // a run the deletion left running has nothing to say.
+            if (compacted) Assert.True(reader.IsDBNull(7));
+            else
+            {
+                const string reason = "Stopped because the learned skill \"Validate a zebra archive\" this run was using was deleted from the Skill Library. Send a message to continue without it.";
+                Assert.Equal(reason, reader.GetString(7));
+                await reader.CloseAsync();
+                // What Chat reads for the run.
+                using var shown = JsonDocument.Parse(await client.GetStringAsync($"/api/runs/{run}", ct));
+                Assert.Equal("cancelled", shown.RootElement.GetProperty("status").GetString());
+                Assert.Equal(reason, shown.RootElement.GetProperty("error").GetString());
+            }
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

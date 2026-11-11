@@ -861,9 +861,17 @@ public sealed class StorageHelperTests : IDisposable
                 new StringContent("{\"settings\":{\"kind\":\"nfs\",\"server\":\"nas.lan\",\"export\":\"/x\"},\"credential\":null,\"target\":\"/etc\"}",
                     Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
             Assert.Equal(400, (int)unknownMember.StatusCode);
-            using var oversized = await raw.PostAsync($"v1/owners/{_owner:D}/mounts/{_project:D}",
-                new StringContent(new string(' ', StorageHelperProtocol.MaximumRequestBytes + 1), Encoding.UTF8, "application/json"),
-                TestContext.Current.CancellationToken);
+            // The helper refuses an oversized request on its headers and closes the connection without reading the
+            // body. A client that sends the body at once races that close: under load its write can fail with
+            // "Broken pipe" before it reads the 413. Expect: 100-continue makes the order certain (the body is sent
+            // only after the helper asked for it, which it never does). The server's own client cannot meet this:
+            // its largest request, validated settings and a credential, is far below the bound.
+            using var tooLarge = new HttpRequestMessage(HttpMethod.Post, $"v1/owners/{_owner:D}/mounts/{_project:D}")
+            {
+                Content = new StringContent(new string(' ', StorageHelperProtocol.MaximumRequestBytes + 1), Encoding.UTF8, "application/json")
+            };
+            tooLarge.Headers.ExpectContinue = true;
+            using var oversized = await raw.SendAsync(tooLarge, TestContext.Current.CancellationToken);
             Assert.Equal(413, (int)oversized.StatusCode);
             using var nonCanonical = await raw.GetAsync($"v1/owners/{_owner:D}/mounts/{_project.ToString("D").ToUpperInvariant()}", TestContext.Current.CancellationToken);
             Assert.Equal(400, (int)nonCanonical.StatusCode);

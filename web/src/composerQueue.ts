@@ -14,6 +14,10 @@ export type QueuedTurn = {
   steerRunId?: string
   waitForInternalWake?: boolean
   error?: string
+  /** Set only in the composer's list, never stored: the server queue entry this row shows (serverQueue.ts). */
+  serverEntryId?: string
+  /** Set only in the composer's list: a change of that entry is on its way to the server. */
+  busyLabel?: string
 }
 
 type DispatchObservation = {
@@ -94,7 +98,10 @@ export function dispatchableHead(
   observation: DispatchObservation,
 ): QueuedTurn | null {
   const head = queue[0]
-  if (!head || observation.activeRun) return null
+  if (!head) return null
+  // The server queue takes a plain message while a run is active (serverQueue.ts); a bound one waits for its end.
+  if (head.phase === 'pending' && !head.answerToQuestionId && !head.resumeRunId) return head
+  if (observation.activeRun) return null
   if (head.phase === 'pending') return head
   if (head.phase !== 'waiting-for-terminal') return null
 

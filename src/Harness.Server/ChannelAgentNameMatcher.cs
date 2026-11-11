@@ -5,34 +5,31 @@ using System.Text;
 internal static class ChannelAgentNameMatcher
 {
     /// <summary>
-    /// Whether the text names the agent. Two readings, either of which is enough:
-    /// the name as written, case ignored, with no word character on either side (so a possessive or any punctuation
-    /// after it still names the agent: "Claudia's", "Claudia," "Claudia?"; "renovation" does not name "Nova");
-    /// or the name's words in order as whole words, read as the voice stop word reads them
-    /// (<see cref="ChannelVoiceStopWord.Tokens"/>: punctuation and spacing between and around the words ignored, so
-    /// "Dr Ada" and "Dr., Ada" name "Dr. Ada"). The second reading is what makes every name the stop word accepts
-    /// also name the agent; the first keeps everything that named it before the two were joined.
+    /// Whether the text names the agent: the name as written, case ignored, with no word character on either side.
+    /// A possessive or any punctuation around it therefore still names the agent ("Claudia's", "Claudia," "Claudia?"),
+    /// and "renovation" does not name "Nova". A name that itself contains punctuation is also matched without it,
+    /// because speech-to-text and people drop it: "Dr Ada" names "Dr. Ada", which is the reading the voice stop word
+    /// (<see cref="ChannelVoiceStopWord"/>) already gave that name. Nothing else is loosened: punctuation or extra
+    /// spaces the name does not have, put between its words, do not name it ("Ada, Lovelace" for "Ada Lovelace").
     /// </summary>
     internal static bool IsPresent(string transcript, string agentName)
     {
         if (IsLiterallyPresent(transcript, agentName)) return true;
-        var name = ChannelVoiceStopWord.Tokens(agentName);
-        if (name.Count == 0) return false;
-        var words = ChannelVoiceStopWord.Tokens(transcript);
-        for (var start = 0; start + name.Count <= words.Count; start++)
+        var plain = WithoutPunctuation(agentName);
+        return plain.Length > 0 && plain != agentName && IsLiterallyPresent(transcript, plain);
+    }
+
+    // The name's letters, digits, marks and connectors with single spaces between its words; its punctuation and
+    // symbols become word breaks ("Dr. Ada" and "Dr.Ada" are "Dr Ada"; "Nova-7" is "Nova 7").
+    private static string WithoutPunctuation(string name)
+    {
+        var builder = new StringBuilder(name.Length);
+        foreach (var rune in name.EnumerateRunes())
         {
-            var matched = true;
-            for (var index = 0; matched && index < name.Count; index++)
-            {
-                var word = words[start + index];
-                // The name's last word may carry what an apostrophe adds to it ("Ada's", "Ada'll").
-                matched = word == name[index] || index == name.Count - 1
-                    && word.Length > name[index].Length + 1 && word[name[index].Length] == '\''
-                    && word.StartsWith(name[index], StringComparison.Ordinal);
-            }
-            if (matched) return true;
+            if (IsWordRune(rune)) builder.Append(rune.ToString());
+            else if (builder.Length > 0 && builder[^1] != ' ') builder.Append(' ');
         }
-        return false;
+        return builder.ToString().TrimEnd();
     }
 
     private static bool IsLiterallyPresent(string transcript, string agentName)
@@ -58,11 +55,12 @@ internal static class ChannelAgentNameMatcher
         var status = fromEnd
             ? Rune.DecodeLastFromUtf16(text, out value, out _)
             : Rune.DecodeFromUtf16(text, out value, out _);
-        return status == OperationStatus.Done
-            && (Rune.IsLetterOrDigit(value)
-                || Rune.GetUnicodeCategory(value) is UnicodeCategory.LetterNumber
-                    or UnicodeCategory.OtherNumber or UnicodeCategory.NonSpacingMark
-                    or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark
-                    or UnicodeCategory.ConnectorPunctuation);
+        return status == OperationStatus.Done && IsWordRune(value);
     }
+
+    private static bool IsWordRune(Rune value) => Rune.IsLetterOrDigit(value)
+        || Rune.GetUnicodeCategory(value) is UnicodeCategory.LetterNumber
+            or UnicodeCategory.OtherNumber or UnicodeCategory.NonSpacingMark
+            or UnicodeCategory.SpacingCombiningMark or UnicodeCategory.EnclosingMark
+            or UnicodeCategory.ConnectorPunctuation;
 }

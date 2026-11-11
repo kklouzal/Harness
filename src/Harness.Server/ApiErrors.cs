@@ -27,6 +27,23 @@ internal static class ApiErrors
         return app;
     }
 
+    /// <summary>
+    /// 404 for a row of the caller's own that is absent. A foreign row answers with exactly this too, so the text never
+    /// says which it is. <paramref name="what"/> is the thing in the words the web uses ("conversation", "scheduled job").
+    /// </summary>
+    internal static IResult NotFound(string what) =>
+        Results.NotFound(new { error = $"This {what} no longer exists or is not yours. It may have been deleted elsewhere: reload to see what is there now." });
+
+    /// <summary>404 for an absent row that belongs to the instance, not to an account (a shared provider, an account, a channel account).</summary>
+    internal static IResult Missing(string what) =>
+        Results.NotFound(new { error = $"This {what} no longer exists. It may have been removed elsewhere: reload to see what is there now." });
+
+    /// <summary>404 for a provider outside the caller's union: absent, another account's own, or (for a User) a disabled shared one.</summary>
+    internal static IResult ProviderNotFound() => Results.NotFound(new
+    {
+        error = "This provider no longer exists or is not available to you. It may have been removed or disabled elsewhere: reload to see the current providers."
+    });
+
     internal static Task WriteAsync(HttpResponse response, int statusCode, string? error = null)
     {
         response.StatusCode = statusCode;

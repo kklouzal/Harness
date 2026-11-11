@@ -4,6 +4,7 @@ import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, sh
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
+import { QUEUE_EXPLANATION, STEER_EXPLANATION, queueHoldExplanation, type QueueHold } from './serverQueue.ts'
 import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
@@ -33,6 +34,8 @@ type ChatComposerProps = {
   sendingTurnEdit: boolean
   cancelTurnEdit: () => void
   queuedTurns: QueuedTurn[]
+  /** The server's queue is held with nothing working: for an open question, or behind a stopped run. */
+  queueHold: QueueHold | null
   failedQueuedTurn: QueuedTurn | null
   steeringQueuedTurnId: string | null
   /** The active run's provider takes no message mid-run (native Claude Code): steering stops the run and sends the
@@ -76,11 +79,11 @@ type ChatComposerProps = {
   compactConversation: () => void
 }
 
-/** The selected conversation's composer and local turn queue. Memoized so
+/** The selected conversation's composer and its queue (the server's entries, then this tab's). Memoized so
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, queueHold, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -113,6 +116,14 @@ export const ChatComposer = memo(function ChatComposer({
     if (element && pending.conversationId === selectedConversationId && element.value === pending.draft)
       element.setSelectionRange(pending.position, pending.position)
   })
+  // The box grows with its text through CSS `field-sizing: content`. Browsers without it (Firefox, older Safari) would
+  // keep two rows however long the message: there the height follows the content here, under the same CSS maximum.
+  useLayoutEffect(() => {
+    const element = textarea.current
+    if (!element || typeof CSS !== 'undefined' && CSS.supports('field-sizing', 'content')) return
+    element.style.height = 'auto'
+    element.style.height = `${element.scrollHeight}px`
+  }, [messageContent, textarea])
   const argumentMenu = useMcpArgumentMenu({
     catalog: commandCatalog,
     conversationId: selectedConversationId,
@@ -276,8 +287,16 @@ export const ChatComposer = memo(function ChatComposer({
           </span>
         )}
       </div>
+      {queuedTurns.length > 0 && activeRun && (
+        <p className="queue-explanation" id="queue-explanation">
+          {QUEUE_EXPLANATION}{activeRun.status === 'running' && !steerInterrupts ? ` ${STEER_EXPLANATION}` : ''}
+        </p>
+      )}
+      {queuedTurns.length > 0 && !activeRun && queueHold && (
+        <p className="queue-explanation" id="queue-explanation" role="status">{queueHoldExplanation(queueHold)}</p>
+      )}
       {queuedTurns.length > 0 && (
-        <ol aria-label="Queued turns" className="queued-turn-list">
+        <ol aria-describedby={activeRun || queueHold ? 'queue-explanation' : undefined} aria-label="Queued turns" className="queued-turn-list">
           {queuedTurns.map((turn, index) => (
             <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.id}>
               <span className="queued-turn-preview">
@@ -286,15 +305,15 @@ export const ChatComposer = memo(function ChatComposer({
                   : ''}
               </span>
               <span className="queued-turn-phase">
-                {steeringQueuedTurnId === turn.id
+                {turn.busyLabel ?? (steeringQueuedTurnId === turn.id
                   ? 'Steering'
                   : turn.phase === 'dispatching'
                     ? 'Sending'
                     : turn.phase === 'editing'
                       ? 'Editing'
-                      : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
+                      : turn.phase === 'failed' ? 'Failed' : 'Waiting')}
               </span>
-              {turn.phase !== 'dispatching' && (
+              {turn.phase !== 'dispatching' && !turn.busyLabel && (
                 <span className="queued-turn-actions">
                   {index === 0 && activeRun?.status === 'running'
                     && turn.phase !== 'editing' && !turn.steerRunId && !turn.answerToQuestionId && !turn.resumeRunId && (
@@ -308,7 +327,7 @@ export const ChatComposer = memo(function ChatComposer({
                           ? 'Queued messages with files run as normal turns so attachments are preserved.'
                           : steerInterrupts
                             ? 'This provider cannot take a message while it works: this stops the active run and sends the queued message as the next turn.'
-                            : 'Send this queued message into the active run. Providers whose tools Harness runs receive it after the current tool step; if the run finishes first, it becomes the next turn.'}
+                            : 'Steer: put this message into the work that is running now, instead of leaving it queued for a turn of its own. Providers whose tools Harness runs receive it after the current tool step; if the run finishes first, it becomes the next turn.'}
                         type="button"
                       >{steerInterrupts ? 'Interrupt' : 'Steer'}</button>
                     )}
@@ -354,7 +373,9 @@ export const ChatComposer = memo(function ChatComposer({
         <button className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
           : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting, queuedTurns.length)}
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting,
+            // Behind a stopped run the next message is sent at once (and the held queue follows it).
+            queueHold === 'stopped' ? queuedTurns.filter((turn) => !turn.serverEntryId).length : queuedTurns.length)}
         </button>
       </div>
     </form>

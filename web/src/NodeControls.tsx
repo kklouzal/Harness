@@ -19,6 +19,7 @@ import {
   type NodeSummary,
 } from './nodes.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 const NODE_SELECTION_POLL_MS = 30_000
 
@@ -85,6 +86,8 @@ export function useConversationNode({ conversationId, active, locked, request = 
   async function choose(nodeId: string | null) {
     if (!conversationId || lockedRef.current || savingRef.current) return
     const isCurrent = latestRequestGuard(generation)
+    // The Node field is disabled while its choice is saved.
+    const restoreFocus = rememberFocus()
     savingRef.current = true
     setSaving(true)
     setSaveError(null)
@@ -100,6 +103,7 @@ export function useConversationNode({ conversationId, active, locked, request = 
       if (conversationRef.current === conversationId) {
         savingRef.current = false
         setSaving(false)
+        restoreFocus()
       }
     }
   }

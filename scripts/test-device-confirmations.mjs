@@ -177,6 +177,7 @@ async function route(state, request) {
     if (tail === 'messages') return json(snapshot([]).messages)
     if (['runs', 'tool-executions', 'compactions', 'exec-jobs', 'attachments', 'reasoning-messages'].includes(tail)) return json([])
     if (tail === 'subagents') return json({ items: [] })
+    if (tail === 'pending-wake') return json({ wake: null })
     if (tail === 'mcp') return json({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 262044 })
@@ -331,6 +332,9 @@ try {
       assert.deepEqual(answers().slice(-3), [[onceCard, { decision: 'once' }], [conversationCard, { decision: 'conversation' }], [denyCard, { decision: 'decline' }]])
       await publish()
       await page.locator('.device-confirmation-card').first().waitFor({ state: 'detached' })
+      // The settled card held focus when it left: focus goes to the message box, not to the page body.
+      await page.waitForFunction(() => document.activeElement?.id === 'message', null, { timeout: 5000 })
+        .catch(async () => assert.fail('focus after the settled cards left: ' + await page.evaluate(() => document.activeElement?.tagName + '#' + document.activeElement?.id)))
     })
     await check('a protected-path card offers only Approve once and Deny; a card answered elsewhere reports the server’s refusal', async () => {
       state.confirmations = [confirmation(protectedCard, { toolName: 'file_write', summary: '/home/me/.bashrc',
@@ -360,6 +364,41 @@ try {
       await expired.waitFor({ state: 'detached' })
     })
     await check('cards: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 1b. Jump to latest is pinned over the transcript's bottom edge while the reader is scrolled away: a card action
+  // reached with the keyboard is scrolled clear of it, at a wide page and on a phone.
+  for (const [label, viewport] of [['desktop 1440×900', { width: 1440, height: 900 }], ['phone 390×844', { width: 390, height: 844 }]]) sections.add(async () => {
+    const { context, page, state, shot, publish, card } = await openChat({ viewport })
+    await check(`${label}: Jump to latest never covers a card action that has keyboard focus`, async () => {
+      state.confirmations = [confirmation(deleteCard), severe(severeCard)]
+      await publish()
+      await card('Could break the system on dev-01').waitFor()
+      const jump = page.getByRole('button', { name: 'Jump to latest' })
+      // Scrolled away from the end, as a reader going back over the transcript is.
+      await page.locator('.messages').first().hover()
+      await page.mouse.wheel(0, -4000)
+      await jump.waitFor()
+      // Settled: focus scrolling is done, and at the transcript's end the pill has gone (a render after the scroll).
+      const clear = () => page.waitForFunction(() => {
+        const pill = document.querySelector('.jump-to-latest button')?.getBoundingClientRect(), focused = document.activeElement.getBoundingClientRect()
+        return pill === undefined || !(pill.left < focused.right && focused.left < pill.right && pill.top < focused.bottom && focused.top < pill.bottom)
+      }, null, { timeout: 2000 }).then(() => true, () => false)
+      const actions = page.locator('.device-confirmation-card button')
+      const count = await actions.count()
+      assert.ok(count >= 5, 'both cards offer their actions')
+      await actions.first().focus()
+      const seen = []
+      for (let index = 0; index < count; index++) {
+        const name = await page.evaluate(() => document.activeElement.textContent)
+        seen.push(name)
+        if (!await clear()) { await shot(`${label.split(' ')[0]}-jump-covers`); assert.fail(`Jump to latest covers the focused “${name}”`) }
+        await page.keyboard.press('Tab')
+      }
+      assert.ok(seen.includes('Approve for this conversation') && seen.some((name) => name.startsWith('Add folder')), `the walk reached the cards’ actions: ${seen.join(', ')}`)
+    })
+    await check(`${label}: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 

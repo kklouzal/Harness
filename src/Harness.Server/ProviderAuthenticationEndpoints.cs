@@ -107,7 +107,7 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return SignInGone();
         var boundedWait = waitSeconds ?? 0;
         if (boundedWait is < 0 or > MaxPollWaitSeconds)
             return Results.BadRequest(new { error = $"waitSeconds must be from 0 to {MaxPollWaitSeconds}." });
@@ -136,7 +136,7 @@ internal static class ProviderAuthenticationEndpoints
                 _ => throw new InvalidOperationException("Unknown provider authentication state.")
             };
         }
-        catch (ProviderAuthenticationSessionNotFoundException) { return Results.NotFound(); }
+        catch (ProviderAuthenticationSessionNotFoundException) { return SignInGone(); }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
 
@@ -153,7 +153,7 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return SignInGone();
         try
         {
             var completion = ProviderResultContract.Validate(
@@ -176,7 +176,7 @@ internal static class ProviderAuthenticationEndpoints
                 _ => Unavailable()
             };
         }
-        catch (ProviderAuthenticationSessionNotFoundException) { return Results.NotFound(); }
+        catch (ProviderAuthenticationSessionNotFoundException) { return SignInGone(); }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
 
@@ -193,7 +193,7 @@ internal static class ProviderAuthenticationEndpoints
         if (!adapters.TryResolveCapability<IProviderInteractiveAuthenticationCapability>(
                 providerType, out var authentication))
             return Unsupported();
-        if (string.IsNullOrWhiteSpace(loginId)) return Results.NotFound();
+        if (string.IsNullOrWhiteSpace(loginId)) return SignInGone();
         try
         {
             // Bound the retained body even for chunked input; never log or persist
@@ -245,7 +245,7 @@ internal static class ProviderAuthenticationEndpoints
         catch (JsonException) { return InvalidCode(); }
         catch (ProviderAuthenticationCodeRejectedException) { return InvalidCode(); }
         catch (UnsupportedProviderCapabilityException) { return Unsupported(); }
-        catch (ProviderAuthenticationSessionNotFoundException) { return Results.NotFound(); }
+        catch (ProviderAuthenticationSessionNotFoundException) { return SignInGone(); }
         catch (Exception exception) when (IsUnavailable(exception)) { return Unavailable(); }
     }
 
@@ -257,6 +257,12 @@ internal static class ProviderAuthenticationEndpoints
 
     private static void PreventCaching(HttpContext context) =>
         context.Response.Headers.CacheControl = "no-store";
+    // No sign-in with this id for this account and provider: never started here, finished, expired or cancelled.
+    private static IResult SignInGone() => Results.NotFound(new
+    {
+        error = "This sign-in is no longer in progress: it finished, expired or was cancelled. Start the sign-in again."
+    });
+
     private static IResult Unsupported() => Results.Json(
         new { error = "Provider authentication capability is unsupported." },
         statusCode: StatusCodes.Status404NotFound);

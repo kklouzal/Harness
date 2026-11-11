@@ -309,7 +309,8 @@ internal sealed partial class MemoryEditQueue
                 SELECT queued.id, queued.origin, queued.created_at, queued.effective_at,
                        ((queued.status='pending' AND queued.available_at <= statement_timestamp())
                         OR (queued.status='processing'
-                            AND queued.locked_at < statement_timestamp() - interval '30 minutes')) AS ready
+                            AND queued.locked_at < statement_timestamp() - interval '30 minutes')) AS ready,
+                       (queued.attempts > 0 OR queued.last_error IS NOT NULL) AS tried
                 FROM memory_write_candidates queued
                 WHERE queued.owner_user_id=@owner_user_id AND queued.agent_id=@agent_id
                   AND queued.status IN ('pending','processing')
@@ -323,11 +324,13 @@ internal sealed partial class MemoryEditQueue
                          queued.created_at, queued.id
                 LIMIT @limit
             ), ready_prefix AS (
-                SELECT id, bool_and(ready) OVER (
+                SELECT id, bool_and(ready) OVER prefix
+                           AND (row_number() OVER prefix = 1 OR NOT bool_or(tried) OVER prefix) AS ready
+                FROM ordered
+                WINDOW prefix AS (
                     ORDER BY (origin='explicit') DESC,
                              CASE WHEN origin='explicit' THEN created_at ELSE effective_at END,
-                             created_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ready
-                FROM ordered
+                             created_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
             ), requests AS (
                 SELECT queued.id
                 FROM memory_write_candidates queued JOIN ready_prefix prefix ON prefix.id=queued.id
@@ -381,6 +384,12 @@ internal sealed partial class MemoryEditQueue
         // Fresh read-committed snapshot after the scope lock/expiry step. A
         // concurrently renewed old lease still blocks this scope. Only the
         // contiguous ready prefix can advance; retrying rows are not skipped.
+        // A request that has failed before (a counted attempt, or a recorded
+        // error: one kept through a requeue, or a provider outage that returned
+        // its lease) is claimed only as the head and alone, and ends the prefix
+        // of the untried requests before it: a lease fails as a whole, so one
+        // request the curator keeps rejecting would otherwise fail the requests
+        // batched with it and be batched with them again.
         await using (var command = new NpgsqlCommand(claimSql, connection, transaction))
         {
             command.Parameters.AddWithValue("owner_user_id", owner);

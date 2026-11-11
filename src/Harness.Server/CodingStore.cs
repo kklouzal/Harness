@@ -133,8 +133,12 @@ internal static partial class CodingSchema
             ref_deleted_at timestamptz,
             created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             UNIQUE (conversation_id, sequence),
-            CHECK ((kind = 'base') = (run_id IS NULL)),
-            CHECK (kind <> 'snapshot' OR ref_name IS NOT NULL)
+            -- The branch start has no run; a step and a turn commit have one; a sync or milestone has the run whose
+            -- tool made it, or none when the user made it (schema 20, RunlessCheckpointsSql). The second check keeps
+            -- the name PostgreSQL gave it while the unnamed run check of schemas up to 19 stood before it.
+            CONSTRAINT coding_checkpoints_run_check
+                CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL)),
+            CONSTRAINT coding_checkpoints_check1 CHECK (kind <> 'snapshot' OR ref_name IS NOT NULL)
         );
         CREATE INDEX IF NOT EXISTS coding_checkpoints_run_idx ON coding_checkpoints(run_id) WHERE run_id IS NOT NULL;
 
@@ -264,6 +268,40 @@ internal static partial class CodingSchema
             FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS coding_terminals_conversation_idx ON coding_terminals(conversation_id, created_at);
+        """;
+
+    /// <summary>
+    /// Schema 20: a <c>sync</c> or <c>milestone</c> checkpoint may have no run (the user's own sync and milestones).
+    /// Replaces the check of schemas up to 19, <c>CHECK ((kind = 'base') = (run_id IS NULL))</c>. That check was declared
+    /// without a name in the table's CREATE TABLE, so PostgreSQL named it (<c>coding_checkpoints_check</c>, or with a
+    /// number appended where that name was taken in the schema); it is therefore found among the table's checks by
+    /// its definition under any name, compared without whitespace, parentheses, casts and letter case, because the
+    /// text <c>pg_get_constraintdef</c> prints is not a contract across PostgreSQL versions. Idempotent: a database
+    /// that already has the new check and no old one (a fresh one, or a second run) is left as it is. A database
+    /// with neither is not one this step understands, and the migration stops with the table's checks in the error
+    /// instead of leaving it without the rule.
+    /// </summary>
+    internal const string RunlessCheckpointsSql = """
+        DO $runless_checkpoints$ DECLARE old_check text; found_old boolean := FALSE; BEGIN
+            FOR old_check IN SELECT conname FROM pg_constraint
+                WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c' AND conname <> 'coding_checkpoints_run_check'
+                  AND lower(regexp_replace(pg_get_constraintdef(oid), '::[A-Za-z_"]+( varying)?|[\s()]', '', 'g'))
+                      IN ('checkkind=''base''=run_idisnull', 'checkrun_idisnull=kind=''base''')
+            LOOP
+                EXECUTE format('ALTER TABLE coding_checkpoints DROP CONSTRAINT %I', old_check);
+                found_old := TRUE;
+            END LOOP;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c'
+                AND conname = 'coding_checkpoints_run_check') THEN
+                IF NOT found_old THEN
+                    RAISE EXCEPTION 'Schema 20: coding_checkpoints has neither the check (kind = ''base'') = (run_id IS NULL) nor coding_checkpoints_run_check. Its checks: %',
+                        (SELECT COALESCE(string_agg(conname || ' ' || pg_get_constraintdef(oid), '; ' ORDER BY conname), 'none')
+                         FROM pg_constraint WHERE conrelid = 'coding_checkpoints'::regclass AND contype = 'c');
+                END IF;
+                ALTER TABLE coding_checkpoints ADD CONSTRAINT coding_checkpoints_run_check
+                    CHECK ((kind <> 'base' OR run_id IS NULL) AND (kind NOT IN ('snapshot', 'turn') OR run_id IS NOT NULL));
+            END IF;
+        END $runless_checkpoints$;
         """;
 
     /// <summary>
@@ -1248,8 +1286,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// The checkpoint holding the files as they were when <paramref name="runId"/> started (edit and
     /// resend): the newest of the latest checkpoint recorded before that turn (a turn of this
-    /// conversation ordered before it, the branch creation, or a subagent's checkpoint recorded before
-    /// it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
+    /// conversation ordered before it, the branch creation, or a subagent's or the user's own checkpoint
+    /// (a sync or milestone without a run) recorded before it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
     /// Read inside the caller's locked transaction.
     /// </summary>
     internal static async Task<Guid?> EditRestorePointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -1260,7 +1298,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             recorded AS (
                 SELECT k.id, k.created_at FROM coding_checkpoints k, target
                 WHERE k.conversation_id = @conversation
-                  AND (k.run_id IS NULL
+                  AND (k.kind = 'base' OR (k.run_id IS NULL AND k.created_at < target.created_at)
                        OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
                            AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
                        OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
@@ -1295,6 +1333,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("owner", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
+    /// <summary>Whether the user synced the branch with its base (a <c>sync</c> checkpoint without a run: a rebase)
+    /// after the checkpoint with <paramref name="sequence"/> was recorded.</summary>
+    internal async Task<bool> UserSyncFollowsAsync(Guid ownerUserId, Guid conversationId, int sequence, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM coding_checkpoints
+                WHERE conversation_id = @conversation AND run_id IS NULL AND kind = 'sync' AND sequence > @sequence);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("sequence", sequence);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal async Task<CodingCheckpoint?> LatestCheckpointAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
@@ -1341,32 +1393,58 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// commit or, for a run an applied rewind cut, the newest checkpoint of the part that rewind kept (runs a rewind
     /// hid have none: their checkpoint rows stay, but they are no longer part of the conversation). The target is
     /// the state before the current one: with an open files-and-conversation rewind the current state is its
-    /// checkpoint, otherwise the newest state. <c>Target</c> null: only the branch creation precedes the current
+    /// checkpoint (for one whose files went to the user's own sync or milestone, the state that checkpoint follows),
+    /// otherwise the newest state. <c>Target</c> null: only the branch creation precedes the current
     /// state. <c>Any</c> false: no turn has a state at all. <c>Rewound</c>: a files-and-conversation rewind is open.
+    /// <c>Files</c>: the user's own sync or milestone (a checkpoint without a run) that holds the files as they were
+    /// when the undone turn started (<see cref="EditRestorePointAsync"/>), when that is one recorded after the
+    /// target; the files and branch go there instead of to the target, so undoing a turn keeps what the user
+    /// committed or rebased before it.
     /// </summary>
-    internal async Task<(Guid? Target, bool Any, bool Rewound)> FindUndoTargetAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<(Guid? Target, bool Any, bool Rewound, Guid? Files)> FindUndoTargetAsync(Guid ownerUserId, Guid conversationId,
+        CancellationToken cancellationToken)
     {
         await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT k.sequence FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
+        (int Sequence, Guid? Run)? pending;
+        var states = new List<(int Sequence, Guid Id, Guid Run)>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT k.sequence, k.run_id FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
             WHERE w.conversation_id = @conversation AND w.state = 'pending';
-            SELECT DISTINCT ON (r.id) k.sequence, k.id
+            SELECT DISTINCT ON (r.id) k.sequence, k.id, r.id
             FROM coding_checkpoints k JOIN runs r ON r.id = k.run_id AND r.conversation_id = k.conversation_id
             WHERE k.conversation_id = @conversation AND k.ref_deleted_at IS NULL AND r.transcript_hidden_by IS NULL
               AND CASE WHEN r.visible_through_sequence IS NULL THEN k.kind = 'turn'
                   ELSE k.kind <> 'turn' AND k.run_sequence <= r.visible_through_sequence END
             ORDER BY r.id, k.sequence DESC;
-            """, ownerDb.Connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        int? pending = await reader.ReadAsync(cancellationToken) ? reader.GetInt32(0) : null;
-        await reader.NextResultAsync(cancellationToken);
-        var states = new List<(int Sequence, Guid Id)>();
-        while (await reader.ReadAsync(cancellationToken)) states.Add((reader.GetInt32(0), reader.GetGuid(1)));
+            """, ownerDb.Connection, ownerDb.Transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            pending = await reader.ReadAsync(cancellationToken) ? (reader.GetInt32(0), reader.IsDBNull(1) ? null : reader.GetGuid(1)) : null;
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) states.Add((reader.GetInt32(0), reader.GetGuid(1), reader.GetGuid(2)));
+        }
         states.Sort((left, right) => right.Sequence.CompareTo(left.Sequence));
-        // With an open rewind the current state is its checkpoint; otherwise it is the newest state.
-        var earlier = pending is { } current ? states.Where(state => state.Sequence < current).ToList() : states.Skip(1).ToList();
-        return (earlier.Count > 0 ? earlier[0].Id : null, states.Count > 0, pending is not null);
+        // With an open rewind the current state is its checkpoint, or the state its run-less checkpoint follows;
+        // otherwise it is the newest state. The undone turn is the current state's.
+        var reachable = pending is { } open ? states.Where(state => state.Sequence < open.Sequence).ToList() : states;
+        var atState = pending is not { Run: not null };
+        var earlier = atState ? reachable.Skip(1).ToList() : reachable;
+        var undone = atState ? reachable.Count > 0 ? reachable[0].Run : (Guid?)null : pending!.Value.Run;
+        Guid? target = earlier.Count > 0 ? earlier[0].Id : null;
+        Guid? files = null;
+        if (undone is { } run
+            && await EditRestorePointAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, run, cancellationToken) is { } point)
+        {
+            await using var own = new NpgsqlCommand("""
+                SELECT id FROM coding_checkpoints
+                WHERE id = @point AND run_id IS NULL AND kind IN ('sync', 'milestone') AND ref_deleted_at IS NULL AND sequence > @after;
+                """, ownerDb.Connection, ownerDb.Transaction);
+            own.Parameters.AddWithValue("point", point);
+            own.Parameters.AddWithValue("after", earlier.Count > 0 ? earlier[0].Sequence : 0);
+            files = await own.ExecuteScalarAsync(cancellationToken) is Guid id ? id : null;
+        }
+        return (target, states.Count > 0, pending is not null, files);
     }
 
     /// <summary>Branch-commit checkpoints at or before <paramref name="sequence"/>, newest first.</summary>
@@ -1454,7 +1532,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid conversationId, CodingCheckpoint checkpoint, CancellationToken cancellationToken)
     {
         if (checkpoint.RunId is not { } run)
-            return "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.";
+            return checkpoint.Kind == CodingCheckpointKind.Base
+                ? "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation."
+                : $"This {(checkpoint.Kind == CodingCheckpointKind.Sync ? "sync" : "milestone")} was made outside any turn, so only its files can be restored; rewind files only, or choose a turn's checkpoint.";
         await using var command = new NpgsqlCommand("""
             SELECT r.status, r.transcript_hidden_by IS NOT NULL, r.visible_through_sequence
             FROM runs r WHERE r.id = @run AND r.conversation_id = @conversation;
@@ -1475,15 +1555,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// Records a completed file restore; older open rewinds of the conversation are superseded. A
     /// files-and-conversation rewind rewinds the transcript to the checkpoint's run, or, with
-    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too.
+    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too, or, with
+    /// <paramref name="transcript"/> (/undo over the user's own sync or milestone), to that checkpoint's run while
+    /// the files went to <paramref name="checkpoint"/>.
     /// </summary>
     internal static async Task<CodingRewind> InsertRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken, Guid? editedRunId = null)
+        CancellationToken cancellationToken, Guid? editedRunId = null, CodingCheckpoint? transcript = null)
     {
         if (editedRunId is not null && scope != "files_and_conversation")
             throw new ArgumentException("An edited turn rewinds files and conversation.", nameof(editedRunId));
+        if (transcript is not null && (scope != "files_and_conversation" || editedRunId is not null))
+            throw new ArgumentException("A separate transcript target belongs to a files-and-conversation rewind without an edited turn.", nameof(transcript));
+        var visibleAt = transcript ?? checkpoint;
         await using (var supersede = new NpgsqlCommand("""
             UPDATE coding_rewinds SET state = 'superseded', settled_at = clock_timestamp()
             WHERE conversation_id = @conversation AND state IN ('pending', 'restored');
@@ -1506,14 +1591,14 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("origin", origin);
         command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid)
         {
-            Value = (object?)editedRunId ?? (object?)checkpoint.RunId ?? DBNull.Value
+            Value = (object?)editedRunId ?? (object?)visibleAt.RunId ?? DBNull.Value
         });
         // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
         // transcript through the group it follows (always a tool-group boundary).
         command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
         {
-            Value = editedRunId is not null || checkpoint.Kind == CodingCheckpointKind.Turn
-                ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
+            Value = editedRunId is not null || visibleAt.Kind == CodingCheckpointKind.Turn
+                ? DBNull.Value : (object?)visibleAt.RunSequence ?? DBNull.Value
         });
         command.Parameters.AddWithValue("hides_target", editedRunId is not null);
         command.Parameters.AddWithValue("safety_ref", safetyRef);
@@ -1605,9 +1690,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>
     /// Marks the rewind redone and re-opens the user's rewind it had superseded, if any: the files are back at that
     /// earlier rewind's checkpoint (the redone one's safety point), so its transcript part must be in effect again,
-    /// and a further redo returns it too (rewinds redo as a stack, newest first). The superseded rewind is the one
-    /// created immediately before: a rewind is superseded only by the next one's insert, and only while no turn was
-    /// admitted since (a pending one would have been applied instead).
+    /// and a further redo returns it too (rewinds redo as a stack, newest first). The superseded rewind is the newest
+    /// earlier one that was not itself redone (a rewind is superseded only by a later one's insert; a redone one in
+    /// between is a step already returned, so after undo, undo, redo, undo, redo the first undo is open again). A
+    /// pending rewind is never left superseded across a turn: admission applies it. A files-only one may be, and
+    /// re-opening it is harmless (it is no longer redoable once a turn followed it).
     /// </summary>
     internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
         CancellationToken cancellationToken)
@@ -1623,6 +1710,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 FROM redone
                 WHERE w.id = (SELECT earlier.id FROM coding_rewinds earlier
                               WHERE earlier.conversation_id = redone.conversation_id AND earlier.created_at < redone.created_at
+                                AND earlier.state <> 'redone'
                               ORDER BY earlier.created_at DESC LIMIT 1)
                   AND w.state = 'superseded' AND w.origin = 'user'
             )

@@ -24,7 +24,7 @@ export type AccountSession = Readonly<{
 export type SessionView =
   | { phase: 'loading' }
   | { phase: 'failed'; message: string }
-  | { phase: 'signed-out'; emailRecovery: boolean; notice: string | null }
+  | { phase: 'signed-out'; emailRecovery: boolean; notice: string | null; setupRequired?: boolean }
   | { phase: 'signed-in'; session: AccountSession; suspended: boolean }
 
 export type SessionSnapshot = Readonly<{
@@ -42,6 +42,7 @@ type AuthState = {
   sessionContext: string | null
   antiforgeryToken: string
   emailRecovery: boolean
+  setupRequired?: boolean
 }
 
 const invalidState = 'Harness returned an invalid session response.'
@@ -51,7 +52,8 @@ export function decodeAuthState(value: unknown): AuthState {
       || typeof value.emailRecovery !== 'boolean')
     throw new Error(invalidState)
   if (!value.authenticated) {
-    return { user: null, sessionContext: null, antiforgeryToken: value.antiforgeryToken, emailRecovery: value.emailRecovery }
+    // `setupRequired`: no account exists yet, so nobody can sign in until the operator creates the first Administrator.
+    return { user: null, sessionContext: null, antiforgeryToken: value.antiforgeryToken, emailRecovery: value.emailRecovery, setupRequired: value.setupRequired === true }
   }
   const user = value.user
   if (!isRecord(user) || typeof user.id !== 'string' || typeof user.username !== 'string' || typeof user.displayName !== 'string'
@@ -218,7 +220,7 @@ export class AccountSessionController {
     if (!state.user) {
       this.endSession()
       this.settleEndedAccount(null)
-      this.publish({ view: { phase: 'signed-out', emailRecovery: state.emailRecovery, notice } })
+      this.publish({ view: { phase: 'signed-out', emailRecovery: state.emailRecovery, notice, ...(state.setupRequired ? { setupRequired: true } : {}) } })
       return
     }
     const current = this.session

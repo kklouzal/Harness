@@ -167,10 +167,10 @@ pub fn decide_setup(options: &SetupOptions, existing: &crate::state::Config, reg
     let repair = existing.state != RegistrationState::Unconfigured && existing.instance_id == registration.instance_id && !options.replace && !replaces_pending;
     if existing.state != RegistrationState::Unconfigured && existing.instance_id != registration.instance_id && !options.replace {
         // A valid installed identity survives an installer for another instance (spec 7.3).
-        return Err(Failure::new(codes::WRONG_INSTANCE, "This computer is registered with another Harness. Nothing was changed. To replace that registration, run this file with --replace."));
+        return Err(Failure::new(codes::WRONG_INSTANCE, format!("This computer is registered with another Harness. Nothing was changed. To replace that registration, run this file with --replace. {}", platform::REPLACE_HOW)));
     }
     if existing.state == RegistrationState::Removed && repair {
-        return Err(Failure::new(codes::REGISTRATION_REMOVED, "This computer's registration was removed from Harness. A removed identity stays removed: nothing was changed. To add it as a new device, run this file with --replace."));
+        return Err(Failure::new(codes::REGISTRATION_REMOVED, format!("This computer's registration was removed from Harness. A removed identity stays removed: nothing was changed. To add it as a new device, run this file with --replace. {}", platform::REPLACE_HOW)));
     }
     if !repair && registration.expired(now) {
         return Err(Failure::new(codes::SETUP_EXPIRED, "This setup file has expired. Download a new one from the Add device page."));

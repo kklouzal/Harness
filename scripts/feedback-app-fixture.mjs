@@ -135,6 +135,7 @@ export async function installAppFixture(page, { origin, errors, feedback, role =
       'maintenance-failures', 'goals'].some((tail) => pathname === `/api/conversations/${conversationId}/${tail}`)
       || ['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/command-templates', '/api/rules', '/api/language-packs',
         '/api/mcp/servers', '/api/skills'].includes(pathname)) return json([])
+    if (pathname === `/api/conversations/${conversationId}/pending-wake`) return json({ wake: null })
     const companion = companionFixtureBody(pathname, request.method())
     if (companion) return json(companion)
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)

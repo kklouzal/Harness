@@ -1,7 +1,9 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { branchStatusPresentation, storageKindLabel } from './codingModel.ts'
+import { branchStatusPresentation, isFinishedConversation, readShowFinished, storageKindLabel, writeShowFinished } from './codingModel.ts'
+import { useAccountSession } from './AccountSessionContext.ts'
+import { scopedStorage } from './accountStorage.ts'
 import { AheadBehind } from './CodingBar.tsx'
 import type { CodingProjects } from './codingHooks.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
@@ -43,6 +45,11 @@ export const ProjectRail = memo(function ProjectRail({
 }: ProjectRailProps) {
   const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
+  // "Show finished": merged and abandoned conversations can be hidden; the choice is this account's, in this browser.
+  const { session } = useAccountSession()
+  const preferences = useMemo(() => scopedStorage(() => window.localStorage, session.scope), [session.scope])
+  const [showFinished, setShowFinished] = useState(() => readShowFinished(preferences))
+  const chooseShowFinished = (shown: boolean) => { setShowFinished(shown); writeShowFinished(preferences, shown) }
   const selectedProjectId = selected?.snapshot.projectId ?? null
   const revealId = revealProjectId ?? selectedProjectId
   const items = projects?.status === 'loaded' ? projects.value : []
@@ -93,6 +100,10 @@ export const ProjectRail = memo(function ProjectRail({
         titleId="projects-title"
       />
       {modeSwitch}
+      <label className="checkbox-label rail-filter">
+        <input checked={showFinished} onChange={event => chooseShowFinished(event.target.checked)} type="checkbox" />
+        <span>Show finished</span>
+      </label>
       <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
         <span className="rail-action-icon"><Icon name="plus" /></span>
         <span><strong>New project</strong><small>Empty, copied from an agent workspace, or cloned from GitHub</small></span>
@@ -114,6 +125,9 @@ export const ProjectRail = memo(function ProjectRail({
           const listed = list?.status === 'loaded' ? list.value : null
           const share = project.storageKind === 'local' ? null : storage[project.id] ?? null
           const offline = share?.state === 'offline'
+          // The selected conversation is never hidden; the count badge keeps the total.
+          const finishedHidden = showFinished ? 0 : (listed ?? []).filter(conversation =>
+            conversation.conversationId !== selectedConversationId && isFinishedConversation(conversation.status, conversation.pullRequest)).length
           return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} role="listitem">
             <div className="project-row">
               <button aria-controls={`project-${project.id}-conversations`} aria-expanded={open} className="project-toggle"
@@ -145,7 +159,8 @@ export const ProjectRail = memo(function ProjectRail({
               {offline && <p className="coding-notice danger compact project-offline-note">{share.reason ?? 'The share does not answer.'} New
                 conversations wait until it answers.</p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
-              {listed?.map(conversation => <CodingConversationRow
+              {listed?.filter(conversation => showFinished || conversation.conversationId === selectedConversationId
+                || !isFinishedConversation(conversation.status, conversation.pullRequest)).map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}
                 base={project.defaultBranch}
                 conversation={conversation}
@@ -154,6 +169,8 @@ export const ProjectRail = memo(function ProjectRail({
                 open={() => openConversation(conversation)}
                 selected={conversation.conversationId === selectedConversationId}
               />)}
+              {finishedHidden > 0 && <button className="project-finished-hidden" onClick={() => chooseShowFinished(true)} type="button"
+                title="Merged and abandoned conversations are hidden; show them again">{finishedHidden} finished hidden</button>}
               <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
                 onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
                 type="button">

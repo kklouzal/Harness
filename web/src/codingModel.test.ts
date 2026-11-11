@@ -2,9 +2,9 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
-  branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
-  gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
-  storageSourceLabel, storageUsage, syncRequestText, tokenExpired, withPreparedMessage,
+  branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, conversationRewindUnavailable, diffBlocks, effectiveMode,
+  gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
+  decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -26,11 +26,28 @@ test('checkpoints group by run, newest first, with lone base and milestones', ()
   ])
   assert.deepEqual(groups.map(group => group.items.map(item => item.sequence)), [[7], [6, 5, 4], [3], [1]])
   assert.deepEqual(groups.map(group => checkpointGroupTitle(group, runB)),
-    ['Current turn (in progress)', 'Coder: Add the parser', 'Before refactor', 'Branch start'])
+    ['Current turn (in progress)', 'Coder: Add the parser', 'Milestone: Before refactor', 'Branch start'])
   assert.equal(checkpointGroupTitle(groups[0]!, null), 'Turn without a commit')
   const turn = groups[1]!
   assert.equal(turn.turn?.sequence, 6)
   assert.deepEqual(turn.items.map(item => checkpointLabel(item, turn)), ['Turn commit', 'Step 2', 'Step 1'])
+})
+
+test('a sync or milestone without a run is its own entry and restores files only', () => {
+  const run = id(900)
+  const groups = groupCheckpoints([
+    checkpoint(5, 'sync', null, 'Synced with main'), checkpoint(4, 'milestone', null, 'Parser works'),
+    checkpoint(3, 'milestone', run, 'By the agent'), checkpoint(2, 'turn', run, 'Coder: x'), checkpoint(1, 'base', null),
+  ])
+  assert.deepEqual(groups.map(group => group.items.map(item => item.sequence)), [[5], [4], [3, 2], [1]])
+  assert.deepEqual(groups.map(group => checkpointGroupTitle(group, null)), ['Synced with main', 'Milestone: Parser works', 'Coder: x', 'Branch start'])
+  assert.equal(checkpointLabel(checkpoint(6, 'sync', run), groups[2]!), 'Synced with the base branch')
+  assert.deepEqual([5, 4, 3, 2, 1].map(sequence => conversationRewindUnavailable(groups.flatMap(group => group.items).find(item => item.sequence === sequence)!)), [
+    'This sync was made outside any turn, so only its files can be restored.',
+    'This milestone was saved outside any turn, so only its files can be restored.',
+    null, null,
+    'The branch start belongs to no turn, so only its files can be restored.',
+  ])
 })
 
 test('a run split across pages stays one group', () => {
@@ -196,4 +213,56 @@ test('a prepared request joins the draft once, after what is already written', (
   assert.equal(withPreparedMessage('  \n', text), text)
   assert.equal(withPreparedMessage('Also fix the tests.\n', text), `Also fix the tests.\n\n${text}`)
   assert.equal(withPreparedMessage(`Also fix the tests.\n\n${text}`, text), `Also fix the tests.\n\n${text}`)
+})
+
+test('finished conversations are the merged and abandoned ones; the rail remembers whether to show them', () => {
+  assert.equal(isFinishedConversation('merged', null), true)
+  assert.equal(isFinishedConversation('abandoned', null), true)
+  assert.equal(isFinishedConversation('active', { state: 'merged', number: 4 }), true)
+  assert.equal(isFinishedConversation('active', { state: 'open', number: 4 }), false)
+  assert.equal(isFinishedConversation('parked', null), false)
+  const stored = new Map<string, string>()
+  const storage = { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => { stored.set(key, value) } }
+  assert.equal(readShowFinished(storage), true, 'shown until the user hides them')
+  writeShowFinished(storage, false)
+  assert.equal(stored.get(SHOW_FINISHED_KEY), 'false')
+  assert.equal(readShowFinished(storage), false)
+  writeShowFinished(storage, true)
+  assert.equal(readShowFinished(storage), true)
+  assert.equal(readShowFinished({ getItem: () => { throw new Error('blocked') } }), true)
+})
+
+test('a quarantined environment says what waits and what an Administrator must do; any other state says nothing', () => {
+  const quarantined = decodeExecutionEnvironment({ environment: { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true } })
+  assert.deepEqual(quarantined, { state: 'quarantined', reason: 'termination_unproved', operatorActionRequired: true })
+  assert.match(quarantineNotice(quarantined)!, /^Your execution environment is quarantined: its previous Pod has not been confirmed stopped\. Commands, terminals and git wait/)
+  assert.match(quarantineNotice(quarantined)!, /An Administrator must make sure that Pod has really ended/)
+  assert.match(quarantineNotice({ state: 'quarantined', reason: 'unclaimed_pod', operatorActionRequired: true })!, /an earlier server start left behind/)
+  assert.equal(quarantineNotice(decodeExecutionEnvironment({ environment: { state: 'ready', reason: null, operator_action_required: false } })), null)
+  assert.equal(quarantineNotice(null), null)
+  assert.equal(decodeExecutionEnvironment({ environment: { state: 'ready' } }), null)
+  assert.equal(decodeExecutionEnvironment({}), null)
+})
+
+test('the bar\'s sync says why it cannot run and what a finished sync did', () => {
+  const idle = { runActive: false, plan: false, offline: false }
+  assert.equal(syncDisabledReason(idle, 'main'), null)
+  assert.equal(syncDisabledReason({ ...idle, runActive: true }, 'main'), 'Sync with main once the current turn finishes.')
+  assert.equal(syncDisabledReason({ ...idle, plan: true }, 'main'), 'Plan mode changes no files: switch to Build to bring in main.')
+  // The share comes first: nothing else can be judged while it is offline.
+  assert.equal(syncDisabledReason({ runActive: true, plan: true, offline: true }, 'main'), 'Syncing needs the repository, which is on the offline share.')
+  assert.equal(syncOutcomeText({ status: 'synced' }, 'main'), 'Synced: this branch now contains the latest main.')
+  assert.equal(syncOutcomeText({ status: 'up_to_date' }, 'trunk'), 'Already up to date with trunk.')
+  assert.equal(syncOutcomeText({ status: 'conflicts', conflicts: ['a.ts'] }, 'main'), 'Sync with main stopped: 1 file conflicts with the latest main. Nothing was changed.')
+  assert.equal(syncOutcomeText({ status: 'conflicts', conflicts: ['a.ts', 'b.ts'] }, 'main'), 'Sync with main stopped: 2 files conflict with the latest main. Nothing was changed.')
+  assert.equal(syncOutcomeText({ status: 'conflicts', conflicts: [] }, 'main'), 'Sync with main stopped: some files conflict with the latest main. Nothing was changed.')
+  assert.equal(syncOutcomeText({ status: 'failed', message: 'Cannot sync while…' }, 'main'), 'Cannot sync while…')
+})
+
+test('a milestone says why it cannot be saved', () => {
+  const idle = { runActive: false, plan: false, offline: false }
+  assert.equal(milestoneDisabledReason(idle), null)
+  assert.equal(milestoneDisabledReason({ ...idle, runActive: true }), 'A milestone can be saved once the current turn finishes.')
+  assert.equal(milestoneDisabledReason({ ...idle, plan: true }), 'Plan mode changes no files: switch to Build to save a milestone.')
+  assert.equal(milestoneDisabledReason({ runActive: true, plan: true, offline: true }), 'Milestones can be saved again when the share answers.')
 })

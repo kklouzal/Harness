@@ -635,6 +635,11 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .memory-status { display: grid; width: 100%; max-width: var(--content-max-width); margin-inline: auto; gap: var(--space-3); align-content: start; }
 .memory-status-section { display: grid; gap: var(--space-3); font-size: var(--text-sm); line-height: 1.55; }
 .memory-status-section > p, .memory-status-section h4 { margin: 0; }
+/* One size for statements (notices, failures, counts in words) and the shared description style for explanations. */
+.memory-status-section > p, .memory-status-section > p.error, .memory-status-section > p.memory-status-notice { color: var(--color-text-soft); font-size: var(--text-sm); line-height: 1.55; }
+.memory-status-section > p.error { color: var(--color-error-text); }
+.memory-status-section > p.memory-status-notice { color: var(--color-warning); }
+.memory-status-section > p.muted, .wiki-page-request > p.muted { color: var(--color-muted); font-size: var(--text-xs); line-height: 1.45; }
 .memory-status-section h4 { margin-top: var(--space-2); color: var(--color-label); font-size: var(--text-xs); font-weight: 600; }
 .memory-status-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: var(--space-2) var(--space-4); margin: 0; }
 .memory-status-facts > div { min-width: 0; }
@@ -701,6 +706,16 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .cron-next-run { display: grid; gap: 0.25rem; max-width: 24rem; }
 .cron-next-run small { color: var(--color-muted); font-size: var(--text-xs); font-weight: 450; line-height: 1.5; }
 .cron-history { display: flex; min-width: 0; min-height: 0; flex: 1; flex-direction: column; }
+.cron-schedule-kind, .cron-weekdays { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-4); margin: 0; padding: 0; border: 0; }
+.cron-schedule-kind legend, .cron-weekdays legend { padding: 0; color: var(--color-muted); font-size: var(--text-xs); }
+.cron-schedule-kind label, .cron-weekday-toggles label { display: inline-flex; align-items: center; gap: 0.4rem; margin: 0; min-height: 2rem; }
+.cron-schedule-kind input, .cron-weekday-toggles input { width: auto; margin: 0; }
+.cron-weekday-toggles, .cron-weekday-shortcuts { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-3); }
+.cron-run-list { flex: none; max-height: 14rem; margin: 0 var(--space-4) var(--space-2); overflow-y: auto; border: 1px solid var(--color-border); border-radius: var(--radius-control); font-size: var(--text-sm); }
+.cron-run-list summary { padding: var(--space-2) var(--space-3); cursor: pointer; color: var(--color-muted); }
+.cron-run-list ol { display: grid; gap: var(--space-2); margin: 0; padding: 0 var(--space-3) var(--space-3); list-style: none; }
+.cron-run-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0.25rem var(--space-3); }
+.cron-run-list li small { flex-basis: 100%; color: var(--color-muted); overflow-wrap: anywhere; }
 .danger-zone { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-4) var(--space-5); border: 1px solid var(--color-error-surface-border); border-radius: var(--radius-surface); background: var(--color-error-surface); }
 .danger-zone strong { color: var(--color-danger-zone-title); font-size: var(--text-sm); font-weight: 600; }
 .danger-zone p { margin: 0.25rem 0 0; color: var(--color-danger-zone-text); font-size: var(--text-xs); }
@@ -710,6 +725,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .channel-settings-selected-account { min-width: 0; }
 .channels-body { display: grid; align-content: start; gap: var(--space-3); }
 .channel-auth-card, .channel-voice-follow-card, .channel-runtime-card { display: grid; gap: var(--space-3); }
+.binding-voice-activity-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
+.binding-voice-activity-list li { display: grid; gap: 0.125rem; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.binding-voice-activity-list li.needs-attention { border-color: var(--color-danger, var(--color-border)); }
+.binding-voice-activity-list small { color: var(--color-muted); }
 .channel-failure-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .channel-failure-list li { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
 .channel-failure-list li > span { display: grid; gap: 0.125rem; }
@@ -793,12 +812,26 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .agent-limits-surface input { max-width: 12rem; }
 .agent-limits-surface small { display: block; margin-top: 0.375rem; color: var(--color-muted); }
 .agent-limits-surface small[role="alert"] { color: var(--color-danger); }
+.agent-instruction-files { align-self: stretch; flex: none; }
+.agent-instruction-files small { display: block; color: var(--color-muted); font-size: var(--text-2xs); line-height: 1.5; overflow-wrap: anywhere; }
+.agent-instruction-files > .muted { margin: 0 0 var(--space-2); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.instruction-file-list { display: grid; gap: var(--space-3); margin: 0 0 var(--space-3); padding: 0; list-style: none; }
+.instruction-file-list li { min-width: 0; padding-top: var(--space-3); border-top: 1px solid var(--color-divider); }
+.instruction-file-list li:first-child { padding-top: 0; border-top: 0; }
+.instruction-file-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--space-1) var(--space-3); margin: 0 0 0.25rem; font-size: var(--text-sm); }
+.instruction-file-head span { color: var(--color-muted-strong); }
+.instruction-file-problem { margin: 0; color: var(--color-warning); font-size: var(--text-sm); overflow-wrap: anywhere; }
+.instruction-file-list details { margin-top: var(--space-2); }
+.instruction-file-list summary { width: fit-content; cursor: pointer; font-size: var(--text-sm); }
+.instruction-file-list pre { max-height: 24rem; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow: auto; border: 1px solid var(--color-border); border-radius: var(--radius-control); color: var(--color-text-item); background: var(--color-inset); font-size: var(--text-2xs); line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .agent-active-memory { align-self: stretch; flex: none; }
 .agent-active-memory h4 { margin: var(--space-4) 0 var(--space-2); color: var(--color-label); font-size: var(--text-xs); font-weight: 600; }
 .agent-active-memory small { display: block; margin-top: 0.25rem; color: var(--color-muted); font-size: var(--text-2xs); line-height: 1.5; }
 .agent-active-memory small[role="alert"] { color: var(--color-danger); }
 .agent-active-memory .error { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
 .agent-active-memory .checkbox-label { margin-bottom: var(--space-2); }
+.agent-active-memory .workspace-toolbar { flex-wrap: wrap; justify-content: flex-start; margin: var(--space-2) 0 var(--space-3); }
+.agent-active-memory .workspace-toolbar small { flex: 1 1 16rem; margin-top: 0; }
 .agent-active-memory .status-chip { margin-left: var(--space-2); }
 .active-memory-usage, .active-memory-profile { margin: 0; font-size: var(--text-sm); }
 .active-memory-outcomes, .active-memory-calibrations { display: grid; gap: var(--space-1); margin: var(--space-2) 0 0; padding: 0; list-style: none; font-size: var(--text-sm); }
@@ -959,6 +992,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .deny-rule-group { display: grid; gap: var(--space-2); }
 .deny-rule-group h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-weight: 600; }
 .deny-rule-group h3 small { margin-left: var(--space-2); color: var(--color-muted); font-size: var(--text-xs); font-weight: 450; }
+.deny-rule-group > p { margin: 0; font-size: var(--text-sm); }
 .deny-rule-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; font-size: var(--text-sm); }
 .deny-rule { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-divider); border-radius: var(--radius-control); background: var(--color-frame); }
 .deny-rule.disabled { opacity: 0.65; }
@@ -984,6 +1018,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .language-pack-progress p { margin: 0; color: var(--color-text-soft); font-size: var(--text-sm); }
 .language-pack-progress progress { width: 100%; height: 0.5rem; accent-color: var(--color-accent); }
 .language-pack-progress small { color: var(--color-muted); font-size: var(--text-xs); font-variant-numeric: tabular-nums; }
+.rules-limits { margin: var(--space-2) 0 var(--space-3); }
+.rules-limits > summary { width: fit-content; color: var(--color-muted-strong); font-size: var(--text-sm); }
+.rules-limits p { margin: var(--space-2) 0 0; }
 .language-pack-details { margin-top: var(--space-3); font-size: var(--text-sm); }
 .language-pack-details > summary { color: var(--color-text-soft); font-weight: 550; }
 .language-pack-details > :not(summary) { margin: var(--space-2) 0 0; }
@@ -1160,6 +1197,12 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .skill-library-progress dd { margin: 0.125rem 0 0; color: var(--color-text); font-size: var(--text-md); font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* Chat-only transcript, run, queue, and composer behavior. */
+/* The wrapper of the selection controls is transparent to the toolbar layout except on narrow screens, where it is a
+   sheet opened by .conversation-settings-toggle (see the 720px block). */
+.conversation-settings { display: contents; }
+.conversation-settings-toggle, .conversation-settings-heading, .conversation-settings-backdrop { display: none; }
+.conversation-settings-toggle { align-items: center; justify-content: center; gap: 0.375rem; min-width: 0; height: 2rem; min-height: 0; padding: 0 0.625rem; font-size: var(--text-xs); }
+.conversation-settings-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-selection-field { display: inline-flex; align-items: center; min-width: 0; height: 2rem; gap: 0; margin: 0; padding-left: 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-muted); background: var(--color-surface); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; transition: border-color var(--duration) ease; }
 .conversation-selection-field:hover { border-color: var(--color-border-hover); }
 .conversation-selection-field:focus-within { border-color: var(--color-accent-strong); }
@@ -1201,6 +1244,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .run-status { display: flex; align-items: center; gap: var(--space-2); margin: 0; padding: 0.375rem var(--space-4); overflow-wrap: anywhere; border-bottom: 1px solid var(--color-divider); color: var(--color-text-soft); font-size: var(--text-xs); background: var(--color-surface); }
 .run-status::before { content: ""; width: 0.375rem; height: 0.375rem; flex: none; border-radius: 50%; background: currentColor; }
 .run-status.failed { color: var(--color-error-text); }
+.run-status.pending-wake span { min-width: 0; flex: 1; }
+.run-status.pending-wake button { flex: none; min-height: 1.75rem; padding: 0.125rem var(--space-3); font-size: var(--text-xs); }
 .run-status.cancelled { color: var(--color-text-soft); }
 .tool-error { margin: var(--space-2) 0 0; color: var(--color-error-text); font-size: var(--text-xs); }
 .conversation-title-with-timer { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 0.625rem; }
@@ -1213,13 +1258,28 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages, .message-form { padding-inline: max(var(--space-4), (100% - var(--transcript-max-width)) / 2); }
 .conversation-search { display: flex; flex: none; flex-direction: column; gap: var(--space-1); margin: var(--space-2) var(--space-3) 0; }
 .conversation-search input { width: 100%; min-width: 0; min-height: 2rem; font-size: var(--text-sm); }
+.conversation-search .context-label { margin: var(--space-1) 0 0; }
+.conversation-search-snippet { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; color: var(--color-text-soft); }
 .conversation-search .workspace-list { flex: none; max-height: 40dvh; margin: 0; padding: 0; overflow-y: auto; }
+.tool-result-summary { margin: var(--space-2) 0; font-size: var(--text-sm); }
+.tool-result-summary p { margin: 0 0 var(--space-1); }
+.tool-result-summary ul { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
+.tool-result-summary li { overflow-wrap: anywhere; }
 .attachment-image-link { display: inline-block; max-width: 100%; line-height: 0; cursor: zoom-in; }
 .rail-new-conversation { display: flex; flex: none; align-items: center; justify-content: center; gap: 0.375rem; min-height: 2rem; margin: var(--space-2) var(--space-3) 0; padding: 0 var(--space-3); font-size: var(--text-sm); }
 .rail-new-conversation svg { width: 0.875rem; height: 0.875rem; }
 .jump-to-latest { position: sticky; bottom: 0; z-index: 2; display: flex; justify-content: center; height: 0; pointer-events: none; }
 .jump-to-latest button { position: absolute; border: 1px solid var(--color-border-strong); background: var(--color-surface-raised); bottom: var(--space-2); min-height: 2rem; padding: 0 var(--space-4); border-radius: 999px; box-shadow: 0 6px 20px rgb(0 0 0 / 0.35); font-size: var(--text-xs); pointer-events: auto; }
-.messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; }
+/* Phones: a round button at the right edge instead of a centred pill, which sat over the primary action of a
+   confirmation or question card. Its words stay as the accessible name. */
+@media (max-width: 720px) {
+  .jump-to-latest { justify-content: flex-end; }
+  .jump-to-latest button { right: var(--space-1); width: 2.5rem; min-height: 2.5rem; padding: 0; justify-content: center; font-size: var(--text-md); }
+  .jump-to-latest button > span:first-child { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+/* Jump to latest is pinned over the transcript's bottom edge (the bottom padding, 0.5rem and a button of up to 2.5rem):
+   a control brought into view by keyboard focus stops above that strip, so the button never covers what has focus. */
+.messages { min-height: 0; padding-block: var(--space-4) var(--space-5); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; scroll-padding-block-end: calc(var(--space-5) + 3.5rem); }
 .messages > div > .muted, .messages > .muted { margin: var(--space-6) 0; color: var(--color-muted); text-align: center; font-size: var(--text-sm); }
 .history-loader { display: grid; justify-items: center; gap: var(--space-2); padding: var(--space-2) 0 var(--space-4); text-align: center; }
 .history-loader button { min-height: var(--control-height-sm); border-radius: var(--radius-pill); color: var(--color-muted-strong); font-size: var(--text-xs); }
@@ -1438,6 +1498,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 }
 .messages article.device-confirmation-card { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5); border-color: var(--color-attention-border); background: var(--color-attention-bg); box-shadow: inset 2px 0 var(--color-attention), var(--shadow-md); font-size: var(--text-sm); }
 .messages article.device-confirmation-card.severe { border-color: var(--color-danger-border); background: var(--color-danger-bg); box-shadow: inset 2px 0 var(--color-danger), var(--shadow-md); }
+/* Focus moves to a card when it settles; keep it clear of the transcript's edges and anything pinned to them. */
+.messages article.device-confirmation-card { scroll-margin-block: 3.5rem var(--space-4); }
 .messages article.device-confirmation-card.settled { border-color: var(--color-border); background: var(--color-surface); box-shadow: none; }
 .device-confirmation-header { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: var(--space-1) var(--space-3); }
 .device-confirmation-header > strong { color: var(--color-attention); font-size: var(--text-2xs); font-weight: 650; letter-spacing: 0.07em; text-transform: uppercase; }
@@ -1543,6 +1605,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .generated-audio { margin: 0.5rem 0; }
 .staged-attachments .attachment-image, .staged-attachments .attachment-video { max-height: 12rem; }
 .message-form > .attachment-error { order: 6; margin: var(--space-2) var(--space-4) 0; color: var(--color-danger); font-size: var(--text-xs); }
+.message-form > .queue-explanation { order: 7; margin: var(--space-2) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
 .message-form > .queued-turn-list { order: 7; }
 .queued-turn-list { max-height: 8rem; margin-top: var(--space-2); padding: 0; overflow-y: auto; list-style: none; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); }
 .queued-turn-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-2); padding: 0.375rem var(--space-2) 0.375rem var(--space-3); border-top: 1px solid var(--color-divider); }
@@ -1642,7 +1705,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .copy-button span { color: inherit; }
 .copy-button[data-copy-state="copied"] { color: var(--color-positive-text); }
 .copy-button[data-copy-state="failed"] { color: var(--color-error-text); }
-.messages article .message-header .message-copy { opacity: 0.55; }
+/* Quiet until its message is pointed at, but still readable text (4.5:1) where nothing hovers. */
+.messages article .message-header .message-copy { opacity: 0.85; }
 .messages article:hover .message-header .message-copy, .messages article .message-header .message-copy:focus-visible,
 .messages article .message-header .message-copy:not([data-copy-state="idle"]) { opacity: 1; }
 .code-block { position: relative; max-width: 100%; margin: 0 0 1em; }
@@ -1688,6 +1752,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .coding-notice-actions button { min-height: var(--control-height-sm); font-size: var(--text-xs); }
 .coding-notice details { flex: 1 1 100%; color: var(--color-text-soft); }
 .coding-notice details ul { margin: var(--space-1) 0 0; padding-left: 1.1rem; }
+.coding-notice.sync-notice > ul { flex: 1 1 100%; order: 3; margin: 0; padding-left: 1.1rem; overflow-wrap: anywhere; }
 .rewind-notice { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; }
 /* The selected conversation's pending question from a turn outside the loaded history. */
 .earlier-question { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; max-height: 40vh; overflow-y: auto; }
@@ -1718,6 +1783,9 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .coding-row-branch code { min-width: 0; overflow: hidden; color: var(--color-muted-strong); font-size: 0.65rem; text-overflow: ellipsis; white-space: nowrap; }
 .coding-row-badges { display: flex; align-items: center; flex-wrap: wrap; gap: 0.25rem 0.375rem; margin-top: 0.125rem; }
 .project-new-conversation { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-accent-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
+.rail-filter { margin: 0 var(--space-3); color: var(--color-muted-strong); font-size: var(--text-xs); }
+.project-finished-hidden { justify-content: flex-start; min-height: var(--control-height-sm); margin: 0.125rem 0 0 0.375rem; padding: 0 var(--space-2); border-color: transparent; color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); text-decoration: underline dotted; text-underline-offset: 0.2em; }
+.project-finished-hidden:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-text); background: var(--color-surface-hover); }
 .project-new-conversation:hover:not(:disabled) { border-color: var(--color-border); color: var(--color-accent-hover); background: var(--color-surface-hover); }
 .project-empty { line-height: 1.5; }
 .project-rail .workspace-empty { padding: var(--space-5) var(--space-4); }
@@ -1797,6 +1865,16 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .mcp-expand { min-height: var(--control-height-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
 .mcp-panel-warning { margin: 0 var(--space-3) var(--space-2); padding: var(--space-1) var(--space-2); border: 1px solid var(--color-warning-border); border-radius: var(--radius-xs); color: var(--color-warning); background: var(--color-warning-bg); font-size: var(--text-xs); overflow-wrap: anywhere; }
 .mcp-panel-signin { display: grid; justify-items: start; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); }
+/* Per-account MCP credentials: Account → MCP servers, and the mode control in Settings. */
+.mcp-account-servers { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.mcp-account-server { display: grid; gap: var(--space-2); min-width: 0; padding: var(--space-3); border: 1px solid var(--color-border-interactive); border-radius: var(--radius-control); }
+.mcp-account-heading { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }
+.mcp-account-heading strong { overflow-wrap: anywhere; }
+.mcp-account-note { margin: 0; color: var(--color-text-soft); font-size: var(--text-sm); line-height: 1.5; overflow-wrap: anywhere; }
+.mcp-account-form { display: grid; gap: var(--space-2); min-width: 0; }
+.mcp-account-server .settings-actions { margin: 0; flex-wrap: wrap; justify-content: flex-start; }
+.mcp-account-server .mcp-panel-warning { margin: 0; }
+.mcp-mode-change-note { margin: var(--space-2) 0 0; }
 .mcp-panel-signin .mcp-panel-warning { justify-self: stretch; margin: 0; }
 .mcp-panel-signin .mcp-signin-waiting { justify-self: stretch; margin: 0; }
 .mcp-panel-signin > p:is(.error, .workspace-success) { justify-self: stretch; margin: 0; font-size: var(--text-xs); }
@@ -2002,6 +2080,12 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .diff-file-static button { min-height: 1.75rem; font-size: var(--text-2xs); }
 
 /* Checkpoints timeline: one rail line, a dot per turn and per step. */
+.milestone-form { display: grid; gap: var(--space-2); padding-bottom: var(--space-3); border-bottom: 1px solid var(--color-border); }
+.milestone-form > label { font-size: var(--text-xs); font-weight: 600; }
+.milestone-form-row { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.milestone-form-row input { flex: 1 1 12rem; width: auto; min-width: 0; min-height: var(--control-height-sm); margin-top: 0; font-size: var(--text-sm); }
+.milestone-form-row button { min-height: var(--control-height-sm); font-size: var(--text-xs); }
+.milestone-form-hint { margin: 0; font-size: var(--text-xs); }
 .checkpoint-timeline { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
 .checkpoint-group { position: relative; padding-left: 1.5rem; }
 .checkpoint-group::before { content: ""; position: absolute; top: 1.25rem; bottom: calc(-1 * var(--space-3)); left: 0.4375rem; width: 1px; background: #34413f; }
@@ -2315,14 +2399,20 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .workspace-body { padding: var(--space-3); }
   .workspace-surface { padding: var(--space-3) var(--space-4); }
   [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .conversation-selection-field { padding-left: 0; }
-  .conversation-selection-field > span { display: none; }
-  .conversation-selection-field select { width: 100%; padding-left: 0.625rem; }
-  /* Stop sits beside Node instead of taking a row of its own (a phone had no room left for the transcript while a run
-     worked); the MCP control keeps its full row below them. */
+  /* One button stands for the provider, model, thinking and node controls, which open as a bottom sheet with their
+     labels; Stop sits beside it, and the MCP control keeps its full row below. Two header rows instead of four. */
+  [data-view="chat"] .conversation-settings-toggle { display: inline-flex; grid-column: span 2; }
+  [data-view="chat"] .conversation-settings-toggle:only-of-type, [data-view="chat"] .workspace-toolbar:not(:has(> .run-button)) > .conversation-settings-toggle { grid-column: 1 / -1; }
+  [data-view="chat"] .conversation-settings { display: none; }
+  [data-view="chat"] .conversation-settings[data-open] { position: fixed; z-index: 41; right: 0; bottom: 0; left: 0; display: grid; gap: var(--space-3); max-height: 85dvh; padding: var(--space-4) var(--space-4) max(var(--space-4), env(safe-area-inset-bottom)); overflow-y: auto; border-top: 1px solid var(--color-border-strong); border-radius: 1rem 1rem 0 0; background: var(--color-surface-raised); box-shadow: 0 -12px 40px rgb(0 0 0 / 0.5); }
+  [data-view="chat"] .conversation-settings-backdrop { position: fixed; z-index: 40; inset: 0; display: block; background: rgb(0 0 0 / 0.5); }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-settings-heading { display: flex; align-items: center; justify-content: space-between; }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field { display: grid; grid-template-columns: 6rem minmax(0, 1fr); align-items: center; height: auto; min-height: 2.75rem; padding-left: var(--space-3); }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field > span { display: inline; }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field select { width: 100%; max-width: none; min-height: 2.75rem; font-size: var(--text-sm); }
   [data-view="chat"] .conversation-mcp-button { order: 1; grid-column: 1 / -1; }
   .conversation-mcp-button { max-width: none; justify-content: center; }
-  [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar > .run-button { min-width: 0; grid-column: span 2; }
+  [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar > .run-button { min-width: 0; }
   /* The disabled selects already show that the selection is locked. */
   [data-view="chat"] .provider-switch-note.selection-locked { display: none; }
   .queued-turn-list { max-height: 5.75rem; }

@@ -11,10 +11,9 @@ import {
   type MemoryEdit, type MemoryEditAction,
 } from './memoryEdits.ts'
 import {
-  curationQueueLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle,
-  describeRoutine, relativeWhen, sortDreamTranscripts, requeueableFailed,
+  curationQueueLabel, describeBlockedCheckAdvice, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle,
+  describeNextRetry, describeRoutine, describeRoutineFailure, relativeWhen, sortDreamTranscripts, requeueableFailed,
 } from './memoryStatus.ts'
-import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import type { Agent, MemoryMaintenanceStatus } from './appTypes.ts'
 
@@ -152,7 +151,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           <div><dt>Waiting</dt><dd>{plural(status.dreamBacklog, 'message')} in {plural(status.transcripts.length, 'conversation')}{status.transcriptsTruncated ? ' or more' : ''}</dd></div>
         </dl>
         {status.dream?.status === 'failed' && <p className="error" role="alert">
-          The latest run failed{status.dream.lastError ? `: ${maintenanceFailureLabel(status.dream.lastError)}` : ''}. Dreaming tries that conversation again at the next midnight; nothing was lost.
+          {describeRoutineFailure(status.dream, 'Dreaming tries that conversation again at the next midnight; nothing was lost.')}
         </p>}
         {status.dreamHeldForCuration && <p className="memory-status-notice" role="status">
           Dreaming is paused: {status.dreamCandidateHoldLimit ?? 100} or more requests and Dreaming findings are waiting for the curator. It continues by itself once the request queue below falls under that number.
@@ -190,7 +189,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
       {/* Mounted without a status too: a requeue's acknowledgement must survive a failed status refresh. */}
       <section aria-labelledby="memory-status-requests" className={`${workspaceClasses.surface} memory-status-section`}>
         <WorkspaceSurfaceHeader
-          description="Requests to remember, correct or forget something, from the agent (memory_edit) or from you, and Dreaming’s findings, are applied to the Wiki by the curator model, one batch at a time and in order."
+          description="Requests to remember, correct or forget something, from the agent or from you, and Dreaming’s findings, are applied to the Wiki by the curator model, one batch at a time and in order."
           title="Memory requests" titleId="memory-status-requests" />
         {curation
           ? <>
@@ -198,7 +197,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
               <div><dt>Queue</dt><dd>{curationQueueLabel(curation)}</dd></div>
               <div><dt>Waiting</dt><dd>{plural(curation.readyExplicit, 'request')} · {plural(curation.readyDream, 'Dreaming finding')}</dd></div>
               <div><dt>In progress</dt><dd>{curation.processing.toLocaleString()}</dd></div>
-              <div><dt>Held until later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${relativeWhen(curation.nextRetryAt, now)}` : ''}</dd></div>
+              <div><dt>Held until later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${describeNextRetry(curation.nextRetryAt, now)}` : ''}</dd></div>
               <div><dt>Failed</dt><dd>{curation.failed.toLocaleString()}</dd></div>
               <div><dt>Done</dt><dd>{curation.applied.toLocaleString()} applied · {curation.alreadyRepresented.toLocaleString()} already in the Wiki · {curation.notRetained.toLocaleString()} not kept</dd></div>
             </dl>
@@ -207,6 +206,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
             </p>}
             {curation.failed > 0 && <p className={requeueableFailed(curation) > 0 ? 'error' : 'muted'} role={requeueableFailed(curation) > 0 ? 'alert' : undefined}>
               {describeCurationFailed(curation.failed, describeCurationFailures(curation.failedErrors), requeueableFailed(curation))}
+              {requeueableFailed(curation) > 0 && describeBlockedCheckAdvice(curation.failedErrors) ? ` ${describeBlockedCheckAdvice(curation.failedErrors)}` : ''}
             </p>}
           </>
           : status && <p className="muted">This server does not report the request queue.</p>}
@@ -228,12 +228,12 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
           <div><dt>Pages</dt><dd>{plural(status.pageCount, 'page')}{progress ? ` · ${progress.pendingReviewPages.toLocaleString()} waiting for a check` : ''}</dd></div>
         </dl>
         {status.consolidation?.status === 'failed' && <p className="error" role="alert">
-          The latest run failed{status.consolidation.lastError ? `: ${maintenanceFailureLabel(status.consolidation.lastError)}` : ''}. It runs again after the next midnight.
+          {describeRoutineFailure(status.consolidation, 'It runs again after the next midnight.')}
         </p>}
         {progress?.throughputWarning && <p className="memory-status-notice" role="status">
           The Wiki is changing faster than consolidation checks it ({progress.wikiChangesLastSevenDays.toLocaleString()} pages changed and {progress.pagesReviewedLastSevenDays.toLocaleString()} checked in the last 7 days). Checking everything takes at least {plural(progress.estimatedCatchUpDays, 'more night')} at the nightly limit; pages stay usable meanwhile.
         </p>}
-        {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider was unavailable for the latest run, so related pages were found by wording only.</p>}
+        {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider did not answer during the latest run, so related pages were found by wording only. The next night’s run tries it again; if this repeats, check the embedding provider in Settings.</p>}
         <details className="memory-status-details">
           <summary>Details</summary>
           {progress && <p>Wiki revision {progress.currentRevision.toLocaleString()}, consolidated through {progress.lastConsolidatedRevision.toLocaleString()} · {progress.dirtyIndexPages.toLocaleString()} pages to re-index · {progress.embeddedPages.toLocaleString()} embedded{progress.lastFullSweepAt ? ` · every page last checked by ${formatDateTime(progress.lastFullSweepAt)}` : ''} · unchanged pages are rechecked every {status.consolidationAssuranceDays} days.</p>}

@@ -40,7 +40,12 @@ public sealed class CronToolsTests
     {
         Assert.Contains("first run after one interval",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
-        Assert.Contains("repeats at that cadence",
+        // A clock-time schedule, where results go, and the actions that take only the job's identity.
+        Assert.Contains("at (+ days) for a clock time",
+            CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("final reply is posted here while this text channel or web conversation exists; otherwise it stays in the Cron view",
+            CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("remove, pause, resume, run_now send nothing else",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
     }
 
@@ -100,6 +105,31 @@ public sealed class CronToolsTests
             out _, out _));
     }
 
+    [Fact]
+    public void EditArgumentsCarryAClockTimeAFirstRunDeliveryAndTheIdentityOnlyActions()
+    {
+        Assert.True(CronTools.TryParseEditArguments(
+            "{\"action\":\"create\",\"prompt\":\"Remind me to stretch.\",\"at\":\"09:00\",\"days\":\"weekdays\"}", out var weekdays, out var error), error);
+        Assert.Equal((new TimeOnly(9, 0), CronSchedule.Weekdays, (int?)null), (weekdays!.At!.Value, weekdays.Days!.Value, weekdays.IntervalSeconds));
+        // at alone is every day.
+        Assert.True(CronTools.TryParseEditArguments("{\"action\":\"create\",\"prompt\":\"Summarize.\",\"at\":\"17:30\",\"deliver\":false}", out var daily, out error), error);
+        Assert.Equal((new TimeOnly(17, 30), CronSchedule.EveryDay, false), (daily!.At!.Value, daily.Days!.Value, daily.Deliver!.Value));
+        Assert.True(CronTools.TryParseEditArguments(
+            "{\"action\":\"create\",\"prompt\":\"Run this.\",\"interval_seconds\":86400,\"one_shot\":true,\"first_run_at\":\"2099-01-31T17:00:00-07:00\"}", out var once, out error), error);
+        Assert.Equal(new DateTime(2099, 2, 1, 0, 0, 0, DateTimeKind.Utc), once!.FirstRunAt);
+
+        var id = Guid.NewGuid();
+        foreach (var action in new[] { "pause", "resume", "run_now" })
+        {
+            Assert.True(CronTools.TryParseEditArguments($"{{\"action\":\"{action}\",\"job_id\":\"{id:D}\",\"expected_revision\":4}}", out var parsed, out error), error);
+            Assert.Equal((action, id, 4L), (parsed!.Action, parsed.JobId!.Value, parsed.ExpectedRevision!.Value));
+        }
+        // An edit may change only the schedule kind or only where results go.
+        Assert.True(CronTools.TryParseEditArguments($"{{\"action\":\"edit\",\"job_id\":\"{id:D}\",\"expected_revision\":4,\"at\":\"08:15\",\"days\":\"sat,sun\"}}", out var moved, out error), error);
+        Assert.Equal(96, moved!.Days);
+        Assert.True(CronTools.TryParseEditArguments($"{{\"action\":\"edit\",\"job_id\":\"{id:D}\",\"expected_revision\":4,\"deliver\":true}}", out _, out error), error);
+    }
+
     // Production cron_edit rejections named a rule but not which fields to change. Removal
     // stays strict (it is destructive), but every rejection now says exactly what to send.
     [Theory]
@@ -107,8 +137,17 @@ public sealed class CronToolsTests
         "drop prompt, interval_seconds, or use action 'edit'")]
     [InlineData("{\"action\":\"remove\",\"job_id\":\"11111111-1111-4111-8111-111111111111\"}", "requires expected_revision;")]
     [InlineData("{\"action\":\"edit\",\"expected_revision\":2,\"prompt\":\"x\"}", "requires job_id;")]
-    [InlineData("{\"action\":\"create\",\"prompt\":\"Missing cadence\"}", "also requires interval_seconds,")]
-    [InlineData("{\"action\":\"create\"}", "also requires prompt and interval_seconds,")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"Missing cadence\"}", "also requires interval_seconds or at,")]
+    [InlineData("{\"action\":\"create\"}", "also requires prompt and interval_seconds or at,")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":3600,\"at\":\"09:00\"}", "either interval_seconds (a fixed interval) or at")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":3600,\"days\":\"weekdays\"}", "days needs at")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"9am\"}", "24-hour clock time HH:MM")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"09:00\",\"days\":\"workdays\"}", "daily, weekdays, or day names")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"at\":\"17:00\",\"first_run_at\":\"2099-01-01T17:00:00Z\"}", "first_run_at belongs to an interval schedule")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":3600,\"first_run_at\":\"2099-01-01T17:00:00\"}", "RFC 3339 time with Z or a numeric offset")]
+    [InlineData("{\"action\":\"pause\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"expected_revision\":2,\"deliver\":false}", "pause accepts only action, job_id and expected_revision; drop deliver")]
+    [InlineData("{\"action\":\"run_now\",\"job_id\":\"11111111-1111-4111-8111-111111111111\"}", "run_now requires expected_revision;")]
+    [InlineData("{\"action\":\"stop\"}", "'create', 'edit', 'remove', 'pause', 'resume' or 'run_now'")]
     [InlineData("{\"action\":\"create\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"prompt\":\"x\",\"interval_seconds\":60}", "use action 'edit'")]
     [InlineData("{\"action\":\"edit\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"expected_revision\":2}", "at least one field to change")]
     [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":30}", "for example 3600 for hourly")]

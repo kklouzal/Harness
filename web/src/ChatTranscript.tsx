@@ -7,7 +7,8 @@ import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
+import { cronResultJobId, harnessNoticeLabel, hasTerminalRunError, isStepLimitedRun, terminalRunErrorTitle } from './transcript.ts'
+import { openCronHistory } from './cronHistoryLink.ts'
 import { isRewoundRow, renderTranscript, rewoundRunIds, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
@@ -108,6 +109,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           tool={questionTool}
         />
       ) : <TranscriptMessage assistantName={assistantName} inlineClips={inlineClips} message={message} usage={usage}
+        notice={harnessNoticeLabel(message, message.runId === null ? null : runsById.get(message.runId))}
         onEdit={editTurn && isEditableTurnMessage(message) && message.content.length <= COMPOSER_MAX_LENGTH ? editTurn : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
@@ -139,7 +141,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       <article className="run-failure">
         {hasTerminalRunError(run) && <>
         <div className="message-header">
-          <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
+          <strong>{terminalRunErrorTitle(run.status)}</strong>
           {run.completedAt && <time dateTime={run.completedAt}>{formatDateTime(run.completedAt)}</time>}
         </div>
         <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
@@ -182,13 +184,30 @@ export const ChatTranscript = memo(function ChatTranscript({
   )
 })
 
+/** Under a scheduled job's result: its Run history in Cron (every run's full transcript). */
+function CronHistoryLink({ jobId }: { jobId: string }) {
+  const [state, setState] = useState<'idle' | 'opening' | 'gone'>('idle')
+  return (
+    <div className="subagent-link">
+      <button className="secondary-button" disabled={state === 'opening'} type="button" onClick={() => {
+        setState('opening')
+        void openCronHistory(jobId).then((opened) => setState(opened ? 'idle' : 'gone'))
+      }}>Open run history</button>
+      {state === 'gone' && <small role="status">This job no longer exists, or its history could not be opened.</small>}
+    </div>
+  )
+}
+
 /**
  * One durable message. SSE snapshots replace message objects with equal
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips, notice }: {
   message: Message
+  /** Set when this is the opening message of a turn Harness started itself (transcript.ts harnessNoticeLabel): the
+   * message is labelled as Harness's notice, not something the user typed, and offers no Edit. */
+  notice: string | null
   /** Tool calls whose clip the transcript shows at the call: left out of this message's files. */
   inlineClips: ReadonlySet<string>
   usage: string | null
@@ -199,8 +218,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
   const reports = useMemo(() => subagentLinks && message.role === 'user' ? subagentReportIds(message.content) : [],
     [message.content, message.role, subagentLinks])
-  // A wake turn's input is Harness's own notice, not something the user typed: labelled as such, without Edit.
-  const notice = harnessNoticeLabel(message)
+  // A delivered cron result (a notice of a wake run, never a person's text that happens to open the same way) links to its job.
+  const cronJobId = notice ? cronResultJobId(message) : null
   const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
     !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
   return (
@@ -216,6 +235,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         <time dateTime={message.createdAt}>{formatDateTime(message.createdAt)}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'message' : 'plain'} />
+      {cronJobId && <CronHistoryLink jobId={cronJobId} />}
       {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
         links={subagentLinks} selector={{ subagentIds: reports }} />}
       {attachments.length > 0 && (
@@ -243,7 +263,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
-  && previous.inlineClips === next.inlineClips
+  && previous.notice === next.notice && previous.inlineClips === next.inlineClips
   && previous.onEdit === next.onEdit && previous.subagentLinks === next.subagentLinks
   && renderedMessageEqual(previous.message, next.message))
 

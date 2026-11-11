@@ -107,7 +107,7 @@ test('a setup is downloadable only while unbound, pending and unexpired', () => 
   assert.equal(setupIsUsable({ ...pending, expiresAt: '2026-11-02T00:00:00Z' }, now), false)
   assert.equal(setupStateLabel(pending, now), 'Waiting for install')
   assert.equal(setupStateLabel({ ...pending, expiresAt: '2026-11-02T00:00:00Z' }, now), 'Expired')
-  assert.equal(setupStateLabel({ ...pending, bound: true }, now), 'Enrolling')
+  assert.equal(setupStateLabel({ ...pending, bound: true }, now), 'Registering')
 })
 
 test('run instructions give Linux’s exact command, and say not to run Windows elevated', () => {

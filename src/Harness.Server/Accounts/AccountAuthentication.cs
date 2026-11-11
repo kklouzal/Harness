@@ -10,6 +10,7 @@ using Microsoft.AspNetCore.DataProtection.XmlEncryption;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Options;
+using MediaTypeHeaderValue = Microsoft.Net.Http.Headers.MediaTypeHeaderValue;
 using Npgsql;
 
 /// <summary>Marks a route whose caller may not yet hold the browser's session context (the bootstrap itself).</summary>
@@ -77,8 +78,10 @@ internal static class AccountAuthentication
             options.ExpireTimeSpan = AccountSessionLimits.AbsoluteLifetime;
             options.Events = new CookieAuthenticationEvents
             {
-                OnRedirectToLogin = context => WriteRefusalAsync(context.Response, StatusCodes.Status401Unauthorized, "authentication_required", "Sign in to continue."),
-                OnRedirectToAccessDenied = context => WriteRefusalAsync(context.Response, StatusCodes.Status403Forbidden, "administrator_required", "This requires an Administrator."),
+                // A request that still carries the session cookie had a session; one without never signed in from this browser.
+                OnRedirectToLogin = context => WriteRefusalAsync(context.HttpContext,
+                    context.Request.Cookies.ContainsKey(CookieName) ? SessionRefusal.SessionEnded : SessionRefusal.NotSignedIn),
+                OnRedirectToAccessDenied = context => WriteRefusalAsync(context.HttpContext, SessionRefusal.AdministratorRequired),
                 OnRedirectToLogout = _ => Task.CompletedTask,
                 OnRedirectToReturnUrl = _ => Task.CompletedTask
             };
@@ -118,6 +121,67 @@ internal static class AccountAuthentication
         response.ContentType = "application/json";
         return response.WriteAsJsonAsync(new { error = message, code });
     }
+
+    /// <summary>
+    /// A session refusal as its caller can read it: the API's JSON for a client's request, and for a person's browser
+    /// navigation (a download or capability link, the address bar, a redirect back from another site) a page with the
+    /// same status. The page is constant text: it repeats nothing from the request.
+    /// </summary>
+    internal static Task WriteRefusalAsync(HttpContext context, SessionRefusal refusal)
+    {
+        var response = context.Response;
+        if (!IsNavigation(context.Request)) return WriteRefusalAsync(response, refusal.Status, refusal.Code, refusal.Message);
+        response.StatusCode = refusal.Status;
+        response.ContentType = "text/html; charset=utf-8";
+        response.Headers.CacheControl = "no-store";
+        // The address may carry a capability, and the page needs nothing: no script, style or other resource, so it
+        // also satisfies the web proxy's policy (deploy/nginx-security-headers.conf), which every response carries too.
+        response.Headers["Referrer-Policy"] = "no-referrer";
+        response.Headers.ContentSecurityPolicy = "default-src 'none'; base-uri 'none'; form-action 'none'";
+        return response.WriteAsync($"""
+            <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta name="color-scheme" content="light dark"><title>{refusal.PageTitle} · Harness</title></head>
+            <body><h1>{refusal.PageTitle}</h1><p>{refusal.PageText}</p><p><a href="/">{(refusal.Status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Open Harness")}</a></p></body></html>
+            """);
+    }
+
+    // Browsers say so themselves (Sec-Fetch-Mode); one that sends no fetch metadata is judged by a GET that prefers HTML.
+    private static bool IsNavigation(HttpRequest request)
+    {
+        var mode = request.Headers["Sec-Fetch-Mode"];
+        if (mode.Count > 0) return mode.Count == 1 && mode[0] == "navigate";
+        if (!HttpMethods.IsGet(request.Method) || !MediaTypeHeaderValue.TryParseList(request.Headers.Accept, out var accepted)) return false;
+        MediaTypeHeaderValue? preferred = null;
+        foreach (var type in accepted)
+            if (preferred is null || (type.Quality ?? 1) > (preferred.Quality ?? 1)) preferred = type;
+        return preferred is not null && preferred.MediaType.Equals("text/html", StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
+/// One refusal of a browser session's request. The page title and text are trusted HTML text written here, never
+/// request data: keep them free of markup characters.
+/// </summary>
+internal sealed record SessionRefusal(int Status, string Code, string Message, string PageTitle, string PageText)
+{
+    internal static readonly SessionRefusal NotSignedIn = new(StatusCodes.Status401Unauthorized, "authentication_required", "Sign in to continue.",
+        "Not signed in to Harness", "This browser is not signed in to Harness. Sign in to continue.");
+    internal static readonly SessionRefusal SessionEnded = NotSignedIn with
+    {
+        PageTitle = "Your Harness session ended",
+        PageText = "Your Harness session ended. Sign in again to continue."
+    };
+    internal static readonly SessionRefusal AdministratorRequired = new(StatusCodes.Status403Forbidden, "administrator_required", "This requires an Administrator.",
+        "Administrator required", "This requires an Administrator, and this browser is signed in to Harness with an account that is not one.");
+    internal static readonly SessionRefusal ContextMismatch = new(StatusCodes.Status409Conflict, "session_context_mismatch",
+        "This page belongs to an earlier session. Reload to continue.",
+        "This link is out of date", "This link belongs to an earlier Harness session. Open Harness and follow the link again from there.");
+    internal static readonly SessionRefusal FreshAuthenticationRequired = new(StatusCodes.Status403Forbidden, "fresh_authentication_required",
+        "Confirm your password to continue.",
+        "Confirm your password", "This needs your password confirmed in the last five minutes. Open Harness, confirm your password there and try again.");
+    internal static readonly SessionRefusal AntiforgeryFailed = new(StatusCodes.Status400BadRequest, "antiforgery_failed",
+        "This page's security token is out of date. Reload and try again.",
+        "This page is out of date", "This page’s security token is out of date. Open Harness and try again.");
 }
 
 /// <summary>
@@ -145,15 +209,14 @@ internal static class AccountRequestGate
             if (authority is null)
             {
                 // A valid cookie always comes with authority read from PostgreSQL. Anything else is a defect.
-                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status401Unauthorized, "authentication_required", "Sign in to continue.");
+                await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.SessionEnded);
                 return;
             }
             context.RequestServices.GetRequiredService<CurrentIdentity>().Set(new CurrentUser(authority.UserId, authority.DisplayName, authority.Role));
 
             if (endpoint?.Metadata.GetMetadata<NoSessionContextAttribute>() is null && !HasSessionContext(context, authority))
             {
-                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status409Conflict, "session_context_mismatch",
-                    "This page belongs to an earlier session. Reload to continue.");
+                await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.ContextMismatch);
                 return;
             }
             // A User on an Administrator's route is refused by authorization, not asked for a password first.
@@ -162,8 +225,7 @@ internal static class AccountRequestGate
                     || !endpoint.Metadata.GetOrderedMetadata<IAuthorizeData>().Any(data => data.Policy == AccountPolicies.Administrator))
                 && context.RequestServices.GetRequiredService<TimeProvider>().GetUtcNow() - authority.LastAuthenticatedAt > AccountSessionLimits.FreshAuthenticationWindow)
             {
-                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status403Forbidden, "fresh_authentication_required",
-                    "Confirm your password to continue.");
+                await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.FreshAuthenticationRequired);
                 return;
             }
         }
@@ -175,8 +237,7 @@ internal static class AccountRequestGate
             try { await antiforgery.ValidateRequestAsync(context); }
             catch (AntiforgeryValidationException)
             {
-                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status400BadRequest, "antiforgery_failed",
-                    "This page's security token is out of date. Reload and try again.");
+                await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.AntiforgeryFailed);
                 return;
             }
         }
@@ -200,7 +261,7 @@ internal static class AccountRequestGate
             // durable authority read again; the ordinary request costs a comparison.
             if (registry.InvalidationSequence != authority.InvalidationSequence && await EndedSinceAuthenticationAsync(context, authority))
             {
-                await AccountAuthentication.WriteRefusalAsync(context.Response, StatusCodes.Status401Unauthorized, "authentication_required", "Sign in to continue.");
+                await AccountAuthentication.WriteRefusalAsync(context, SessionRefusal.SessionEnded);
                 return;
             }
             await next(context);

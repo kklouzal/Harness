@@ -2,13 +2,14 @@ import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, use
 import { ApiError, api, failureText } from './appApi.ts'
 import {
   codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, decodeParkedDiff,
-  decodeParkedMerge, decodeProblemsAnalyze, decodeProjectProblems, MAX_DIFF_BYTES, type ParkedBranch,
+  decodeParkedMerge, decodeProblemsAnalyze, decodeProjectProblems, MAX_CHECKPOINT_LABEL_LENGTH, MAX_DIFF_BYTES, type ParkedBranch,
   type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
   type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type ProblemCheck, type ProblemFile,
   type ProblemsActivity, type ProblemsFilter, type ProjectProblems, type RewindScope,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, archivedWorktreeDetail, changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
+  ARCHIVED_WORKTREE_TITLE, archivedWorktreeDetail, changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, conversationRewindUnavailable, diffBlocks, groupCheckpoints, joinPath,
+  milestoneDisabledReason, orderEntries, type MilestoneAction,
   rewindSummary, type CheckpointGroup, type ProjectStorageView,
 } from './codingModel.ts'
 import {
@@ -24,7 +25,7 @@ import { CodingIssues, PaneError, StorageOfflineNotice } from './CodingBar.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
-import { TerminalPane } from './CodingTerminals.tsx'
+import { ExecutionQuarantineNotice, TerminalPane } from './CodingTerminals.tsx'
 import { formatDateTime } from './dateTime.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
@@ -61,7 +62,10 @@ type CodingInspectorProps = {
   redo: () => void
   fork: (checkpoint: CodingCheckpoint) => void
   pullRequestOpen: boolean
-  /** The conversation's mode, for the Terminal pane (new terminals in Plan mode are read-only). */
+  /** Commits what no turn has committed yet as a named checkpoint (POST .../checkpoints); true when one was recorded. */
+  saveMilestone: (label: string) => Promise<boolean>
+  milestoneAction: MilestoneAction | null
+  /** The conversation's mode: new terminals in Plan mode are read-only, and Plan mode saves no milestone. */
   mode: CodingMode
   /** The snapshot's open project terminals. */
   terminals: readonly CodingTerminalEntry[]
@@ -209,6 +213,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
           {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
+          {tab === 'runtime' && <ExecutionQuarantineNotice />}
           {tab === 'runtime' && props.runtime}
         </OpenFile.Provider></StorageReport.Provider>
       </div>}
@@ -448,7 +453,7 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
 // Checkpoints --------------------------------------------------------------------------------
 
 function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, diagnostics, pendingRewind, rewindAction, rewind, redo,
-  fork, pullRequestOpen, storage, treeWait }: CodingInspectorProps) {
+  fork, pullRequestOpen, storage, treeWait, saveMilestone, milestoneAction, mode, archived }: CodingInspectorProps) {
   // Checkpoint rows are database records and stay listed; restoring, forking and diffs need the share
   // (and wait while its state is not yet known).
   const offline = storage?.state === 'offline'
@@ -511,6 +516,8 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     </div>}
     {rewindAction?.error && rewindAction.kind === 'redo' && <p className="coding-notice danger compact" role="alert">{rewindAction.error}</p>}
     {(violations.length > 0 || history.length > 0) && <CodingIssues diagnostics={history} gitError={null} violations={violations} />}
+    {!archived && <MilestoneForm action={milestoneAction} save={saveMilestone}
+      reason={milestoneDisabledReason({ runActive, plan: mode === 'plan', offline })} />}
     {runActive && <p className="muted pane-status">Rewinds are available once the current turn finishes.</p>}
     {offline && <p className="muted pane-status">Rewinds, forks and checkpoint diffs are available again when the share answers.</p>}
     {status.error && <PaneError message={status.error} retry={() => setAttempt(value => value + 1)} />}
@@ -528,6 +535,38 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     {confirm && <RewindDialog action={rewindAction} checkpoint={confirm.checkpoint} close={() => setConfirm(null)}
       pullRequestOpen={pullRequestOpen} rewind={rewind} scope={confirm.scope} />}
   </div>
+}
+
+/**
+ * The user's milestone: a name and Save (Enter submits). While it cannot be saved the control is disabled and the reason
+ * replaces the hint, as text, so it is read without hovering.
+ */
+function MilestoneForm({ reason, action, save }: {
+  reason: string | null
+  action: MilestoneAction | null
+  save: (label: string) => Promise<boolean>
+}) {
+  const [label, setLabel] = useState('')
+  const inputId = useId()
+  const hintId = useId()
+  const busy = action?.busy === true
+  const name = label.trim()
+  return <form className="milestone-form" onSubmit={event => {
+    event.preventDefault()
+    if (name === '' || busy || reason !== null) return
+    void save(name).then(saved => { if (saved) setLabel('') })
+  }}>
+    <label htmlFor={inputId}>Milestone name</label>
+    <div className="milestone-form-row">
+      <input aria-describedby={hintId} autoComplete="off" disabled={reason !== null || busy} id={inputId} maxLength={MAX_CHECKPOINT_LABEL_LENGTH}
+        onChange={event => setLabel(event.target.value)} placeholder="For example: parser passes its tests" type="text" value={label} />
+      <button className="secondary-button" disabled={reason !== null || busy || name === ''} type="submit">{busy ? 'Saving…' : 'Save milestone'}</button>
+    </div>
+    <p className="muted milestone-form-hint" id={hintId}>{reason
+      ?? 'Commits the changes no turn has committed yet to this branch under that name, as a checkpoint you can return to.'}</p>
+    {action?.note && <p className="coding-notice compact" role="status">{action.note}</p>}
+    {action?.error && <p className="coding-notice danger compact" role="alert">{action.error}</p>}
+  </form>
 }
 
 /** Diagnostics about this branch's history; storage and maintenance ones belong to the project (coding bar, settings). */
@@ -591,6 +630,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
 }) {
   const detailsId = useId()
   const label = title ?? checkpointLabel(checkpoint, group)
+  const filesOnly = conversationRewindUnavailable(checkpoint)
   return <li className="checkpoint-item" data-open={open || undefined}>
     <button aria-controls={detailsId} aria-expanded={open} className={`checkpoint-row${title ? ' lone' : ''}`} onClick={toggle} type="button">
       <span aria-hidden="true" className={`checkpoint-dot small ${kindTone[checkpoint.kind]}`} />
@@ -604,7 +644,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        {checkpoint.kind !== 'base' && <button className="primary-button" disabled={runActive || blocked || !checkpoint.available}
+        {filesOnly === null && <button className="primary-button" disabled={runActive || blocked || !checkpoint.available}
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
         <button className="secondary-button" disabled={runActive || blocked || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
           type="button">Rewind files only</button>
@@ -612,7 +652,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
           <Icon name="branch" />Fork new conversation</button>
       </div>
       {!checkpoint.available && <p className="muted">This snapshot was pruned by retention; it can no longer be restored.</p>}
-      {checkpoint.kind === 'base' && <p className="muted">The branch start belongs to no turn, so only its files can be restored.</p>}
+      {filesOnly !== null && <p className="muted">{filesOnly}</p>}
       {checkpoint.kind !== 'base' && checkpoint.available && !blocked && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}
     </div>}
   </li>
@@ -645,6 +685,7 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
 }) {
   const [scope, setScope] = useState(initialScope)
   const busy = action?.kind === 'rewind' && action.busy
+  const filesOnly = conversationRewindUnavailable(checkpoint)
   const choice = (value: RewindScope, title: string, text: string) => <label className="choice-card">
     <input checked={scope === value} data-autofocus={scope === value ? true : undefined} disabled={busy} name="rewind-scope"
       onChange={() => setScope(value)} type="radio" />
@@ -659,11 +700,12 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
     </>}>
     <fieldset className="choice-group" disabled={busy}>
       <legend>What to rewind</legend>
-      {checkpoint.kind !== 'base' && choice('files_and_conversation', 'Files and conversation',
+      {filesOnly === null && choice('files_and_conversation', 'Files and conversation',
         'Restores the files this conversation changed after this point. The later messages stay visible until you send your next message; then they are hidden from the transcript and from the model. Until then, Redo undoes the rewind.')}
       {choice('files', 'Files only',
         'Restores the files and keeps the whole transcript. A note in the transcript tells the agent that the files changed underneath it.')}
     </fieldset>
+    {filesOnly !== null && <p className="muted dialog-note">{filesOnly}</p>}
     <p className="muted dialog-note">A safety point is saved first, so Redo always works. Only files this conversation changed are restored;
       rewinding across a turn commit resets the branch to that commit and keeps the previous tip for Redo.
       {pullRequestOpen && ' The open pull request is force-updated (with a lease) the next time the branch is pushed.'}</p>

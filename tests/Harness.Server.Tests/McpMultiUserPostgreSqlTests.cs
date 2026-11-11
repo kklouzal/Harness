@@ -136,7 +136,7 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal(("shared", true, true), (server.GetProperty("name").GetString(), server.GetProperty("enabled").GetBoolean(),
             server.GetProperty("tools").EnumerateArray().Single(tool => tool.GetProperty("name").GetString() == "echo").GetProperty("enabled").GetBoolean()));
         var text = view.GetRawText();
-        foreach (var forbidden in new[] { reference.Url.Authority, reference.Url.AbsoluteUri, token, "credential", "\"url\"", "authKind", "headerNames", "trustAnnotations", "allowPrivateNetwork" })
+        foreach (var forbidden in new[] { reference.Url.Authority, reference.Url.AbsoluteUri, token, "\"credential\"", "ciphertext", "\"url\"", "authKind", "headerNames", "trustAnnotations", "allowPrivateNetwork" })
             Assert.DoesNotContain(forbidden, text, StringComparison.OrdinalIgnoreCase);
         var status = await JsonAsync(await CommandAsync(userClient, conversation.Id, "mcp", "status shared"), HttpStatusCode.OK);
         Assert.DoesNotContain(reference.Url.Authority, status.GetRawText(), StringComparison.Ordinal);
@@ -648,7 +648,7 @@ public sealed class McpMultiUserPostgreSqlTests
         var connections = factory.Services.GetRequiredService<McpConnectionManager>();
         var config = (await store.GetConfigAsync(id, Token))!;
         Assert.Equal(2, config.CredentialGeneration);
-        var signedIn = (await store.ReadOAuthAsync(id, Token))!;
+        var signedIn = (await store.ReadOAuthAsync(id, null, Token))!;
         // Each result is the owner's own: the server echoes the arguments it was called with.
         fixture.Server.Call = (request, _, _) => ValueTask.FromResult(new CallToolResult { Content = [new TextContentBlock { Text = request.Arguments!["text"].GetString()! }] });
         await TestWait.UntilAsync(() => McpOAuthTokenCache.Expired(signedIn.Credential.Tokens!, DateTimeOffset.UtcNow));
@@ -662,7 +662,7 @@ public sealed class McpMultiUserPostgreSqlTests
             Assert.Equal(owners[index].Id.ToString("D"), results[index].Content.Single().Text);
         Assert.Equal(1, fixture.Authorization.RefreshRequests - refreshes);
         Assert.Equal(0, Volatile.Read(ref fixture.Authorization.RefreshReuses));
-        var refreshed = (await store.ReadOAuthAsync(id, Token))!;
+        var refreshed = (await store.ReadOAuthAsync(id, null, Token))!;
         Assert.NotEqual(signedIn.Credential.Tokens!.RefreshToken, refreshed.Credential.Tokens!.RefreshToken);
         // A refresh is not a credential change: no session is invalidated and no status is recorded for an owner.
         Assert.Equal(2, refreshed.Generation);
@@ -682,7 +682,7 @@ public sealed class McpMultiUserPostgreSqlTests
         var last = (await store.GetConfigAsync(id, Token))!;
         Assert.False((await connections.CallAsync(last, owners[0].Id, "echo", Echo, null, null, Token)).IsError);
         fixture.Authorization.RevokeRefreshTokens();
-        await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(id, Token))!.Credential.Tokens!, DateTimeOffset.UtcNow));
+        await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(id, null, Token))!.Credential.Tokens!, DateTimeOffset.UtcNow));
         var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(last, owners[0].Id, "echo", Echo, null, null, Token));
         Assert.Equal("needs_auth", refused.Code);
         Assert.Contains("Administrator", refused.Message, StringComparison.Ordinal);
@@ -779,10 +779,10 @@ public sealed class McpMultiUserPostgreSqlTests
         // Only the callback answers with a page: the API's own refusals stay JSON.
         using (var api = await signedOut.GetAsync("/api/mcp/servers", Token))
             Assert.Equal((HttpStatusCode.Unauthorized, "application/json"), (api.StatusCode, api.Content.Headers.ContentType?.MediaType));
-        Assert.Null((await store.ReadOAuthAsync(id, Token))?.Credential.Tokens);
+        Assert.Null((await store.ReadOAuthAsync(id, null, Token))?.Credential.Tokens);
         Assert.Equal(0, fixture.Authorization.CodeExchanges);
         Assert.Equal(id, await oauth.CompleteAsync(initiator, id, first.State, first.Code, first.Issuer, null, null, Token));
-        var signedIn = (await store.ReadOAuthAsync(id, Token))!;
+        var signedIn = (await store.ReadOAuthAsync(id, null, Token))!;
         Assert.Equal(2, signedIn.Generation);
         Assert.Equal("sign_in_stale", (await RefusedAsync(initiator, first)).Code);
 
@@ -796,7 +796,7 @@ public sealed class McpMultiUserPostgreSqlTests
             credential = new { action = "keep" }
         }), HttpStatusCode.OK);
         Assert.Equal("sign_in_stale", (await RefusedAsync(initiator, stale)).Code);
-        Assert.Null((await store.ReadOAuthAsync(id, Token))?.Credential.Tokens);
+        Assert.Null((await store.ReadOAuthAsync(id, null, Token))?.Credential.Tokens);
         current = (await store.GetConfigAsync(id, Token))!;
         await JsonAsync(await otherClient.PutAsJsonAsync($"/api/mcp/servers/{id}", new
         {
@@ -810,7 +810,7 @@ public sealed class McpMultiUserPostgreSqlTests
         var generation = (await store.GetConfigAsync(id, Token))!.CredentialGeneration;
         await ExecuteAsync("UPDATE users SET role='User' WHERE id=@id", ("id", admin.Id));
         await Assert.ThrowsAnyAsync<McpException>(() => oauth.CompleteAsync(initiator, id, demoted.State, demoted.Code, demoted.Issuer, null, null, Token));
-        Assert.Null((await store.ReadOAuthAsync(id, Token))?.Credential.Tokens);
+        Assert.Null((await store.ReadOAuthAsync(id, null, Token))?.Credential.Tokens);
         Assert.Equal(generation, (await store.GetConfigAsync(id, Token))!.CredentialGeneration);
     }
 
@@ -937,5 +937,43 @@ public sealed class McpMultiUserPostgreSqlTests
         // Alice's removal is her private rows alone; a shared server outlives its creator too.
         await PostgresTestSupport.DeleteUsers(Cs, admin.Id);
         Assert.Equal(1L, await ScalarAsync<long>("SELECT count(*) FROM mcp_servers WHERE id=@id", ("id", replacement)));
+    }
+
+    // A per-account server (docs/mcp.md#per-account-credentials): the account signing in for itself is a consuming owner,
+    // who is never given the server's address. A sign-in that fails must not name it either, in the answer to the
+    // start or in the account's own view afterwards. (The protected-resource document here names another resource,
+    // which the client refuses with a message that quotes both addresses.)
+    [PostgreSqlFact]
+    public async Task AnAccountsOwnSignInFailureNeverNamesTheServersAddress()
+    {
+        var admin = await AccountAsync("signin-admin", AccountRoles.Administrator);
+        var alice = await AccountAsync("signin-alice", AccountRoles.User);
+        await using var authorization = await McpOAuthAuthorizationServer.StartAsync();
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026,
+            configure: app => authorization.Protect(app, () => new Uri("https://another-resource.example/mcp"), null));
+        await using var factory = Host([admin, alice]);
+        using var adminClient = ClientOf(factory, admin);
+        using var aliceClient = ClientOf(factory, alice);
+        var created = await JsonAsync(await adminClient.PostAsJsonAsync("/api/mcp/servers", new
+        {
+            name = "wrongresource",
+            url = reference.Url.AbsoluteUri,
+            authKind = "oauth",
+            credentialMode = "per_account",
+            allowPrivateNetwork = true,
+            connectTimeoutSeconds = 10
+        }), HttpStatusCode.Created);
+        var id = created.GetProperty("id").GetGuid();
+
+        using var started = await aliceClient.PostAsJsonAsync($"/api/account/mcp-credentials/{id}/oauth/start", new { }, Token);
+        var answer = await started.Content.ReadAsStringAsync(Token);
+        // The connection ended before the browser step: the answer is the connection's failure, not an unexpected error.
+        Assert.True(started.StatusCode == HttpStatusCode.BadGateway, $"{(int)started.StatusCode} {answer}");
+        Assert.DoesNotContain(reference.Url.Authority, answer, StringComparison.OrdinalIgnoreCase);
+        var own = await (await aliceClient.GetAsync("/api/account/mcp-credentials", Token)).Content.ReadAsStringAsync(Token);
+        Assert.Contains("wrongresource", own, StringComparison.Ordinal);
+        Assert.DoesNotContain(reference.Url.Authority, own, StringComparison.OrdinalIgnoreCase);
+        // The failure itself is still told (what happened, without where).
+        Assert.Contains("[redacted]", answer + own, StringComparison.Ordinal);
     }
 }

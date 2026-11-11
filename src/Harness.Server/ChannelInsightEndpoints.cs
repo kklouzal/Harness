@@ -10,6 +10,7 @@ internal static class ChannelInsightEndpoints
     internal static void Map(IEndpointRouteBuilder endpoints)
     {
         endpoints.MapGet("/api/channel-bindings/conversations", ReadConversationsAsync).RequireAdministrator();
+        endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/voice/activity", ReadVoiceActivityAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/failures", ReadFailuresAsync).RequireAdministrator();
         endpoints.MapPost("/api/channel-accounts/{accountId:guid}/failures/dismiss", DismissFailuresAsync).RequireAdministrator();
     }
@@ -51,6 +52,100 @@ internal static class ChannelInsightEndpoints
                 kind = reader.GetString(5)
             });
         return Results.Ok(new { conversations });
+    }
+
+    internal const int MaximumVoiceActivity = 40;
+
+    /// <summary>
+    /// What became of one utterance or reply, from the voice activity log's outcome and, for speech that was sent on, its
+    /// inbound event: the words an Administrator needs to see why the bot did or did not answer. No transcript text.
+    /// </summary>
+    internal static (string Outcome, string? Reason) VoiceOutcome(string kind, string? logged, string? eventStatus, string? eventDisposition, bool hasRun)
+    {
+        if (kind == "agent_speech")
+            return logged switch
+            {
+                "played" => ("spoken", null),
+                "stopped" => ("stopped", null),
+                "failed" => ("speech_failed", null),
+                { } skipped when skipped.StartsWith("skipped_", StringComparison.Ordinal) => ("not_spoken", skipped["skipped_".Length..]),
+                { } interrupted when interrupted.StartsWith("interrupted_", StringComparison.Ordinal) => ("interrupted", interrupted["interrupted_".Length..]),
+                _ => ("unknown", logged)
+            };
+        return logged switch
+        {
+            "sent_to_agent" => eventDisposition == "agent_name_not_present" ? ("name_not_said", null)
+                : hasRun || eventStatus == "admitted" ? ("answered", null)
+                : eventStatus is "received" or "processing" ? ("waiting", null)
+                : eventStatus is null ? ("sent", null)
+                : ("not_answered", eventDisposition),
+            "room_context" => ("not_allowed", null),
+            "stop_word" => ("stop_word", null),
+            "no_speech" => ("no_speech", null),
+            "failed" => ("transcription_failed", null),
+            { } dropped when dropped.StartsWith("dropped_", StringComparison.Ordinal) => ("dropped", dropped["dropped_".Length..]),
+            _ => ("unknown", logged)
+        };
+    }
+
+    // The last utterances and replies in the caller's voice binding's room, newest first (channel_voice_activity, 30 days).
+    private static async Task<IResult> ReadVoiceActivityAsync(Guid bindingId, HttpContext httpContext, IConfiguration configuration,
+        CurrentIdentity identity, CancellationToken cancellationToken)
+    {
+        httpContext.Response.Headers.CacheControl = "no-store";
+        await using var ownerDb = await OwnerDb.ScopeAsync(ConnectionString(configuration), identity.User.Id, cancellationToken);
+        await using (var exists = new NpgsqlCommand(
+            "SELECT 1 FROM channel_bindings WHERE id=@binding AND owner_user_id=@owner AND channel_mode='voice'", ownerDb.Connection))
+        {
+            exists.Parameters.AddWithValue("binding", bindingId);
+            exists.Parameters.AddWithValue("owner", identity.User.Id);
+            if (await exists.ExecuteScalarAsync(cancellationToken) is null) return ApiErrors.NotFound("channel binding");
+        }
+        await using var command = new NpgsqlCommand($"""
+            SELECT v.id, v.kind, v.occurred_at, v.ended_at, v.detail::text, e.status, e.disposition, e.run_id IS NOT NULL,
+                   COALESCE(NULLIF(btrim(e.native_user_display_name), ''), u.display_name)
+            FROM channel_bindings b
+            JOIN channel_voice_activity v
+              ON v.account_id=b.account_id AND v.owner_user_id=b.owner_user_id
+             AND v.native_scope_id IS NOT DISTINCT FROM b.native_scope_id
+             AND v.native_conversation_id=b.native_conversation_id
+            LEFT JOIN channel_inbound_events e
+              ON e.account_id=v.account_id AND e.event_key=v.native_message_id AND e.owner_user_id=v.owner_user_id
+            LEFT JOIN channel_allowed_users u
+              ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id AND u.native_user_id=v.native_user_id
+            WHERE b.id=@binding AND b.owner_user_id=@owner AND v.kind IN ('utterance','agent_speech')
+            ORDER BY v.occurred_at DESC, v.id
+            LIMIT {MaximumVoiceActivity};
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        var activity = new List<object>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            using var detail = System.Text.Json.JsonDocument.Parse(reader.GetString(4));
+            long? Number(string name) => detail.RootElement.TryGetProperty(name, out var value)
+                && value.ValueKind == System.Text.Json.JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
+            var kind = reader.GetString(1);
+            var (outcome, reason) = VoiceOutcome(kind,
+                detail.RootElement.TryGetProperty("outcome", out var logged) && logged.ValueKind == System.Text.Json.JsonValueKind.String ? logged.GetString() : null,
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6), reader.GetBoolean(7));
+            activity.Add(new
+            {
+                id = reader.GetGuid(0),
+                kind,
+                at = reader.GetDateTime(2),
+                endedAt = reader.IsDBNull(3) ? (DateTime?)null : reader.GetDateTime(3),
+                // The visible name the speaker had, else the owner's label for them; never an ID.
+                speaker = kind == "utterance" && !reader.IsDBNull(8) ? reader.GetString(8) : null,
+                outcome,
+                reason,
+                transcriptionMs = kind == "utterance" ? Number("sttMs") : null,
+                quietWaitMs = kind == "agent_speech" ? Number("deadAirWaitMs") : null,
+                synthesisMs = kind == "agent_speech" ? Number("synthesisMs") : null
+            });
+        }
+        return Results.Ok(new { activity, limit = MaximumVoiceActivity, retentionDays = ChannelVoiceActivityLog.RetentionDays });
     }
 
     // The caller's own failed work on this connection that has not been dismissed, newest first: messages that could

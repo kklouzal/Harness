@@ -1098,7 +1098,11 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     if (refusal === null) {
       setProgress('Deleting the project…')
       try { await api<unknown>(codingPaths.project(project.id), { method: 'DELETE' }) } catch (failure) {
-        refusal = failureText(failure, 'The project was not deleted.')
+        // The conversations are gone and only the project's own deletion failed (a share that would not unmount): that
+        // state is whole (a project without conversations), and the plain delete finishes it.
+        refusal = removed.length === 0 ? failureText(failure, 'The project was not deleted.')
+          : `${removed.length === 1 ? 'The conversation was' : `All ${removed.length} conversations were`} deleted, but the project itself was not: `
+            + `${failureText(failure, 'The project was not deleted.')} Nothing else is lost; Delete project again finishes it.`
       }
     }
     // What is gone is forgotten whether or not the rest followed (a selected conversation among them is no longer shown).

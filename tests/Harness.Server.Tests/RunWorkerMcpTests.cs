@@ -35,7 +35,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await McpTestServices.RemoveServerAsync(fixture.ConnectionString, name!);
         var row = await store.CreateServerAsync(fixture.UserId, new(name, reference.Url.AbsoluteUri, null, null, true, false, false,
             null, callTimeoutSeconds, null, null), TestContext.Current.CancellationToken);
-        await connections.TestAsync(row.Config, TestContext.Current.CancellationToken);
+        await connections.TestAsync(row.Config, Guid.Empty, TestContext.Current.CancellationToken);
         return (store, connections, (await store.GetConfigAsync(row.Config.Id, TestContext.Current.CancellationToken))!);
     }
 
@@ -82,7 +82,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var selections = new McpSelectionStore(store);
                 // Queued work locks the selection, like model selection.
                 Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(fixture.UserId,
-                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], _ => (McpStatus.Unknown, null),
+                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], (_, _) => (McpStatus.Unknown, null),
                     TestContext.Current.CancellationToken))).Code);
                 await EnableAsync(fixture, server.Id, "echo", "slow");
 
@@ -194,7 +194,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // A definition change approved mid-run, and a selection change: the run keeps its catalogue.
                 reference.Tools = [McpReferenceServer.Tool("echo", description: "Changed description.")];
-                var refreshed = await connections.RefreshAsync(server, token);
+                var refreshed = await connections.RefreshAsync(server, Guid.Empty, token);
                 Assert.Equal(1, refreshed.Changed);
                 var pendingSha = (await store.ListToolsAsync(server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
                 await store.ApproveToolAsync(server.Id, "echo", pendingSha, token);
@@ -219,6 +219,82 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.UserId, fixture.ConversationId, Guid.Empty, token, runId: claim.Id)).Fingerprint);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+        }
+
+        // A per-account server through the real claim and run loop (docs/mcp.md#per-account-credentials). The claim's
+        // snapshot is taken in the run owner's own transaction (ClaimForOwnerAsync), where row-level security shows only
+        // that owner's credential row: a run whose owner has none gets none of the server's tools although another
+        // account has one, and a run's call carries its owner's token and nobody else's. Every kind of run (web turn,
+        // channel message, Cron occurrence, wake, subagent child) is claimed and executed here with runs.owner_user_id.
+        [PostgreSqlFact]
+        public async Task ARunOnAPerAccountServerIsOfferedItsToolsAndCallsThemOnlyWithItsOwnersOwnCredential()
+        {
+            var token = TestContext.Current.CancellationToken;
+            var (with, without) = (await CreateFixture(), await CreateFixture());
+            await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+            reference.Tools = [McpReferenceServer.Tool("echo")];
+            reference.Call = (request, _, _) => ValueTask.FromResult(new CallToolResult
+            {
+                Content = [new TextContentBlock { Text = "echo:" + request.Arguments!["text"].GetString() }]
+            });
+            await McpTestServices.RemoveServerAsync(with.ConnectionString, "own");
+            try
+            {
+                var store = new McpStore(PostgresTestSupport.Configuration(with.ConnectionString, "unused", "unused"),
+                    new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
+                var connections = McpTestServices.Connections(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
+                var row = await store.CreateServerAsync(with.UserId, new("own", reference.Url.AbsoluteUri, null, McpAuthKinds.Bearer, true, false, false,
+                    null, null, null, null, CredentialMode: McpCredentialModes.PerAccount), token);
+                var id = row.Config.Id;
+                await store.SaveAccountCredentialAsync(with.UserId, id, (await store.GetConfigAsync(id, token))!.Revision, null, "with-token-0001", token);
+                // Listing and publishing uses the acting account's own credential too, and records that account's own listing.
+                await connections.TestAsync(row.Config, with.UserId, token);
+                var server = (await store.GetConfigAsync(id, token))!;
+                await EnableAsync(with, id, "echo");
+                await EnableAsync(without, id, "echo");
+
+                async Task<string> SnapshotAsync(Guid run)
+                {
+                    await using var connection = new NpgsqlConnection(with.ConnectionString);
+                    await connection.OpenAsync(token);
+                    await using var snapshot = new NpgsqlCommand("SELECT mcp_tools::text FROM runs WHERE id=@run", connection);
+                    snapshot.Parameters.AddWithValue("run", run);
+                    return (string)(await snapshot.ExecuteScalarAsync(token))!;
+                }
+
+                // No credential of its own: nothing of the server is in the run, whoever else has one.
+                var bare = (await RunWorker.ClaimForOwnerAsync(without.ConnectionString, without.UserId, token, null, null, null))!;
+                Assert.Equal(without.RunId, bare.Id);
+                Assert.Equal("[]", await SnapshotAsync(bare.Id));
+                // The other account enters one afterwards: the claimed run keeps its snapshot, and that token must never
+                // appear on the first account's calls below.
+                await store.SaveAccountCredentialAsync(without.UserId, id, (await store.GetConfigAsync(id, token))!.Revision, null, "without-token-0001", token);
+                await connections.ReconnectAsync((await store.GetConfigAsync(id, token))!, without.UserId, token);
+
+                var claim = (await RunWorker.ClaimForOwnerAsync(with.ConnectionString, with.UserId, token, null, null, null))!;
+                Assert.Equal(with.RunId, claim.Id);
+                Assert.Contains("own__echo", await SnapshotAsync(claim.Id), StringComparison.Ordinal);
+                while (reference.RequestHeaders.TryDequeue(out _)) { }
+                var requests = 0;
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++requests == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream([FunctionCall(0, "call", "own__echo", new { text = "hi" })]))
+                    : Sse(HttpStatusCode.OK, TextStream("Done.")))));
+                await ExecuteClaimedRunAsync(with.ConnectionString, null, Workspace(with), client, claim,
+                    providerContextService: CreateProviderContextService(), mcpTools: McpTestServices.Executor(store, connections));
+                var receipt = Assert.Single(await ReadReceiptsAsync(with));
+                Assert.Equal("succeeded", receipt.Status);
+                Assert.Contains("echo:hi", receipt.Result, StringComparison.Ordinal);
+                var carried = new List<string>();
+                while (reference.RequestHeaders.TryDequeue(out var headers)) carried.Add(headers.Authorization.ToString());
+                Assert.NotEmpty(carried);
+                Assert.All(carried, header => Assert.Equal("Bearer with-token-0001", header));
+                Assert.True(server.PerAccount);
+            }
+            finally
+            {
+                await McpTestServices.RemoveServerAsync(with.ConnectionString, "own");
+                await PostgresTestSupport.DeleteUsers(with.ConnectionString, with.UserId, without.UserId);
+            }
         }
     }
 }

@@ -27,7 +27,7 @@ internal static class ToolCallDetails
         command.Parameters.AddWithValue("owner", identity.User.Id);
         response.Headers.CacheControl = "private, no-store";
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (!await reader.ReadAsync(cancellationToken)) return ApiErrors.NotFound("tool call");
         return Results.Ok(new CallDetail(
             toolExecutionId,
             reader.IsDBNull(0) ? null : reader.GetString(0),

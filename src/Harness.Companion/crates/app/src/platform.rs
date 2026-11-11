@@ -102,6 +102,9 @@ pub fn has_display() -> bool {
 pub const TRUST_STEP: &str = "Adding the Harness root certificate (if it seems stuck, look for a password window or a question in your terminal)";
 #[cfg(unix)]
 pub const ELEVATION_NOTE: &str = "Your system may ask for your password for that one step.";
+/// How a person passes `--replace` to a setup file, after every message that tells them to.
+#[cfg(unix)]
+pub const REPLACE_HOW: &str = "In a terminal, type the file's path, then a space and --replace.";
 #[cfg(unix)]
 pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray or panel. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
 
@@ -336,6 +339,8 @@ mod windows {
     /// What the wizard says about the one elevated step.
     pub const TRUST_STEP: &str = "Adding the Harness root certificate (answer the Windows prompt if it asks)";
     pub const ELEVATION_NOTE: &str = "Windows may ask for your permission for that one step, and the prompt will say the publisher is unknown, because this program is not code-signed.";
+    /// Opening the file from Explorer passes no options, so this names the way that does.
+    pub const REPLACE_HOW: &str = "Opening the file cannot do that: in Command Prompt, type the file's path (in quotes if it has spaces), then a space and --replace.";
     pub const TRAY_NOTE: &str = "Look for the Harness icon in your system tray, which may be under the arrow by the clock. It shows what the agent is doing, and its menu has Activity, Settings, Stop Agent and Exit.";
 
     pub fn notify_user(title: &str, text: &str) {

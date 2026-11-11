@@ -3,7 +3,7 @@
 // owner's attention. Pure functions over the maintenance and index status; the page renders them.
 import type { DreamRunState, MemoryMaintenanceStatus } from './appTypes.ts'
 import { formatDateTime } from './dateTime.ts'
-import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
+import { maintenanceFailureAdvice, maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 
 type Transcript = MemoryMaintenanceStatus['transcripts'][number]
 type Routine = NonNullable<MemoryMaintenanceStatus['dream']>
@@ -77,11 +77,23 @@ export function describeDreamBacklog(transcript: Transcript): string {
 
 const routineState: Record<Routine['status'], string> = { pending: 'Queued', processing: 'Running now', succeeded: 'Finished', failed: 'Failed' }
 
-/** One line for a nightly routine's latest run. */
+/** A run stops after this many failed attempts in a row (MemoryMaintenanceStore.MaxAttempts). */
+const routineMaxAttempts = 5
+
+/**
+ * One line for a nightly routine's latest run. A queued run says why it is not running when the server's row shows it
+ * (MemoryMaintenanceCoordinator.ProcessOneAsync): after a failed attempt it waits for its retry time with the error
+ * kept; put back because the curator model was busy or down (DeferAsync) it waits 30 seconds with no error and no
+ * attempt counted. A consolidation that finished without completing its pass stopped at the night's limit.
+ */
 export function describeRoutine(routine: Routine | null, now: number): string {
   if (!routine) return 'Has not run yet.'
   const parts = [routineState[routine.status]]
   if (routine.status === 'failed' && routine.lastError) parts[0] = `Failed: ${maintenanceFailureLabel(routine.lastError)}`
+  else if (routine.status === 'pending' && routine.attempts > 0)
+    parts[0] = `Trying again${routine.lastError ? ` after a failure (${maintenanceFailureLabel(routine.lastError)})` : ''} · ${routine.attempts} of ${routineMaxAttempts} attempts failed`
+  else if (routine.status === 'pending' && Date.parse(routine.nextDueAt) > now) parts[0] = 'Waiting for the curator model, which is busy or not answering'
+  else if (routine.status === 'succeeded' && routine.callLimit !== null && !routine.consolidationComplete) parts[0] = 'Stopped at tonight’s limit; the pass continues tomorrow'
   if (routine.completedAt && routine.status !== 'pending' && routine.status !== 'processing') parts.push(whenWithRelative(routine.completedAt, now))
   parts.push(routine.callLimit === null ? plural(routine.providerCalls, 'model call') : `${routine.providerCalls} of ${routine.callLimit} model calls`)
   return parts.join(' · ')
@@ -91,6 +103,12 @@ export function describeRoutine(routine: Routine | null, now: number): string {
 export function describeNextCycle(status: MemoryMaintenanceStatus, now: number): string | null {
   if (!status.nextCycleAt) return null
   return `${whenWithRelative(status.nextCycleAt, now)}${status.maintenanceTimeZone ? `, midnight ${status.maintenanceTimeZone} time` : ''}`
+}
+
+/** What follows "The latest run failed: …" for a routine: when it runs again, and what to check for a provider failure. */
+export function describeRoutineFailure(routine: Routine, again: string): string {
+  const advice = routine.lastError ? maintenanceFailureAdvice(routine.lastError) : null
+  return `The latest run failed${routine.lastError ? `: ${maintenanceFailureLabel(routine.lastError)}` : ''}. ${again}${advice ? ` ${advice}` : ''}`
 }
 
 const curationStates: Record<string, string> = {
@@ -118,7 +136,8 @@ export function curationQueueLabel(curation: Pick<Curation, 'state' | 'headLastE
  * (MemoryCuratorWorker.ProcessBatchAsync):
  * - no error: the batch was put back for 30 seconds because the provider was busy or down; no attempt is counted;
  * - `provider_unavailable`: no usable curator provider; retried after 30 s more each time, 15 minutes at most, no attempt counted;
- * - anything else: a counted failure, retried the same way, marked failed after five attempts together with its batch.
+ * - anything else: a counted failure, retried the same way. A request that has failed is curated on its own from then
+ *   on (MemoryEditQueue.ClaimBatchAsync), so only the request that keeps failing is marked failed after five attempts.
  * `headLastError` is absent from an older server; the wait is then described without a cause.
  */
 export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 'nextRetryAt'>, now: number): string {
@@ -129,7 +148,7 @@ export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 
     return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatDateTime(next)}` : ''}; none is lost and no attempt is used up. If this lasts, check the memory curator provider in Settings.`
   const again = `waiting to be tried again${next ? ` at ${formatDateTime(next)}` : ''}. Requests are applied in order, so the others wait behind it.`
   if (curation.headLastError === undefined) return `The oldest request is ${again}`
-  return `The oldest request failed (${maintenanceFailureLabel(curation.headLastError)}) and is ${again} After five failed attempts it is marked failed, with the requests curated in the same batch, and the rest continue.`
+  return `The oldest request failed (${maintenanceFailureLabel(curation.headLastError)}) and is ${again} A request that has failed is curated on its own from then on; after five failed attempts it is marked failed and the rest continue.`
 }
 
 /** What failed requests mean and what to do about them. `breakdown` is describeCurationFailures' text. */
@@ -147,6 +166,23 @@ export function describeCurationFailed(failed: number, breakdown: string, requeu
     + 'Fix the cause (for a provider failure, the memory curator provider in Settings), then requeue.'
 }
 
+/** "in 10 minutes" for the queue's next retry; under a minute away it is "within a minute", not "now". */
+export function describeNextRetry(iso: string, now: number): string {
+  const when = relativeWhen(iso, now)
+  return when === 'now' ? 'within a minute' : when
+}
+
+/**
+ * What a requeue does for requests the check of a proposed change blocked (`semantic_review_blocked`): such a batch
+ * fails at once and together (MemoryCuratorWorker, FailBatchAsync), and after a requeue each request is curated and
+ * checked alone (MemoryEditQueue.ClaimBatchAsync). Null when no failed request has that category.
+ */
+export function describeBlockedCheckAdvice(failures: readonly { error: string | null; count: number }[] | undefined): string | null {
+  return failures?.some((failure) => failure.error === 'semantic_review_blocked' && failure.count > 0)
+    ? 'Requests the check blocked failed together, on the first attempt. After a requeue each is curated and checked on its own, so one disputed finding no longer holds back the others.'
+    : null
+}
+
 /** The failed requests a requeue would schedule: the server's count, or (an older server) every failed one. */
 export function requeueableFailed(curation: MemoryMaintenanceStatus['curation']): number {
   return curation ? curation.requeueableFailed ?? curation.failed : 0
@@ -160,11 +196,14 @@ export function describeConsolidationNext(status: MemoryMaintenanceStatus, now: 
   const run = status.consolidation
   if (!run) return null
   if (run.status === 'processing') return 'Running now'
-  if (run.status !== 'pending') return whenWithRelative(run.nextDueAt, now)
+  // A finished or failed window whose next midnight has passed is due: the scheduler opens the day's window at its
+  // next scan, at most a minute later (MemoryMaintenanceStore.EnsureDueRunsAsync). Never a "next run" in the past.
+  if (run.status !== 'pending') return Date.parse(run.nextDueAt) > now ? whenWithRelative(run.nextDueAt, now) : 'Due now; the next scheduling check starts it.'
   const curation = status.curation
   if (curation && curation.readyExplicit + curation.readyDream + curation.delayed + curation.processing > 0)
     return 'Queued. It starts once the memory request queue is empty.'
   if (status.activeDreamTranscripts > 0) return 'Queued. It starts after tonight’s Dreaming, or six hours after it was queued if Dreaming takes longer.'
+  // Why it waits (a failed attempt, or a busy or silent curator model) is on the Latest run line (describeRoutine).
   return Date.parse(run.nextDueAt) > now ? `Queued. It is tried again at ${formatDateTime(run.nextDueAt)}.` : 'Queued. It starts shortly.'
 }
 

@@ -38,6 +38,16 @@ internal static class McpAuthKinds
     internal static readonly string[] All = [None, Headers, Bearer, OAuth];
 }
 
+/// <summary>Whose credential a server's connections carry (docs/mcp.md#per-account-credentials).</summary>
+internal static class McpCredentialModes
+{
+    /// <summary>One credential, entered by an Administrator, for every account.</summary>
+    internal const string Shared = "shared";
+    /// <summary>Each account enters its own; nobody's is ever used for another account.</summary>
+    internal const string PerAccount = "per_account";
+    internal static readonly string[] All = [Shared, PerAccount];
+}
+
 internal static class McpTransports
 {
     internal const string Auto = "auto";
@@ -52,7 +62,8 @@ internal static class McpTransports
 /// </summary>
 internal sealed record McpServerConfig(Guid Id, string Name, Uri Url, string Transport, string AuthKind,
     bool AllowPrivateNetwork, bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds,
-    int ResultModelBytes, string? ProtocolEra, long Revision, long CredentialGeneration = 1, bool Enabled = true);
+    int ResultModelBytes, string? ProtocolEra, long Revision, long CredentialGeneration = 1, bool Enabled = true,
+    bool PerAccount = false);
 
 /// <param name="Configured">A static credential is stored, or for <c>oauth</c> a pre-registered client.</param>
 /// <param name="HasToken">A bearer token is stored, or for <c>oauth</c> OAuth tokens (signed in).</param>
@@ -62,7 +73,60 @@ internal sealed record McpCredentialSummary(bool Configured, IReadOnlyList<strin
 internal sealed record McpServerRow(McpServerConfig Config, JsonElement? ServerInfo, string? Instructions, string LastStatus,
     string? LastError, DateTime? LastCheckedAt, DateTime CreatedAt, DateTime UpdatedAt, McpCredentialSummary Credential,
     int ToolCount, int PendingCount, int DefaultEnabledToolCount, bool OfferPrompts, McpServerFeatures? Capabilities,
-    int PromptCount, McpResourceCounts? ResourceCounts, bool Retired = false);
+    int PromptCount, McpResourceCounts? ResourceCounts, bool Retired = false, int AccountCredentialCount = 0);
+
+/// <summary>
+/// An account's own credential for a per-account server, as that account's views show it: presence, header names
+/// and, for OAuth, the issuer, granted scope and expiry. Never a value.
+/// </summary>
+/// <param name="Listing">What the account's own session listed, by hash; null until it has listed.</param>
+/// <param name="ListedAt">When that listing was recorded.</param>
+internal sealed record McpAccountCredentialSummary(Guid ServerId, string Kind, IReadOnlyList<string> HeaderNames, bool HasToken,
+    string? OAuthIssuer, string? OAuthScope, DateTime? OAuthExpiresAt, DateTime UpdatedAt, McpAccountListing? Listing = null,
+    DateTime? ListedAt = null);
+
+/// <summary>
+/// What one account's own session of a per-account server listed, as hashes (docs/mcp.md#per-account-credentials): a tool's
+/// pinned-definition hash, a prompt's hash and the hash of the server's instructions. The registry's listing is one
+/// Administrator's; an account is offered only what its own listing has with exactly the registry's definition.
+/// </summary>
+internal sealed record McpAccountListing(IReadOnlyDictionary<string, string> Tools, IReadOnlyDictionary<string, string> Prompts, string? Instructions)
+{
+    internal static string Hash(string text) => Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    /// <summary>A prompt as the registry stores it (bounded title, description and arguments).</summary>
+    internal static string PromptHash(string? title, string? description, IReadOnlyList<McpPromptArgument> arguments) =>
+        Hash(JsonSerializer.Serialize(new[] { title, description, McpPromptDefinitions.WriteArguments(arguments) }));
+
+    /// <summary>The server's instructions as the registry stores them; null when it gives none.</summary>
+    internal static string? InstructionsHash(string? instructions) => McpStore.BoundInstructions(instructions) is { } bounded ? Hash(bounded) : null;
+
+    internal static McpAccountListing Of(string serverName, IReadOnlyList<McpAdvertisedTool> tools, IReadOnlyList<McpAdvertisedPrompt> prompts, string? instructions) => new(
+        tools.Where(tool => tool.Persistable()).Take(McpStore.MaxToolsPerServer).GroupBy(tool => tool.Name, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => McpCanonicalJson.Sha256(group.First().Definition()), StringComparer.Ordinal),
+        prompts.Take(McpStore.MaxPromptsPerServer).GroupBy(prompt => prompt.Name, StringComparer.Ordinal).ToDictionary(group => group.Key, group =>
+        {
+            var prepared = McpPromptDefinitions.Prepare(serverName, group.First());
+            return PromptHash(prepared.Title, prepared.Description, prepared.Arguments);
+        }, StringComparer.Ordinal),
+        InstructionsHash(instructions));
+
+    internal string Serialize() => JsonSerializer.Serialize(new { tools = Tools, prompts = Prompts, instructions = Instructions });
+
+    internal static McpAccountListing? Parse(string? json)
+    {
+        if (json is null) return null;
+        using var document = JsonDocument.Parse(json);
+        static Dictionary<string, string> Map(JsonElement root, string name) =>
+            root.TryGetProperty(name, out var map) && map.ValueKind == JsonValueKind.Object
+                ? map.EnumerateObject().Where(item => item.Value.ValueKind == JsonValueKind.String)
+                    .ToDictionary(item => item.Name, item => item.Value.GetString()!, StringComparer.Ordinal)
+                : new(StringComparer.Ordinal);
+        var root = document.RootElement;
+        return new(Map(root, "tools"), Map(root, "prompts"),
+            root.TryGetProperty("instructions", out var instructions) && instructions.ValueKind == JsonValueKind.String ? instructions.GetString() : null);
+    }
+}
 
 /// <summary>What a server advertised in its capabilities at the last connection (docs/mcp.md#prompts, #resources).</summary>
 internal sealed record McpServerFeatures(bool Prompts, bool Resources, bool Completions)
@@ -95,7 +159,7 @@ internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<str
 
 internal sealed record McpServerInput(string? Name, string? Url, string? Transport, string? AuthKind, bool? AllowPrivateNetwork,
     bool? TrustAnnotations, bool? DefaultEnabled, int? ConnectTimeoutSeconds, int? CallTimeoutSeconds, int? ResultModelBytes,
-    McpCredentialInput? Credential, bool? OfferPrompts = null, bool? Enabled = null);
+    McpCredentialInput? Credential, bool? OfferPrompts = null, bool? Enabled = null, string? CredentialMode = null);
 
 /// <summary>Decrypted static credentials. Never logged, placed in URLs or arguments, or sent to a sandbox.</summary>
 internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> Headers, string? Token)
@@ -324,7 +388,7 @@ internal sealed class McpException(string code, string message, Exception? cause
         "invalid_request" or "invalid_server" or "invalid_credential" or "invalid_selection" => 400,
         "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
             or "inherited_selection" or "server_off" or "resources_unsupported" or "completions_unsupported"
-            or "not_oauth" or "oauth_unavailable" or "sign_in_stale" or "sign_in_expired" or "sign_in_denied"
+            or "not_oauth" or "not_static" or "per_account" or "oauth_unavailable" or "sign_in_stale" or "sign_in_expired" or "sign_in_denied"
             or "elicitation_closed" or "server_disabled" => 409,
         "attachment_limit" => 413,
         "credential_storage_unavailable" => 503,

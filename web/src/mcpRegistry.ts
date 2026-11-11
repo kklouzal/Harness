@@ -7,8 +7,8 @@ import { isOneOf } from './jsonValues.ts'
 import {
   badRequestField, browserUrl, capabilities, count, fail, flag, HARNESS_NAME_PATTERN, MAX_MESSAGE, MAX_PROMPT_NAME, MAX_TITLE, MAX_TOOL_NAME, MAX_URL,
   MCP_MAX_TOOL_DESCRIPTION, MCP_SERVER_NAME_PATTERN, optionalText, pattern, readMcpPromptArguments,
-  record, status, text, timestamp, toolCount, toolKind, UUID_PATTERN,
-  type McpCapabilities, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpPromptArgument,
+  mcpCredentialModes, mcpNeedsOwnCredential, record, status, text, timestamp, toolCount, toolKind, UUID_PATTERN,
+  type McpCapabilities, type McpCredentialMode, type McpConversationSelection, type McpConversationServer, type McpConversationTool, type McpPromptArgument,
   type McpServerStatus, type McpToolKind, type McpTotals,
 } from './mcp.ts'
 
@@ -100,6 +100,11 @@ export type McpServer = {
   credential: { configured: boolean; headerNames: string[] }
   /** Null unless authKind is oauth. */
   oauth: McpOAuthState | null
+  /** `per_account`: each account enters its own credential or signs in for itself; the server stores no shared one. */
+  credentialMode: McpCredentialMode
+  /** A per-account server: how many accounts have entered their own credential (a count, never who), and whether the
+   * viewing Administrator has (Test and Refresh use it). Null on a shared server. */
+  accountCredentials: { count: number; own: boolean } | null
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
@@ -225,6 +230,10 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
   const counts = s.resources === null ? null : record(s.resources, `${path}.resources`)
   // Counts exist only for a server that advertised resources.
   if (counts !== null && advertised?.resources !== true) fail(`${path}.resources`)
+  const credentialMode = isOneOf(mcpCredentialModes, s.credentialMode) ? s.credentialMode : fail(`${path}.credentialMode`)
+  // The count exists exactly for a per-account server.
+  if ((credentialMode === 'per_account') === (s.accountCredentials === null)) fail(`${path}.accountCredentials`)
+  const accounts = s.accountCredentials === null ? null : record(s.accountCredentials, `${path}.accountCredentials`)
   return {
     id: pattern(s.id, UUID_PATTERN, `${path}.id`),
     name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
@@ -233,6 +242,11 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
     authKind,
     credential: { configured, headerNames },
     oauth: readOAuthState(s.oauth, authKind, `${path}.oauth`),
+    credentialMode,
+    accountCredentials: accounts && {
+      count: count(accounts.count, `${path}.accountCredentials.count`),
+      own: flag(accounts.own, `${path}.accountCredentials.own`),
+    },
     allowPrivateNetwork: flag(s.allowPrivateNetwork, `${path}.allowPrivateNetwork`),
     trustAnnotations: flag(s.trustAnnotations, `${path}.trustAnnotations`),
     defaultEnabled: flag(s.defaultEnabled, `${path}.defaultEnabled`),
@@ -263,6 +277,108 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
     createdAt: timestamp(s.createdAt, `${path}.createdAt`),
     updatedAt: timestamp(s.updatedAt, `${path}.updatedAt`),
   }
+}
+
+// ---- Account: one's own credential for a per-account server ----
+
+/** A per-account server as the signed-in account sees it for its own credential: never its address or anyone else's state. */
+export type McpAccountServer = {
+  serverId: string
+  name: string
+  authKind: Exclude<McpAuthKind, 'none'>
+  enabled: boolean
+  /** The server's revision as this view saw it: a credential save names it, and one entered for an earlier revision
+   * (an Administrator changed the server meanwhile) is refused. */
+  revision: number
+  /** This account's own credential: whether one is stored, its header names (static headers) and when it was entered. */
+  credential: { configured: boolean; headerNames: string[]; updatedAt: string | null }
+  /** This account's own sign-in; null unless authKind is oauth. */
+  oauth: (Pick<McpOAuthState, 'signedIn' | 'issuer' | 'scope' | 'expiresAt' | 'unavailableReason' | 'pendingFlow' | 'stepUpScope'>) | null
+  /** This account's own connection. */
+  status: McpServerStatus | null
+  lastError: string | null
+}
+
+export function readMcpAccountServer(value: unknown, path = 'server'): McpAccountServer {
+  const s = record(value, path)
+  const authKind = isOneOf(mcpAuthKinds, s.authKind) && s.authKind !== 'none' ? s.authKind : fail(`${path}.authKind`)
+  const credential = record(s.credential, `${path}.credential`)
+  const configured = flag(credential.configured, `${path}.credential.configured`)
+  if (!Array.isArray(credential.headerNames)) fail(`${path}.credential.headerNames`)
+  const headerNames = credential.headerNames.map((name, index) => typeof name === 'string' && name.length <= MAX_CREDENTIAL_HEADER_NAME
+    && HEADER_NAME_PATTERN.test(name) ? name : fail(`${path}.credential.headerNames[${index}]`))
+  if (headerNames.length > 0 && !(configured && authKind === 'headers')) fail(`${path}.credential.headerNames`)
+  let oauth: McpAccountServer['oauth'] = null
+  if (authKind === 'oauth') {
+    const o = record(s.oauth, `${path}.oauth`)
+    const pending = o.pendingFlow === null ? null : record(o.pendingFlow, `${path}.oauth.pendingFlow`)
+    oauth = {
+      signedIn: flag(o.signedIn, `${path}.oauth.signedIn`),
+      issuer: optionalText(o.issuer, MAX_ISSUER, `${path}.oauth.issuer`),
+      scope: optionalText(o.scope, MAX_SCOPE, `${path}.oauth.scope`),
+      expiresAt: optionalTimestamp(o.expiresAt, `${path}.oauth.expiresAt`),
+      unavailableReason: o.unavailableReason === null ? null : text(o.unavailableReason, MAX_UNAVAILABLE_REASON, `${path}.oauth.unavailableReason`),
+      pendingFlow: pending && {
+        flowId: pattern(pending.flowId, UUID_PATTERN, `${path}.oauth.pendingFlow.flowId`),
+        expiresAt: timestamp(pending.expiresAt, `${path}.oauth.pendingFlow.expiresAt`),
+      },
+      stepUpScope: optionalText(o.stepUpScope, MAX_SCOPE, `${path}.oauth.stepUpScope`),
+    }
+    // Signed in is exactly a stored credential.
+    if (oauth.signedIn !== configured) fail(`${path}.oauth.signedIn`)
+  } else if (s.oauth !== null) fail(`${path}.oauth`)
+  return {
+    serverId: pattern(s.serverId, UUID_PATTERN, `${path}.serverId`),
+    name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
+    authKind,
+    enabled: flag(s.enabled, `${path}.enabled`),
+    revision: count(s.revision, `${path}.revision`),
+    credential: { configured, headerNames, updatedAt: optionalTimestamp(credential.updatedAt, `${path}.credential.updatedAt`) },
+    oauth,
+    status: status(s.status, `${path}.status`),
+    lastError: optionalText(s.lastError, MAX_MESSAGE, `${path}.lastError`),
+  }
+}
+
+/** `GET /api/account/mcp-credentials`: the per-account servers, by name. */
+export function readMcpAccountServerList(value: unknown): McpAccountServer[] {
+  const body = record(value, 'body')
+  if (!Array.isArray(body.servers)) fail('servers')
+  const servers = body.servers.map((item, index) => readMcpAccountServer(item, `servers[${index}]`))
+  if (new Set(servers.map(server => server.serverId)).size !== servers.length) fail('servers (duplicate serverId)')
+  return servers
+}
+
+/** `{ server }`: a saved credential or a completed sign-in. */
+export function readMcpAccountServerResult(value: unknown, serverId: string): McpAccountServer {
+  const server = readMcpAccountServer(record(value, 'body').server)
+  return server.serverId === serverId ? server : fail('server.serverId')
+}
+
+/** `POST /api/account/mcp-credentials/{id}/oauth/start`; the flow fields are set together, as for the shared sign-in. */
+export type McpAccountOAuthStart = { authorizationUrl: string | null; flowId: string | null; expiresAt: string | null; server: McpAccountServer }
+export function readMcpAccountOAuthStart(value: unknown, serverId: string): McpAccountOAuthStart {
+  const body = record(value, 'body')
+  const server = readMcpAccountServerResult(value, serverId)
+  const authorizationUrl = body.authorizationUrl === null ? null : browserUrl(body.authorizationUrl, MAX_AUTHORIZATION_URL, 'authorizationUrl')
+  const flowId = body.flowId === null ? null : pattern(body.flowId, UUID_PATTERN, 'flowId')
+  const expiresAt = optionalTimestamp(body.expiresAt, 'expiresAt')
+  if ((authorizationUrl === null) !== (flowId === null)) fail('flowId')
+  if ((authorizationUrl === null) !== (expiresAt === null)) fail('expiresAt')
+  return { authorizationUrl, flowId, expiresAt, server }
+}
+
+/** The `PUT /api/account/mcp-credentials/{id}` body for a typed credential, or the problem with it. */
+export function mcpAccountCredentialBody(authKind: 'headers' | 'bearer', token: string, headers: CredentialHeaderDraft[]):
+  { body: Record<string, unknown> } | { error: string } {
+  if (authKind === 'bearer') {
+    if (token.length === 0) return { error: 'Enter your token.' }
+    if (token.length > MAX_CREDENTIAL_TOKEN || !VISIBLE_ASCII.test(token))
+      return { error: `The token is 1–${MAX_CREDENTIAL_TOKEN.toLocaleString('en-US')} ASCII characters without spaces or line breaks.` }
+    return { body: { token } }
+  }
+  const problem = credentialHeadersError(headers, mcpReservedHeader, 'The MCP transport')
+  return problem ? { error: problem } : { body: { headers: credentialHeaderMap(headers) } }
 }
 
 /** `GET /api/mcp/servers`, for Administrators. Names are unique on the instance (they are the tool prefix). */
@@ -353,8 +469,10 @@ export function mcpConnectionOutcome(kind: 'test' | 'refresh', result: McpConnec
 export function mcpSaveFollowUp(draft: McpServerDraft, saved: McpServer | null, result: McpServer): 'test' | 'sign-in' | null {
   const connectionChanged = saved === null || result.url !== saved.url || result.transport !== saved.transport
     || result.authKind !== saved.authKind || result.allowPrivateNetwork !== saved.allowPrivateNetwork
-    || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
+    || mcpEffectiveCredentialAction(draft, saved) !== 'keep' || result.credentialMode !== (saved?.credentialMode ?? 'shared')
   if (!connectionChanged) return null
+  // A per-account server is tested with the Administrator's own credential, entered in Account, not here.
+  if (result.accountCredentials !== null) return result.accountCredentials.own ? 'test' : null
   return result.oauth !== null && !result.oauth.signedIn ? 'sign-in' : 'test'
 }
 
@@ -364,6 +482,8 @@ export function mcpSavedNotice(created: boolean, server: McpServer, followUp: 't
   if (followUp === 'test') return saved
   if (followUp === 'sign-in') return server.oauth?.redirectUri == null ? `${saved} Sign-in is unavailable; the Sign-in section below says why.`
     : `${saved} Sign in below to ${created ? 'list' : 'use'} its tools.`
+  if (server.accountCredentials !== null && !server.accountCredentials.own)
+    return `${saved} Each account now enters its own credential in Account → MCP servers. Enter yours there, then test the connection to list its tools.`
   return created ? `${saved} Test the connection to list its tools.` : saved
 }
 
@@ -446,6 +566,7 @@ export type McpServerDraft = {
   /** oauth: an optional pre-registered client. Write-only like every credential; empty means none typed. */
   clientId: string
   clientSecret: string
+  credentialMode: McpCredentialMode
 }
 export type McpServerField = 'name' | 'url' | 'transport' | 'authKind' | 'credential' | 'connectTimeoutSeconds' | 'callTimeoutSeconds'
   | 'resultModelBytes' | 'allowPrivateNetwork'
@@ -455,7 +576,7 @@ export const emptyMcpServerDraft = (): McpServerDraft => ({
   name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
   offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
   resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: emptyCredentialHeaders(), token: '',
-  clientId: '', clientSecret: '',
+  clientId: '', clientSecret: '', credentialMode: 'shared',
 })
 
 /** The edit form of a saved server. Secrets are write-only: the draft never holds a saved value. */
@@ -466,7 +587,7 @@ export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
   headers: server.credential.headerNames.length > 0 ? server.credential.headerNames.map(name => ({ name, value: '' })) : emptyCredentialHeaders(),
-  token: '', clientId: '', clientSecret: '',
+  token: '', clientId: '', clientSecret: '', credentialMode: server.credentialMode,
 })
 
 export const mcpAuthNeedsSecret = (kind: McpAuthKind) => kind === 'headers' || kind === 'bearer'
@@ -482,8 +603,34 @@ export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpSe
     return stored ? 'remove' : 'keep'
   }
   if (!mcpAuthNeedsSecret(draft.authKind)) return stored ? 'remove' : 'keep'
+  // A per-account server takes no shared static credential (the server deletes a stored one with the save).
+  if (draft.credentialMode === 'per_account') return 'keep'
   if (!stored || saved.authKind !== draft.authKind) return 'replace'
   return draft.credentialAction
+}
+
+/**
+ * What saving a changed credential mode deletes, said in the form before the save (docs/mcp.md#per-account-credentials);
+ * null when the mode is unchanged or nothing is stored that the change would delete.
+ */
+export function mcpCredentialModeChangeNote(draft: McpServerDraft, saved: McpServer | null): string | null {
+  if (saved === null || draft.credentialMode === saved.credentialMode) return null
+  if (draft.credentialMode === 'per_account') {
+    const shared = saved.authKind === 'oauth' ? (saved.oauth?.signedIn ? 'the shared sign-in' : null) : saved.credential.configured ? 'the stored shared credential' : null
+    return `Saving ${shared ? `deletes ${shared} and ` : ''}closes every account’s connection to this server. From then on each account uses only the credential it enters for itself in Account → MCP servers; until it does, the server shows as needing its sign-in and its tools are not offered to that account’s runs.${saved.authKind === 'oauth' && saved.credential.configured ? ' The pre-registered client stays.' : ''}`
+  }
+  const accounts = saved.accountCredentials?.count ?? 0
+  return `Saving deletes the credential ${accounts === 1 ? 'the 1 account' : `each of the ${accounts} accounts`} entered for this server${accounts === 0 ? ' (none has yet)' : ''} and closes every account’s connection. Every account then uses the one shared credential you ${draft.authKind === 'oauth' ? 'sign in with below' : 'enter here'}.`
+}
+
+/** While a server stays per-account: a change that deletes every account's own credential for it, or null. */
+export function mcpAccountCredentialsLostNote(draft: McpServerDraft, saved: McpServer | null): string | null {
+  if (saved === null || saved.credentialMode !== 'per_account' || draft.credentialMode !== 'per_account') return null
+  const what = draft.url.trim() !== saved.url ? 'the URL' : draft.authKind !== saved.authKind ? 'the method'
+    : draft.authKind === 'oauth' && mcpEffectiveCredentialAction(draft, saved) !== 'keep' ? 'the pre-registered client' : null
+  if (what === null) return null
+  const accounts = saved.accountCredentials?.count ?? 0
+  return `Changing ${what} deletes the credential ${accounts === 1 ? 'the 1 account has' : `the ${accounts} accounts have`} entered for this server: a personal credential is only ever sent where, and as what, its owner entered it for. Each account enters it again in Account → MCP servers.`
 }
 
 const integerText = /^\d{1,9}$/
@@ -514,6 +661,8 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
   if (!integerText.test(draft.resultModelBytes.trim()) || Number(draft.resultModelBytes) < MCP_MIN_RESULT_MODEL_BYTES
       || Number(draft.resultModelBytes) > MCP_MAX_RESULT_MODEL_BYTES)
     errors.resultModelBytes = `The result size must be a whole number of bytes from ${MCP_MIN_RESULT_MODEL_BYTES} to ${MCP_MAX_RESULT_MODEL_BYTES}.`
+  if (draft.credentialMode === 'per_account' && draft.authKind === 'none')
+    errors.authKind = 'Per-account credentials need a method: with None there is no credential for an account to enter.'
   if (mcpEffectiveCredentialAction(draft, saved) === 'replace') {
     if (draft.authKind === 'oauth') {
       if (draft.clientId.length === 0) errors.credential = 'Enter the client ID that goes with this client secret.'
@@ -545,7 +694,7 @@ export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | n
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,
     allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled, enabled: draft.enabled,
     offerPrompts: draft.offerPrompts, connectTimeoutSeconds: Number(draft.connectTimeoutSeconds), callTimeoutSeconds: Number(draft.callTimeoutSeconds),
-    resultModelBytes: Number(draft.resultModelBytes),
+    resultModelBytes: Number(draft.resultModelBytes), credentialMode: draft.credentialMode,
   }
   // A new server sends a credential only when it has one; `keep` of nothing is no credential.
   if (saved !== null || action === 'replace') body.credential = credential
@@ -559,6 +708,7 @@ export function mcpServerDraftChanged(draft: McpServerDraft, saved: McpServer): 
     || draft.allowPrivateNetwork !== base.allowPrivateNetwork || draft.trustAnnotations !== base.trustAnnotations
     || draft.defaultEnabled !== base.defaultEnabled || draft.enabled !== base.enabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
     || draft.callTimeoutSeconds !== base.callTimeoutSeconds || draft.resultModelBytes !== base.resultModelBytes
+    || draft.credentialMode !== base.credentialMode
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
 }
 
@@ -683,7 +833,8 @@ export function withAllMcpTools(draft: McpSelectionDraft, server: McpConversatio
 /** A tool reaches the model when its server is on, it is checked, and nothing makes it unavailable. */
 export function mcpServerTotals(draft: McpSelectionDraft, server: McpConversationServer): McpTotals & { checkedTools: number } {
   const checked = server.tools.filter(tool => mcpDraftToolEnabled(draft, server, tool))
-  const effective = mcpDraftServerEnabled(draft, server) ? checked.filter(tool => tool.unavailableReason === null) : []
+  // A per-account server offers nothing to an account that has not entered its own credential (the server decides the same).
+  const effective = mcpDraftServerEnabled(draft, server) && !mcpNeedsOwnCredential(server) ? checked.filter(tool => tool.unavailableReason === null) : []
   return { checkedTools: checked.length, enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) }
 }
 export function mcpSelectionTotals(draft: McpSelectionDraft, selection: McpConversationSelection): McpTotals {

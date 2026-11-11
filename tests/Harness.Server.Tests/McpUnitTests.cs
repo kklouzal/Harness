@@ -28,6 +28,25 @@ public sealed class McpUnitTests
             "~12.3k tokens", "~99.9k tokens", "~100k tokens", "~100k tokens", "~101k tokens", "~250k tokens"], tokens.Select(McpCommands.ApproximateTokens));
     }
 
+    // docs/mcp.md#per-account-credentials: a channel conversation runs as its binding's owner, and the person typing may be
+    // anyone, so /mcp there never says "your sign-in". The web reader is the account itself and keeps the session's own text.
+    [Fact]
+    public void OnAChannelAPerAccountServerWithoutItsOwnersCredentialNamesTheBindingOwnerNotTheSpeaker()
+    {
+        McpSelectionStore.ServerView View(bool perAccount, bool own, string status) =>
+            new(Guid.NewGuid(), "tickets", status, "MCP server 'tickets' needs your own credential (Account → MCP servers).", true, [], 0, 0, null, true, perAccount, own);
+        var text = McpCommands.OwnerSignIn(CommandSurface.Channel, View(true, false, McpStatus.NeedsAuth));
+        Assert.NotNull(text);
+        Assert.Contains("the account that owns its binding", text, StringComparison.Ordinal);
+        Assert.Contains("Account → MCP servers", text, StringComparison.Ordinal);
+        Assert.Contains("tools are not offered here", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("your", text, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(McpCommands.OwnerSignIn(CommandSurface.Web, View(true, false, McpStatus.NeedsAuth)));
+        Assert.Null(McpCommands.OwnerSignIn(CommandSurface.Channel, View(true, true, McpStatus.Connected)));
+        Assert.Null(McpCommands.OwnerSignIn(CommandSurface.Channel, View(false, false, McpStatus.NeedsAuth)));
+        Assert.Null(McpCommands.OwnerSignIn(CommandSurface.Channel, View(true, false, McpStatus.Disabled)));
+    }
+
     [Fact]
     public void NamesAreSanitizedPrefixedAndBoundedWithAHash()
     {

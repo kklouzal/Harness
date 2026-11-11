@@ -33,7 +33,7 @@ internal static class ExecutionScopeEndpoints
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         var selectionRequired = reader.GetBoolean(1);
         await reader.NextResultAsync(cancellationToken);
         var scopes = new List<object>();

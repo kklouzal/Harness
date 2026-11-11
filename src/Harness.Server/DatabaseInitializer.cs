@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 17;
+    internal const int SchemaVersion = 23;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3679,6 +3679,13 @@ internal sealed class DatabaseInitializer(
         WHERE type = 'llama.cpp-reranker';
         """;
 
+    // A step's duration grows with the data (schema 21 builds the message text index: 46 s per 150,000 messages measured,
+    // ConversationMessageSearch), so no statement of the migration may end at Npgsql's default command timeout of 30 s,
+    // which would roll the whole migration back on a database large enough. The job has no client-side limit; every
+    // command created on this connection inherits that.
+    internal static string MigrationConnectionString(string connectionString) =>
+        new NpgsqlConnectionStringBuilder(connectionString) { CommandTimeout = 0 }.ConnectionString;
+
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
     private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
 
@@ -3688,7 +3695,7 @@ internal sealed class DatabaseInitializer(
             configuration.GetConnectionString("PostgresMigration") ?? configuration.GetConnectionString("Postgres"),
             "ConnectionStrings:PostgresMigration");
 
-        await using var connection = new NpgsqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(MigrationConnectionString(connectionString));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, transaction))
@@ -3821,6 +3828,28 @@ internal sealed class DatabaseInitializer(
         // (ChannelAddressedTurns.SchemaSql), after schema 16's step.
         await using (var addressedTurns = new NpgsqlCommand(ChannelAddressedTurns.SchemaSql, connection, transaction))
             await addressedTurns.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 18: cron jobs can pause, follow a calendar schedule and deliver results to their origin
+        // (CronJobFeaturesSchema.SchemaSql), after schema 17's step.
+        await using (var cronFeatures = new NpgsqlCommand(CronJobFeaturesSchema.SchemaSql, connection, transaction))
+            await cronFeatures.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 19: a requested active memory calibration (ActiveMemoryCalibrationRequestSchema.Sql), after schema 18's step.
+        await using (var calibrationRequest = new NpgsqlCommand(ActiveMemoryCalibrationRequestSchema.Sql, connection, transaction))
+            await calibrationRequest.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 20: a sync or milestone checkpoint may have no run (CodingSchema.RunlessCheckpointsSql), after schema 19's step.
+        await using (var runlessCheckpoints = new NpgsqlCommand(CodingSchema.RunlessCheckpointsSql, connection, transaction))
+            await runlessCheckpoints.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 21, one step after schema 20's: a conversation's creation time and the conversation list notices
+        // (ConversationDirectory.SchemaSql), the message text index (ConversationMessageSearch.SchemaSql), and the
+        // server-side message queue (RunSteeringStore.QueueSchemaSql).
+        await using (var schemaTwentyOne = new NpgsqlCommand(
+            ConversationDirectory.SchemaSql + ConversationMessageSearch.SchemaSql + RunSteeringStore.QueueSchemaSql, connection, transaction))
+            await schemaTwentyOne.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 22: the Accounts list's last sign-in read (AccountSchema.LastSignInIndexSql), after schema 21's step.
+        await using (var lastSignIn = new NpgsqlCommand(AccountSchema.LastSignInIndexSql, connection, transaction))
+            await lastSignIn.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 23: per-account MCP credentials (McpSchema.PerAccountCredentialsSql), after schema 22's step.
+        await using (var mcpAccountCredentials = new NpgsqlCommand(McpSchema.PerAccountCredentialsSql, connection, transaction))
+            await mcpAccountCredentials.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

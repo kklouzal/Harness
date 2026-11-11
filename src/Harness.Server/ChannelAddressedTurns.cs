@@ -155,9 +155,63 @@ internal static class ChannelAddressedTurns
             command.Parameters.AddWithValue("content", editedContent);
             command.Parameters.AddWithValue("attachments", editedAttachmentsJson ?? "[]");
         }
-        return await command.ExecuteScalarAsync(cancellationToken) is long updated
-            ? (updated, editedContent is null ? "unaddressed_message_deleted" : "unaddressed_message_edited")
-            : null;
+        if (await command.ExecuteScalarAsync(cancellationToken) is not long updated) return null;
+        if (editedContent is null) await ReformQueuedTurnAsync(connection, transaction, eventId, cancellationToken);
+        return (updated, editedContent is null ? "unaddressed_message_deleted" : "unaddressed_message_edited");
+    }
+
+    /// <summary>
+    /// A deleted message that a turn already carries. While that turn has not started, its user message is formed again
+    /// without the message, so the provider never receives it. A turn that has started or finished has been read by the
+    /// model and keeps its stored text, which is the rule for an ordinary message deleted after its turn finished
+    /// (<c>too_late</c>); unlike the deleted message's own running turn, it is not cancelled, because the request it
+    /// answers was not withdrawn.
+    /// </summary>
+    private static async Task ReformQueuedTurnAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid deletedEventId,
+        CancellationToken cancellationToken)
+    {
+        Carrier carrier;
+        Guid runId;
+        await using (var find = new NpgsqlCommand("""
+            SELECT c.id, c.owner_user_id, c.binding_id, c.route_generation, c.native_thread_id, c.conversation_id, c.created_at, c.run_id
+            FROM channel_inbound_events d
+            JOIN channel_inbound_events c ON c.id=d.context_event_id AND c.owner_user_id=d.owner_user_id
+            WHERE d.id=@deleted AND c.status='admitted' AND c.run_id IS NOT NULL AND c.binding_id IS NOT NULL
+              AND c.conversation_id IS NOT NULL
+            FOR UPDATE OF c;
+            """, connection, transaction))
+        {
+            find.Parameters.AddWithValue("deleted", deletedEventId);
+            await using var reader = await find.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return;
+            carrier = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.IsDBNull(3) ? null : reader.GetInt64(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetGuid(5), reader.GetDateTime(6));
+            runId = reader.GetGuid(7);
+        }
+        // The run row is what a worker takes to start it: held here, a queued run stays queued until this commits.
+        await using (var run = new NpgsqlCommand(
+            "SELECT status='queued' AND started_at IS NULL FROM runs WHERE id=@run AND owner_user_id=@owner FOR UPDATE", connection, transaction))
+        {
+            run.Parameters.AddWithValue("run", runId);
+            run.Parameters.AddWithValue("owner", carrier.OwnerUserId);
+            if (await run.ExecuteScalarAsync(cancellationToken) is not true) return;
+        }
+        string content;
+        await using (var message = new NpgsqlCommand(
+            "SELECT content FROM messages WHERE run_id=@run AND role='user' FOR UPDATE", connection, transaction))
+        {
+            message.Parameters.AddWithValue("run", runId);
+            if (await message.ExecuteScalarAsync(cancellationToken) is not string stored) return;
+            content = stored;
+        }
+        if (!content.StartsWith(Header, StringComparison.Ordinal)) return;
+        var end = content.IndexOf(Footer + "\n\n", StringComparison.Ordinal);
+        if (end < 0) return;
+        var reformed = Compose(await ReadAsync(connection, transaction, carrier, cancellationToken), content[(end + Footer.Length + 2)..]);
+        await using var update = new NpgsqlCommand("UPDATE messages SET content=@content WHERE run_id=@run AND role='user'", connection, transaction);
+        update.Parameters.AddWithValue("content", reformed);
+        update.Parameters.AddWithValue("run", runId);
+        await update.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal sealed record Skipped(Guid EventId, string NativeUserId, string Label, string Content);
@@ -170,8 +224,17 @@ internal static class ChannelAddressedTurns
     /// <see cref="MaxContextAge"/>) that no turn has carried yet, or that this event carried before (a re-admission
     /// after an edit). Only messages of allowed users were ever recorded as unaddressed.
     /// </summary>
-    internal static async Task<Context> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        ChannelInboundReceipt receipt, Guid bindingId, Guid conversationId, DateTime headCreatedAt, CancellationToken cancellationToken)
+    internal static Task<Context> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        ChannelInboundReceipt receipt, Guid bindingId, Guid conversationId, DateTime headCreatedAt, CancellationToken cancellationToken) =>
+        ReadAsync(connection, transaction, new(receipt.Id, receipt.OwnerUserId, bindingId, receipt.RouteGeneration,
+            receipt.Address.ThreadId, conversationId, headCreatedAt), cancellationToken);
+
+    // The addressed event a context block belongs to, as its admission or a later re-forming reads it.
+    private sealed record Carrier(Guid EventId, Guid OwnerUserId, Guid BindingId, long? RouteGeneration, string? ThreadId,
+        Guid ConversationId, DateTime CreatedAt);
+
+    private static async Task<Context> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Carrier carrier, CancellationToken cancellationToken)
     {
         // Two index-bound branches (the uncarried ones of this binding in the window, and the ones this event carried
         // before), never a scan of the binding's history: channel_inbound_events keeps every event.
@@ -199,14 +262,14 @@ internal static class ChannelAddressedTurns
             ORDER BY e.created_at DESC, e.id DESC
             LIMIT {MaxContextMessages};
             """, connection, transaction);
-        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-        command.Parameters.AddWithValue("binding", bindingId);
-        command.Parameters.AddWithValue("event", receipt.Id);
-        command.Parameters.Add("generation", NpgsqlDbType.Bigint).Value = (object?)receipt.RouteGeneration ?? DBNull.Value;
-        ChannelInboxStore.AddNullableText(command, "thread", receipt.Address.ThreadId);
-        command.Parameters.AddWithValue("head", headCreatedAt);
+        command.Parameters.AddWithValue("owner", carrier.OwnerUserId);
+        command.Parameters.AddWithValue("binding", carrier.BindingId);
+        command.Parameters.AddWithValue("event", carrier.EventId);
+        command.Parameters.Add("generation", NpgsqlDbType.Bigint).Value = (object?)carrier.RouteGeneration ?? DBNull.Value;
+        ChannelInboxStore.AddNullableText(command, "thread", carrier.ThreadId);
+        command.Parameters.AddWithValue("head", carrier.CreatedAt);
         command.Parameters.AddWithValue("age", MaxContextAge);
-        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("conversation", carrier.ConversationId);
         var newestFirst = new List<Skipped>();
         long total = 0;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))

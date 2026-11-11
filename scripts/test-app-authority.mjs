@@ -26,7 +26,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
   page.setDefaultTimeout(15000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  const errors = [], counts = [], steering = [], httpsWrites = [], compactionRequests = []
+  const errors = [], counts = [], steering = [], queued = [], httpsWrites = [], compactionRequests = []
   page.on('pageerror', error => errors.push(error.message))
   // Exercise authority even if an independently owned transport ignores abort.
   await page.addInitScript(installFetchEventStreams)
@@ -86,6 +86,12 @@ try {
     assert.equal(isConversationState(value, conversationId), true, 'Every emitted fixture uses the actual strict conversation-state decoder')
     assert.ok(await page.evaluate(value => window.__emitConversation(value), value) > 0, 'A live conversation source handled this emission')
   }
+  // Closing a provider form that holds edits asks first (Settings' unsaved-changes question); these checks discard.
+  const closeProviderForm = async () => {
+    await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+    const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true })
+    if (await discard.isVisible().catch(() => false)) await discard.click()
+  }
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
     compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
@@ -112,6 +118,8 @@ try {
   let holdCount = false, heldCount, holdCatalog = false, heldCatalog, holdHttps = false, heldHttps, malformedHttps = false
   let holdAttemptPage = false, heldAttemptPage
   let holdStorage = false, heldStorage, invalidStorage = false, retirementConfirmed = false, attachmentDeletes = 0
+  // What GET /api/storage adds or withholds by role (StorageGovernanceStatus.VisibleTo); empty: an older server's reply.
+  let storageRole = {}
   const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 4, messageBytes: 20,
     attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
     semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
@@ -165,6 +173,13 @@ try {
       return route.fulfill({ json: { contextMaximum: 8192, currentPromptTokens: storedCount, promptTokens: storedCount + candidate, candidateMessageTokens: candidate, availableTokens: 8192 - storedCount - candidate } })
     }
     if (pathname === '/api/runs/run-b/steer') { assert.ok(codexPlugin.capabilityNames.includes('runSteering')); steering.push(request.postDataJSON()); return route.fulfill({ json: { disposition: 'unknown' } }) }
+    // A message sent during a run waits in the server's queue (the live state of this fixture does not list it).
+    if (pathname === `/api/conversations/${conversationId}/queue`) {
+      const body = request.postDataJSON()
+      queued.push(body)
+      return route.fulfill({ status: 202, json: { disposition: 'queued', entry: { id: '5a000000-0000-4000-8000-000000000001', requestId: body.requestId,
+        runId: currentRunId, content: body.content, attachments: [], createdAt: stamp } } })
+    }
     if (pathname === `/api/conversations/${conversationId}/turns`) { turnCount++; return route.fulfill({ status: 409, json: { error: 'Unexpected automatic replay', code: 'run_active' } }) }
     if (pathname === '/api/providers/model-catalog') {
       catalogBodies.push(request.postDataJSON())
@@ -203,7 +218,7 @@ try {
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
     if (pathname === '/api/storage') {
       if (holdStorage) { holdStorage = false; heldStorage = route; return }
-      return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : storage })
+      return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : { ...storage, ...storageRole } })
     }
     if (pathname === `/api/conversations/${conversationId}/attachments`) {
       if (request.method() === 'POST') {
@@ -237,6 +252,8 @@ try {
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
   await installSessionRoutes(page)
+  // No conversation here waits on a timer (pendingWake.ts).
+  await page.route('**/api/conversations/*/pending-wake', (route) => route.fulfill({ json: { wake: null } }))
   await page.goto(origin)
   const context = page.locator('.composer-status-text')
   await context.filter({ hasText: 'snapshot 100' }).waitFor()
@@ -292,6 +309,9 @@ try {
   await page.getByRole('button', { name: 'Steer active run with first queued turn' }).click()
   await page.locator('.queued-turn-phase').filter({ hasText: 'Failed' }).waitFor()
   assert.equal(steering.length, 1)
+  // The steering request is the queued message itself: its text under its request ID, which the server turns into steering.
+  assert.deepEqual(steering[0], { content: 'one ambiguous steering request', requestId: queued[0].requestId })
+  assert.equal(queued.length, 1)
   runStatus = 'succeeded'; await emit(); await page.waitForTimeout(750)
   assert.equal(turnCount, 0)
   assert.equal(steering.length, 1)
@@ -313,6 +333,28 @@ try {
   assert.doesNotMatch(await storageView.innerText(), /999/)
   assert.match(await storageView.innerText(), /File copies awaiting deletion\s+2\s+Removed unsent files whose copy on disk is still to be deleted\.\s+1 could not be deleted automatically/i)
   assert.doesNotMatch(await storageView.innerText(), /Housekeeping runs/)
+  // An Administrator's reply has the instance-wide figures: the housekeeping pass and the database size.
+  const refreshStorage = async (reply) => {
+    storageRole = reply
+    await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
+    await storageView.getByRole('button', { name: 'Refresh', exact: true }).waitFor()
+    return (await storageView.innerText()).replace(/\s+/g, ' ')
+  }
+  const administratorStorage = await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: '2026-10-01T12:00:00Z', lastRemoved: 14, lastFailedSteps: [], nextRunAt: '2026-10-01T18:00:00Z' } })
+  assert.match(administratorStorage, /Housekeeping runs every 6 hours\. Last run .+: removed 14 items across all accounts\. Next run .+\./)
+  assert.match(administratorStorage, /Database 1\.0 KiB The whole server, every account\./i)
+  // Until the first pass after a start finishes (it starts with the server), the card says so instead of a time.
+  assert.match(await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: null, lastRemoved: null, lastFailedSteps: [], nextRunAt: null } }),
+    /Housekeeping runs every 6 hours\. The first run since the server started has not finished yet\./)
+  assert.match(await refreshStorage({ housekeeping: { intervalHours: 6, lastCompletedAt: '2026-10-01T12:00:00Z', lastRemoved: 0, lastFailedSteps: ['staged-file'], nextRunAt: '2026-10-01T12:05:00Z' } }),
+    /The last run could not clean up unsent files\. It tries again .+; the server log has the cause\./)
+  // A User's reply withholds both (null): the card shows the account's own figures and claims nothing about a pass or the server.
+  const userStorage = await refreshStorage({ databaseBytes: null, housekeeping: null })
+  assert.match(userStorage, /Messages 4 · 20 B/i)
+  assert.doesNotMatch(userStorage, /Housekeeping runs|Last run|all accounts|every account/i)
+  assert.equal(await storageView.locator('.storage-metrics dt').filter({ hasText: 'Database' }).count(), 0)
+  checks.push('Storage shows an Administrator the housekeeping pass (finished, not yet finished, a failed step) and the database size, and a reply without them (a User’s) only the account’s own figures')
+  storageRole = {}
   invalidStorage = true
   await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
   await storageView.getByRole('alert').filter({ hasText: 'invalid or unsupported retention metadata' }).waitFor()
@@ -354,7 +396,7 @@ try {
   assert.equal(await page.locator('#provider-model').inputValue(), 'new-catalog-model')
   assert.equal(await page.getByRole('button', { name: 'Discover models', exact: true }).isEnabled(), true)
   checks.push('Same-type changed endpoint and newer discovery fence stale catalog/model/loading completion')
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
 
   // Authentication: a stored credential is shown as configured (basic: with its username), never with a value.
   const SECRET = 'synthetic-provider-secret'
@@ -416,7 +458,7 @@ try {
   await providerForm.getByRole('button', { name: 'Save provider', exact: true }).click()
   await auth.locator('#provider-credential-error').filter({ hasText: 'Harness sets the Host header itself; it cannot be configured.' }).waitFor()
   assert.equal(providerWrites.length, 2)
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
   // A new HTTP provider starts without a credential; Basic asks for both values. Its /v1 rule is TensorFold's.
   await page.getByRole('button', { name: /Add provider/ }).click()
   assert.equal(await auth.locator('#provider-credential-kind').inputValue(), 'none')
@@ -425,7 +467,7 @@ try {
   assert.equal(await auth.locator('#provider-credential-password').getAttribute('type'), 'password')
   await auth.locator('#provider-credential-password').fill(SECRET)
   assert.doesNotMatch(await page.evaluate(() => JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage })), new RegExp(SECRET))
-  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await closeProviderForm()
   assert.equal(requestUrls.filter(url => url.includes(SECRET)).length, 0)
   checks.push('Provider Authentication shows a stored credential as configured without values, forces Replace or Remove for another origin, sends providerId and the credential draft with discovery, saves keep/replace/remove exactly, clears typed secrets and never puts them in URLs or browser storage')
   await page.getByRole('button', { name: /^Connections/ }).click()

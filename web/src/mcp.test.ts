@@ -19,6 +19,8 @@ import {
   mcpCompletionStatus,
   mcpPaths,
   mcpReceiptResourceLinks,
+  mcpNeedsOwnCredential,
+  mcpOwnCredentialNoun,
   mcpServerNeedsAttention,
   mcpSuggestionKey,
   readMcpAttachResult,
@@ -31,6 +33,13 @@ import {
   readMcpOAuthStart,
   readMcpServerResult,
   emptyMcpServerDraft,
+  mcpAccountCredentialBody,
+  mcpAccountCredentialsLostNote,
+  mcpCredentialModeChangeNote,
+  readMcpAccountOAuthStart,
+  readMcpAccountServer,
+  readMcpAccountServerList,
+  readMcpAccountServerResult,
   listedMcpTools,
   mcpDefaultTotals,
   mcpDefinitionDiff,
@@ -85,7 +94,8 @@ const server = (overrides: Record<string, unknown> = {}) => ({
   connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768, status: 'connected', lastError: null,
   lastCheckedAt: stamp, protocolEra: '2026-07-28', serverInfo: { name: 'github-mcp', version: '1.2.0' }, instructions: 'Use search first.',
   offerPrompts: true, capabilities: { prompts: true, resources: true, completions: false }, promptCount: 2,
-  resources: { count: 12, templateCount: 1, complete: true }, revision: 3, createdAt: stamp, updatedAt: stamp, ...overrides,
+  resources: { count: 12, templateCount: 1, complete: true }, credentialMode: 'shared', accountCredentials: null,
+  revision: 3, createdAt: stamp, updatedAt: stamp, ...overrides,
 })
 const tool = (overrides: Record<string, unknown> = {}) => ({
   name: 'create_issue', kind: 'tool', harnessName: 'github__create_issue', title: 'Create issue', description: 'Creates an issue.',
@@ -98,13 +108,14 @@ const conversationTool = (name: string, overrides: Record<string, unknown> = {})
 const selection = (overrides: Record<string, unknown> = {}) => ({
   readOnly: false,
   servers: [
-    { serverId: id(1), name: 'github', status: 'connected', lastError: null, enabled: true,
+    { serverId: id(1), name: 'github', status: 'connected', lastError: null, enabled: true, credentialMode: 'shared', ownCredential: null,
       capabilities: { prompts: true, resources: true, completions: true }, offerPrompts: true, tools: [
       conversationTool('search', { enabled: true, readOnly: true, tokenEstimate: 1200 }),
       conversationTool('create_issue', { enabled: true, tokenEstimate: 800 }),
       conversationTool('broken', { enabled: true, tokenEstimate: 300, unavailableReason: 'Its input schema uses a remote $ref.' }),
     ] },
-    { serverId: id(2), name: 'docs', status: 'failed', lastError: 'Connection refused', enabled: false, capabilities: null, offerPrompts: false, tools: [
+    { serverId: id(2), name: 'docs', status: 'failed', lastError: 'Connection refused', enabled: false, credentialMode: 'shared', ownCredential: null,
+      capabilities: null, offerPrompts: false, tools: [
       conversationTool('lookup', { enabled: true, tokenEstimate: 500 }),
     ] },
   ],
@@ -284,7 +295,7 @@ test('credential and URL checks are the server\'s, so a refusal never costs the 
 test('a new server sends its credential only when it has one', () => {
   assert.deepEqual(mcpServerRequestBody(draft(), null), { name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'none',
     allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
-    resultModelBytes: 32768 })
+    resultModelBytes: 32768, credentialMode: 'shared' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'bearer', token: 'secret' }), null).credential, { action: 'replace', token: 'secret' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'headers', headers: [{ name: ' X-Api-Key ', value: 'k' }] }), null).credential,
     { action: 'replace', headers: { 'X-Api-Key': 'k' } })
@@ -1081,4 +1092,139 @@ test('progress keeps the latest report per running call and drops finished calls
   assert.equal(mcpProgressText(progressEvent()), '3 of 10')
   assert.equal(mcpProgressText(progressEvent({ progress: 12 })), '10 of 10')
   assert.equal(mcpProgressText(progressEvent({ total: null, progress: 1234.5678 })), (1234.57).toLocaleString())
+})
+
+// ---- Per-account credentials (docs/mcp.md#per-account-credentials) ----
+
+test('a server carries its credential mode and, exactly when per-account, the count of accounts that signed in', () => {
+  assert.deepEqual([readMcpServer(server()).credentialMode, readMcpServer(server()).accountCredentials], ['shared', null])
+  const perAccount = readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: 3, own: true }, credential: { configured: false, headerNames: [] } }))
+  assert.deepEqual([perAccount.credentialMode, perAccount.accountCredentials], ['per_account', { count: 3, own: true }])
+  assert.throws(() => readMcpServer(server({ credentialMode: 'per_account' })), /accountCredentials/)
+  assert.throws(() => readMcpServer(server({ accountCredentials: { count: 1, own: false } })), /accountCredentials/)
+  assert.throws(() => readMcpServer(server({ credentialMode: 'each' })), /credentialMode/)
+  assert.throws(() => readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: -1, own: false } })), /accountCredentials\.count/)
+  const { credentialMode: _, ...withoutMode } = server()
+  assert.throws(() => readMcpServer(withoutMode), /credentialMode/)
+})
+
+test('the server form sends the mode, takes no shared static credential per account and says what a switch deletes before saving', () => {
+  const shared = readMcpServer(server())
+  const base = mcpServerDraft(shared)
+  assert.equal(base.credentialMode, 'shared')
+  assert.equal(emptyMcpServerDraft().credentialMode, 'shared', 'a new server is shared unless set otherwise')
+  assert.equal(mcpCredentialModeChangeNote(base, shared), null)
+  // Shared with a stored token → per account: the stored credential goes, nothing is entered, and the form is changed.
+  const toPerAccount = { ...base, credentialMode: 'per_account' as const }
+  assert.equal(mcpServerDraftChanged(toPerAccount, shared), true)
+  assert.equal(mcpEffectiveCredentialAction(toPerAccount, shared), 'keep')
+  assert.deepEqual(validateMcpServerDraft(toPerAccount, shared), {})
+  assert.deepEqual([mcpServerRequestBody(toPerAccount, shared).credentialMode, mcpServerRequestBody(toPerAccount, shared).credential], ['per_account', { action: 'keep' }])
+  assert.match(mcpCredentialModeChangeNote(toPerAccount, shared)!, /^Saving deletes the stored shared credential and closes every account’s connection/)
+  assert.match(mcpCredentialModeChangeNote(toPerAccount, shared)!, /Account → MCP servers/)
+  // A signed-in shared oauth server: the shared sign-in goes, a pre-registered client stays.
+  const oauth = readMcpServer(server({ authKind: 'oauth', oauth: { signedIn: true, issuer: 'https://auth.example', scope: null, expiresAt: null,
+    redirectUri: 'https://harness.example/api/mcp/oauth/callback', unavailableReason: null, pendingFlow: null, stepUpScope: null } }))
+  const oauthNote = mcpCredentialModeChangeNote({ ...mcpServerDraft(oauth), credentialMode: 'per_account' }, oauth)!
+  assert.match(oauthNote, /deletes the shared sign-in/)
+  assert.match(oauthNote, /The pre-registered client stays\.$/)
+  // Per account needs a method.
+  assert.match(validateMcpServerDraft({ ...toPerAccount, authKind: 'none' }, shared).authKind!, /Per-account credentials need a method/)
+  // Per account → shared: every account's credential goes (the count is named) and the shared one must be entered.
+  const perAccount = readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: 2, own: false }, credential: { configured: false, headerNames: [] } }))
+  const toShared = { ...mcpServerDraft(perAccount), credentialMode: 'shared' as const }
+  assert.match(mcpCredentialModeChangeNote(toShared, perAccount)!, /^Saving deletes the credential each of the 2 accounts entered for this server/)
+  assert.equal(mcpEffectiveCredentialAction(toShared, perAccount), 'replace')
+  assert.match(validateMcpServerDraft(toShared, perAccount).credential!, /Enter the bearer token/)
+  const one = readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: 1, own: true }, credential: { configured: false, headerNames: [] } }))
+  assert.match(mcpCredentialModeChangeNote({ ...mcpServerDraft(one), credentialMode: 'shared' }, one)!, /the 1 account entered/)
+  // While per account, a new URL or method deletes every account's credential; other edits do not.
+  assert.equal(mcpAccountCredentialsLostNote(mcpServerDraft(perAccount), perAccount), null)
+  assert.equal(mcpAccountCredentialsLostNote({ ...mcpServerDraft(perAccount), callTimeoutSeconds: '60' }, perAccount), null)
+  assert.match(mcpAccountCredentialsLostNote({ ...mcpServerDraft(perAccount), url: 'https://other.example.com/mcp' }, perAccount)!, /^Changing the URL deletes the credential the 2 accounts have entered/)
+  assert.match(mcpAccountCredentialsLostNote({ ...mcpServerDraft(perAccount), authKind: 'headers' }, perAccount)!, /^Changing the method/)
+  assert.equal(mcpAccountCredentialsLostNote(base, shared), null)
+})
+
+test('after a save, a per-account server is tested only with the Administrator’s own credential and otherwise leads to Account', () => {
+  const shared = readMcpServer(server())
+  const draft = { ...mcpServerDraft(shared), credentialMode: 'per_account' as const }
+  const without = readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: 0, own: false }, credential: { configured: false, headerNames: [] } }))
+  assert.equal(mcpSaveFollowUp(draft, shared, without), null)
+  assert.match(mcpSavedNotice(false, without, null), /Each account now enters its own credential in Account → MCP servers\. Enter yours there/)
+  const withOwn = readMcpServer(server({ credentialMode: 'per_account', accountCredentials: { count: 1, own: true }, credential: { configured: false, headerNames: [] } }))
+  assert.equal(mcpSaveFollowUp(draft, shared, withOwn), 'test')
+  // An unrelated edit of a per-account server follows up with nothing.
+  assert.equal(mcpSaveFollowUp({ ...mcpServerDraft(withOwn), callTimeoutSeconds: '60' }, withOwn, withOwn), null)
+})
+
+test('a conversation’s per-account server says whether this account signed in; without it nothing of the server counts', () => {
+  const perAccount = (ownCredential: unknown, status: string | null = ownCredential === false ? 'sign_in_required' : null) => ({ ...selection().servers[0], credentialMode: 'per_account', ownCredential, ownCredentialKind: 'credential' as unknown, status })
+  const needs = readMcpConversationSelection({ ...selection(), servers: [perAccount(false)], totals: { enabledTools: 0, tokenEstimate: 0 } })
+  assert.equal(mcpNeedsOwnCredential(needs.servers[0]!), true)
+  assert.equal(mcpServerNeedsAttention(needs.servers[0]!), true)
+  // The same rule as the server: checked tools are kept but not offered.
+  assert.deepEqual(mcpServerTotals(mcpSelectionDraft(needs), needs.servers[0]!), { checkedTools: 3, enabledTools: 0, tokenEstimate: 0 })
+  assert.deepEqual(mcpSelectionTotals(mcpSelectionDraft(needs), needs), { enabledTools: 0, tokenEstimate: 0 })
+  const has = readMcpConversationSelection({ ...selection(), servers: [perAccount(true)] })
+  assert.equal(mcpNeedsOwnCredential(has.servers[0]!), false)
+  assert.equal(mcpServerTotals(mcpSelectionDraft(has), has.servers[0]!).enabledTools, 2)
+  assert.equal(mcpNeedsOwnCredential(readMcpConversationSelection(selection()).servers[0]!), false)
+  // A boolean exactly for a per-account server.
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [perAccount(null)] }), /ownCredential/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], ownCredential: false }] }), /ownCredential/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], credentialMode: 'mine' }] }), /credentialMode/)
+  // What the account enters is named as Account → MCP servers names it: a credential (token or headers) or a sign-in (OAuth).
+  assert.equal(mcpOwnCredentialNoun(needs.servers[0]!), 'credential')
+  const oauth = readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(false), ownCredentialKind: 'sign_in' }], totals: { enabledTools: 0, tokenEstimate: 0 } })
+  assert.equal(mcpOwnCredentialNoun(oauth.servers[0]!), 'sign-in')
+  assert.equal(needs.servers[0]!.ownCredentialKind, 'credential')
+  assert.equal(readMcpConversationSelection(selection()).servers[0]!.ownCredentialKind, null)
+  // One of the two kinds exactly for a per-account server.
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(true), ownCredentialKind: undefined }] }), /ownCredentialKind/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...perAccount(true), ownCredentialKind: 'bearer' }] }), /ownCredentialKind/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], ownCredentialKind: 'sign_in' }] }), /ownCredentialKind/)
+})
+
+const accountServer = (overrides: Record<string, unknown> = {}) => ({
+  serverId: id(1), name: 'tickets', authKind: 'bearer', enabled: true, revision: 3, credential: { configured: false, headerNames: [], updatedAt: null }, oauth: null,
+  status: 'sign_in_required', lastError: 'MCP server \'tickets\' needs your own credential (Account → MCP servers).', ...overrides,
+})
+const accountOAuth = (overrides: Record<string, unknown> = {}) => ({ signedIn: false, issuer: null, scope: null, expiresAt: null, unavailableReason: null,
+  pendingFlow: null, stepUpScope: null, ...overrides })
+
+test('an account’s own credential view is decoded strictly and never carries an address', () => {
+  const list = readMcpAccountServerList({ servers: [accountServer(), accountServer({ serverId: id(2), name: 'desk', authKind: 'oauth', oauth: accountOAuth() })] })
+  assert.deepEqual(list.map(item => [item.name, item.authKind, item.credential.configured]), [['tickets', 'bearer', false], ['desk', 'oauth', false]])
+  assert.equal('url' in list[0]!, false)
+  const headers = readMcpAccountServer(accountServer({ authKind: 'headers', credential: { configured: true, headerNames: ['X-Api-Key'], updatedAt: stamp }, status: null, lastError: null }))
+  assert.deepEqual(headers.credential, { configured: true, headerNames: ['X-Api-Key'], updatedAt: stamp })
+  const signedIn = readMcpAccountServer(accountServer({ authKind: 'oauth', credential: { configured: true, headerNames: [], updatedAt: stamp },
+    oauth: accountOAuth({ signedIn: true, issuer: 'https://auth.example', scope: 'read', expiresAt: stamp }), status: 'connected', lastError: null }))
+  assert.equal(signedIn.oauth!.issuer, 'https://auth.example')
+  assert.throws(() => readMcpAccountServer(accountServer({ authKind: 'none' })), /authKind/)
+  // The revision a credential save is made against.
+  assert.equal(readMcpAccountServer(accountServer()).revision, 3)
+  assert.throws(() => readMcpAccountServer(accountServer({ revision: undefined })), /revision/)
+  assert.throws(() => readMcpAccountServer(accountServer({ credential: { configured: false, headerNames: ['X-Api-Key'], updatedAt: null } })), /headerNames/)
+  assert.throws(() => readMcpAccountServer(accountServer({ oauth: accountOAuth() })), /oauth/)
+  assert.throws(() => readMcpAccountServer(accountServer({ authKind: 'oauth', oauth: accountOAuth({ signedIn: true }) })), /signedIn/)
+  assert.throws(() => readMcpAccountServerList({ servers: [accountServer(), accountServer()] }), /duplicate/)
+  assert.throws(() => readMcpAccountServerResult({ server: accountServer() }, id(9)), /serverId/)
+  const flow = { authorizationUrl: 'https://auth.example/authorize?state=s', flowId: id(7), expiresAt: stamp,
+    server: accountServer({ authKind: 'oauth', oauth: accountOAuth({ pendingFlow: { flowId: id(7), expiresAt: stamp } }) }) }
+  assert.equal(readMcpAccountOAuthStart(flow, id(1)).authorizationUrl, flow.authorizationUrl)
+  assert.throws(() => readMcpAccountOAuthStart({ ...flow, authorizationUrl: 'javascript:alert(1)' }, id(1)), /authorizationUrl/)
+  assert.throws(() => readMcpAccountOAuthStart({ ...flow, flowId: null }, id(1)), /flowId/)
+})
+
+test('an account’s typed credential becomes the request body or names its problem', () => {
+  assert.deepEqual(mcpAccountCredentialBody('bearer', 'my-token', []), { body: { token: 'my-token' } })
+  assert.deepEqual(mcpAccountCredentialBody('bearer', '', []), { error: 'Enter your token.' })
+  assert.match((mcpAccountCredentialBody('bearer', 'has space', []) as { error: string }).error, /without spaces/)
+  assert.deepEqual(mcpAccountCredentialBody('headers', '', [{ name: ' X-Api-Key ', value: 'k' }]), { body: { headers: { 'X-Api-Key': 'k' } } })
+  assert.ok('error' in mcpAccountCredentialBody('headers', '', [{ name: '', value: '' }]))
+  assert.ok('error' in mcpAccountCredentialBody('headers', '', [{ name: 'Mcp-Session-Id', value: 'x' }]))
+  assert.equal(mcpPaths.accountCredential(id(1)), `/api/account/mcp-credentials/${id(1)}`)
+  assert.equal(mcpPaths.accountOAuthStart(id(1)), `/api/account/mcp-credentials/${id(1)}/oauth/start`)
 })

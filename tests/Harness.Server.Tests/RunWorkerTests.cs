@@ -5811,11 +5811,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(MemoryTools.StableId(page.Id), memory.GetProperty("id").GetString());
                 Assert.Equal("The alpha editor preference is modal editing.",
                     memory.GetProperty("content").GetString());
-                // A curated memory is a Wiki page: its title and path are what the Wiki and search snippets show for it,
-                // not where it is stored (no source or table name appears).
+                // The neutral contract (22efd2d2 "Unify agent memory contract", docs/memory.md): memory:<uuid> references,
+                // content and receipts, with no database tier or index internals. A curated memory's title and path are
+                // within it: they are the header its search snippet already shows and what the owner sees in the Wiki,
+                // and they name no tier (no source kind appears; curation_status already tells curated from pending).
                 Assert.Equal(["id", "title", "path", "content"], memory.EnumerateObject().Select(property => property.Name));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("title").GetString()));
                 Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("path").GetString()));
+                Assert.DoesNotContain(get.RootElement.EnumerateObject().Concat(memory.EnumerateObject()),
+                    property => property.Name is "source" or "tier" or "kind" or "table");
                 using var list = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 var recent = list.RootElement.GetProperty("memories").EnumerateArray().ToArray();
                 Assert.Equal(2, recent.Length);
@@ -6292,7 +6296,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     }
 
                     var jobs = await store.ListAsync(fixture.UserId, fixture.AgentId, default);
-                    var job = jobs?.SingleOrDefault();
+                    var job = providerCalls > 5 ? null : jobs?.SingleOrDefault();
                     if (job is not null) jobId = job.Id;
                     if (providerCalls == 2)
                     {
@@ -6313,6 +6317,13 @@ public sealed partial class RunWorkerPostgreSqlTests
                         return Sse(HttpStatusCode.OK, ToolStream(
                             "cron-list", CronTools.ListName,
                             JsonSerializer.Serialize(new { job_id = job.Id })));
+                    }
+                    if (providerCalls == 5)
+                    {
+                        // A second job that keeps its results to itself.
+                        return Sse(HttpStatusCode.OK, ToolStream(
+                            "cron-create-quiet", CronTools.EditName,
+                            "{\"action\":\"create\",\"prompt\":\"Tidy quietly.\",\"interval_seconds\":3600,\"deliver\":false}"));
                     }
                     if (providerCalls == 4)
                     {
@@ -6343,18 +6354,25 @@ public sealed partial class RunWorkerPostgreSqlTests
                     cronJobWakeSignal: wakeSignal);
 
                 Assert.NotEqual(Guid.Empty, jobId);
-                Assert.Empty((await store.ListAsync(
-                    fixture.UserId, fixture.AgentId, default))!);
+                // The first job was removed; the second, which does not deliver, remains.
+                var quiet = Assert.Single((await store.ListAsync(fixture.UserId, fixture.AgentId, default))!);
+                Assert.False(quiet.DeliverToOrigin);
+                Assert.Equal("conversation", quiet.Origin!.Kind);
                 var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
-                Assert.Equal(4, executions.Length);
+                Assert.Equal(5, executions.Length);
                 Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
                 using var createReceipt = JsonDocument.Parse(executions[0].ProviderResultContent!);
                 var createdJob = createReceipt.RootElement.GetProperty("job");
                 Assert.True(createdJob.GetProperty("isolated").GetBoolean());
                 Assert.True(createdJob.GetProperty("one_shot").GetBoolean());
                 Assert.Equal("test-model", createdJob.GetProperty("model").GetString());
-                // Only the create receipt says where occurrences run: the job's own conversation, not this one.
-                Assert.Equal(RunWorker.CronCreatedNote, createReceipt.RootElement.GetProperty("note").GetString());
+                // Only the create receipt says where results go. A job created in a conversation posts them back there...
+                Assert.Equal(RunWorker.CronDeliversNote, createReceipt.RootElement.GetProperty("note").GetString());
+                Assert.Equal("the conversation that created it", createdJob.GetProperty("delivers_to").GetString());
+                // ...and one created with deliver false keeps them in its own conversation, which the receipt says.
+                using var quietReceipt = JsonDocument.Parse(executions[4].ProviderResultContent!);
+                Assert.Equal(RunWorker.CronCreatedNote, quietReceipt.RootElement.GetProperty("note").GetString());
+                Assert.False(quietReceipt.RootElement.GetProperty("job").TryGetProperty("delivers_to", out _));
                 using var editReceipt = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.Equal("updated", editReceipt.RootElement.GetProperty("status").GetString());
                 Assert.False(editReceipt.RootElement.TryGetProperty("note", out _));

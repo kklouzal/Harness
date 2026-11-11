@@ -138,6 +138,71 @@ internal static partial class McpWireContract
         var oauth = Field(server, "oauth", path);
         if (authKind != "oauth") Assert.True(oauth.ValueKind == JsonValueKind.Null, $"{path}.oauth must be null unless authKind is oauth");
         else OAuth(oauth, path + ".oauth");
+        // The count exists exactly for a per-account server (mcpRegistry.ts readMcpServer).
+        var mode = Field(server, "credentialMode", path).GetString();
+        Assert.Contains(mode, CredentialModes);
+        var accounts = Field(server, "accountCredentials", path);
+        Assert.True(mode == "per_account" == (accounts.ValueKind != JsonValueKind.Null), $"{path}.accountCredentials");
+        if (accounts.ValueKind != JsonValueKind.Null)
+        {
+            Count(accounts, "count", path + ".accountCredentials");
+            Flag(accounts, "own", path + ".accountCredentials");
+            Assert.Equal(2, accounts.EnumerateObject().Count());
+        }
+    }
+
+    private static readonly string[] CredentialModes = ["shared", "per_account"];
+
+    /// <summary>`GET /api/account/mcp-credentials` (mcpRegistry.ts readMcpAccountServerList).</summary>
+    internal static void AccountServers(JsonElement body)
+    {
+        var servers = Field(body, "servers", "body").EnumerateArray().ToArray();
+        for (var index = 0; index < servers.Length; index++) AccountServer(servers[index], $"servers[{index}]");
+        Assert.Equal(servers.Length, servers.Select(server => server.GetProperty("serverId").GetString()).Distinct().Count());
+    }
+
+    /// <summary>
+    /// A per-account server as its account sees it (mcpRegistry.ts readMcpAccountServer): exactly these fields, so
+    /// nothing of the configuration (the address above all) can join them unnoticed.
+    /// </summary>
+    internal static void AccountServer(JsonElement server, string path = "server")
+    {
+        Assert.Equal(new[] { "serverId", "name", "authKind", "enabled", "revision", "credential", "oauth", "status", "lastError" }.Order(),
+            server.EnumerateObject().Select(property => property.Name).Order());
+        Assert.True(Field(server, "revision", path).TryGetInt64(out var revision) && revision > 0, $"{path}.revision");
+        Match(server, "serverId", path, Uuid());
+        Match(server, "name", path, ServerName());
+        var authKind = Field(server, "authKind", path).GetString();
+        Assert.Contains(authKind, new[] { "headers", "bearer", "oauth" });
+        Flag(server, "enabled", path);
+        var credential = Field(server, "credential", path);
+        Assert.Equal(new[] { "configured", "headerNames", "updatedAt" }.Order(), credential.EnumerateObject().Select(property => property.Name).Order());
+        var configured = Flag(credential, "configured", path + ".credential");
+        var names = Field(credential, "headerNames", path + ".credential");
+        Assert.All(names.EnumerateArray(), name => Assert.True(name.ValueKind == JsonValueKind.String && HeaderName().IsMatch(name.GetString()!)));
+        if (names.GetArrayLength() > 0) Assert.True(configured && authKind == "headers", $"{path}.credential.headerNames");
+        Timestamp(credential, "updatedAt", path + ".credential", nullable: true);
+        var oauth = Field(server, "oauth", path);
+        if (authKind != "oauth") Assert.True(oauth.ValueKind == JsonValueKind.Null, $"{path}.oauth");
+        else
+        {
+            Assert.Equal(new[] { "signedIn", "issuer", "scope", "expiresAt", "unavailableReason", "pendingFlow", "stepUpScope" }.Order(),
+                oauth.EnumerateObject().Select(property => property.Name).Order());
+            Assert.Equal(configured, Flag(oauth, "signedIn", path + ".oauth"));
+            Text(oauth, "issuer", path + ".oauth", 2048, nullable: true);
+            Text(oauth, "scope", path + ".oauth", 4096, nullable: true);
+            Timestamp(oauth, "expiresAt", path + ".oauth", nullable: true);
+            Text(oauth, "unavailableReason", path + ".oauth", 500, nullable: true);
+            var pending = Field(oauth, "pendingFlow", path + ".oauth");
+            if (pending.ValueKind != JsonValueKind.Null)
+            {
+                Match(pending, "flowId", path + ".oauth.pendingFlow", Uuid());
+                Timestamp(pending, "expiresAt", path + ".oauth.pendingFlow");
+            }
+            Text(oauth, "stepUpScope", path + ".oauth", 4096, nullable: true);
+        }
+        Status(server, path);
+        Text(server, "lastError", path, 4000, nullable: true);
     }
 
     // McpServer.oauth (docs/api.md#mcp-servers): sign-in state; no secret is ever returned.
@@ -320,6 +385,15 @@ internal static partial class McpWireContract
             Status(server, path);
             Text(server, "lastError", path, 4000, nullable: true);
             var serverEnabled = Flag(server, "enabled", path);
+            // A boolean exactly for a per-account server; without the account's own credential nothing of it counts.
+            var mode = Field(server, "credentialMode", path).GetString();
+            Assert.Contains(mode, CredentialModes);
+            var own = Field(server, "ownCredential", path);
+            Assert.True(mode == "per_account" ? own.ValueKind is JsonValueKind.True or JsonValueKind.False : own.ValueKind == JsonValueKind.Null, $"{path}.ownCredential");
+            var kind = Field(server, "ownCredentialKind", path);
+            Assert.True(mode == "per_account" ? kind.ValueKind == JsonValueKind.String && kind.GetString() is "sign_in" or "credential"
+                : kind.ValueKind == JsonValueKind.Null, $"{path}.ownCredentialKind");
+            var offered = serverEnabled && (mode == "shared" || own.GetBoolean());
             Capabilities(server, path);
             Flag(server, "offerPrompts", path);
             var tools = Field(server, "tools", path).EnumerateArray().ToArray();
@@ -337,7 +411,7 @@ internal static partial class McpWireContract
                 Flag(tool, "pending", toolPath);
                 var unavailable = Text(tool, "unavailableReason", toolPath, 4000, nullable: true);
                 Kind(tool, toolPath);
-                if (serverEnabled && enabled && unavailable is null) { enabledTools++; tokens += estimate; }
+                if (offered && enabled && unavailable is null) { enabledTools++; tokens += estimate; }
             }
             Assert.Equal(tools.Length, tools.Select(tool => tool.GetProperty("name").GetString()).Distinct().Count());
         }

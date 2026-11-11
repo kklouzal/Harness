@@ -49,15 +49,15 @@ internal static class SkillEndpoints
             SkillLearningStore store, IProviderRegistryReader providers, ProviderAdapterCatalog adapters,
             IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? await MiningAsync(agentId, store, providers, adapters, identity, ct) : Results.NotFound());
+                ? await MiningAsync(agentId, store, providers, adapters, identity, ct) : ApiErrors.NotFound("agent"));
         app.MapPost("/api/agents/{agentId:guid}/skills/mining/retry", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? await RetryAsync(agentId, store, identity, ct) : Results.NotFound());
+                ? await RetryAsync(agentId, store, identity, ct) : ApiErrors.NotFound("agent"));
         app.MapPost("/api/agents/{agentId:guid}/skills/mine", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? await MineAsync(agentId, store, identity, ct) : Results.NotFound());
+                ? await MineAsync(agentId, store, identity, ct) : ApiErrors.NotFound("agent"));
     }
 
     private static async Task<IResult> ActivateAsync(Guid? agentId, Guid skillId, SkillActivationRequest request,
@@ -67,7 +67,7 @@ internal static class SkillEndpoints
         return await store.ActivateAsync(identity.User.Id, agentId, skillId, request.ExpectedRevision, ct) switch
         {
             SkillActivationOutcome.Activated => Results.NoContent(),
-            SkillActivationOutcome.NotFound => Results.NotFound(),
+            SkillActivationOutcome.NotFound => ApiErrors.NotFound("skill"),
             _ => Results.Conflict(new { error = "Activation requires active skills mode and the current unexpired shadow revision." })
         };
     }
@@ -136,7 +136,7 @@ internal static class SkillEndpoints
         command.Parameters.AddWithValue("query", NpgsqlDbType.Text, (object?)query ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("agent");
         await reader.NextResultAsync(ct);
         long active = 0, shadow = 0, retired = 0;
         while (await reader.ReadAsync(ct))
@@ -173,7 +173,7 @@ internal static class SkillEndpoints
             """, connection);
         command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agentId ?? DBNull.Value); command.Parameters.AddWithValue("id", skillId);
         await using var reader = await command.ExecuteReaderAsync(ct);
-        if (!await reader.ReadAsync(ct)) return Results.NotFound();
+        if (!await reader.ReadAsync(ct)) return ApiErrors.NotFound("skill");
         return Results.Ok(new
         {
             id = reader.GetGuid(0),
@@ -200,7 +200,7 @@ internal static class SkillEndpoints
             await using var owns = new NpgsqlCommand("SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR KEY SHARE", connection, transaction);
             owns.Parameters.AddWithValue("agent", requestingAgent);
             owns.Parameters.AddWithValue("owner", identity.User.Id);
-            if (await owns.ExecuteScalarAsync(ct) is null) return Results.NotFound();
+            if (await owns.ExecuteScalarAsync(ct) is null) return ApiErrors.NotFound("agent");
         }
         var cancelled = new List<RunCancellationMutation>();
         if (delete)
@@ -223,8 +223,19 @@ internal static class SkillEndpoints
             {
                 skillLock.Parameters.AddWithValue("id", skillId);
                 skillLock.Parameters.AddWithValue("owner", identity.User.Id);
-                if (await skillLock.ExecuteScalarAsync(ct) is null) return Results.NotFound();
+                if (await skillLock.ExecuteScalarAsync(ct) is null) return ApiErrors.NotFound("skill");
             }
+            // The runs this deletion stops say why, as those the withdrawal trigger stops do.
+            string? title;
+            await using (var named = new NpgsqlCommand("""
+                SELECT left(r.document->>'title',200) FROM skill_revisions r
+                WHERE r.skill_id=@id AND r.document IS NOT NULL ORDER BY r.revision DESC LIMIT 1;
+                """, connection, transaction))
+            {
+                named.Parameters.AddWithValue("id", skillId);
+                title = await named.ExecuteScalarAsync(ct) as string;
+            }
+            var reason = SkillStore.DeletedSkillStopReason(title);
             // In the run lock order (created_at, id), as the withdrawal trigger and every other multi-run cancellation.
             while (true)
             {
@@ -241,7 +252,7 @@ internal static class SkillEndpoints
                 if (runIds.Count == 0) break;
                 foreach (var run in runIds)
                 {
-                    var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, identity.User.Id, run, ct, suppressAutonomousWakes: true);
+                    var mutation = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, identity.User.Id, run, ct, suppressAutonomousWakes: true, reason: reason);
                     if (mutation is not null) cancelled.Add(mutation);
                 }
             }
@@ -250,7 +261,7 @@ internal static class SkillEndpoints
             : "UPDATE skills SET active_revision=NULL,status='retired',retirement_reason=COALESCE(retirement_reason,'operator') WHERE id=@id AND owner_user_id=@owner";
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("id", skillId);
-        if (await command.ExecuteNonQueryAsync(ct) == 0) return Results.NotFound();
+        if (await command.ExecuteNonQueryAsync(ct) == 0) return ApiErrors.NotFound("skill");
         await transaction.CommitAsync(ct);
         foreach (var mutation in cancelled)
         {

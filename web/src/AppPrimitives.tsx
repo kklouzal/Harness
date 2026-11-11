@@ -19,6 +19,8 @@ import { sessionResourceUrl } from './sessionTransport.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
+import { toolResultSummary } from './toolResultSummary.ts'
+import { viewRouteHash } from './viewRoute.ts'
 import { Icon } from './icons.tsx'
 import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
@@ -232,10 +234,21 @@ export function WorkspaceFrame({
   children: ReactNode
 }) {
   const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  // Only a selection that goes away after the frame is shown moves the pane, once it has stayed away; the first
+  // render already chose the pane, and a pane the user chooses meanwhile (the pane switch, a rail item) is their
+  // choice, which a pending move must not undo.
+  const mounted = useRef(false)
+  const settling = useRef<number | null>(null)
+  const cancelSettling = () => {
+    if (settling.current !== null) window.clearTimeout(settling.current)
+    settling.current = null
+  }
   useEffect(() => {
-    if (!selectionEmpty) return
-    const settled = window.setTimeout(() => setPane('rail'), SELECTION_EMPTY_SETTLE_MS)
-    return () => window.clearTimeout(settled)
+    const first = !mounted.current
+    mounted.current = true
+    if (first || !selectionEmpty) return
+    settling.current = window.setTimeout(() => { settling.current = null; setPane('rail') }, SELECTION_EMPTY_SETTLE_MS)
+    return cancelSettling
   }, [selectionEmpty])
   const [shownRevision, setShownRevision] = useState(contentRevision)
   if (shownRevision !== contentRevision) {
@@ -246,6 +259,7 @@ export function WorkspaceFrame({
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
     if (pane !== 'rail' || !(target instanceof Element) || !target.closest(`.${workspaceClasses.rail}`)) return
+    cancelSettling()
     setPane('content')
     // The activated rail control is about to be hidden; keep focus in the shown pane.
     window.requestAnimationFrame(() => back.current?.focus())
@@ -263,6 +277,7 @@ export function WorkspaceFrame({
       {/* First in the frame so it leads either pane; it stays shown, so focus stays on it. */}
       <div className="workspace-pane-switch">
         <button onClick={() => {
+          cancelSettling()
           if (pane === 'rail') {
             setPane('content')
             return
@@ -405,7 +420,7 @@ const CONFIRM_ARMING_MS = 500
  * Two-step confirmation for a destructive or costly action, kept inline instead of a blocking
  * browser dialog. The first activation arms the button in place (the same element keeps focus and
  * shows Confirm) beside a Cancel, without moving the layout around it; activating it again runs
- * `onConfirm`. Cancel, Escape or a press elsewhere disarms, as does the button becoming disabled. A
+ * `onConfirm`. Cancel, Escape, a press elsewhere or keyboard focus leaving disarms, as does the button becoming disabled. A
  * double-click never confirms. `message` is the Confirm button's tooltip and its screen-reader
  * description, so state anything the user must see before acting in the surrounding view instead.
  *
@@ -436,6 +451,7 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, onCa
   const button = useRef<HTMLButtonElement>(null)
   const wrapper = useRef<HTMLDivElement>(null)
   const armedAt = useRef(0)
+  const pressing = useRef(false)
   const [preparing, setPreparing] = useState(false)
   const restoreFocus = useRef(false)
   if (armed && disabled) setArmed(false)
@@ -452,13 +468,21 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, onCa
   useEffect(() => {
     if (!armed) return
     const pressedElsewhere = (event: PointerEvent) => {
+      pressing.current = true
       const target = event.target as Element | null
       if (wrapper.current?.contains(target)) return
       if (target?.closest('[data-confirm-scope]')?.contains(wrapper.current)) return
       disarm()
     }
+    // A focus change between a press and its release is the press's; any later one is the keyboard's.
+    const released = () => { pressing.current = false }
     document.addEventListener('pointerdown', pressedElsewhere, true)
-    return () => document.removeEventListener('pointerdown', pressedElsewhere, true)
+    for (const type of ['pointerup', 'pointercancel', 'keydown'] as const) document.addEventListener(type, released, true)
+    return () => {
+      pressing.current = false
+      document.removeEventListener('pointerdown', pressedElsewhere, true)
+      for (const type of ['pointerup', 'pointercancel', 'keydown'] as const) document.removeEventListener(type, released, true)
+    }
   }, [armed, disarm])
   const justArmed = (event: MouseEvent<HTMLButtonElement>) => event.timeStamp - armedAt.current < CONFIRM_ARMING_MS
   const arm = () => {
@@ -478,6 +502,13 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, onCa
         }
         // A held key auto-repeats the click; only a fresh press can confirm.
         else if (armed && event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+      }}
+      // Keyboard focus moving to another control disarms, as a press elsewhere does: coming back later, one Enter
+      // must not confirm. A blur during a press is the press's (the listener above has judged it, and it may be
+      // inside the confirm scope); one that names no next control is the window losing focus.
+      onBlur={(event) => {
+        const next = event.relatedTarget instanceof Element ? event.relatedTarget : null
+        if (armed && next && !wrapper.current?.contains(next) && !pressing.current) disarm()
       }}
       ref={wrapper}
     >
@@ -731,6 +762,10 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
     : loaded?.status === 'loaded' ? loaded.value : null
   const diff = useMemo(() => output?.stdout ? fileToolDiff(tool.providerToolName, output.stdout) : null,
     [output?.stdout, tool.providerToolName])
+  // A memory tool's result in words; the raw result stays below it.
+  const summary = useMemo(() => tool.status === 'succeeded' && output?.stdout
+    ? toolResultSummary(tool.providerToolName, tool.command, output.stdout) : null,
+  [output?.stdout, tool.command, tool.providerToolName, tool.status])
   const stdoutPre = (stdout: string) => <KeyboardScrollable as="pre" contentKey={stdout.length} label={stdoutLabel}>
     <strong>{stdoutLabel}</strong>{'\n'}{stdout}</KeyboardScrollable>
 
@@ -742,7 +777,13 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
         {diff && <FileDiffView diff={diff} />}
-        {output?.stdout && (diff
+        {summary && <div className="tool-result-summary">
+          <p>{summary.headline}</p>
+          {summary.items.length > 0 && <ul>{summary.items.map((item, index) => <li key={index}>{item}</li>)}</ul>}
+          {summary.note && <p className="tool-phase-note">{summary.note}</p>}
+          <a href={viewRouteHash('memory-wiki')}>Open Memory Wiki</a> <small>(Memory status there shows the request queue and what curation did)</small>
+        </div>}
+        {output?.stdout && (diff || summary
           ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
           : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
@@ -1066,5 +1107,6 @@ export function attachmentKindLabel(kind: Attachment['kind']): string {
  * zero-height sticky row at the end of the scroller's content, so showing it never changes the transcript's height. */
 export function JumpToLatest({ following, jump }: { following: boolean; jump: () => void }) {
   if (following) return null
-  return <div className="jump-to-latest"><button onClick={jump} type="button">Jump to latest ↓</button></div>
+  // The words leave the layout on phones (styles.css), where a centred pill would cover a card's action; the name stays.
+  return <div className="jump-to-latest"><button onClick={jump} type="button"><span>Jump to latest</span> <span aria-hidden="true">↓</span></button></div>
 }

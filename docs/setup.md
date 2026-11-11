@@ -18,7 +18,7 @@ In Kubernetes, commands reach only DNS and the public Internet unless an Adminis
 
 ## The first Administrator
 
-There is no first-visitor election: the operator creates the first Administrator with the server image, under its ordinary runtime database login, and gets a one-time link valid for an hour.
+There is no first-visitor election: the operator creates the first Administrator with the server image, under its ordinary runtime database login, and gets a one-time link valid for an hour. Until then the sign-in page says that this Harness has no accounts yet and names the command. A refused command says which argument was wrong (the username rule, a target that is not an account ID).
 
 - **A new, empty instance:** `--bootstrap-admin --username <name> [--display-name <name>]`. Refused once any account exists.
 - **An account left `pending` by the multi-user upgrade:** the existing owner keeps its UUID and data. Find it with `SELECT id FROM users` as the migration role, then `--bootstrap-admin --target <uuid> --username <name>`. It keeps the owner's display name unless you add `--display-name`. (Schema version 5 upgrades only from schema version 4; a single-owner database has to pass through earlier releases first.)
@@ -118,7 +118,7 @@ A database cannot detect wholesale rollback using only state rolled back with it
    ```
 4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.
 5. Start Harness. Startup reconciliation lists actual Pods, deletes any no row claims, and proves each restored generation ended before admitting anything.
-6. Sign in again and add each computer again from the Devices page (Add device, then run the new setup file with `--replace`). Each gets a new device UUID.
+6. Sign in again and add each computer again from the Devices page (Add device, then run the new setup file with `--replace`: in a terminal or Command Prompt, type the file's path, a space and `--replace`; opening the file by double-click passes no option). Each gets a new device UUID.
 
 What the fence does (`harness_instance.restore_epoch` advances and `recovery_cutoff` records when):
 

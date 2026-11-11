@@ -8,7 +8,25 @@ import { MAX_TERMINAL_PENDING_BYTES, TerminalInputQueue, terminalStatusText, typ
 import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
 import { PaneError } from './CodingBar.tsx'
+import { decodeExecutionEnvironment, quarantineNotice } from './codingModel.ts'
 import { Icon } from './icons.tsx'
+
+/**
+ * Says when the account's execution environment is quarantined and what an Administrator must do. Read once when the
+ * pane is shown and again when `after` changes (a request the environment refused); nothing is polled.
+ */
+export function ExecutionQuarantineNotice({ after = 0 }: { after?: number }) {
+  const [notice, setNotice] = useState<string | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    api<unknown>('/api/runtime', { signal: controller.signal })
+      .then(value => setNotice(quarantineNotice(decodeExecutionEnvironment(value))))
+      // The notice is an explanation of refusals the pane already shows: without the status there is nothing to add.
+      .catch(() => undefined)
+    return () => controller.abort()
+  }, [after])
+  return notice === null ? null : <p className="coding-notice danger compact" role="alert">{notice}</p>
+}
 
 type TerminalPaneProps = {
   conversationId: string
@@ -35,6 +53,8 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const [busy, setBusy] = useState<'opening' | 'closing' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [attempt, setAttempt] = useState(0)
+  /** Counts refused opens: the quarantine notice reads the environment again after each. */
+  const [refusals, setRefusals] = useState(0)
   const membership = terminals.map(entry => entry.id).join(',')
 
   useEffect(() => {
@@ -75,6 +95,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
       setSelected(view.id)
     } catch (failure) {
       reportStorageFailure(failure)
+      setRefusals(value => value + 1)
       setError(failureText(failure, 'The terminal could not be opened.'))
     } finally {
       setBusy(null)
@@ -123,6 +144,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
         <Icon name="close" />{endedCurrent && !(views ?? []).some(view => view.id === current.id) ? 'Dismiss' : 'Close'}
       </button>}
     </div>
+    <ExecutionQuarantineNotice after={refusals} />
     {error && <PaneError message={error} retry={() => { setError(null); setAttempt(value => value + 1) }} />}
     {views === null && !error && <p className="muted pane-status" role="status">Reading terminals…</p>}
     {views !== null && shown.length === 0 && <div className="coding-terminal-empty">

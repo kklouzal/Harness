@@ -3,6 +3,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { decodeSubagentSettings, subagentLimits, subagentSettingsError, type SubagentLimit, type SubagentSettings } from './subagentSettings.ts'
+import { useReportUnsavedChanges } from './settingsDirty.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 
 const PATH = '/api/settings/subagents'
@@ -31,6 +32,7 @@ export function SubagentSettingsForm() {
     }).finally(() => { if (!controller.signal.aborted) setBusy(false) })
     return () => controller.abort()
   }, [attempt])
+  useReportUnsavedChanges('subagents', draft !== null && saved !== null && JSON.stringify(draft) !== JSON.stringify(draftOf(saved)))
   const invalid = draft ? subagentSettingsError(draft) : null
   // As the runtime form above it: nothing to save or discard until a limit differs from the saved one.
   const dirty = Boolean(draft && saved && subagentLimits.some(limit => draft[limit.key] !== String(saved[limit.key])))
@@ -65,7 +67,7 @@ export function SubagentSettingsForm() {
         {draft ? 'Reload saved limits' : 'Retry'}</button></div>}
       {status && <p className="workspace-success" role="status">{status}</p>}
       {draft && <div className="form-actions"><button disabled={busy || Boolean(invalid) || !dirty} type="submit">{busy ? 'Saving…' : 'Save subagent limits'}</button>
-        <button className="secondary-button" disabled={busy || !dirty} onClick={() => { if (saved) setDraft(draftOf(saved)); setStatus(null); if (!reloadOffered) setError(null) }} type="button">Discard changes</button></div>}
+        <button aria-describedby="subagent-settings-title" className="secondary-button" disabled={busy || !dirty} onClick={() => { if (saved) setDraft(draftOf(saved)); setStatus(null); if (!reloadOffered) setError(null) }} type="button">Discard changes</button></div>}
     </form>
   )
 }

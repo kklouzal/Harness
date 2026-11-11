@@ -114,6 +114,7 @@ builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(
     sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
+builder.Services.AddSingleton<ActiveMemoryCalibrationWakeSignal>();
 builder.Services.AddHostedService<ActiveMemoryCalibrationWorker>();
 builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
@@ -340,7 +341,9 @@ builder.Services.AddSingleton<CronJobWakeSignal>();
 builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddSingleton<RunSteeringCoordinator>();
 builder.Services.AddSingleton<RunSteeringService>();
+builder.Services.AddSingleton<ConversationTurnQueueService>();
 builder.Services.AddSingleton<CronJobStore>();
+builder.Services.AddSingleton<CronDelivery>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
 // Order matters: an offline project's calls are refused before any other policy reads its tree.
@@ -357,11 +360,13 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationServ
 builder.Services.AddHostedService(sp => sp.GetRequiredService<DeviceConfirmationService>());
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<RunCancellationListener>();
+builder.Services.AddHostedService<ConversationDirectoryListener>();
 builder.Services.AddHostedService<SubagentWorker>();
 builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
+builder.Services.AddHostedService<CronDeliveryWorker>();
 // One instance, hosted and resolvable: the test-notification route sends through the worker that owns the push transport.
 builder.Services.AddSingleton<UserNotificationWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<UserNotificationWorker>());
@@ -474,9 +479,13 @@ app.MapGet("/api/runtime", async (IOwnerRuntimes owners, CurrentIdentity identit
     {
         // Public diagnostics explicitly report unavailable; no invented runtime identity.
     }
+    // The owner's environment as the coordinator holds it: a quarantine (its previous Pod's end is not proved) needs an
+    // Administrator, which the web says where commands and terminals are refused for it.
+    var environment = await owners.GetStatusAsync(identity.User.Id, cancellationToken);
     return Results.Ok(new
     {
         server = RuntimeIdentity.Current,
+        environment = new { state = environment.State, reason = environment.ReasonCode, operator_action_required = environment.OperatorActionRequired },
         execution = snapshot?.Runtime,
         execution_status = execution is null ? "stopped" : snapshot is null ? "unavailable" : "available",
         event_journal = snapshot is null ? null : (object)new
@@ -734,6 +743,7 @@ app.MapAccountProviders();
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
 app.MapConversationTurnEdits();
+app.MapConversationTurnQueue();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapProviderOutages();
@@ -742,6 +752,7 @@ app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
+app.MapConversationWakes();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();

@@ -24,7 +24,7 @@ export function AccountSessionBoundary({ controller }: { controller: AccountSess
     </AuthScreenFrame>
   }
   if (capability) return <CapabilityScreen controller={controller} link={capability} />
-  if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} username={suggestedUsername} />
+  if (view.phase === 'signed-out') return <LoginScreen controller={controller} emailRecovery={view.emailRecovery} notice={view.notice} setupRequired={view.setupRequired === true} username={suggestedUsername} />
   return <div className="account-session" hidden={view.suspended}>
     <SignedInApplication controller={controller} key={sessionKey(view.session)} session={view.session} suspended={view.suspended} />
     {reauthentication && !view.suspended && <ReauthenticationDialog cancel={() => controller.dismissReauthentication()} confirmed={() => controller.completeReauthentication()} username={view.session.user.username} />}

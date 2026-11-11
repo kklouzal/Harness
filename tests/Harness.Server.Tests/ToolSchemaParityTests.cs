@@ -109,7 +109,12 @@ public sealed class ToolSchemaParityTests
         [
             """{"action":"create","prompt":"Daily report.","interval_seconds":86400,"max_run_duration_seconds":600,"isolated":true,"one_shot":false}""",
             $$"""{"action":"edit","job_id":"{{Id}}","expected_revision":1,"prompt":"Weekly report."}""",
-            $$"""{"action":"remove","job_id":"{{Id}}","expected_revision":1}"""
+            $$"""{"action":"remove","job_id":"{{Id}}","expected_revision":1}""",
+            """{"action":"create","prompt":"Stand-up reminder.","at":"09:00","days":"weekdays","deliver":true}""",
+            """{"action":"create","prompt":"Run this.","interval_seconds":86400,"one_shot":true,"first_run_at":"2099-01-31T17:00:00Z"}""",
+            $$"""{"action":"pause","job_id":"{{Id}}","expected_revision":1}""",
+            $$"""{"action":"resume","job_id":"{{Id}}","expected_revision":1}""",
+            $$"""{"action":"run_now","job_id":"{{Id}}","expected_revision":1}"""
         ],
         ["yield_until"] =
         [

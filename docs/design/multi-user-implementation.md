@@ -339,7 +339,7 @@ All Settings management routes require Administrator. Keep shared providers, MCP
 | HTTPS, runtime/context defaults, language packs | Instance policy and infrastructure configuration. |
 | Web Search | Instance provider credentials/defaults and permitted service behavior; results remain private to requesting runs. |
 | Global command templates | Instance templates available to authorized conversations; template execution uses the requesting owner's scope. |
-| Deny rules | Instance global rules; private agent/project-specific targets remain within the administrator's own resources. Narrower rules cannot relax global restrictions. |
+| Deny rules | Instance global rules, which Administrators write and every account reads. Each account, whatever its role, manages the rules of its own agents and projects (Account → Rules for a User, Settings → Rules for an Administrator) and tests against the rules that bind it; no account sees another's. Narrower rules cannot relax global restrictions. |
 | Storage governance | Instance policy and aggregate health; per-user private usage is projected through Account without content-bearing global reports. |
 | Notifications/attention | Owner preferences/subscriptions in Account; global delivery configuration remains administrative. |
 | Project GitHub upstream and remote-storage credentials | Existing private Coding features, with section 12's storage admission; independent of provider/MCP management. |

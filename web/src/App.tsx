@@ -24,6 +24,7 @@ import {
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
 import type { AccountSession } from './accountSession.ts'
+import { setCronHistoryOpener } from './cronHistoryLink.ts'
 import { scopedStorage } from './accountStorage.ts'
 import {
   attentionPagePath,
@@ -37,10 +38,11 @@ import {
   toastRepeatsVisibleChat,
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
+import { settingsPaletteSections } from './settingsSections.ts'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
-import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
+import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
   writeWorkspaceNavigation,
@@ -50,6 +52,7 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import { conversationSearchPath, decodeConversationSearch } from './conversationCreation.ts'
 import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import {
@@ -64,6 +67,7 @@ import {
   type ChatModeSelections,
 } from './chatSelection.ts'
 import { decodeAgents, decodeConversations } from './workspaceContracts.ts'
+import { conversationDirectoryStep, createDirectoryRefresher, decodeConversationDirectoryChange, mergeConversationDirectory } from './conversationDirectory.ts'
 import type {
   Agent,
   Conversation,
@@ -95,6 +99,7 @@ import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } fr
 import { FeedbackProvider } from './FeedbackDialog.tsx'
 import { reconcilePushDelivery } from './DesktopNotifications.tsx'
 import { RoleDeniedView } from './RoleDeniedView.tsx'
+import { LeaveGuardContext, useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { LazyView } from './ViewLoading.tsx'
 import { Dialog } from './AppPrimitives.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
@@ -114,20 +119,8 @@ const CommandPalette = lazy(loadCommandPalette)
 
 type SettingsSection = SettingsSectionId
 
-/** Settings destinations in the "Go to" palette, in the order of the Settings rail. */
-const paletteSettingsSections: readonly { section: SettingsSectionId; label: string; keywords: string }[] = [
-  { section: 'connections', label: 'Connections', keywords: 'providers https certificate' },
-  { section: 'accounts', label: 'Accounts', keywords: 'users sign-ins roles audit invitations mail' },
-  { section: 'runtime', label: 'Runtime', keywords: 'context headroom timeouts goal ledger subagents limits' },
-  { section: 'web-search', label: 'Web Search', keywords: 'brave api key' },
-  { section: 'rules', label: 'Rules', keywords: 'deny tool shell path guardrails' },
-  { section: 'commands', label: 'Commands', keywords: 'slash templates' },
-  { section: 'language-packs', label: 'Language packs', keywords: 'language servers toolchains diagnostics' },
-  { section: 'storage', label: 'Storage', keywords: 'retention housekeeping database usage' },
-  { section: 'feedback', label: 'Feedback', keywords: 'review triage overview' },
-  { section: 'channels', label: 'Channel accounts', keywords: 'cloak adapter bot' },
-  { section: 'mcp', label: 'MCP servers', keywords: 'tools remote model context protocol' },
-]
+/** Settings destinations in the "Go to" palette: the Settings rail's own list. */
+const paletteSettingsSections = settingsPaletteSections
 const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
 type SettingsRegistry = SettingsRegistryId
 
@@ -187,9 +180,66 @@ export function App({ session }: { session: AccountSession }) {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [providerOutages, setProviderOutages] = useState<ProviderOutage[] | 'unavailable' | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
+  const [activeView, setActiveViewNow] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
+  // Leaving a view whose form is unmounted when hidden would drop an unsaved draft. Such a form registers a probe
+  // while it is mounted (useLeaveGuard: Devices' SSH host form, Account's profile forms, the Settings section forms);
+  // every way of changing the view (navigation, Go to, Back and Forward, a notification) then asks once with the shared
+  // "Discard unsaved changes?" dialog. Forms that keep their drafts across a view change (Agents, Channel Bindings,
+  // Cron, Chat, Settings' provider and runtime forms) register none.
+  //
+  // The question gates the whole action, not only the change of view: an action that ends in another view (a palette
+  // entry that also creates a conversation, a link that also selects an agent) passes all of its steps to
+  // `whenLeaveAllowed`, so nothing of it has happened if the answer is Keep editing.
+  const leaveGuards = useRef(new Set<() => boolean>())
+  const registerLeaveGuard = useCallback((probe: () => boolean) => {
+    leaveGuards.current.add(probe)
+    return () => { leaveGuards.current.delete(probe) }
+  }, [])
+  const activeViewRef = useRef(activeView)
+  const shownRouteRef = useRef(viewRouteHash(activeView))
+  useLayoutEffect(() => { activeViewRef.current = activeView })
+  const { confirmDiscard: confirmLeave, dialog: leaveDialog } = useDiscardConfirmation()
+  // True while an allowed action runs: the view changes inside it were already answered for.
+  const leaveAllowedRef = useRef(false)
+  /** Back/Forward already moved the address: puts the shown view's address back while a question is open. */
+  const restoreShownRoute = () => {
+    if (window.location.hash !== shownRouteRef.current)
+      window.history.pushState(null, '', window.location.pathname + window.location.search + shownRouteRef.current)
+  }
+  /** Runs `proceed`, an action that ends in `view`: at once, or after Discard when leaving the shown view would drop a draft. */
+  const whenLeaveAllowed = useStableCallback((view: WorkspaceViewId, proceed: () => void) => {
+    const atRisk = !leaveAllowedRef.current && view !== activeViewRef.current && [...leaveGuards.current].some((probe) => probe())
+    if (atRisk) restoreShownRoute()
+    confirmLeave(atRisk, () => {
+      const nested = leaveAllowedRef.current
+      leaveAllowedRef.current = true
+      try { proceed() } finally { leaveAllowedRef.current = nested }
+    })
+  })
+  const setActiveView = useStableCallback((view: WorkspaceViewId) => whenLeaveAllowed(view, () => setActiveViewNow(view)))
+  // A view change removes the old view, and the question about leaving returns focus to a control that may be hidden
+  // by then (the phone menu's row, a rail row behind the pane): focus that fell to <body> goes to the workspace, where
+  // navigation puts it, so the next Tab starts in the view and not at the top of the page. While the next view's code
+  // is still loading, the old view is hidden, not removed, and the browser drops focus from its control only some
+  // time later: a focused control that is no longer rendered counts as lost too, whichever of the two comes first.
+  const leaveQuestionOpen = leaveDialog !== null
+  const focusSettledRef = useRef({ view: activeView, asking: false })
+  useEffect(() => {
+    const before = focusSettledRef.current
+    focusSettledRef.current = { view: activeView, asking: leaveQuestionOpen }
+    if (leaveQuestionOpen || (before.view === activeView && !before.asking)) return
+    // A frame, then a task: until then the browser still names a control that the change has hidden as the focused one.
+    let task = 0
+    const frame = window.requestAnimationFrame(() => {
+      task = window.setTimeout(() => {
+        const focused = document.activeElement
+        if (focused === null || focused === document.body || focused.getClientRects().length === 0) document.getElementById('workspace')?.focus()
+      }, 0)
+    })
+    return () => { window.cancelAnimationFrame(frame); window.clearTimeout(task) }
+  }, [activeView, leaveQuestionOpen])
   const viewRouteSyncedRef = useRef(false)
   const [accountVisited, setAccountVisited] = useState(false)
   if (activeView === 'account' && !accountVisited) setAccountVisited(true)
@@ -222,7 +272,7 @@ export function App({ session }: { session: AccountSession }) {
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
-    initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
+    routeFromHash(window.location.hash)?.settingsSection ?? initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
@@ -290,6 +340,8 @@ export function App({ session }: { session: AccountSession }) {
   // Cron's own agent choice (its rail selector), like the Wiki's: it starts as Chat's agent and never changes it.
   const [cronAgentId, setCronAgentId] = useState<string | null>(null)
   const cronAgent = agents.find((agent) => agent.id === cronAgentId) ?? selectedAgent
+  const [cronCreateRequested, setCronCreateRequested] = useState(false)
+  const clearCronCreateRequest = useCallback(() => setCronCreateRequested(false), [])
   const latestToast = toasts.at(-1)
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const unsentWork = summarizeUnsentWork(
@@ -568,17 +620,52 @@ export function App({ session }: { session: AccountSession }) {
         parsed.kind.startsWith('needs_input') ? 15_000 : 8_000)
       } catch { /* Ignore an invalid transient event. */ }
     }
+    // A conversation created, changed or deleted elsewhere (another tab or device, a command, a channel): the list
+    // on screen follows without the reload that would reset the selection and the composer.
+    const directory = createDirectoryRefresher(async (authoritative, isCurrent) => {
+      const agentId = selectedAgentIdRef.current
+      if (!agentId) return
+      const listGeneration = conversationListGenerationRef.current
+      // A failed background read changes nothing; the next change or reconnect reads again.
+      const items = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`,
+        { signal: controller.signal }), agentId)
+      if (!isCurrent() || controller.signal.aborted || selectedAgentIdRef.current !== agentId
+          || conversationListGenerationRef.current !== listGeneration) return
+      const keep = selectedConversationIdRef.current
+      const { removed, changedProjects } = mergeConversationDirectory(conversationsRef.current, items, { authoritative, keep })
+      setConversations((current) => mergeConversationDirectory(current, items, { authoritative, keep }).conversations)
+      if (removed.length > 0) chatRef.current?.conversationsDeletedElsewhere(agentId, removed)
+      if (changedProjects.length > 0) chatRef.current?.projectConversationsChangedElsewhere(changedProjects)
+    })
+    const consumeConversations = (event: Event) => {
+      const change = decodeConversationDirectoryChange((event as MessageEvent).data)
+      if (!change || controller.signal.aborted) return
+      const step = conversationDirectoryStep(change, selectedAgentIdRef.current)
+      if (step.kind === 'reread') directory.request(step.authoritative)
+      else if (step.kind === 'remove') {
+        // A read in flight may still list the deleted conversation.
+        directory.supersede()
+        chatRef.current?.conversationsDeletedElsewhere(selectedAgentIdRef.current!, [step.conversationId])
+      }
+    }
+    let opened = false
     const stop = openReconnectingEventSource(
       sessionEventSource('/api/notifications/events/v2'),
       (events) => {
         events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
+        events.addEventListener('conversations-changed', consumeConversations)
       },
-      () => undefined,
+      () => {
+        // Changes made while the stream was down were not announced: reread once it is back.
+        if (opened) directory.request(true)
+        opened = true
+      },
       () => undefined,
     )
     return () => {
       controller.abort()
+      directory.stop()
       stop()
     }
   }, [])
@@ -599,17 +686,18 @@ export function App({ session }: { session: AccountSession }) {
     showPage: setAttentionCursor, retry: invalidateAttention,
   }), [attentionCursor, attentionPage, attentionStale, invalidateAttention])
 
-  // Each view change made in the app adds one history entry (the first only
-  // labels the initial entry); Back/Forward re-enter the routed view.
+  // Each view change made in the app, and each Settings section opened, adds one history entry (the first only
+  // labels the initial entry); Back/Forward re-enter the routed view and section.
   useEffect(() => {
-    const hash = viewRouteHash(activeView)
+    const hash = viewRouteHash(activeView, administrator ? settingsSection : null)
+    shownRouteRef.current = hash
     const synced = viewRouteSyncedRef.current
     viewRouteSyncedRef.current = true
     if (window.location.hash === hash) return
     const url = window.location.pathname + window.location.search + hash
     if (synced) window.history.pushState(null, '', url)
     else window.history.replaceState(window.history.state, '', url)
-  }, [activeView])
+  }, [activeView, settingsSection, administrator])
 
   useEffect(() => {
     const receive = (event: MessageEvent) => {
@@ -777,16 +865,19 @@ export function App({ session }: { session: AccountSession }) {
   }
 
   function selectView(view: WorkspaceViewId) {
-    explicitNavigationGenerationRef.current += 1
-    pendingUnsentNavigationRef.current = null
-    setActiveView(view)
-    if (view === 'settings' && administrator) {
-      settingsRef.current?.open()
-      void loadProviders()
-    }
+    whenLeaveAllowed(view, () => {
+      explicitNavigationGenerationRef.current += 1
+      pendingUnsentNavigationRef.current = null
+      setActiveView(view)
+      if (view === 'settings' && administrator) {
+        settingsRef.current?.open()
+        void loadProviders()
+      }
+    })
   }
 
-  function openUnsentWork(conversationId: string, agentId: string | null) {
+  const openUnsentWork = (conversationId: string, agentId: string | null) => whenLeaveAllowed('chat', () => showUnsentWork(conversationId, agentId))
+  function showUnsentWork(conversationId: string, agentId: string | null) {
     if (!agentId || !agents.some((agent) => agent.id === agentId)) return
     const route = safeUnsentRoute(
       { agentId, conversationId },
@@ -827,7 +918,29 @@ export function App({ session }: { session: AccountSession }) {
     }).catch(() => { /* Not a scheduled job's conversation, or unreadable: Chat stays as it is. */ })
   }
 
-  function openChannelConversation(agentId: string, conversationId: string) {
+  // "Open run history" under a scheduled job's result in Chat: the job belongs to the agent whose conversation shows it.
+  useEffect(() => {
+    setCronHistoryOpener(async (jobId) => {
+      const agentId = selectedAgentIdRef.current
+      if (!agentId) return false
+      const navigation = explicitNavigationGenerationRef.current
+      try {
+        const value = await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
+        if (!Array.isArray(value) || !value.some((item) => isRecord(item) && item.id === jobId)) return false
+        if (selectedAgentIdRef.current !== agentId || explicitNavigationGenerationRef.current !== navigation) return true
+        setCronAgentId(agentId)
+        setCronHistory({ jobId, token: Date.now() })
+        setActiveView('cron')
+        return true
+      } catch {
+        return false
+      }
+    })
+    return () => setCronHistoryOpener(null)
+  }, [])
+
+  const openChannelConversation = (agentId: string, conversationId: string) => whenLeaveAllowed('chat', () => showChannelConversation(agentId, conversationId))
+  function showChannelConversation(agentId: string, conversationId: string) {
     if (!agentsRef.current.some((agent) => agent.id === agentId)) {
       if (agentsRef.current.length === 0) {
         initialNotificationRouteRef.current = { agentId, conversationId }
@@ -849,14 +962,18 @@ export function App({ session }: { session: AccountSession }) {
 
   /** Settings → Rules, showing only the rules that apply to one project. */
   function openProjectRules(project: { id: string; name: string }) {
-    selectView('settings')
-    settingsRef.current?.openProjectRules(project)
+    whenLeaveAllowed('settings', () => {
+      selectView('settings')
+      settingsRef.current?.openProjectRules(project)
+    })
   }
 
   /** Settings → Connections, where Managed HTTPS and the companion hostname live. */
   function openHttpsSettings() {
-    setSettingsSection('connections')
-    selectView('settings')
+    whenLeaveAllowed('settings', () => {
+      setSettingsSection('connections')
+      selectView('settings')
+    })
   }
 
   function removeOrphanedUnsentWork(conversationId: string) {
@@ -878,12 +995,18 @@ export function App({ session }: { session: AccountSession }) {
   const stableSelectView = useStableCallback(selectView)
   useEffect(() => {
     const restoreRoutedView = () => {
-      const view = viewFromRouteHash(window.location.hash)
-      if (view) stableSelectView(view)
+      const route = routeFromHash(window.location.hash)
+      if (!route) return
+      const section = route.settingsSection
+      whenLeaveAllowed(route.view, () => {
+        stableSelectView(route.view)
+        // Settings asks about its own unsaved section form; while it does, the address stays on the section shown.
+        if (section && settingsRef.current?.openSection(section) === false) restoreShownRoute()
+      })
     }
     window.addEventListener('popstate', restoreRoutedView)
     return () => window.removeEventListener('popstate', restoreRoutedView)
-  }, [stableSelectView])
+  }, [stableSelectView, whenLeaveAllowed])
   const stableSelectAgent = useStableCallback(selectAgent)
   const stableSelectConversation = useStableCallback(selectConversation)
   const stableSwitchChatMode = useStableCallback(switchChatMode)
@@ -919,21 +1042,29 @@ export function App({ session }: { session: AccountSession }) {
   }, [])
   const paletteDestinations = useMemo((): PaletteDestination[] => {
     if (!paletteOpen) return []
-    // Once the dialog has returned focus to its opener, focus follows the navigation to the workspace.
-    const then = (run: () => void) => () => { run(); window.requestAnimationFrame(() => document.getElementById('workspace')?.focus()) }
+    // Every entry that ends in a view goes through the one question about leaving, as a whole. Once the dialog has
+    // returned focus to its opener, focus follows the navigation to the workspace.
+    const to = (view: WorkspaceViewId, run: () => void) => () => whenLeaveAllowed(view, () => {
+      run()
+      window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
+    })
     return [
-      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: then(() => stableSelectView(view)) })),
+      ...views.map((view): PaletteDestination => ({ id: `view:${view}`, group: 'Views', label: workspaceViews[view].label, run: to(view, () => stableSelectView(view)) })),
+      ...(selectedAgent ? [{ id: 'action:new-conversation', group: 'Actions' as const, label: 'New conversation', detail: selectedAgent.name, keywords: 'chat start create',
+        run: to('chat', () => { stableSelectView('chat'); chatRef.current?.newConversation() }) }] : []),
+      ...(cronAgent ? [{ id: 'action:add-cron-job', group: 'Actions' as const, label: 'Add cron job', detail: cronAgent.name, keywords: 'schedule create new',
+        run: to('cron', () => { setCronCreateRequested(true); stableSelectView('cron') }) }] : []),
       ...conversations.filter((conversation) => conversation.parentConversationId === null).map((conversation): PaletteDestination => ({
         id: `conversation:${conversation.id}`, group: 'Conversations', label: conversation.title, detail: selectedAgent?.name ?? '',
         keywords: conversation.projectId ? 'coding' : 'chat',
-        run: then(() => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
+        run: to('chat', () => { stableSelectView('chat'); stableSelectConversation(conversation.id) }),
       })),
       ...agents.map((agent): PaletteDestination => ({ id: `agent:${agent.id}`, group: 'Agents', label: agent.name, detail: agent.id === selectedAgentId ? 'Current agent' : 'Switch Chat to this agent',
-        run: then(() => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
+        run: to('chat', () => { stableSelectView('chat'); stableSelectAgent(agent.id) }) })),
       ...(administrator ? paletteSettingsSections.map(({ section, label, keywords }): PaletteDestination => ({ id: `settings:${section}`, group: 'Settings', label, detail: 'Settings', keywords,
-        run: then(() => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
+        run: to('settings', () => { stableSelectView('settings'); settingsRef.current?.openSection(section) }) })) : []),
       { id: 'help:shortcuts', group: 'Help', label: 'Keyboard shortcuts', detail: 'Help', keywords: 'keys hotkeys',
-        run: then(() => {
+        run: to('help', () => {
           stableSelectView('help')
           // Help loads on first use: wait (about two seconds at most) for the section before scrolling to it.
           let frames = 0
@@ -945,7 +1076,16 @@ export function App({ session }: { session: AccountSession }) {
           window.requestAnimationFrame(reveal)
         }) },
     ]
-  }, [paletteOpen, views, conversations, agents, selectedAgent?.name, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent])
+  }, [paletteOpen, views, conversations, agents, selectedAgent, cronAgent, selectedAgentId, administrator, stableSelectView, stableSelectConversation, stableSelectAgent, whenLeaveAllowed])
+  // Titles of every agent's conversations, from the server; the palette adds what the current agent's list lacks.
+  const searchPaletteConversations = useCallback(async (text: string, signal: AbortSignal): Promise<PaletteDestination[]> =>
+    decodeConversationSearch(await api<unknown>(conversationSearchPath(text), { signal })).map((hit) => ({
+      id: `conversation:${hit.id}`, group: 'Conversations', label: hit.title, detail: hit.agentName, keywords: hit.projectId ? 'coding' : 'chat',
+      run: () => whenLeaveAllowed('chat', () => {
+        stableOpenChannelConversation(hit.agentId, hit.id)
+        window.requestAnimationFrame(() => document.getElementById('workspace')?.focus())
+      }),
+    })), [stableOpenChannelConversation, whenLeaveAllowed])
   const openToast = useCallback((notification: HarnessNotification) => {
     stableOpenChannelConversation(notification.agentId, notification.conversationId)
     setToasts((current) => current.filter((item) => item.id !== notification.id))
@@ -967,6 +1107,7 @@ export function App({ session }: { session: AccountSession }) {
 
   return (
     <FeedbackProvider administrator={administrator}>
+    <LeaveGuardContext value={registerLeaveGuard}>
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
       {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&
@@ -987,8 +1128,9 @@ export function App({ session }: { session: AccountSession }) {
         paletteShortcut={paletteShortcutLabel(applePlatform)}
         views={views}
       />
+      {leaveDialog}
       {paletteOpen && <LazyView label="Go to" wrap={(content) => <Dialog onClose={closePalette} size="small" title="Go to">{content}</Dialog>}>
-        <CommandPalette destinations={paletteDestinations} onClose={closePalette} shortcut={paletteShortcutLabel(applePlatform)} />
+        <CommandPalette destinations={paletteDestinations} onClose={closePalette} searchConversations={searchPaletteConversations} shortcut={paletteShortcutLabel(applePlatform)} />
       </LazyView>}
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">
         {latestToastCopy ? `${latestToastCopy.title}. ${latestToastCopy.body}` : ''}
@@ -1028,6 +1170,8 @@ export function App({ session }: { session: AccountSession }) {
               providers={providers}
               request={api}
               onHistoryShown={clearCronHistory}
+              createRequested={cronCreateRequested}
+              onCreateHandled={clearCronCreateRequest}
               showHistory={cronHistory}
             />
           </LazyView>
@@ -1124,6 +1268,7 @@ export function App({ session }: { session: AccountSession }) {
       )}
       </main>
     </div>
+    </LeaveGuardContext>
     </FeedbackProvider>
   )
 }

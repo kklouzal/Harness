@@ -161,6 +161,10 @@ internal static class AttachmentEndpoints
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND message_id IS NULL AND {AttachmentProvenance.WebStaged}
+              -- A file a queued message holds is that message's (ConversationTurnQueueService), not the composer's.
+              AND NOT EXISTS (SELECT 1 FROM run_steering_requests held
+                  WHERE held.conversation_id=@conversation AND held.owner_user_id=@owner AND held.disposition='queued'
+                    AND held.delivery_status='pending' AND message_attachments.id = ANY(held.attachment_ids))
             ORDER BY created_at, id;
             """;
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, cancellationToken);
@@ -170,7 +174,7 @@ internal static class AttachmentEndpoints
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
-        if (!reader.GetBoolean(0)) return Results.NotFound();
+        if (!reader.GetBoolean(0)) return ApiErrors.NotFound("conversation");
         await reader.NextResultAsync(cancellationToken);
         var result = new List<AttachmentMetadata>();
         while (await reader.ReadAsync(cancellationToken)) result.Add(AttachmentMetadata.Read(reader));
@@ -240,7 +244,7 @@ internal static class AttachmentEndpoints
                 {
                     error = $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}."
                 }, statusCode: StatusCodes.Status413PayloadTooLarge),
-                _ => Results.NotFound()
+                _ => ApiErrors.NotFound("conversation")
             };
         }
         catch (AttachmentPublicationUnconfirmedException failure)
@@ -279,7 +283,7 @@ internal static class AttachmentEndpoints
                 {
                     error = "Missing-copy confirmation applies only to an already retired attachment."
                 }),
-                _ => Results.NotFound()
+                _ => ApiErrors.NotFound("attachment")
             };
         }
         catch (AttachmentRetirementCleanupException failure)

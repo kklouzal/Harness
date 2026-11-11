@@ -24,9 +24,53 @@ using Npgsql;
 // acceptance, boundary delivery and the terminal transition: a request either
 // commits before the transition (and is delivered or promoted) or observes the
 // terminal run and is refused, for the client to send as a new turn.
+//
+// The same store holds the conversation's message queue (ConversationTurnQueue.cs): a pending 'queued' row is a
+// message kept for when the run has ended, as a turn of its own. The run worker never delivers it at a boundary;
+// the same deferred trigger promotes it (QueueSchemaSql).
 internal static class RunSteeringStore
 {
     internal const string Addition = "\n\n[User steering follow-up]\n";
+
+    /// <summary>What the conversation snapshot shows of steering that was accepted and not yet delivered: the run it
+    /// waits on, how many requests wait, and the newest of them (at most <see cref="PendingShown"/>, in acceptance
+    /// order), each with the start of its text.</summary>
+    internal sealed record PendingSteering(Guid RunId, int Count, IReadOnlyList<PendingSteeringRequest> Requests);
+
+    internal sealed record PendingSteeringRequest(Guid Id, string RequestId, string Preview, DateTime AcceptedAt);
+
+    internal const int PendingShown = 8;
+    internal const int PendingPreviewCharacters = 200;
+
+    /// <summary>The pending boundary requests of the conversation's active run; null when none waits. A request whose
+    /// run has ended is no longer pending here: that transition's commit made it the next turn.</summary>
+    internal static async Task<PendingSteering?> ReadPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT s.id, s.run_id, s.request_id, left(s.content, {PendingPreviewCharacters}), s.created_at, count(*) OVER ()
+            FROM run_steering_requests s
+            JOIN runs r ON r.id=s.run_id AND r.status IN ('queued','running')
+            WHERE s.conversation_id=@conversation AND s.owner_user_id=@owner
+              AND s.disposition='boundary' AND s.delivery_status='pending'
+            ORDER BY s.created_at DESC, s.id DESC LIMIT {PendingShown};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var requests = new List<PendingSteeringRequest>();
+        Guid run = default;
+        var count = 0;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            run = reader.GetGuid(1);
+            count = checked((int)reader.GetInt64(5));
+            requests.Add(new(reader.GetGuid(0), reader.GetString(2), reader.GetString(3), reader.GetDateTime(4)));
+        }
+        if (requests.Count == 0) return null;
+        requests.Reverse();
+        return new(run, count, requests);
+    }
 
     internal const string SchemaSql = """
         ALTER TABLE run_steering_requests ADD COLUMN IF NOT EXISTS promoted_run_id uuid;
@@ -59,6 +103,18 @@ internal static class RunSteeringStore
             ON run_steering_requests (run_id, created_at, id)
             WHERE disposition='boundary' AND delivery_status='pending';
 
+        """ + SchemaTwentyPromotionSql + """
+        DROP TRIGGER IF EXISTS runs_promote_pending_steering ON runs;
+        CREATE CONSTRAINT TRIGGER runs_promote_pending_steering
+            AFTER UPDATE OF status ON runs DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW
+            WHEN (OLD.status IN ('queued','running') AND NEW.status NOT IN ('queued','running'))
+            EXECUTE FUNCTION promote_pending_run_steering();
+        """;
+
+    // The promotion function as schemas up to 20 had it (steering only). Schema 21 replaces it (QueueSchemaSql below, which
+    // runs later in every migration); this text stays as the source of the down step (QueueDownSql).
+    internal const string SchemaTwentyPromotionSql = """
         CREATE OR REPLACE FUNCTION promote_pending_run_steering() RETURNS trigger AS $function$
         DECLARE
             ended record;
@@ -142,13 +198,204 @@ internal static class RunSteeringStore
             RETURN NULL;
         END
         $function$ LANGUAGE plpgsql;
-        DROP TRIGGER IF EXISTS runs_promote_pending_steering ON runs;
-        CREATE CONSTRAINT TRIGGER runs_promote_pending_steering
-            AFTER UPDATE OF status ON runs DEFERRABLE INITIALLY DEFERRED
-            FOR EACH ROW
-            WHEN (OLD.status IN ('queued','running') AND NEW.status NOT IN ('queued','running'))
-            EXECUTE FUNCTION promote_pending_run_steering();
         """;
+
+
+    // Schema 21: the server-side message queue (ConversationTurnQueue.cs). A queued message is a pending row with
+    // disposition 'queued': held until its run ends, never delivered at a boundary. The promotion function gains its
+    // second mode: pending steering still forms the next turn first; otherwise the first queued row becomes the next
+    // run and message (its staged files bound to that message, those removed meanwhile left out), and every later
+    // queued row moves to that run and waits for its end, so each entry is one turn, in acceptance order.
+    //
+    // The queue is held while the conversation waits for the person:
+    // - An open question (pending_user_questions). A queued message was written before the question existed, so it
+    //   neither answers nor removes it: nothing is promoted while the conversation has one. The rows stay pending on
+    //   the ended run. The question's removal (answered, dismissed, or superseded by a turn) fires the same function
+    //   through pending_user_questions_release_turn_queue, in that commit: with a turn now active (the answer) the
+    //   rows move to it and follow its end; with none the first row becomes the next turn.
+    // - harness.hold_turn_queue = 'on' in the ending transaction (ConversationTurnQueueService.StopAndHoldAsync, for
+    //   a deletion that must stop the run first): the rows stay for the deletion to discard, or, if it is refused,
+    //   for the person.
+    // So the function serves the conversation, not one run: at every run end and question removal it takes each ended
+    // run that still has pending rows, oldest waiting row first. Rows held with no question open are sent by the
+    // next such event, which in practice is the end of the next turn.
+    internal const string HoldSetting = "harness.hold_turn_queue";
+
+    internal const string QueueSchemaSql = """
+        ALTER TABLE run_steering_requests ADD COLUMN IF NOT EXISTS attachment_ids uuid[] NOT NULL DEFAULT '{}';
+        DO $run_queue$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='run_steering_requests'::regclass
+                  AND conname='run_steering_requests_disposition_check'
+                  AND pg_get_constraintdef(oid) LIKE '%queued%') THEN
+                ALTER TABLE run_steering_requests
+                    DROP CONSTRAINT IF EXISTS run_steering_requests_disposition_check;
+                ALTER TABLE run_steering_requests ADD CONSTRAINT run_steering_requests_disposition_check
+                    CHECK (disposition IN ('steer','restart','boundary','next_turn','queued'));
+            END IF;
+        END $run_queue$;
+        CREATE INDEX IF NOT EXISTS run_steering_requests_pending_queue_idx
+            ON run_steering_requests (run_id, created_at, id)
+            WHERE disposition='queued' AND delivery_status='pending';
+
+        CREATE OR REPLACE FUNCTION promote_pending_run_steering() RETURNS trigger AS $function$
+        DECLARE
+            target_conversation uuid;
+            ended record;
+            pending record;
+            active_run uuid;
+            active_takes_queue boolean;
+            owner_run uuid;
+            same_content boolean;
+            request_taken boolean;
+            next_run uuid;
+            next_message uuid;
+        BEGIN
+            -- A deletion that stops the run first keeps what waits behind it unsent.
+            IF current_setting('harness.hold_turn_queue', true) = 'on' THEN RETURN NULL; END IF;
+            IF TG_TABLE_NAME = 'runs' THEN
+                -- Deferred to commit: re-read the final row, which may since have been
+                -- deleted with its conversation (cascading these requests too).
+                SELECT conversation_id INTO target_conversation
+                FROM runs WHERE id=NEW.id AND status NOT IN ('queued','running');
+            ELSE
+                -- A question was removed (pending_user_questions_release_turn_queue).
+                target_conversation := OLD.conversation_id;
+            END IF;
+            IF target_conversation IS NULL THEN RETURN NULL; END IF;
+            -- The run that just ended, and any ended run whose queue was held. Each run's row lock orders this with
+            -- a message that joins a held queue (ConversationTurnQueueService).
+            FOR ended IN
+                SELECT r.id, r.owner_user_id, r.conversation_id, r.execution_scope_id
+                FROM runs r
+                JOIN (SELECT run_id, min(created_at) AS first_waiting FROM run_steering_requests
+                      WHERE conversation_id=target_conversation AND delivery_status='pending'
+                        AND disposition IN ('boundary','queued')
+                      GROUP BY run_id) waiting ON waiting.run_id=r.id
+                WHERE r.status NOT IN ('queued','running')
+                ORDER BY waiting.first_waiting, r.id
+                FOR UPDATE OF r
+            LOOP
+                next_run := NULL;
+                next_message := NULL;
+                -- The ended run held the conversation's single active slot, and other
+                -- writers saw it active until this commit, so normally none exists.
+                -- A run that is active anyway (the answer to a question whose removal
+                -- released a held queue; defensively, any other) takes the requests at
+                -- its own boundary or end instead of failing this transaction. A queued
+                -- message joins only a run an ordinary turn can follow, as at acceptance;
+                -- behind any other it stays where it is until that run has ended.
+                SELECT active.id, COALESCE(scope.kind='ordinary', FALSE)
+                           AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=active.id)
+                INTO active_run, active_takes_queue
+                FROM runs active LEFT JOIN execution_scopes scope ON scope.id=active.execution_scope_id
+                WHERE active.conversation_id=ended.conversation_id AND active.status IN ('queued','running')
+                  AND active.id<>ended.id;
+                -- Steering was meant for the ended run and goes first; queued messages follow, each in acceptance order.
+                FOR pending IN
+                    SELECT id, request_id, content, disposition, attachment_ids FROM run_steering_requests
+                    WHERE run_id=ended.id AND disposition IN ('boundary','queued') AND delivery_status='pending'
+                    ORDER BY (disposition='queued'), created_at, id FOR UPDATE
+                LOOP
+                    -- A client that already sent this request as an ordinary turn owns it.
+                    -- The same ID with other content cannot claim it; the new turn then
+                    -- carries no request ID rather than collide with that turn's.
+                    SELECT id, request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(pending.content, 'UTF8'))
+                    INTO owner_run, same_content FROM runs
+                    WHERE owner_user_id=ended.owner_user_id AND conversation_id=ended.conversation_id
+                      AND request_id=pending.request_id;
+                    request_taken := owner_run IS NOT NULL;
+                    IF NOT COALESCE(same_content, FALSE) THEN owner_run := NULL; END IF;
+                    IF owner_run IS NULL AND active_run IS NOT NULL THEN
+                        IF pending.disposition='queued' AND NOT active_takes_queue THEN CONTINUE; END IF;
+                        UPDATE run_steering_requests moved SET run_id=active_run
+                        WHERE moved.id=pending.id AND NOT EXISTS (SELECT 1 FROM run_steering_requests taken
+                            WHERE taken.run_id=active_run AND taken.request_id=pending.request_id);
+                        CONTINUE;
+                    END IF;
+                    IF owner_run IS NULL AND next_run IS NULL THEN
+                        -- Held: the conversation waits for the person's answer. Only queued rows are left here
+                        -- (steering is ordered first and, like any turn, supersedes the question).
+                        IF pending.disposition='queued' AND EXISTS (SELECT 1 FROM pending_user_questions question
+                                WHERE question.conversation_id=ended.conversation_id) THEN
+                            EXIT;
+                        END IF;
+                        next_run := gen_random_uuid();
+                        next_message := gen_random_uuid();
+                        -- Acceptance admits only ordinary-scope, non-scheduled runs.
+                        INSERT INTO runs (id, owner_user_id, conversation_id, request_id,
+                            request_content_sha256, execution_scope_id, status)
+                        VALUES (next_run, ended.owner_user_id, ended.conversation_id,
+                            CASE WHEN request_taken THEN NULL ELSE pending.request_id END,
+                            CASE WHEN request_taken THEN NULL ELSE sha256(convert_to(pending.content, 'UTF8')) END,
+                            ended.execution_scope_id, 'queued');
+                        INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        VALUES (next_message, ended.owner_user_id, ended.conversation_id, next_run, 0, 'user',
+                            pending.content);
+                        -- A queued message takes its staged files, as an admitted turn does
+                        -- (ConversationTurnAdmissionService); one removed since is left out.
+                        UPDATE message_attachments attachment
+                        SET message_id=next_message, ordinal=kept.ordinal, attached_at=clock_timestamp()
+                        FROM (SELECT staged.id, (row_number() OVER (ORDER BY listed.position))::integer - 1 AS ordinal
+                              FROM unnest(pending.attachment_ids) WITH ORDINALITY listed(id, position)
+                              JOIN message_attachments staged ON staged.id=listed.id
+                              WHERE staged.owner_user_id=ended.owner_user_id
+                                AND staged.conversation_id=ended.conversation_id AND staged.message_id IS NULL
+                                AND staged.source_tool_execution_id IS NULL
+                                AND staged.source_channel_event_id IS NULL) kept
+                        WHERE attachment.id=kept.id AND attachment.message_id IS NULL;
+                        -- Like any admitted turn, steering that forms the next turn supersedes an open question.
+                        WITH cleared AS (
+                            DELETE FROM pending_user_questions question
+                            WHERE question.owner_user_id=ended.owner_user_id
+                              AND question.conversation_id=ended.conversation_id
+                              AND EXISTS (SELECT 1 FROM runs asking WHERE asking.id=question.run_id
+                                  AND asking.execution_scope_id=ended.execution_scope_id)
+                            RETURNING tool_execution_id
+                        )
+                        DELETE FROM user_notification_events event USING cleared
+                        WHERE event.owner_user_id=ended.owner_user_id
+                          AND event.question_execution_id=cleared.tool_execution_id;
+                        owner_run := next_run;
+                    ELSIF owner_run IS NULL AND pending.disposition='queued' THEN
+                        -- One turn per queued message: it waits for the end of the turn just formed.
+                        UPDATE run_steering_requests SET run_id=next_run WHERE id=pending.id;
+                        CONTINUE;
+                    ELSIF owner_run IS NULL THEN
+                        PERFORM set_config('harness.input_origin', 'user_steering', true);
+                        PERFORM set_config('harness.input_receipt', pending.request_id, true);
+                        UPDATE messages SET content=content || E'\n\n[User steering follow-up]\n' || pending.content
+                        WHERE id=next_message;
+                        owner_run := next_run;
+                    END IF;
+                    UPDATE run_steering_requests
+                    SET disposition='next_turn', delivery_status='delivered',
+                        delivered_at=clock_timestamp(), promoted_run_id=owner_run
+                    WHERE id=pending.id;
+                END LOOP;
+            END LOOP;
+            RETURN NULL;
+        END
+        $function$ LANGUAGE plpgsql;
+
+        DROP TRIGGER IF EXISTS pending_user_questions_release_turn_queue ON pending_user_questions;
+        CREATE CONSTRAINT TRIGGER pending_user_questions_release_turn_queue
+            AFTER DELETE ON pending_user_questions DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW EXECUTE FUNCTION promote_pending_run_steering();
+        """;
+
+    // Schema 21's down step for the queue: messages still queued are deleted (schema 20 has nowhere to keep them), then
+    // the question trigger, the index, the column, the check and the promotion function are as schema 20 left them.
+    internal const string QueueDownSql = """
+        DELETE FROM run_steering_requests WHERE disposition='queued';
+        DROP TRIGGER pending_user_questions_release_turn_queue ON pending_user_questions;
+        DROP INDEX run_steering_requests_pending_queue_idx;
+        ALTER TABLE run_steering_requests DROP COLUMN attachment_ids;
+        ALTER TABLE run_steering_requests DROP CONSTRAINT run_steering_requests_disposition_check;
+        ALTER TABLE run_steering_requests ADD CONSTRAINT run_steering_requests_disposition_check
+            CHECK (disposition IN ('steer','restart','boundary','next_turn'));
+
+        """ + SchemaTwentyPromotionSql;
 
     // FirstReceipt names the first append (conversation_input_appends.receipt), where an active memory note goes.
     internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion, string FirstReceipt = "");

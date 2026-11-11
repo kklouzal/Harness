@@ -113,6 +113,12 @@ function fixture() {
     teamMessages: {},
     /** Conversation -> its isolated subagents' parked branches (GET .../coding `parkedBranches`); merges and deletes by member. */
     parked: {}, parkedMerges: [], parkedDeletes: [],
+    /** Conversation -> the paths its next sync (POST .../coding/sync) conflicts in; none: the sync is clean. */
+    syncConflicts: {},
+    /** While set, every sync is refused (409) with this text. */
+    syncRefusal: null,
+    /** While true, a milestone save (POST .../checkpoints) finds nothing uncommitted. */
+    milestoneNothing: false,
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
     problems: {},
   }
@@ -397,7 +403,7 @@ async function route(state, request) {
   if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
   if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
   if (p === '/api/account/remote-roots') return json({ roots: state.remoteRoots })
-  if (p === '/api/rules') return json({ parser: { available: true, error: null }, knownTools: ['exec', 'file_edit'], rules: [
+  if (p === '/api/rules') return json({ canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['exec', 'file_edit'], rules: [
     { id: uuid(91), scope: 'global', projectId: null, agentId: null, kind: 'shell', effect: 'deny', access: null, pattern: 'git push --force *',
       note: 'No force pushes.', enabled: true, position: 1, defaultKey: 'force-push', source: 'settings', revision: 1, createdAt: stamp(0), updatedAt: stamp(0), validationError: null },
     { id: uuid(92), scope: 'project', projectId: p1, agentId: null, kind: 'path', effect: 'deny', access: 'write', pattern: 'deploy/**',
@@ -415,7 +421,11 @@ async function route(state, request) {
   // An agent's scheduled jobs (CronJobsView); their conversations are never in the agent's conversation list.
   const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
   if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
+  // Run history's list of runs with what became of each result: none recorded here.
+  if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(p) && method === 'GET') return json({ items: [] })
   if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
+  // The timer a conversation waits on after yield_until (Chat's "Paused until …" notice): none here.
+  if (/^\/api\/conversations\/[^/]+\/pending-wake$/.test(p)) return json({ wake: null })
 
 
   // Coding projects.
@@ -471,13 +481,19 @@ async function route(state, request) {
     // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
     if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
     if (!tail && method === 'DELETE') {
+      // A failure of the project's own deletion that no pre-check can know (a share that would not unmount).
+      if (state.projectDeleteFailures?.[id]) return json({ error: state.projectDeleteFailures[id] }, 503)
       if (state.projectRefusals[id]) return json({ error: state.projectRefusals[id] }, 409)
       const left = state.projectConversations[id].length
       if (left > 0) return json({ error: `The project still has ${left} conversation(s); delete them first (their deletion settles their commands and browsers).` }, 409)
       state.projects = state.projects.filter(item => item.id !== id)
       return { status: 204 }
     }
-    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
+    if (tail === 'conversations' && method === 'GET') {
+      // A slow list read: what the page shows before it arrives is its own state.
+      if (state.conversationListDelayMs) await new Promise(resolve => setTimeout(resolve, state.conversationListDelayMs))
+      return json(state.projectConversations[id].map(item => listRow(state, item)))
+    }
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
@@ -543,6 +559,8 @@ async function route(state, request) {
   }
 
   // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
+  // The caller's execution environment (the Terminal and Runtime panes read it to explain a quarantine).
+  if (p === '/api/runtime') return json({ environment: state.environment ?? { state: 'ready', reason: null, operator_action_required: false } })
   if (p === '/api/commands') return json({ commands: [
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
       kind: 'control', aliases: [], path: null, mcp: null },
@@ -569,7 +587,7 @@ async function route(state, request) {
     if (tail === 'mcp' && method === 'GET') {
       const child = Object.values(childConversations).includes(id)
       return json({ readOnly: child, totals: { enabledTools: 1, tokenEstimate: 900 }, servers: [{ serverId: uuid(201), name: 'github',
-        status: 'connected', lastError: null, enabled: true, capabilities: { prompts: false, resources: false, completions: false }, offerPrompts: true,
+        status: 'connected', lastError: null, enabled: true, capabilities: { prompts: false, resources: false, completions: false }, offerPrompts: true, credentialMode: 'shared', ownCredential: null,
         tools: [{ name: 'search_issues', kind: 'tool', harnessName: 'github__search_issues', title: 'Search issues',
           description: 'Searches issues.', enabled: true, readOnly: true, tokenEstimate: 900, pending: false, unavailableReason: null }] }] })
     }
@@ -581,8 +599,8 @@ async function route(state, request) {
     }
     const entry = Object.values(state.projectConversations).flat().find(item => item.conversationId === id)
     const offline = entry && shareOffline(state, entry.projectId)
-    if (offline && (['diff', 'rewind', 'rewind/redo'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
-      || (tail === 'pull-request' && method === 'POST') || (tail === 'terminals' && method === 'POST'))) {
+    if (offline && (['diff', 'rewind', 'rewind/redo', 'coding/sync'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
+      || (['pull-request', 'terminals', 'checkpoints'].includes(tail) && method === 'POST'))) {
       if (method !== 'GET') body()
       return offlineRefusal(state, entry.projectId)
     }
@@ -629,6 +647,20 @@ async function route(state, request) {
         return { status: 204 }
       }
     }
+    // The user's own sync (CodingService.SyncWithBaseAsync): conflicts change nothing; a clean one records a sync
+    // checkpoint without a run and the branch is no longer behind.
+    if (tail === 'coding/sync') {
+      state.bodies.push({ method, path: p, body: null })
+      const conflicts = state.syncConflicts[id]
+      if (state.syncRefusal) return json({ error: state.syncRefusal }, 409)
+      if (conflicts) return json({ error: `Syncing with main conflicts in ${conflicts.length} ${conflicts.length === 1 ? 'file' : 'files'}; nothing was changed. Ask the agent to sync: it resolves the conflicts in a turn.`,
+        code: 'sync_conflicts', conflicts }, 409)
+      const counts = state.counts[id] ?? { ahead: 0, behind: 0 }
+      if (counts.behind === 0) return json({ status: 'up_to_date', ahead: counts.ahead, behind: 0 })
+      state.counts[id] = { ahead: counts.ahead, behind: 0 }
+      state.checkpoints[id].unshift(checkpoint(state.checkpoints[id][0].sequence + 1, 'sync', null, 'Synced with main', 46, 0, 0, 0))
+      return json({ status: 'synced', ahead: counts.ahead, behind: 0 })
+    }
     if (tail === 'coding/mode') {
       const request = body()
       const buildTerminals = (state.terminals[id] ?? []).filter(item => item.mode === 'build')
@@ -671,6 +703,14 @@ async function route(state, request) {
       if (!view?.applies) return json({ error: 'No installed language pack applies to this project.', code: 'no_language_pack' }, 409)
       if (view.activity === 'idle') view.activity = 'queued'
       return json({ activity: view.activity }, 202)
+    }
+    // The user's milestone (CodingService.SaveUserMilestoneAsync): a milestone checkpoint without a run, or nothing to save.
+    if (tail === 'checkpoints' && method === 'POST') {
+      const request = body()
+      if (state.milestoneNothing) return json({ status: 'no_changes', checkpoint: null, note: 'Nothing changed since the last commit.' })
+      const item = checkpoint(state.checkpoints[id][0].sequence + 1, 'milestone', null, request.label, 48, 2, 6, 1)
+      state.checkpoints[id].unshift(item)
+      return json({ status: 'saved', checkpoint: item, note: null })
     }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
@@ -846,6 +886,21 @@ try {
       assert.deepEqual(await rail.getByRole('list', { name: 'Projects' }).evaluate(list => [...list.children].map(child => child.getAttribute('role'))),
         state.projects.map(() => 'listitem'))
     })
+    await check('Show finished hides merged conversations, says how many, remembers the choice and brings them back', async () => {
+      const titles = () => rail.locator('.coding-row strong').allTextContents()
+      const filter = rail.getByRole('checkbox', { name: 'Show finished' })
+      assert.equal(await filter.isChecked(), true, 'everything is shown until the user hides finished conversations')
+      await filter.uncheck()
+      assert.deepEqual(await titles(), ['Add the coding UI', 'Explore the parser'])
+      const hidden = rail.getByRole('button', { name: '1 finished hidden' })
+      await hidden.waitFor()
+      // The project's count keeps the total, and the choice is stored for this account in this browser.
+      assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).locator('.count-badge').textContent(), '3')
+      assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter(key => key.endsWith(':coding-rail.show-finished.v1')).map(key => localStorage.getItem(key))), ['false'])
+      await hidden.click()
+      assert.deepEqual(await titles(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
+      assert.equal(await filter.isChecked(), true)
+    })
     await check('a project is created from a copy of an agent workspace', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
       const dialog = page.getByRole('dialog', { name: 'New project' })
@@ -881,7 +936,8 @@ try {
     await check('a coding conversation header carries the MCP control beside Provider, Model and Thinking', async () => {
       const control = page.locator('.conversation-mcp-button')
       await control.getByText('1 tool · ~900 tokens').waitFor()
-      assert.equal(await control.evaluate(element => element.previousElementSibling?.getAttribute('for')), 'conversation-thinking')
+      // The control follows the selection controls (which share a wrapper), Thinking last among them.
+      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-thinking')
     })
     await check('a project is cloned from GitHub with a write-only token', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -1147,10 +1203,21 @@ try {
     })
     await check('deleting again finishes: the remaining conversations in order, then the project', async () => {
       delete state.deleteRefusals[c2]
+      // The project's own deletion fails once after its conversations are gone: the dialog says exactly what is left,
+      // and the plain delete finishes it.
+      state.projectDeleteFailures = { [p1]: 'The share is busy and could not be unmounted.' }
+      // The list read that follows is slow: the rows leave the rail with the message, not with that read.
+      state.conversationListDelayMs = 400
       await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).click()
       await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.getByRole('alert').getByText('All 2 conversations were deleted, but the project itself was not: The share is busy and could not be unmounted. Nothing else is lost; Delete project again finishes it.').waitFor()
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), [])
+      state.conversationListDelayMs = 0
+      state.projectDeleteFailures = {}
+      await dialog.getByRole('button', { name: 'Delete project', exact: true }).click()
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
       await dialog.waitFor({ state: 'detached' })
-      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`])
+      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`, `/api/projects/${p1}`])
       await rail.getByText('Project “Harness web” deleted.').waitFor()
       assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).count(), 0)
       await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
@@ -1166,7 +1233,7 @@ try {
       assert.equal(await scratch.getByText(/This also deletes/).count(), 0)
       await scratch.getByRole('button', { name: 'Confirm delete' }).click()
       await scratch.getByRole('alert').getByText(state.projectRefusals[p2]).waitFor()
-      assert.deepEqual(deletes().slice(5), [`/api/projects/${p2}`])
+      assert.deepEqual(deletes().slice(6), [`/api/projects/${p2}`])
       await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
     })
     await check('delete project: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
@@ -1208,6 +1275,184 @@ try {
     await context.close()
   })
 
+  // 2s. The user's own sync (docs/coding.md): a confirmation first; a conflicting sync changes nothing, lists the files
+  // and hands over to the agent; a clean one is reported and the control leaves with the branch no longer behind; while
+  // a turn runs the control is disabled and says why.
+  sections.add(async () => {
+    const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
+    const syncs = state => state.bodies.filter(item => item.path === `/api/conversations/${c1}/coding/sync`).length
+    {
+      const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+        value.syncConflicts[c1] = ['src/codingApi.ts', 'README.md']
+      } })
+      const bar = page.locator('.coding-bar')
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      const dialog = page.getByRole('dialog', { name: 'Sync with main' })
+      await check('Sync with main asks first; a conflicting sync changes nothing, lists the files and hands over to the agent', async () => {
+        await sync.click()
+        await dialog.getByText(/rebases this conversation’s commits onto the latest/).waitFor()
+        await dialog.getByText(/nothing is changed: you can then ask the agent/).waitFor()
+        await dialog.getByText('3 commits ahead of main, 1 behind', { exact: false }).waitFor()
+        assert.equal(await dialog.getByText(/force-updated/).count(), 0, 'no pull request is open')
+        await shot('desktop-sync-confirm')
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({ state: 'detached' })
+        assert.equal(syncs(state), 0, 'closing the confirmation sends nothing')
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Sync with main', 'focus returns to the opener')
+        // Keyboard only: Enter opens the confirmation, whose Sync button has the focus.
+        await page.keyboard.press('Enter')
+        await dialog.waitFor()
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Sync')
+        await page.keyboard.press('Enter')
+        await dialog.waitFor({ state: 'detached' })
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('Sync with main stopped: 2 files conflict with the latest main. Nothing was changed.').waitFor()
+        assert.equal(await notice.getAttribute('role'), 'alert')
+        assert.deepEqual(await notice.getByRole('list', { name: 'Conflicting files' }).locator('li').allTextContents(), ['src/codingApi.ts', 'README.md'])
+        await shot('desktop-sync-conflicts')
+        const box = page.locator('.message-form textarea')
+        await box.fill('Also run the tests.')
+        await notice.getByRole('button', { name: 'Ask the agent to sync' }).click()
+        assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
+        assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
+        await notice.waitFor({ state: 'detached' })
+        assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
+        await box.fill('')
+      })
+      await check('a clean sync is reported, retried while the last turn settles, and the control leaves once the branch is not behind', async () => {
+        delete state.syncConflicts[c1]
+        state.settlingRefusals = { 'coding/sync': 1 }
+        await sync.click()
+        await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('Synced: this branch now contains the latest main.').waitFor()
+        assert.equal(await notice.getAttribute('role'), 'status')
+        assert.deepEqual(state.settlingBodies.map(item => item.tail), ['coding/sync'])
+        assert.equal(syncs(state), 2, 'one conflicting and one clean sync reached the server')
+        await bar.getByText('3 commits ahead of main, 0 behind').waitFor()
+        await sync.waitFor({ state: 'detached' })
+        await shot('desktop-sync-synced')
+        await notice.getByRole('button', { name: 'Dismiss' }).click()
+        await notice.waitFor({ state: 'detached' })
+        // The sync is its own entry in the timeline.
+        await emitState(c1, agentA)
+        const inspector = page.locator('.coding-inspector')
+        await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+        await inspector.getByRole('button', { name: /Synced with main #7/ }).click()
+        await inspector.getByText('This sync was made outside any turn, so only its files can be restored.').waitFor()
+        assert.equal(await inspector.getByRole('button', { name: 'Rewind files & conversation' }).count(), 0)
+      })
+      await check('a refused sync shows the server\'s reason', async () => {
+        state.counts[c1] = { ahead: 3, behind: 1 }
+        state.checkpoints[c1].unshift(checkpoint(8, 'turn', runB, 'Coder: Later turn', 47))
+        await emitState(c1, agentA)
+        await sync.waitFor()
+        state.syncRefusal = 'This conversation has uncommitted changes. Send a message so the turn commits them, then sync.'
+        await sync.click()
+        await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('This conversation has uncommitted changes. Send a message so the turn commits them, then sync.').waitFor()
+        assert.equal(await notice.getByRole('button', { name: 'Ask the agent to sync' }).count(), 0)
+        await notice.getByRole('button', { name: 'Dismiss' }).click()
+      })
+      await check('sync: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+      await context.close()
+    }
+    {
+      const { context, page, state, emitState } = await open({ navigation: coding, setup: (value) => {
+        value.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
+          content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
+        runs: [{ id: runA, ownerUserId: 'fixture-user', conversationId: c1, status: 'running', createdAt: stamp(10), startedAt: stamp(10),
+          completedAt: null, error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+          cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+          providerReasoningEffort: null }] }
+      } })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await check('while a turn runs a milestone cannot be saved, and the pane says so as text', async () => {
+        const inspector = page.locator('.coding-inspector')
+        await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+        await inspector.getByText('A milestone can be saved once the current turn finishes.').waitFor()
+        assert.equal(await inspector.getByLabel('Milestone name').isDisabled(), true)
+        assert.equal(await inspector.getByRole('button', { name: 'Save milestone' }).isDisabled(), true)
+      })
+      await check('while a turn runs the sync is disabled and says when it is available', async () => {
+        const sync = page.locator('.coding-bar').getByRole('button', { name: 'Sync with main' })
+        await sync.waitFor()
+        await page.locator('.coding-bar').getByText('Plan and Build switch after the current turn finishes.').waitFor()
+        assert.equal(await sync.isDisabled(), true)
+        assert.equal(await sync.getAttribute('title'), 'Sync with main once the current turn finishes.')
+        assert.equal(syncs(state), 0)
+      })
+      await check('sync while running: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+      await context.close()
+    }
+  })
+
+  // 2m. The user's milestone (docs/coding.md): a name and Enter save it; nothing uncommitted is said, not an error; the
+  // milestone is its own timeline entry and restores files only; Plan mode disables the control with the reason as text.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+    const name = inspector.getByLabel('Milestone name')
+    const save = inspector.getByRole('button', { name: 'Save milestone' })
+    const saves = () => state.bodies.filter(item => item.method === 'POST' && item.path === `/api/conversations/${c1}/checkpoints`).map(item => item.body)
+    await check('Save milestone needs a name; with nothing uncommitted the server\'s answer is shown and the name is kept', async () => {
+      await inspector.getByText('Commits the changes no turn has committed yet to this branch under that name, as a checkpoint you can return to.').waitFor()
+      assert.equal(await save.isDisabled(), true, 'no name yet')
+      assert.equal(await name.getAttribute('maxlength'), '200')
+      state.milestoneNothing = true
+      await name.fill('  Parser works  ')
+      await name.press('Enter')
+      await inspector.getByRole('status').filter({ hasText: 'Nothing changed since the last commit. There is nothing to save.' }).waitFor()
+      assert.equal(await name.inputValue(), '  Parser works  ')
+      assert.deepEqual(saves(), [{ label: 'Parser works' }], 'the name is sent trimmed')
+      await shot('desktop-milestone-nothing')
+    })
+    await check('a saved milestone is its own timeline entry, and only its files can be restored', async () => {
+      state.milestoneNothing = false
+      await name.press('Enter')
+      await inspector.getByRole('status').filter({ hasText: 'Saved as checkpoint #7.' }).waitFor()
+      assert.equal(await name.inputValue(), '', 'the name is cleared once saved')
+      await emitState(c1, agentA)
+      const entry = inspector.getByRole('button', { name: /Milestone: Parser works #7/ })
+      await entry.waitFor()
+      assert.equal((await inspector.locator('.checkpoint-group').first().locator('strong').first().textContent()).trim(), 'Milestone: Parser works #7')
+      await shot('desktop-milestone-saved')
+      await entry.click()
+      await inspector.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
+      await inspector.getByText('Changes in this milestone').waitFor()
+      assert.equal(await inspector.getByRole('button', { name: 'Rewind files & conversation' }).count(), 0)
+      await inspector.getByRole('button', { name: 'Fork new conversation' }).waitFor()
+      await inspector.getByRole('button', { name: 'Rewind files only' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
+      await dialog.getByText('Milestone #7', { exact: false }).waitFor()
+      assert.deepEqual(await dialog.getByRole('radio').evaluateAll(radios => radios.map(radio => radio.closest('label').querySelector('strong').textContent)), ['Files only'])
+      await dialog.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
+      await shot('desktop-milestone-rewind')
+      await dialog.getByRole('button', { name: 'Rewind files' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body), [{ checkpointId: uuid(107), scope: 'files' }])
+    })
+    await check('in Plan mode the milestone control is disabled and says what to do', async () => {
+      await bar.getByRole('button', { name: 'Plan', exact: true }).click()
+      await bar.getByRole('alert').getByRole('button', { name: 'Cancel 1 job and switch' }).click()
+      await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
+      await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').waitFor()
+      assert.equal(await name.isDisabled(), true)
+      assert.equal(await name.getAttribute('aria-describedby'), await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').getAttribute('id'))
+      assert.equal(saves().length, 2)
+    })
+    await check('milestone: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
@@ -1232,6 +1477,10 @@ try {
       assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true }])
       assert.equal(await bar.getByRole('button', { name: 'Plan', exact: true }).getAttribute('aria-pressed'), 'true')
       assert.equal(await bar.getByRole('alert').count(), 0)
+      // Plan mode changes no files: the sync says so instead of being refused.
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      assert.equal(await sync.isDisabled(), true)
+      assert.equal(await sync.getAttribute('title'), 'Plan mode changes no files: switch to Build to bring in main.')
     })
     await check('the plan file opens from the header', async () => {
       await bar.getByRole('button', { name: 'Plan file' }).click()
@@ -1244,20 +1493,6 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Plan file', 'focus returns to the opener')
       await bar.getByRole('button', { name: 'Build', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
-    })
-    await check('a branch behind its base offers Sync with main, which writes the request for the agent into the message box', async () => {
-      const sync = bar.getByRole('button', { name: 'Sync with main' })
-      await sync.waitFor()
-      const box = page.locator('.message-form textarea')
-      await box.fill('Also run the tests.')
-      await sync.click()
-      const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
-      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
-      assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
-      await sync.click()
-      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`, 'a second press writes nothing more')
-      assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
-      await box.fill('')
     })
     await check('Changes lists files with stats and expands a unified diff; Uncommitted reads against head', async () => {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
@@ -1827,6 +2062,17 @@ try {
           [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
         assert.deepEqual(await shownPanel(), [expected])
       }
+    })
+    await check('a quarantined environment is explained in the Runtime and Terminal panes, with what an Administrator must do', async () => {
+      assert.equal(await inspector.getByText(/execution environment is quarantined/).count(), 0, 'nothing is said while the environment is fine')
+      state.environment = { state: 'quarantined', reason: 'termination_unproved', operator_action_required: true }
+      await inspector.getByRole('tab', { name: /Runtime/ }).click()
+      const notice = inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' })
+      await notice.waitFor()
+      assert.match(await notice.textContent(), /Commands, terminals and git wait until it is\. An Administrator must make sure that Pod has really ended \(bring its node back, or remove the stuck Pod from the execution namespace\)/)
+      await inspector.getByRole('tab', { name: /Terminal/ }).click()
+      await inspector.getByRole('alert').filter({ hasText: 'Your execution environment is quarantined' }).waitFor()
+      state.environment = null
     })
     await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -2851,6 +3097,21 @@ try {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
+    await check(`phone ${width}px: the sync confirmation and its conflict notice fit`, async () => {
+      state.syncConflicts[c1] = ['src/codingApi.ts', 'web/src/a/rather/long/path/to/a/conflicting/file/CodingInspector.tsx']
+      const bar = page.locator('.coding-bar')
+      await bar.getByRole('button', { name: 'Sync with main' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Sync with main' })
+      await dialog.getByText(/nothing is changed/).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`phone-${width}-sync-confirm`)
+      await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+      await bar.locator('.sync-notice').getByText(/2 files conflict with the latest main\. Nothing was changed\./).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`phone-${width}-sync-conflicts`)
+      await bar.locator('.sync-notice').getByRole('button', { name: 'Dismiss' }).click()
+      await bar.locator('.sync-notice').waitFor({ state: 'detached' })
+    })
     await check(`phone ${width}px: one pane at a time, no horizontal overflow`, async () => {
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark')
       await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()

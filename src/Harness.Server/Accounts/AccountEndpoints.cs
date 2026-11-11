@@ -66,13 +66,17 @@ internal static class AccountEndpoints
     }
 
     // What a page needs before anything private can load: whether a session exists, its context, and a token.
-    private static async Task<IResult> StateAsync(HttpContext context, IAntiforgery antiforgery, AccountMailService mail, CancellationToken cancellationToken)
+    private static async Task<IResult> StateAsync(HttpContext context, IAntiforgery antiforgery, AccountMailService mail, AccountStore store, CancellationToken cancellationToken)
     {
         var tokens = antiforgery.GetAndStoreTokens(context);
         var authority = context.Items.TryGetValue(SessionTicketStore.AuthorityItem, out var item) ? item as SessionAuthority : null;
         var recovery = await mail.IsConfiguredAsync(cancellationToken);
+        // Only asked for a visitor without a session: whether anybody could sign in at all, so the page can say that the
+        // operator has to create the first Administrator instead of offering a sign-in nobody can pass.
+        var setupRequired = authority is null && !await store.AnyAccountAsync(cancellationToken);
         return Results.Ok(new
         {
+            setupRequired,
             authenticated = authority is not null,
             user = authority is null ? null : new { id = authority.UserId, username = authority.Username, displayName = authority.DisplayName, role = authority.Role },
             sessionContext = authority?.SessionId,
@@ -327,7 +331,7 @@ internal static class AccountEndpoints
     }
 
     private static async Task<IResult> RevokeSessionAsync(Guid sessionId, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken) =>
-        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, null, cancellationToken) ? Results.NoContent() : Results.NotFound();
+        await store.RevokeOwnSessionAsync(identity.User.Id, sessionId, null, cancellationToken) ? Results.NoContent() : ApiErrors.NotFound("session");
 
     private static async Task<IResult> RevokeOtherSessionsAsync(HttpContext context, CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken)
     {
@@ -388,7 +392,7 @@ internal static class AccountEndpoints
         {
             AccountChange.Applied => Results.Ok(await InvitationViewAsync(issued!, links, cancellationToken)),
             AccountChange.NotEligible => Results.Conflict(new { error = "Only an account that was never activated can get a new link.", code = "not_eligible" }),
-            _ => Results.NotFound()
+            _ => ApiErrors.Missing("account")
         };
     }
 
@@ -437,7 +441,7 @@ internal static class AccountEndpoints
     private static IResult ChangeResult(AccountChange change) => change switch
     {
         AccountChange.Applied or AccountChange.Unchanged => Results.NoContent(),
-        AccountChange.NotFound => Results.NotFound(),
+        AccountChange.NotFound => ApiErrors.Missing("account"),
         AccountChange.LastAdministrator => Results.Conflict(new { error = "This would leave no usable Administrator.", code = "last_administrator" }),
         AccountChange.NotEligible => Results.Conflict(new { error = "This account's state does not allow that.", code = "not_eligible" }),
         AccountChange.Invalid => Results.BadRequest(new { error = "Use public or private CIDR ranges: not 0.0.0.0/0, ::/0, loopback, link-local or multicast." }),

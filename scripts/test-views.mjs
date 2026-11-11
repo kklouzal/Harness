@@ -170,6 +170,8 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false, 
     // The binding and cron forms' node list, for a Harness with no devices.
     const companion = companionFixtureBody(entry.path, entry.method)
     if (companion) return route.fulfill({ json: companion }).catch(() => {})
+    // A voice binding's details read its recent activity; a scenario that does not serve it has none.
+    if (entry.path.endsWith('/voice/activity')) return route.fulfill({ json: { activity: [], limit: 40, retentionDays: 30 } }).catch(() => {})
     problems.push('unexpected API request: ' + entry.method + ' ' + entry.path)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } }).catch(() => {})
   })
@@ -395,6 +397,9 @@ try {
       connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice/activity`) return { json: { limit: 40, retentionDays: 30, activity: [
+      { id: 'v2', kind: 'agent_speech', at: stamp, endedAt: stamp, speaker: null, outcome: 'not_spoken', reason: 'synthesis_failed', transcriptionMs: null, quietWaitMs: 0, synthesisMs: 12 },
+      { id: 'v1', kind: 'utterance', at: stamp, endedAt: stamp, speaker: 'Kyle', outcome: 'name_not_said', reason: null, transcriptionMs: 420, quietWaitMs: null, synthesisMs: null }] } }
     if (nameTriggerBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false, movedFromAnotherAdministrator: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
@@ -432,6 +437,10 @@ try {
       await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Providers.' }).waitFor()
       // Nobody can say /new in a call: the web offers it for a voice binding too.
       await page.getByRole('button', { name: 'Start fresh conversation for Voice room', exact: true }).waitFor()
+      // Why the bot did or did not answer, from the room's recent activity: names and outcomes, nothing that was said.
+      const activity = page.getByRole('list', { name: 'Recent voice activity', exact: true })
+      await activity.getByText('Fixture agent’s reply was not spoken: text-to-speech failed', { exact: true }).waitFor()
+      await activity.getByText('Kyle was heard, but did not say “Fixture agent”', { exact: true }).waitFor()
       // The saved binding's details carry no heading card with the form's how-to, and no raw conversation ID.
       assert.equal(await page.getByText('Fixture routing.', { exact: true }).count(), 0)
       assert.equal(await page.getByText('conversation-1', { exact: true }).count(), 0)
@@ -1210,7 +1219,16 @@ try {
     completedAt: status === 'succeeded' || status === 'failed' ? '2026-10-01T16:03:00Z' : null, error: status === 'failed' ? 'Provider call failed.' : null,
     scheduledFor: '2026-10-01T16:00:00Z', cancellationRequestedAt: null, timedOutAt: null, ...overrides })
   const cronRuns = { jobs: [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
-    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') })], posts: [] }
+    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') }),
+    cronJob(5, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'conversation', title: 'Planning', available: true }, instanceTimeZone: 'America/Phoenix',
+      lastRun: cronRun('succeeded', { delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' }) })], posts: [] }
+  const cronRunList = [
+    { id: '55555555-5555-4555-8555-555555555503', status: 'succeeded', scheduledFor: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, timedOut: false,
+      delivery: 'delivered', deliveryDetail: 'Shown in the conversation that created this job.', deliveredAt: '2026-10-01T16:03:02Z' },
+    { id: '55555555-5555-4555-8555-555555555502', status: 'succeeded', scheduledFor: '2026-09-30T16:00:00Z', startedAt: '2026-09-30T16:00:02Z', completedAt: '2026-09-30T16:01:00Z', error: null, timedOut: false,
+      delivery: 'nothing', deliveryDetail: 'The run had nothing to report.', deliveredAt: '2026-09-30T16:01:02Z' },
+    { id: '55555555-5555-4555-8555-555555555501', status: 'failed', scheduledFor: '2026-09-29T16:00:00Z', startedAt: '2026-09-29T16:00:02Z', completedAt: '2026-09-29T16:00:09Z', error: 'Provider call failed.', timedOut: false,
+      delivery: 'unavailable', deliveryDetail: 'The channel message was not sent: the reply was older than the reply age limit.', deliveredAt: '2026-09-29T16:00:10Z' }]
   const cronConversation = cronRuns.jobs[0].conversationId
   const cronRunId = cronRuns.jobs[0].lastRun.id
   const cronSnapshot = { conversationId: cronConversation, agentId, messages: [
@@ -1245,6 +1263,14 @@ try {
       return { status: 202, json: {} }
     }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(request.path)) return { json: { question: null } }
+    if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(request.path)) return { json: { items: request.path.includes(cronRuns.jobs[4]?.id) ? cronRunList : [] } }
+    if (request.method === 'POST' && /\/(pause|resume)$/.test(request.path)) {
+      cronRuns.posts.push(request.path)
+      const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
+      job.pausedAt = request.path.endsWith('/pause') ? '2026-10-01T18:00:00Z' : null
+      return { status: 204, body: '' }
+    }
     if (request.method === 'POST' && request.path.endsWith('/run')) {
       cronRuns.posts.push(request.path)
       const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
@@ -1254,7 +1280,9 @@ try {
     if (request.method === 'PUT' && request.path.startsWith('/api/cron-jobs/')) {
       const body = raw.postDataJSON(), job = cronRuns.jobs.find((item) => request.path.endsWith(item.id))
       cronRuns.posts.push(body)
-      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}) })
+      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}),
+        ...(body.schedule === 'calendar' ? { localTime: body.localTime, weekdays: body.weekdays } : { localTime: null, weekdays: null }),
+        ...(typeof body.deliverToOrigin === 'boolean' ? { deliverToOrigin: body.deliverToOrigin } : {}) })
       return { json: job }
     }
     return null
@@ -1381,6 +1409,79 @@ try {
         assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
         assert.equal(await page.getByLabel('Next run').isDisabled(), true)
       })
+      await check('a calendar job shows its time of day and days, where its results go, and what became of the last one', async () => {
+        const next = await page.evaluate(() => new Date('2026-10-02T16:00:00Z').toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+        assert.deepEqual(await row(5).locator('small').allTextContents(), ['Last run succeeded', `Weekdays at 9:00 · next ${next} · continuous`])
+        await row(5).click()
+        assert.equal(await page.getByRole('radio', { name: 'At a time of day' }).isChecked(), true)
+        assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')
+        assert.match(await page.locator('#cron-local-time-help').textContent(), /The instance’s time zone \(America\/Phoenix\), where the agent reads its clock/)
+        const days = page.getByRole('group', { name: 'Days' })
+        assert.deepEqual(await days.getByRole('checkbox').evaluateAll((boxes) => boxes.map((box) => `${box.getAttribute('aria-label')}:${box.checked}`)),
+          ['Monday:true', 'Tuesday:true', 'Wednesday:true', 'Thursday:true', 'Friday:true', 'Saturday:false', 'Sunday:false'])
+        // A calendar sets its own next run: there is no cadence and no Next run field.
+        assert.equal(await page.getByLabel('Next run').count(), 0)
+        assert.equal(await page.getByRole('group', { name: 'Run every' }).count(), 0)
+        assert.equal(await page.getByRole('checkbox', { name: 'Send results to the conversation “Planning”' }).isChecked(), true)
+        await page.locator('.cron-delivery').filter({ hasText: 'Shown in the conversation that created this job.' }).waitFor()
+        await shot('cron-desktop-calendar')
+      })
+      await check('days are chosen with the keyboard; no day is an error; the save sends the calendar and the delivery choice', async () => {
+        const days = page.getByRole('group', { name: 'Days' })
+        for (const day of ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']) { await days.getByRole('checkbox', { name: day }).focus(); await page.keyboard.press('Space') }
+        await page.getByText('Choose at least one day.', { exact: true }).waitFor()
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('alert').filter({ hasText: 'Choose at least one day.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [])
+        await days.getByRole('button', { name: 'Every day', exact: true }).click()
+        await page.locator('#cron-local-time').fill('18:30')
+        await page.getByRole('checkbox', { name: /^Send results to/ }).uncheck()
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.deepEqual([cronRuns.posts[0].schedule, cronRuns.posts[0].localTime, cronRuns.posts[0].weekdays, cronRuns.posts[0].deliverToOrigin, 'nextRunAt' in cronRuns.posts[0]],
+          ['calendar', '18:30', 127, false, false])
+        assert.match(await row(5).textContent(), /Every day at 18:30/)
+      })
+      await check('Pause stops the schedule and says so; Resume starts it again', async () => {
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Pause', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Job paused. Nothing runs until it is resumed; a run in progress finishes.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [`/api/cron-jobs/${cronRuns.jobs[4].id}/pause`])
+        await page.getByText('Paused: no runs until it is resumed', { exact: true }).waitFor()
+        assert.deepEqual(await row(5).locator('small').allTextContents(), ['Paused', 'Every day at 18:30 · continuous'])
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        const resume = page.getByRole('button', { name: 'Resume', exact: true })
+        assert.equal(await resume.getAttribute('aria-pressed'), 'true')
+        await shot('cron-desktop-paused')
+        await resume.click()
+        await page.getByRole('status').filter({ hasText: 'Job resumed. Runs missed while it was paused are skipped.' }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Pause', exact: true }).getAttribute('aria-pressed'), 'false')
+        assert.equal(cronRuns.posts[1], `/api/cron-jobs/${cronRuns.jobs[4].id}/resume`)
+      })
+      await check('Run history lists each run with where its result went, or why it went nowhere', async () => {
+        cronRuns.jobs[4].deliverToOrigin = true
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        const runs = page.getByRole('list', { name: 'Runs, newest first' })
+        await runs.waitFor()
+        assert.deepEqual(await runs.getByRole('listitem').locator('small').allTextContents(), [
+          'Shown in the conversation that created this job.',
+          'Not delivered: the run had nothing to report.',
+          'Provider call failed. · Could not be delivered: the channel message was not sent: the reply was older than the reply age limit.'])
+        await shot('cron-desktop-run-list')
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      })
+      await check('a new job chooses between a cadence and a time of day; a time of day needs no next run', async () => {
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        assert.equal(await page.getByRole('radio', { name: 'Every so often' }).isChecked(), true)
+        await page.getByText('A job added here keeps its results in Run history.', { exact: false }).waitFor()
+        await page.getByRole('radio', { name: 'At a time of day' }).check()
+        assert.equal(await page.locator('#cron-local-time').inputValue(), '09:00')
+        assert.equal(await page.getByLabel('Next run').count(), 0)
+        await page.getByRole('radio', { name: 'Every so often' }).check()
+        assert.equal(await page.getByLabel('Next run').count(), 1)
+      })
     }, { eventStreams: true })
   // Unsaved edits: a switch inside the view asks first; leaving the view or the agent keeps the draft for the return.
   const otherAgentId = '11111111-1111-4111-8111-111111111112'
@@ -1453,7 +1554,9 @@ try {
         assert.equal(await page.locator('#cron-prompt').count(), 0)
       })
     })
-  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') })]
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
+    cronJob(6, { localTime: '09:00', weekdays: 31, deliverToOrigin: true, origin: { kind: 'channel', title: 'Build room', available: false }, instanceTimeZone: 'America/Phoenix',
+      lastRun: cronRun('succeeded', { delivery: 'unavailable', deliveryDetail: 'The channel that created this job is disabled, removed or bound elsewhere.', deliveredAt: '2026-10-01T16:03:02Z' }) })]
   await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
     async ({ page, check, shot }) => {
       await check('the editor, its run controls and the run history fit a phone without sideways scrolling', async () => {
@@ -1471,6 +1574,25 @@ try {
         await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
         await page.getByText('The nightly build is green.').waitFor()
         await shot('cron-phone-history')
+        assert.equal(await overflow(), 0)
+      })
+      await check('a calendar job with an unreachable channel fits a phone: days, Pause, and why results stay in Run history', async () => {
+        const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+        await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+        await page.getByRole('complementary', { name: 'Cron jobs' }).getByRole('button', { name: /Scheduled prompt 6/ }).click()
+        await page.getByRole('button', { name: 'Pause', exact: true }).scrollIntoViewIfNeeded()
+        assert.equal(await overflow(), 0)
+        const days = page.getByRole('group', { name: 'Days' })
+        await days.scrollIntoViewIfNeeded()
+        assert.equal(await days.getByRole('checkbox').count(), 7)
+        // Every day toggle is inside the viewport's width.
+        assert.deepEqual(await days.getByRole('checkbox').evaluateAll((boxes) => boxes.filter((box) => box.getBoundingClientRect().right > window.innerWidth).length), 0)
+        await shot('cron-phone-calendar')
+        await page.getByText('That channel can no longer be reached', { exact: false }).scrollIntoViewIfNeeded()
+        await page.getByRole('checkbox', { name: 'Send results to the channel “Build room”' }).waitFor()
+        await page.getByText(/^Could not be delivered: the channel that created this job is disabled/).first().waitFor()
+        await shot('cron-phone-results')
         assert.equal(await overflow(), 0)
       })
     }, { eventStreams: true, viewport: { width: 390, height: 844 } })
@@ -1568,6 +1690,22 @@ try {
       await remove.click()
       await page.getByRole('button', { name: 'Cancel', exact: true }).click()
       assert.equal(await remove.evaluate((element) => element === document.activeElement), true, 'Cancel returns focus')
+      // Keyboard focus leaving an armed button disarms it: coming back, one Enter arms again and does not delete.
+      await page.keyboard.press('Enter')
+      await confirm.waitFor()
+      await page.keyboard.press('Tab')
+      await remove.waitFor()
+      assert.equal(await confirm.count(), 0, 'Tab away disarms')
+      await page.keyboard.press('Shift+Tab')
+      assert.equal(await remove.evaluate((element) => element === document.activeElement), true)
+      await page.keyboard.press('Enter')
+      await confirm.waitFor()
+      // Moving between Cancel and Confirm is not leaving.
+      await page.keyboard.press('Shift+Tab')
+      assert.equal(await page.getByRole('button', { name: 'Cancel', exact: true }).evaluate((element) => element === document.activeElement), true)
+      assert.equal(await confirm.count(), 1, 'focus on Cancel keeps it armed')
+      await page.keyboard.press('Escape')
+      await remove.waitFor()
       assert.equal(requests.filter((request) => request.method === 'DELETE').length, 0)
       assert.deepEqual(dialogs, [])
     })
@@ -1715,7 +1853,7 @@ try {
     ],
     posted: [],
   }
-  const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  const ruleList = () => ({ rules: rulesState.rules, canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
   let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
     // Project names for rule scopes (RulesSettings); this fixture has none.
@@ -1810,7 +1948,7 @@ try {
   // The composer's MCP resource picker: the shown listing, the server selector and Attach stay on one server.
   const conversationId = '50000000-0000-4000-8000-000000000001'
   const mcpServer = (serverId, name) => ({ serverId, name, status: 'connected', lastError: null, enabled: true,
-    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, tools: [] })
+    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, credentialMode: 'shared', ownCredential: null, tools: [] })
   const serverA = '50000000-0000-4000-8000-00000000000a', serverB = '50000000-0000-4000-8000-00000000000b'
   const attachBodies = []
   await scenario('MCP resource picker', 'mcp-resource-picker', { conversationId, servers: [mcpServer(serverA, 'alpha'), mcpServer(serverB, 'beta')] }, (request, raw) => {

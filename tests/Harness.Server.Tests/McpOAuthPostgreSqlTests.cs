@@ -483,7 +483,7 @@ public sealed class McpOAuthPostgreSqlTests
             // This owner's session is established before its refresh fails.
             Assert.False((await connections.CallAsync(config, owner.Id, "read", JsonSerializer.SerializeToElement(new { text = "x" }), null, null, token)).IsError);
             fixture.Authorization.RevokeRefreshTokens();
-            await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(id, token))!.Credential.Tokens!,
+            await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(id, null, token))!.Credential.Tokens!,
                 DateTimeOffset.UtcNow));
 
             // The established connection's refresh is refused: the call is refused as a sign-in, not a step-up.
@@ -597,25 +597,25 @@ public sealed class McpOAuthPostgreSqlTests
             McpOAuthTokens Tokens(string access) => new(access, "Bearer", "refresh-" + access, 3600, "mcp:read", DateTimeOffset.UtcNow,
                 "client-a", "secret-a", "client_secret_post", "https://as.example");
 
-            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, null, Tokens("one"), token));
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, null, 1, null, Tokens("one"), token));
             // A writer of an earlier or later credential generation stores nothing.
-            Assert.False(await store.ReplaceOAuthTokensAsync(id, 2, null, Tokens("other-generation"), token));
-            var first = (await store.ReadOAuthAsync(id, token))!;
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, null, 2, null, Tokens("other-generation"), token));
+            var first = (await store.ReadOAuthAsync(id, null, token))!;
             Assert.Equal(("one", "client-a"), (first.Credential.Tokens!.AccessToken, first.Credential.Client!.ClientId));
-            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, Tokens("two"), token));
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, null, 1, first.Version, Tokens("two"), token));
             // A writer still holding the first version cannot replace or delete the second.
-            Assert.False(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, Tokens("stale"), token));
-            Assert.False(await store.ReplaceOAuthTokensAsync(id, 1, first.Version, null, token));
-            var second = (await store.ReadOAuthAsync(id, token))!;
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, null, 1, first.Version, Tokens("stale"), token));
+            Assert.False(await store.ReplaceOAuthTokensAsync(id, null, 1, first.Version, null, token));
+            var second = (await store.ReadOAuthAsync(id, null, token))!;
             Assert.Equal("two", second.Credential.Tokens!.AccessToken);
             var row = (await store.GetServerAsync(id, token))!;
             Assert.Equal((true, true, "https://as.example", "mcp:read"), (row.Credential.Configured, row.Credential.HasToken,
                 row.Credential.OAuthIssuer, row.Credential.OAuthScope));
             // Deleting the tokens keeps the pre-registered client; a new URL signs out the same way.
-            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, second.Version, null, token));
-            var cleared = (await store.ReadOAuthAsync(id, token))!;
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, null, 1, second.Version, null, token));
+            var cleared = (await store.ReadOAuthAsync(id, null, token))!;
             Assert.Equal(("client-a", null), (cleared.Credential.Client!.ClientId, cleared.Credential.Tokens));
-            Assert.True(await store.ReplaceOAuthTokensAsync(id, 1, null, Tokens("three"), token));
+            Assert.True(await store.ReplaceOAuthTokensAsync(id, null, 1, null, Tokens("three"), token));
             var moved = await store.UpdateServerAsync(id, 1, new(null, "https://mcp.example/other", null, null, null, null, null,
                 null, null, null, new("keep", null, null)), token);
             Assert.Equal((true, false), (moved!.Credential.Configured, moved.Credential.HasToken));

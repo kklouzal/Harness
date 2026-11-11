@@ -70,7 +70,7 @@ internal sealed partial class NodeRunSession
                 if (await PublishToWorkspaceAsync(local, destination, plan.ExpectedSha256, request.Workspace, cancellationToken) is { } conflict)
                     return NodeToolOutcome.Failed(NodeReceipts.Refusal(NodeTarget.HarnessName, CompanionProtocol.Errors.FileChanged, conflict, Available(book)));
             }
-            return NodeToolOutcome.Succeeded(ModelInputJson.Serialize(new
+            return NodeToolOutcome.Succeeded(ModelInputJson.SerializeWithoutNulls(new
             {
                 status = "copied",
                 from_node = plan.From.Label,

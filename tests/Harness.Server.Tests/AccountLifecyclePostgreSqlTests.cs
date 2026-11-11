@@ -284,6 +284,51 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         _ = adminId;
     }
 
+    // What waits behind a run (the message queue, steering not yet delivered) would each become the next turn when the
+    // run before it is cancelled. A disabled account's waiting messages are discarded with the cancellation instead:
+    // no turn is made of them, and nothing is left that would be sent after a reactivation.
+    [PostgreSqlFact]
+    public async Task AC64_DisablingDiscardsQueuedMessagesAndPendingSteeringInsteadOfTurningEachIntoACancelledTurn()
+    {
+        await using var rig = await StartAsync();
+        var (_, adminName) = await rig.AccountAsync(AccountRoles.Administrator);
+        var (targetId, _) = await rig.AccountAsync();
+        var (otherId, _) = await rig.AccountAsync();
+        using var admin = await rig.LoggedInAsync(adminName);
+        var work = await SeedWorkAsync(rig, targetId);
+        var otherWork = await SeedWorkAsync(rig, otherId);
+        const string seed = """
+            INSERT INTO run_steering_requests (id, owner_user_id, conversation_id, run_id, request_id, content, disposition, delivery_status)
+            SELECT gen_random_uuid(), r.owner_user_id, r.conversation_id, r.id, 'queued-' || n, 'Queued message ' || n, 'queued', 'pending'
+            FROM runs r, generate_series(1, 20) n WHERE r.id=@run
+            UNION ALL
+            SELECT gen_random_uuid(), r.owner_user_id, r.conversation_id, r.id, 'steer-1', 'Steering not delivered', 'boundary', 'pending'
+            FROM runs r WHERE r.id=@run;
+            """;
+        await rig.ExecAsync(seed, ("run", work.RunningRun));
+        await rig.ExecAsync(seed, ("run", otherWork.RunningRun));
+        await rig.ExecAsync("UPDATE exec_jobs SET process_settled_at=clock_timestamp() WHERE id=@job", ("job", work.RunningJob));
+
+        using (var response = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{targetId}/disable"))
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+
+        // The one run is cancelled and nothing followed it.
+        Assert.Equal("cancelled", await rig.ScalarAsync<string>("SELECT status FROM runs WHERE id=@id", ("id", work.RunningRun)));
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM runs WHERE conversation_id=@id", ("id", work.Conversation)));
+        Assert.Equal(0L, await rig.ScalarAsync<long>("SELECT count(*) FROM run_steering_requests WHERE owner_user_id=@id", ("id", targetId)));
+        Assert.Equal("settled", (await ListedAsync(admin, targetId)).GetProperty("settlement").GetProperty("phase").GetString());
+
+        // Reactivated: still nothing waits, so nothing is sent.
+        using (var response = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{targetId}/reactivate"))
+            Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
+        Assert.Equal(1L, await rig.ScalarAsync<long>("SELECT count(*) FROM runs WHERE conversation_id=@id", ("id", work.Conversation)));
+
+        // Another owner's queue is untouched.
+        Assert.Equal(21L, await rig.ScalarAsync<long>(
+            "SELECT count(*) FROM run_steering_requests WHERE owner_user_id=@id AND delivery_status='pending'", ("id", otherId)));
+        Assert.Equal("running", await rig.ScalarAsync<string>("SELECT status FROM runs WHERE id=@id", ("id", otherWork.RunningRun)));
+    }
+
     [PostgreSqlFact]
     public async Task AC12_AnOpenStreamEndsBeforeTheDisableIsAcknowledged()
     {
@@ -324,18 +369,33 @@ public sealed class AccountLifecyclePostgreSqlTests(PrivatePostgresSchema schema
         await rig.ExecAsync("UPDATE user_sessions SET revoked_at=clock_timestamp() WHERE id=@id", ("id", session));
         registry.InvalidateSession(session);
 
-        using var scope = rig.Factory.Services.CreateScope();
-        var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
-        context.Request.Method = "GET";
-        context.Request.Path = "/api/me";
-        context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = session.ToString("D");
-        context.Request.Headers.Host = "harness.example.test";
-        context.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity("test"));
-        context.Items[SessionTicketStore.AuthorityItem] = authority;
-        var reached = false;
-        await AccountRequestGate.InvokeAsync(context, _ => { reached = true; return Task.CompletedTask; });
-        Assert.False(reached);
-        Assert.Equal(StatusCodes.Status401Unauthorized, context.Response.StatusCode);
+        // A client's request is told in the API's JSON; a person's navigation (a link, a redirect back from another site) gets a page.
+        async Task<(HttpResponse Response, string Body)> RefusedAsync(bool navigation)
+        {
+            using var scope = rig.Factory.Services.CreateScope();
+            var context = new DefaultHttpContext { RequestServices = scope.ServiceProvider };
+            context.Request.Method = "GET";
+            context.Request.Path = "/api/me";
+            context.Request.QueryString = new QueryString("?probe=zzprobe");
+            context.Request.Headers[AccountAuthentication.SessionContextHeaderName] = session.ToString("D");
+            context.Request.Headers.Host = "harness.example.test";
+            if (navigation) context.Request.Headers["Sec-Fetch-Mode"] = "navigate";
+            context.User = new System.Security.Claims.ClaimsPrincipal(new System.Security.Claims.ClaimsIdentity("test"));
+            context.Items[SessionTicketStore.AuthorityItem] = authority;
+            using var body = new MemoryStream();
+            context.Response.Body = body;
+            var reached = false;
+            await AccountRequestGate.InvokeAsync(context, _ => { reached = true; return Task.CompletedTask; });
+            Assert.False(reached);
+            return (context.Response, System.Text.Encoding.UTF8.GetString(body.ToArray()));
+        }
+        var (api, json) = await RefusedAsync(navigation: false);
+        Assert.Equal(StatusCodes.Status401Unauthorized, api.StatusCode);
+        Assert.Equal("application/json; charset=utf-8", api.ContentType);
+        Assert.Equal("""{"error":"Sign in to continue.","code":"authentication_required"}""", json);
+        var (page, html) = await RefusedAsync(navigation: true);
+        AccountSessionPostgreSqlTests.AssertPage(page.StatusCode, page.ContentType, page.Headers.CacheControl, page.Headers.ContentSecurityPolicy, html,
+            StatusCodes.Status401Unauthorized, "Your Harness session ended. Sign in again to continue.", "Sign in to Harness");
 
         // With nothing having changed, the ordinary request costs a comparison and goes through.
         var (_, otherName) = await rig.AccountAsync();

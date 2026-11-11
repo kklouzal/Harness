@@ -26,17 +26,21 @@ export function AuthScreenFrame({ title, children }: { title: string; children: 
 }
 
 /** `username` starts the form with the account a just-redeemed link named. */
-export function LoginScreen({ controller, emailRecovery, notice, username = null }: { controller: AccountSessionController; emailRecovery: boolean; notice: string | null; username?: string | null }) {
+export function LoginScreen({ controller, emailRecovery, notice, username = null, setupRequired = false }: {
+  controller: AccountSessionController; emailRecovery: boolean; notice: string | null; username?: string | null
+  /** No account exists yet: the page says how the first one is made instead of offering a sign-in nobody can pass. */
+  setupRequired?: boolean
+}) {
   const [mode, setMode] = useState<'login' | 'forgot'>('login')
   // What was typed survives a look at Forgot password? and goes with it, so nobody types the name twice.
   const [typed, setTyped] = useState(username ?? '')
   return mode === 'login'
-    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} username={typed} />
+    ? <LoginForm controller={controller} forgot={emailRecovery ? () => setMode('forgot') : null} notice={notice} setUsername={setTyped} setupRequired={setupRequired} username={typed} />
     : <ForgotPasswordForm back={() => setMode('login')} setUsername={setTyped} username={typed} />
 }
 
-function LoginForm({ controller, forgot, notice, username, setUsername }: {
-  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void
+function LoginForm({ controller, forgot, notice, username, setUsername, setupRequired }: {
+  controller: AccountSessionController; forgot: (() => void) | null; notice: string | null; username: string; setUsername: (value: string) => void; setupRequired: boolean
 }) {
   const [password, setPassword] = useState('')
   const [busy, setBusy] = useState(false)
@@ -58,6 +62,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
   }
   return <AuthScreenFrame title="Sign in">
     {notice && <p className="storage-warning" role="status">{notice}</p>}
+    {setupRequired && <p className="storage-warning" role="status">This Harness has no accounts yet. The person who operates it creates the first Administrator on the server with <code>--bootstrap-admin --username &lt;name&gt;</code>, which prints a one-time link to choose the password.</p>}
     <form onSubmit={(event) => void submit(event)}>
       <label>Username<input autoComplete="username" autoFocus={username.length === 0} disabled={busy} maxLength={64} name="username" onChange={(event) => setUsername(event.target.value)} required value={username} /></label>
       <label>Password<input autoComplete="current-password" autoFocus={username.length > 0} disabled={busy} name="password" onChange={(event) => setPassword(event.target.value)} required type="password" value={password} /></label>
@@ -68,7 +73,7 @@ function LoginForm({ controller, forgot, notice, username, setUsername }: {
       </div>
     </form>
     {/* Without email recovery there is no self-service way back, and an Administrator cannot reset a password either. */}
-    {!forgot && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
+    {!forgot && !setupRequired && <p className="muted auth-hint">Forgot your password? Ask the person who operates this Harness for a recovery link.</p>}
   </AuthScreenFrame>
 }
 
@@ -124,18 +129,18 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
   // An operator's recovery link also works for a disabled account, which still cannot sign in.
   const [redeemedDisabled, setRedeemedDisabled] = useState(false)
   const [error, setError] = useState<string | null>(link.capability === null ? 'This link is invalid or has expired.' : null)
+  const continueButton = useRef<HTMLButtonElement>(null)
   async function submit(event: FormEvent) {
     event.preventDefault()
-    if (needsPassword && password !== confirmation) {
-      setError('The two passwords differ.')
+    // A password the page itself refuses: the cursor goes back to it.
+    const local = !needsPassword ? null : password !== confirmation ? 'The two passwords differ.' : passwordLengthProblem(password)
+    if (local) {
+      setError(local)
+      ;(event.currentTarget as HTMLFormElement).querySelector<HTMLElement>('input[type="password"]')?.focus()
       return
     }
-    const problem = needsPassword ? passwordLengthProblem(password) : null
-    if (problem) {
-      setError(problem)
-      return
-    }
-    const restoreFocus = rememberFocus()
+    // The form goes once the link is redeemed: Continue to Harness is what remains.
+    const restoreFocus = rememberFocus(() => continueButton.current)
     setBusy(true)
     setError(null)
     try {
@@ -155,7 +160,7 @@ export function CapabilityScreen({ link, controller }: { link: CapabilityLink; c
       restoreFocus()
     }
   }
-  const leave = <div className="form-actions auth-actions"><button autoFocus={done} className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} type="button">Continue to Harness</button></div>
+  const leave = <div className="form-actions auth-actions"><button className={done ? undefined : 'secondary-button'} onClick={() => controller.dismissCapability(redeemedUsername)} ref={continueButton} type="button">Continue to Harness</button></div>
   if (done) return <AuthScreenFrame title={screen.title}>
     {redeemedDisabled
       ? <p className="storage-warning" role="status">Your password is set{redeemedUsername && <> for <strong>{redeemedUsername}</strong></>}, but this account is disabled, so it cannot sign in yet. An Administrator can reactivate it in Settings → Accounts.</p>

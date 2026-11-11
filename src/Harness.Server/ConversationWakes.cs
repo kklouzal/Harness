@@ -1299,3 +1299,89 @@ internal sealed class ConversationWakeWorker(
         return progressed;
     }
 }
+
+/// <summary>
+/// The timer a conversation waits on after yield_until, for the Chat page: read it (the earliest one still standing: a
+/// Stop revokes a timer, and a revoked one is not shown) and cancel it. Cancelling deletes the wake, so nothing resumes
+/// the conversation; the transcript keeps the "Paused until …" reply.
+/// </summary>
+internal static class ConversationWakeEndpoints
+{
+    internal static void MapConversationWakes(this WebApplication app)
+    {
+        app.MapGet("/api/conversations/{conversationId:guid}/pending-wake", ReadAsync);
+        app.MapDelete("/api/conversations/{conversationId:guid}/pending-wake/{wakeId:guid}", CancelAsync);
+    }
+
+    internal sealed record PendingWake(Guid Id, DateTime WakeAt, string? Reason);
+
+    internal static async Task<(bool Found, PendingWake? Wake)> ReadPendingAsync(string connectionString, Guid ownerUserId, Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
+            SELECT wake.id, wake.wake_at, wake.content
+            FROM conversation_wakes wake
+            WHERE wake.owner_user_id=@owner AND wake.conversation_id=@conversation AND wake.kind='timer'
+              AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+              AND {ConversationWakeStore.UnsuppressedWakeSql}
+            ORDER BY wake.wake_at, wake.created_at, wake.id LIMIT 1;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return (false, null);
+        await reader.NextResultAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return (true, null);
+        return (true, new(reader.GetGuid(0), reader.GetDateTime(1), Reason(reader.GetString(2))));
+    }
+
+    // The timer's notice (YieldUntilTool.WakeContent) carries the reason on its own line.
+    internal static string? Reason(string content)
+    {
+        const string Label = "\nReason: ";
+        var start = content.IndexOf(Label, StringComparison.Ordinal);
+        if (start < 0) return null;
+        start += Label.Length;
+        var end = content.IndexOf("\n\n", start, StringComparison.Ordinal);
+        var reason = (end < 0 ? content[start..] : content[start..end]).Trim();
+        return reason.Length == 0 ? null : reason;
+    }
+
+    /// <summary>Deletes the timer if it has not fired (or been handed to a running turn); false when there is none to cancel.</summary>
+    internal static async Task<bool> CancelPendingAsync(string connectionString, Guid ownerUserId, Guid conversationId, Guid wakeId,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM conversation_wakes
+            WHERE id=@wake AND owner_user_id=@owner AND conversation_id=@conversation AND kind='timer'
+              AND delivered_at IS NULL AND steering_run_id IS NULL;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("wake", wakeId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    private static async Task<IResult> ReadAsync(Guid conversationId, HttpContext context, IConfiguration configuration,
+        CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var (found, wake) = await ReadPendingAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, conversationId, cancellationToken);
+        return found ? Results.Ok(new { wake }) : ApiErrors.NotFound("conversation");
+    }
+
+    private static async Task<IResult> CancelAsync(Guid conversationId, Guid wakeId, IConfiguration configuration, CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster broadcaster, CronJobWakeSignal cronWake, CancellationToken cancellationToken)
+    {
+        if (!await CancelPendingAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, conversationId, wakeId, cancellationToken))
+            return Results.Conflict(new { error = "This timer has already fired or was cancelled.", code = "wake_not_pending" });
+        broadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        // A one-shot job's own timer held its retirement.
+        cronWake.Signal();
+        return Results.NoContent();
+    }
+}

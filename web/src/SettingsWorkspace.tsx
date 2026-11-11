@@ -14,6 +14,7 @@ import {
 } from './runtimeSettings.ts'
 import {
   providerDraft,
+  providerModelValue,
   decodeRegistryProviderStatus,
   providerStatusRequestIsCurrent,
   providerSupports,
@@ -44,6 +45,8 @@ import type {
 import { LazyView } from './ViewLoading.tsx'
 import { useSkillModeSetting } from './SkillModeSettings.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
+import { useDiscardConfirmation, useLeaveGuard } from './DiscardChangesDialog.tsx'
+import { SettingsDirtyContext } from './settingsDirty.ts'
 
 const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
 
@@ -102,8 +105,9 @@ export type SettingsWorkspaceHandle = {
   open(): void
   /** Show Settings → Rules limited to the global rules and one project's rules. */
   openProjectRules(project: RulesProjectFilter): void
-  /** Show one Settings section, closing any open provider (the "Go to" palette). */
-  openSection(section: SettingsSection): void
+  /** Show one Settings section, closing any open provider (the "Go to" palette, Back and Forward). False when the
+   * shown form holds unsaved edits: the switch then waits for the answer to "Discard unsaved changes?". */
+  openSection(section: SettingsSection): boolean
 }
 
 export type RulesProjectFilter = { id: string; name: string }
@@ -155,8 +159,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
   })
   const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
   const openSection = useStableCallback((section: SettingsSection) => {
-    if (section === 'channels' || section === 'mcp') settings.openSettingsRegistry(section)
-    else settings.openSettingsSection(section)
+    return section === 'channels' || section === 'mcp' ? settings.openSettingsRegistry(section) : settings.openSettingsSection(section)
   })
   useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection }), [open, openProjectRules, openSection])
   // Which shared providers are down now, for their cards: read each time Settings is shown, and only when there is a
@@ -173,9 +176,12 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
   // Keep the shared channel owner mounted across both configuration surfaces.
   // The wrapper also hides a retained lazy-load failure outside these pages.
   return <div className="configuration-workspaces" hidden={!visible}>
-    <LazyView label={props.channelBindingsActive ? 'Channel Bindings' : 'Settings'}>
-      <SettingsPanel active={props.active} bindingsActive={props.channelBindingsActive} settings={settings} />
-    </LazyView>
+    <SettingsDirtyContext.Provider value={settings.reportUnsavedChanges}>
+      <LazyView label={props.channelBindingsActive ? 'Channel Bindings' : 'Settings'}>
+        <SettingsPanel active={props.active} bindingsActive={props.channelBindingsActive} settings={settings} />
+      </LazyView>
+    </SettingsDirtyContext.Provider>
+    {settings.discardDialog}
   </div>
 })
 
@@ -285,6 +291,11 @@ function useSettingsController({
   const registryStatusRequestGenerationRef = useRef(0)
   const registryStatusRequestRef = useRef<ProviderStatusRequestIdentity | null>(null)
   const registryStatusAbortRef = useRef<AbortController | null>(null)
+  const outageRereadRef = useRef<number | null>(null)
+  useEffect(() => () => { if (outageRereadRef.current !== null) window.clearTimeout(outageRereadRef.current) }, [])
+  useEffect(() => {
+    if (!active && outageRereadRef.current !== null) { window.clearTimeout(outageRereadRef.current); outageRereadRef.current = null }
+  }, [active])
 
   const selectedRegistryProvider = providers.find((provider) => provider.id === selectedSettingsProviderId) ?? null
   const settingsSectionPresentation = SETTINGS_SECTION_PRESENTATION[settingsSection]
@@ -412,7 +423,11 @@ function useSettingsController({
         setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
         // A provider listed as down that answers now: the server probes its outage at once, so read the list again shortly.
         if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId))
-          window.setTimeout(refreshProviderOutages, 2000)
+{
+          // One pending re-read at a time, dropped when Settings goes away.
+          if (outageRereadRef.current !== null) window.clearTimeout(outageRereadRef.current)
+          outageRereadRef.current = window.setTimeout(() => { outageRereadRef.current = null; refreshProviderOutages() }, 2000)
+        }
       })
       .catch((error) => {
         if (controller.signal.aborted || !providerStatusRequestIsCurrent(
@@ -644,6 +659,32 @@ function useSettingsController({
     setRegistryStatusRefreshRevision((current) => current + 1)
   }
 
+  // Forms that would lose edits when their section unmounts report here (settingsDirty.ts). The runtime form is not
+  // among them: its draft is owned here and survives a section switch.
+  const unsavedFormsRef = useRef(new Set<string>())
+  const reportUnsavedChanges = useStableCallback((key: string, dirty: boolean) => {
+    if (dirty) unsavedFormsRef.current.add(key)
+    else unsavedFormsRef.current.delete(key)
+  })
+  /** The provider form differs from the provider it was opened for (or, when adding, has anything typed). */
+  const providerFormDirty = providerFormMode === 'edit'
+    ? editingProvider !== undefined && JSON.stringify(providerForm) !== JSON.stringify(providerDraft(editingProvider, providerPlugins))
+    : providerFormMode === 'add' && (providerForm.name.trim() !== '' || providerModelValue(providerForm.type, providerForm.model) !== providerModelValue(providerForm.type, '')
+      || Object.values(providerForm.configuration).some((value) => typeof value === 'string' && value.trim() !== '')
+      || providerForm.credential.kind !== 'none')
+  // A form whose save is in flight has been submitted: switching away then drops nothing.
+  const hasUnsavedChanges = () => unsavedFormsRef.current.size > 0 || providerFormDirty && providerMutation === null
+  const { confirmDiscard, dialog: discardDialog, dismiss: dismissDiscard } = useDiscardConfirmation()
+  // Leaving Settings unmounts the shown section, so the forms that reported go with it: the shell asks once, in place
+  // of a section-switch question still open here. The provider and runtime drafts are owned here and survive the visit.
+  useLeaveGuard(() => unsavedFormsRef.current.size > 0, dismissDiscard)
+  /** Runs a switch that unmounts the shown form, after asking when that form holds unsaved edits; false when it asked. */
+  const leavingForm = (proceed: () => void): boolean => {
+    const asking = hasUnsavedChanges()
+    confirmDiscard(asking, () => { unsavedFormsRef.current.clear(); proceed() })
+    return !asking
+  }
+
   function openProjectRules(project: RulesProjectFilter) {
     openSettingsSection('rules')
     setRulesProjectFilter(project)
@@ -711,9 +752,13 @@ function useSettingsController({
     loadHttpsAutomation,
     mutateProvider,
     openChannelConversation,
-    openProviderForm,
-    openSettingsRegistry,
-    openSettingsSection,
+    // The panel's switches ask before dropping a form's edits; the unguarded ones stay internal.
+    openProviderForm: (provider?: ProviderRecord) => leavingForm(() => openProviderForm(provider)),
+    openSettingsRegistry: (registry: SettingsRegistry) => leavingForm(() => openSettingsRegistry(registry)),
+    openSettingsSection: (section: SettingsSection) => leavingForm(() => openSettingsSection(section)),
+    closeProviderFormAsking: () => leavingForm(closeProviderForm),
+    reportUnsavedChanges,
+    discardDialog,
     providerDiscoveryConnectionStatus,
     providerError,
     providerForm,

@@ -157,6 +157,8 @@ internal sealed class ChannelMessageMutationService(
             cleanupGeneration = cleanupGeneration with { Revision = unaddressed.Revision };
             disposition = unaddressed.Disposition;
             mutationStatus = "applied";
+            // A delete may have re-formed a queued turn's message; the web reads the conversation again.
+            stateChanged = input.Kind == "delete";
         }
         else if (input.Kind == "edit")
         {

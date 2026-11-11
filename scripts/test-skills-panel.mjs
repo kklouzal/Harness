@@ -35,8 +35,9 @@ try {
   const page = await browser.newPage(); page.setDefaultTimeout(15000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = [], errors = []
-  let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false
-  const mining = { pending: 0, completed: 2, failed: 1, stale: 2, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold', learningProviderReady: false }
+  let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false, goneDetail = false
+  let modeSave = Promise.resolve(), releaseModeSave
+  const mining = { pending: 0, completed: 2, failed: 1, stale: 2, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold', learningProviderReady: false, waiting: 3 }
   const day = 86_400_000
   const skillDocument = { title: 'Archive procedure', summary: 'Checks an archive before unpacking it.', useWhen: 'An archive arrives from outside.',
     requires: [], procedure: ['Run `tar -tf archive.tar` first.', 'Compare the *.sha256 files.'], avoid: ['Unpacking as root.'], verify: ['List the output directory.'], capabilityRequirements: [] }
@@ -47,13 +48,14 @@ try {
     const method = request.method(), path = url.pathname
     requests.push({ method, path, body: request.postData(), search: url.search })
     if (path === '/api/skills/settings') {
-      if (method === 'PUT') mode = request.postDataJSON().mode
+      if (method === 'PUT') { await modeSave; mode = request.postDataJSON().mode }
       return route.fulfill({ json: { mode } })
     }
     const base = '/api/skills'
     if (path === `${base}/mining`) {
       if (deleted) return route.fulfill({ status: 503, json: { error: 'Controlled refresh failure after deletion' } })
-      return route.fulfill({ json: mining })
+      // As the server: nothing waits to be read while the mode is Disabled.
+      return route.fulfill({ json: { ...mining, waiting: mode === 'disabled' ? 0 : mining.waiting } })
     }
     // Enrolling queues past conversations; nothing is in progress until the worker freezes their first window.
     if (path === `${base}/mine`) { mining.waiting = 2; return route.fulfill({ json: 2 }) }
@@ -76,6 +78,7 @@ try {
     if (path === `${base}/${skillA}` && method === 'GET') {
       if (slowDetail) await slowPromise
       if (failDetail) return route.fulfill({ status: 409, json: { error: 'Controlled read conflict' } })
+      if (goneDetail) return route.fulfill({ status: 404, json: { error: 'Skill not found.' } })
       return route.fulfill({ json: { id: skillA, revision: 2, status, body: 'ARCHIVE_PROCEDURE_BODY', validation: 'evidence_reviewed', originAgentId: agentA, originAgentName: 'Agent A', document: skillDocument } })
     }
     if (path === `${base}/${skillA}/activate`) {
@@ -95,6 +98,9 @@ try {
     for (let attempt = 0; attempt < 100; attempt++) { if (check()) return; await page.waitForTimeout(50) }
     assert.fail('Condition was not reached.')
   }
+  const idle = () => page.waitForFunction(() => document.querySelector('[aria-busy]')?.getAttribute('aria-busy') === 'false')
+  // The focused control, by its accessible name (a field by its id).
+  const focused = () => page.evaluate(() => { const element = document.activeElement; return element === document.body ? 'body' : element.getAttribute('aria-label') ?? (element.tagName === 'INPUT' ? element.id : element.textContent) })
   await page.locator('#library').click()
   await page.getByText('Archive procedure', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Mine past conversations', exact: true }).isDisabled(), true)
@@ -128,9 +134,13 @@ try {
   await page.getByLabel('Search skills').fill('')
   await assertEventually(() => requests.at(-1).search === '' && requests.at(-2).search === '' && requests.at(-3).search === '')
   await page.waitForFunction(() => !document.querySelector('select').disabled)
+  assert.equal(await page.getByText('still to read', { exact: false }).count(), 0)
   await page.getByLabel('Skill use across all agents').selectOption('shadow')
   await page.waitForFunction(() => !document.querySelector('select').disabled)
   await page.getByText('Skill mode saved.', { exact: true }).waitFor()
+  // What waits to be read depends on the mode, so a mode change reads the mining status again.
+  await page.getByText('3 conversations still to read; waiting for a skill-learning provider.', { exact: true }).waitFor()
+  assert.deepEqual(requests.slice(-2).map(request => `${request.method} ${request.path}`), ['PUT /api/skills/settings', 'GET /api/skills/mining'])
   await page.getByRole('status').filter({ hasText: 'No usable skill-learning provider is selected, so nothing can be learned.' }).waitFor()
   mining.learningProviderReady = true
   await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
@@ -189,16 +199,79 @@ try {
   await page.getByText('Archive procedure', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Previous page', exact: true }).isDisabled(), true)
   assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Active')
+  // Keyboard only. A control is disabled while its read runs, which drops the focus; the focus returns to it when
+  // the read ends, so the next key press acts again, and moves to its neighbour when it ended up unavailable.
+  await page.getByRole('button', { name: 'Next page', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await page.getByText('Page 2', { exact: true }).waitFor(); await idle()
+  assert.equal(await focused(), 'Previous page')
+  await page.keyboard.press('Enter')
+  await page.getByText('Archive procedure', { exact: true }).waitFor(); await idle()
+  assert.equal(await focused(), 'Next page')
+  await page.getByRole('button', { name: 'Read Archive procedure', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await opened.waitFor(); await idle()
+  assert.equal(await focused(), 'Hide Archive procedure')
+  await page.keyboard.press('Space')
+  await opened.waitFor({ state: 'detached' })
+  assert.equal(await focused(), 'Read Archive procedure')
+  await page.getByRole('button', { name: 'Active 1', exact: true }).focus()
+  await page.keyboard.press('Space')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-pressed') === 'true' && document.activeElement.textContent.startsWith('Active'))
+  await idle()
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), 'Active1')
+  await page.getByRole('button', { name: 'All 2', exact: true }).focus()
+  await page.keyboard.press('Enter')
+  await page.waitForFunction(() => document.activeElement?.getAttribute('aria-pressed') === 'true' && document.activeElement.textContent.startsWith('All'))
+  await idle()
   // An active skill is supplied only in Active mode; the list says so instead of implying use.
   await page.getByLabel('Skill use across all agents').selectOption('shadow')
   await page.getByRole('status').filter({ hasText: 'Skill use is Shadow, so agents receive no skills, including the active ones below.' }).waitFor()
   await page.getByLabel('Skill use across all agents').selectOption('active')
   await page.waitForFunction(() => !document.querySelector('select').disabled)
   assert.equal(await page.getByText('agents receive no skills', { exact: false }).count(), 0)
+  // The mode field keeps the focus across its own save, so the arrow keys keep working.
+  await page.getByLabel('Skill use across all agents').focus()
+  await page.keyboard.press('ArrowUp')
+  await page.getByRole('status').filter({ hasText: 'Skill use is Shadow, so agents receive no skills' }).waitFor(); await idle()
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SELECT')
+  await page.keyboard.press('ArrowDown')
+  await page.waitForFunction(() => !document.querySelector('select').disabled && document.querySelector('select').value === 'active')
+  await idle()
+  assert.equal(await page.evaluate(() => document.activeElement.tagName), 'SELECT')
+  // Enter in the search box while a mode change is being saved waits for the save instead of abandoning it.
+  modeSave = new Promise(resolve => { releaseModeSave = resolve })
+  await Promise.all([
+    page.waitForRequest(request => request.method() === 'PUT'),
+    page.getByLabel('Skill use across all agents').selectOption('shadow'),
+  ])
+  await page.getByLabel('Search skills').fill('ARCHI')
+  await page.getByLabel('Search skills').press('Enter')
+  await page.waitForTimeout(500)
+  assert.equal(requests.some(request => request.search === '?query=ARCHI'), false)
+  releaseModeSave(); modeSave = Promise.resolve()
+  await page.getByText('Skill mode saved.', { exact: true }).waitFor()
+  await assertEventually(() => requests.some(request => request.search === '?query=ARCHI'))
+  await idle()
+  assert.equal(await page.getByLabel('Skill use across all agents').inputValue(), 'shadow')
+  await page.getByLabel('Search skills').fill('')
+  await assertEventually(() => requests.slice(-3).every(request => request.search === ''))
+  await idle()
+  await page.getByLabel('Skill use across all agents').selectOption('active')
+  await page.waitForFunction(() => !document.querySelector('select').disabled && document.querySelector('select').value === 'active')
+  await idle()
   failDetail = true
   await page.getByRole('button', { name: 'Read Archive procedure', exact: true }).click()
   await page.getByRole('alert').filter({ hasText: 'Controlled read conflict' }).waitFor()
-  failDetail = false; slowDetail = true
+  // A skill deleted elsewhere (another tab, the retention sweep) is not an error to puzzle over: the list is read again.
+  failDetail = false; goneDetail = true
+  const listReads = () => requests.filter(request => request.method === 'GET' && request.path === '/api/skills').length
+  const readsBeforeGone = listReads()
+  await page.getByRole('button', { name: 'Read Archive procedure', exact: true }).click()
+  await page.getByRole('status').filter({ hasText: 'That skill is no longer in the library; the list has been read again.' }).waitFor()
+  assert.equal(listReads(), readsBeforeGone + 1)
+  assert.equal(await page.getByRole('alert').count(), 0)
+  goneDetail = false; slowDetail = true
   slowPromise = new Promise(resolve => { releaseSlow = resolve })
   const [pending] = await Promise.all([
     page.waitForRequest(request => new URL(request.url()).pathname === `/api/skills/${skillA}`),
@@ -218,6 +291,9 @@ try {
   assert.equal(requests.some(request => request.path.endsWith('/retire')), false)
   await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
   await page.waitForFunction(() => ![...document.querySelectorAll('button')].some(button => button.textContent === 'Retire'))
+  // The Retire control is gone with the skill's retirement; the focus moves to the same skill's Read control.
+  await idle()
+  assert.equal(await focused(), 'Read Archive procedure')
   await page.getByRole('button', { name: 'Read Archive procedure', exact: true }).click()
   await opened.waitFor()
   await page.getByRole('button', { name: 'Delete Archive procedure', exact: true }).click()
@@ -231,6 +307,8 @@ try {
   await page.getByRole('alert').filter({ hasText: 'Controlled refresh failure after deletion' }).waitFor()
   assert.equal(await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).count(), 0)
   await page.getByText('Skill deleted and its guidance withdrawn across all your agents.', { exact: true }).waitFor()
+  // Nothing is left of the deleted row, and no other row is shown: the focus moves to the search field, not to the page top.
+  assert.equal(await focused(), 'skill-library-search')
   assert.equal(requests.filter(request => request.method === 'DELETE').length, 1)
   assert.equal(requests.some(request => request.path.startsWith('/api/agents/')), false)
   assert.deepEqual(errors, [])

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ApiError, api, failureText } from './appApi.ts'
 import { useAccountSession } from './AccountSessionContext.ts'
 import { scopedStorage, type ScopedStorage, type StorageScope } from './accountStorage.ts'
@@ -20,6 +20,7 @@ import {
   type PushUiState,
 } from './notifications.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 // Where local storage is blocked, choices last for this page.
 const pushStorage = (scope: StorageScope): ScopedStorage => scopedStorage(() => window.localStorage, scope)
@@ -43,6 +44,10 @@ export function DesktopNotificationsCard() {
   const [status, setStatus] = useState<string | null>(null)
   /** The status is a failed test: an error to read, with notifications still enabled. */
   const [testFailed, setTestFailed] = useState(false)
+  // Every action disables its button, and Enable, Disable and an expired test replace the buttons: focus then goes to
+  // the button the card offers now.
+  const card = useRef<HTMLElement>(null)
+  const keepFocus = () => rememberFocus(() => card.current?.querySelector<HTMLElement>('button:not(:disabled)') ?? card.current)
 
   useEffect(() => {
     let stopped = false
@@ -72,6 +77,7 @@ export function DesktopNotificationsCard() {
 
   async function enable() {
     if (!configuration || busy) return
+    const restoreFocus = keepFocus()
     setBusy(true)
     setStatus(null)
     setTestFailed(false)
@@ -84,11 +90,13 @@ export function DesktopNotificationsCard() {
       setStatus(error instanceof Error ? error.message : 'Desktop notifications could not be enabled.')
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 
   async function disable() {
     if (busy) return
+    const restoreFocus = keepFocus()
     setBusy(true)
     setStatus(null)
     setTestFailed(false)
@@ -101,12 +109,14 @@ export function DesktopNotificationsCard() {
       setStatus(error instanceof Error ? error.message : 'Desktop notifications could not be disabled.')
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 
   // A push that reaches the push service may still be hidden by the OS, so the result says what to look for.
   async function test() {
     if (busy) return
+    const restoreFocus = keepFocus()
     setBusy(true)
     setStatus(null)
     setTestFailed(false)
@@ -120,6 +130,7 @@ export function DesktopNotificationsCard() {
       setStatus(failureText(error, 'The test notification could not be sent.'))
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 
@@ -127,6 +138,7 @@ export function DesktopNotificationsCard() {
     setPreferences(next)
     try { writePushPreferences(storage, next) } catch { /* Still applies this session. */ }
     if (state !== 'enabled') return
+    const restoreFocus = keepFocus()
     setBusy(true)
     setStatus(null)
     setTestFailed(false)
@@ -138,10 +150,11 @@ export function DesktopNotificationsCard() {
       setStatus(error instanceof Error ? error.message : 'Notification preferences could not be saved.')
     } finally {
       setBusy(false)
+      restoreFocus()
     }
   }
 
-  return <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`}>
+  return <section aria-labelledby="desktop-notifications-title" className={`${workspaceClasses.surface} desktop-notification-settings`} ref={card} tabIndex={-1}>
     <WorkspaceSurfaceHeader description="No provider call is made by reminders." meta="Attention" title="Desktop notifications" titleId="desktop-notifications-title" />
     <div>
       <strong>{state === 'enabled' ? 'Enabled in this browser' : 'Optional browser notifications'}</strong>

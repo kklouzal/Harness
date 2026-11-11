@@ -47,6 +47,32 @@ internal sealed record RefusedConversationProvider(string Name, bool PersonalDef
             ? $"This conversation's provider {Name} is disabled. Choose another provider for this conversation."
             : $"This conversation's provider {Name} is no longer used for conversations. Choose another provider for this conversation, or ask an Administrator to change its Use for in Settings → Providers.";
 
+    /// <summary>
+    /// The refusal for a new conversation that would take the owner's own Chat preference (no provider named): null
+    /// when the preference is usable or absent. The preference is never replaced by the instance default (recorded
+    /// rule), so without this the conversation is created on it and refused at its first turn.
+    /// </summary>
+    internal static async Task<string?> UnusablePersonalDefaultAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid ownerUserId, ProviderPluginDescriptorCatalog providerPlugins, CancellationToken cancellationToken)
+    {
+        // The same row harness_effective_chat_provider chooses for this owner: a retiring preference no longer counts.
+        await using var command = new NpgsqlCommand("""
+            SELECT p.enabled, p.type, p.configuration->>'useFor', p.name
+            FROM provider_defaults d
+            INNER JOIN providers p ON p.id=d.default_chat_provider_id AND p.retiring_at IS NULL
+            WHERE d.owner_user_id=@owner_user_id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var status = !reader.GetBoolean(0) ? ConversationTurnAdmissionStatus.ProviderDisabled
+            : !providerPlugins.TryGet(reader.GetString(1), out var descriptor)
+              || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(2) ? null : reader.GetString(2)))
+                ? ConversationTurnAdmissionStatus.ProviderUnsupported
+                : (ConversationTurnAdmissionStatus?)null;
+        return status is { } refused ? $"Your default provider {reader.GetString(3)} {Cause(refused)}. Choose another under Account → Providers." : null;
+    }
+
     /// <summary>The refusal posted to a bound channel, whose readers need not be the binding's owner.</summary>
     internal string ChannelMessage(ConversationTurnAdmissionStatus status) =>
         $"Harness could not accept that message because this conversation's chat provider {Name} {Cause(status)}. "
@@ -178,7 +204,10 @@ internal sealed class ConversationTurnAdmissionService(
         Guid? resumeRunId = null,
         CommandModelSelection? modelSelection = null,
         PendingConversationRewind? editRewind = null,
-        Guid? channelSourceEventId = null)
+        Guid? channelSourceEventId = null,
+        // The turn replaces one of the ordinary context's own turns (ConversationTurnEditService): with or without
+        // editRewind, it continues that context and is never asked to choose one.
+        bool editedTurn = false)
     {
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
@@ -186,6 +215,8 @@ internal sealed class ConversationTurnAdmissionService(
         // a pending one is; it never answers a question or resumes another context.
         if (editRewind is not null && (expectedQuestionId is not null || resumeRunId is not null || !editRewind.HidesTarget))
             throw new ArgumentException("An edited turn's rewind hides its target and admits an ordinary turn.", nameof(editRewind));
+        if (editedTurn && (expectedQuestionId is not null || resumeRunId is not null))
+            throw new ArgumentException("An edited turn admits an ordinary turn.", nameof(editedTurn));
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
             || attachments.Any(id => id == Guid.Empty)
@@ -341,8 +372,10 @@ internal sealed class ConversationTurnAdmissionService(
             scope.Parameters.Add("resume", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
             await using var reader = await scope.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)
-                // An edited turn names its context itself: the ordinary one its target belongs to.
-                || (expectedQuestionId is null && resumeRunId is null && editRewind is null && reader.GetBoolean(2)))
+                // An edited turn names its context itself: the ordinary one its target belongs to. That holds for a
+                // coding conversation's edit too, whose rewind is already recorded (pending) and whose files are
+                // already restored when this runs: it must not be refused for a choice it has no way to give.
+                || (expectedQuestionId is null && resumeRunId is null && editRewind is null && !editedTurn && reader.GetBoolean(2)))
                 return new(ConversationTurnAdmissionStatus.ScopeSelectionRequired);
             executionScopeId = reader.GetGuid(0);
         }

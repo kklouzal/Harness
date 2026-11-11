@@ -80,12 +80,20 @@ internal static class ProjectInstructions
 
     // One directory's instruction file as it reads now. Exactly one of Content and
     // Problem is set; OmittedBytes counts file bytes beyond the delivered text.
-    internal sealed record Source(string Path, string? Content, long OmittedBytes, string? Problem);
+    // SizeBytes (the whole file, byte-order mark included) and ModifiedAt describe a file that was read, for the agent
+    // editor's view (AgentInstructionFiles); neither is delivered nor part of the change key.
+    internal sealed record Source(string Path, string? Content, long OmittedBytes, string? Problem)
+    {
+        internal long SizeBytes { get; init; }
+        internal DateTimeOffset? ModifiedAt { get; init; }
+    }
 
     internal sealed record RootFrame(string Content, string SourceSha256);
 
     // member: a subagent member's read, which takes the directory's SUBAGENTS.md first.
-    internal static async Task<Source?> ReadAsync(string root, string directory, CancellationToken cancellationToken, bool member = false)
+    // modifiedTime: also report when the file was last written (one more stat; runs do not ask).
+    internal static async Task<Source?> ReadAsync(string root, string directory, CancellationToken cancellationToken, bool member = false,
+        bool modifiedTime = false)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(root);
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
@@ -95,7 +103,10 @@ internal static class ProjectInstructions
             try
             {
                 await using var stream = WorkspaceFileSystem.OpenFileForRead(path, root);
-                return await ReadOpenAsync(path, stream, cancellationToken);
+                var source = await ReadOpenAsync(path, stream, cancellationToken);
+                return modifiedTime && source.Problem is null
+                    ? source with { ModifiedAt = new DateTimeOffset(File.GetLastWriteTimeUtc(stream.SafeFileHandle)) }
+                    : source;
             }
             catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { }
             catch (IOException exception) when (WorkspaceFileSystem.IsSymbolicLinkRefusal(exception))
@@ -134,7 +145,7 @@ internal static class ProjectInstructions
             return new(path, null, 0, "it is not valid UTF-8 text");
         }
         return TextBounds.IsPersistable(content)
-            ? new(path, content, size - end, null)
+            ? new(path, content, size - end, null) { SizeBytes = size }
             : new(path, null, 0, "it contains a NUL character");
     }
 

@@ -50,6 +50,14 @@ public sealed class EndpointClassificationTests
     // Any active account; the handler applies ownership and the narrower resource scope.
     private static readonly string[] User =
     [
+        // An account's own credential for a per-account MCP server, and the sign-in callback every account's browser may
+        // reach (a flow exists only for the session that started it; a shared sign-in is stored only for an Administrator).
+        "DELETE /api/account/mcp-credentials/{id}",
+        "GET /api/account/mcp-credentials",
+        "GET /api/mcp/oauth/callback",
+        "POST /api/account/mcp-credentials/{id}/oauth/complete",
+        "POST /api/account/mcp-credentials/{id}/oauth/start",
+        "PUT /api/account/mcp-credentials/{id}",
         "DELETE /api/account/sessions/{sessionId}",
         "DELETE /api/agents/{agentId}",
         "DELETE /api/agents/{agentId}/skills/{skillId}",
@@ -57,6 +65,8 @@ public sealed class EndpointClassificationTests
         "DELETE /api/conversations/{conversationId}/attachments/{attachmentId}",
         "DELETE /api/conversations/{conversationId}/parked-branches/{memberId}",
         "DELETE /api/conversations/{conversationId}/pending-question/{executionId}",
+        "DELETE /api/conversations/{conversationId}/pending-wake/{wakeId}",
+        "DELETE /api/conversations/{conversationId}/queue/{entryId}",
         "DELETE /api/conversations/{conversationId}/terminals/{terminalId}",
         "DELETE /api/cron-jobs/{jobId}",
         "DELETE /api/devices/{id}",
@@ -73,6 +83,7 @@ public sealed class EndpointClassificationTests
         "GET /api/agents",
         "GET /api/agents/{agentId}/conversations",
         "GET /api/agents/{agentId}/cron-jobs",
+        "GET /api/agents/{agentId}/instruction-files",
         "DELETE /api/agents/{agentId}/active-memory/override",
         "GET /api/agents/{agentId}/active-memory",
         "GET /api/agents/{agentId}/memory-index",
@@ -90,6 +101,7 @@ public sealed class EndpointClassificationTests
         "GET /api/attachments/{attachmentId}/preview",
         "GET /api/client/bootstrap",
         "GET /api/commands",
+        "GET /api/conversations/message-search",
         "GET /api/conversations/search",
         "GET /api/conversations/{conversationId}/attachments",
         "GET /api/conversations/{conversationId}/checkpoints",
@@ -111,6 +123,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/node-selection",
         "GET /api/conversations/{conversationId}/parked-branches/{memberId}/diff",
         "GET /api/conversations/{conversationId}/pending-question",
+        "GET /api/conversations/{conversationId}/pending-wake",
         "GET /api/conversations/{conversationId}/project-diagnostics",
         "GET /api/conversations/{conversationId}/pull-request",
         "GET /api/conversations/{conversationId}/reasoning-messages",
@@ -125,6 +138,7 @@ public sealed class EndpointClassificationTests
         "GET /api/conversations/{conversationId}/tool-executions/output",
         "GET /api/conversations/{id}/mcp",
         "GET /api/conversations/{id}/mcp/resources",
+        "GET /api/cron-jobs/{jobId}/runs",
         "GET /api/devices",
         "GET /api/devices/ssh",
         "GET /api/devices/enrollments/{id}/registration",
@@ -174,6 +188,7 @@ public sealed class EndpointClassificationTests
         "POST /api/agents",
         "POST /api/agents/{agentId}/conversations",
         "POST /api/agents/{agentId}/cron-jobs",
+        "POST /api/agents/{agentId}/active-memory/calibrate",
         "POST /api/agents/{agentId}/active-memory/preview",
         "POST /api/agents/{agentId}/active-memory/revert",
         "POST /api/agents/{agentId}/memory-index/retry",
@@ -187,6 +202,8 @@ public sealed class EndpointClassificationTests
         "POST /api/auth/logout",
         "POST /api/auth/reauthenticate",
         "POST /api/conversations/{conversationId}/attachments",
+        "POST /api/conversations/{conversationId}/checkpoints",
+        "POST /api/conversations/{conversationId}/coding/sync",
         "POST /api/conversations/{conversationId}/commands",
         "POST /api/conversations/{conversationId}/compactions",
         "POST /api/conversations/{conversationId}/context-estimate",
@@ -198,6 +215,7 @@ public sealed class EndpointClassificationTests
         "POST /api/conversations/{conversationId}/parked-branches/{memberId}/merge",
         "POST /api/conversations/{conversationId}/project-diagnostics/analyze",
         "POST /api/conversations/{conversationId}/pull-request",
+        "POST /api/conversations/{conversationId}/queue",
         "POST /api/conversations/{conversationId}/rewind",
         "POST /api/conversations/{conversationId}/rewind/redo",
         "POST /api/conversations/{conversationId}/terminals",
@@ -209,6 +227,8 @@ public sealed class EndpointClassificationTests
         "POST /api/conversations/{id}/mcp/elicitations/{elicitationId}",
         "POST /api/conversations/{id}/mcp/resources/attach",
         "POST /api/cron-jobs/{jobId}/cancel",
+        "POST /api/cron-jobs/{jobId}/pause",
+        "POST /api/cron-jobs/{jobId}/resume",
         "POST /api/cron-jobs/{jobId}/run",
         "POST /api/devices/enrollments",
         "POST /api/devices/ssh/hosts",
@@ -235,6 +255,7 @@ public sealed class EndpointClassificationTests
         "PUT /api/conversations/{conversationId}",
         "PUT /api/conversations/{conversationId}/coding/mode",
         "PUT /api/conversations/{conversationId}/node-selection",
+        "PUT /api/conversations/{conversationId}/queue/{entryId}",
         "PUT /api/conversations/{conversationId}/provider-selection",
         "PUT /api/conversations/{conversationId}/provider/{providerId}",
         "PUT /api/conversations/{id}/mcp",
@@ -262,6 +283,18 @@ public sealed class EndpointClassificationTests
         "POST /api/providers/model-catalog",
         "PUT /api/providers/reorder",
         "PUT /api/providers/{providerId}",
+    ];
+
+    // Split by the rule's scope in the handler: a Global rule (stored or requested) needs Administrator and answers 403
+    // otherwise; an Agent or Project rule belongs to its owner, and a foreign one reads as absent. Reading and testing
+    // the rules that bind the caller are for every account.
+    private static readonly string[] GlobalOrOwnRule =
+    [
+        "DELETE /api/rules/{ruleId}",
+        "GET /api/rules",
+        "POST /api/rules",
+        "POST /api/rules/evaluate",
+        "PUT /api/rules/{ruleId}",
     ];
 
     // The exact owner's native account; a shared kind is refused.
@@ -298,7 +331,6 @@ public sealed class EndpointClassificationTests
         "DELETE /api/providers/default-skill-learning",
         "DELETE /api/providers/default-speech-to-text",
         "DELETE /api/providers/default-text-to-speech",
-        "DELETE /api/rules/{ruleId}",
         "GET /api/admin/accounts",
         "GET /api/admin/accounts/{accountId}/remote-roots",
         "GET /api/admin/audit",
@@ -315,7 +347,6 @@ public sealed class EndpointClassificationTests
         "GET /api/https",
         "GET /api/language-packs",
         "GET /api/language-packs/runtime",
-        "GET /api/rules",
         "GET /api/runtime",
         "GET /api/settings",
         "GET /api/settings/subagents",
@@ -330,8 +361,6 @@ public sealed class EndpointClassificationTests
         "POST /api/admin/feedback/{feedbackId}/reopen",
         "POST /api/command-templates",
         "POST /api/language-packs/{id}/install",
-        "POST /api/rules",
-        "POST /api/rules/evaluate",
         "POST /api/web-search/test",
         "PUT /api/admin/feedback/topics/{topicId}/status",
         "PUT /api/admin/feedback/{feedbackId}/note",
@@ -349,7 +378,6 @@ public sealed class EndpointClassificationTests
         "PUT /api/providers/default-skill-learning/{providerId}",
         "PUT /api/providers/default-speech-to-text/{providerId}",
         "PUT /api/providers/default-text-to-speech/{providerId}",
-        "PUT /api/rules/{ruleId}",
         "PUT /api/settings",
         "PUT /api/settings/subagents",
         "PUT /api/web-search/settings",
@@ -403,6 +431,7 @@ public sealed class EndpointClassificationTests
         "GET /api/channel-bindings/conversations",
         "GET /api/channel-bindings/tools",
         "GET /api/channel-bindings/{bindingId}/voice",
+        "GET /api/channel-bindings/{bindingId}/voice/activity",
         "GET /api/channel-bindings/{bindingId}/voice/context",
         "GET /api/channel-bindings/{bindingId}/voice/participants",
         "POST /api/channel-bindings",
@@ -418,7 +447,6 @@ public sealed class EndpointClassificationTests
     private static readonly string[] McpConfiguration =
     [
         "DELETE /api/mcp/servers/{id}",
-        "GET /api/mcp/oauth/callback",
         "GET /api/mcp/servers",
         "GET /api/mcp/servers/{id}",
         "GET /api/mcp/servers/{id}/prompts",
@@ -461,7 +489,7 @@ public sealed class EndpointClassificationTests
     {
         using var factory = Factory(AccountRoles.Administrator);
         var routes = Registered(factory.Services);
-        string[][] all = [Health, Public, Machine, User, UserFresh, SharedOrOwnNative, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
+        string[][] all = [Health, Public, Machine, User, UserFresh, SharedOrOwnNative, GlobalOrOwnRule, OwnNative, OwnNativeFresh, Administrator, AdministratorFresh,
             CloakConnections, CloakBindings, McpConfiguration];
         var classified = all.SelectMany(list => list).ToArray();
         Assert.Equal(classified.Length, classified.Distinct(StringComparer.Ordinal).Count());
@@ -479,7 +507,7 @@ public sealed class EndpointClassificationTests
 
         foreach (var route in Administrator.Concat(AdministratorFresh).Concat(CloakConnections).Concat(CloakBindings).Concat(McpConfiguration))
             Assert.True(HasPolicy(routes[route], AccountPolicies.Administrator), route);
-        foreach (var route in User.Concat(UserFresh).Concat(SharedOrOwnNative).Concat(OwnNative).Concat(OwnNativeFresh))
+        foreach (var route in User.Concat(UserFresh).Concat(SharedOrOwnNative).Concat(GlobalOrOwnRule).Concat(OwnNative).Concat(OwnNativeFresh))
             Assert.False(HasPolicy(routes[route], AccountPolicies.Administrator), route);
         // Both ways, so a gate lost from a route or added to one is noticed.
         string[] fresh = [.. UserFresh, .. OwnNativeFresh, .. AdministratorFresh];

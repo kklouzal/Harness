@@ -998,8 +998,14 @@ internal sealed partial class CodingService(
         return (reader.GetString(0), request);
     }
 
-    /// <summary>A named milestone commit on the branch (git_checkpoint save).</summary>
-    internal async Task<CodingCheckpoint?> SaveMilestoneAsync(CodingWorktree worktree, Guid runId, int? runSequence, string message,
+    /// <summary>What git_checkpoint save and the user's milestone answer when the worktree equals the branch tip.</summary>
+    internal const string NothingToSave = "Nothing changed since the last commit.";
+
+    /// <summary>
+    /// A named milestone commit on the branch (git_checkpoint save, and the user's own milestone:
+    /// <see cref="SaveUserMilestoneAsync"/>, with no run). Null when nothing changed since the last commit.
+    /// </summary>
+    internal async Task<CodingCheckpoint?> SaveMilestoneAsync(CodingWorktree worktree, Guid? runId, int? runSequence, string message,
         string agentName, CancellationToken cancellationToken)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
@@ -1015,7 +1021,7 @@ internal sealed partial class CodingService(
         var stats = await engine.DiffStatsAsync(worktree.Root, tipTree, tree.TreeSha, cancellationToken);
         var id = Guid.NewGuid();
         var commit = await engine.CommitTreeAsync(worktree.Root, tree.TreeSha, [tip],
-            $"{message}\n\nHarness-Run: {runId:D}\nHarness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}",
+            $"{message}\n\n{(runId is { } run ? $"Harness-Run: {run:D}\n" : "")}Harness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}",
             engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
         await engine.MoveRefAsync(worktree.Root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
         await engine.ResetIndexAsync(worktree.Root, cancellationToken);
@@ -1037,7 +1043,8 @@ internal sealed partial class CodingService(
     /// With <paramref name="paths"/> only those paths are restored and the branch never moves.
     /// </summary>
     internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
-        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken, Guid? claim = null)
+        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken, Guid? claim = null,
+        CodingCheckpoint? transcript = null)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         var restore = await MoveFilesAsync(worktree, checkpoint, paths, cancellationToken);
@@ -1046,7 +1053,7 @@ internal sealed partial class CodingService(
         {
             // The owner's transaction opens only now: every git step above and below runs outside it.
             await using var ownerDb = await Store.BeginAsync(branch.OwnerUserId, CancellationToken.None);
-            var rewind = await RecordRestoreAsync(ownerDb, branch.ConversationId, restore, scope, origin, claim, null);
+            var rewind = await RecordRestoreAsync(ownerDb, branch.ConversationId, restore, scope, origin, claim, null, transcript);
             await ownerDb.CommitAsync(CancellationToken.None);
             Notify(branch.OwnerUserId, branch.ConversationId);
             return new(rewind, restore.Source, restore.Changed, restore.ResetTo);
@@ -1056,6 +1063,32 @@ internal sealed partial class CodingService(
             await PutRestoreBackAsync(worktree, restore, failure);
             throw;
         }
+    }
+
+    /// <summary>
+    /// The user's own sync (<see cref="SyncWithBaseAsync"/>) rebases the branch: every commit made before it is
+    /// replaced by one with the same message on the new base, while the checkpoints recorded before it still name the
+    /// replaced commits. Restoring files and branch to such a commit would drop the base branch's changes from the
+    /// files and leave the branch at its first start, discarding the sync. So a whole restore to a checkpoint the sync
+    /// rebased goes to the commit that replaced it (found by the <c>Harness-Checkpoint</c> line every turn and
+    /// milestone commit carries), and one to the branch start goes to the commit the sync put the branch on: the same
+    /// turn, with the sync kept, files and branch in agreement. Null when no sync of the user's followed the checkpoint
+    /// or its commit is still on the branch. A checkpoint with no commit of its own on the synced branch (a mid-turn
+    /// snapshot, or a change the base branch already contained) is refused rather than restored over the sync.
+    /// </summary>
+    private async Task<string?> SyncedCounterpartAsync(CodingBranch branch, ExecRootDescriptor root, CodingCheckpoint checkpoint, string tip,
+        CancellationToken cancellationToken)
+    {
+        if (!await Store.UserSyncFollowsAsync(branch.OwnerUserId, branch.ConversationId, checkpoint.Sequence, cancellationToken)) return null;
+        if (checkpoint.Kind == CodingCheckpointKind.Base)
+            return await engine.MergeBaseAsync(root, $"refs/heads/{branch.BaseBranch}", tip, cancellationToken) is { } start
+                   && start != checkpoint.CommitSha ? start : null;
+        if (await engine.IsAncestorAsync(root, checkpoint.CommitSha, tip, cancellationToken)) return null;
+        var replaced = checkpoint.Kind == CodingCheckpointKind.Snapshot ? null
+            : await engine.FindCommitByMessageAsync(root, tip, $"Harness-Checkpoint: {checkpoint.Id:D}", cancellationToken);
+        return replaced ?? throw new CodingConflictException(
+            $"Checkpoint {checkpoint.Sequence} was recorded before you synced this branch with {branch.BaseBranch}, and the synced branch has no commit of its own for it, " +
+            "so restoring it would discard the sync. Restore the checkpoint of a finished turn instead, or ask the agent to revert the change in a turn.");
     }
 
     private sealed record MovedFiles(CodingBranch Branch, CodingCheckpoint Source, string SafetyBase, string SafetyCommit, string PreviousTip,
@@ -1078,6 +1111,11 @@ internal sealed partial class CodingService(
         var sourceCommit = checkpoint?.CommitSha ?? tip;
         if (await engine.ResolveAsync(root, sourceCommit + "^{commit}", cancellationToken) is null)
             throw new CodingConflictException("That checkpoint's commit is no longer available (retention removed it).");
+        // A whole restore to a checkpoint the user's own sync rebased goes to that state as it is on the synced branch.
+        var synced = checkpoint is not null && paths is null
+            ? await SyncedCounterpartAsync(branch, root, checkpoint, tip, cancellationToken)
+            : null;
+        if (synced is not null) sourceCommit = synced;
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
         var rewindId = Guid.NewGuid();
         var safetyBase = GitEngine.SafetyRef(branch.ConversationId, rewindId);
@@ -1089,7 +1127,8 @@ internal sealed partial class CodingService(
         var relative = paths?.Select(path => GitTools.RelativePath(path, worktree.ServerPath)
                                              ?? throw new ArgumentException($"Path '{TextBounds.BoundDiagnostic(path, 200)}' is outside the worktree."))
             .Distinct(StringComparer.Ordinal).ToArray();
-        var sourceTree = checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
+        var sourceTree = synced is not null ? await engine.TreeOfAsync(root, synced, cancellationToken)
+            : checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, sourceTree, current.TreeSha,
             relative?.Where(path => path != ".").ToArray() is { Length: > 0 } filtered ? filtered : null, cancellationToken);
         var mutation = CancellationToken.None;
@@ -1098,7 +1137,16 @@ internal sealed partial class CodingService(
         try
         {
             await engine.RestorePathsAsync(root, sourceCommit, changed, mutation);
-            if (checkpoint is not null && relative is null)
+            if (synced is not null)
+            {
+                if (synced != tip)
+                {
+                    await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", synced, tip, mutation);
+                    resetTo = synced;
+                    await engine.ResetIndexAsync(root, mutation);
+                }
+            }
+            else if (checkpoint is not null && relative is null)
             {
                 foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.OwnerUserId, branch.ConversationId, checkpoint.Sequence, 50,
                              mutation))
@@ -1124,13 +1172,13 @@ internal sealed partial class CodingService(
 
     // Records a completed restore and ends the claim that kept the conversation idle while it ran.
     private async Task<CodingRewind> RecordRestoreAsync(OwnerTransaction ownerDb, Guid conversationId, MovedFiles restore, string scope,
-        string origin, Guid? claim, Guid? editedRunId)
+        string origin, Guid? claim, Guid? editedRunId, CodingCheckpoint? transcript = null)
     {
         if (claim is { } held
             && !await CodingStore.SettleGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, held, CancellationToken.None))
             throw new CodingConflictException("The conversation's restore lost its claim during a server restart.");
         return await CodingStore.InsertRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, restore.Source, scope, origin,
-            restore.SafetyBase, restore.SafetyCommit, restore.PreviousTip, restore.ResetTo, restore.Changed, CancellationToken.None, editedRunId);
+            restore.SafetyBase, restore.SafetyCommit, restore.PreviousTip, restore.ResetTo, restore.Changed, CancellationToken.None, editedRunId, transcript);
     }
 
     // Nothing records this restore: put the files and branch back to the safety point.
@@ -1156,14 +1204,20 @@ internal sealed partial class CodingService(
     /// User rewind (API, /undo). Checked and claimed under the conversation row lock that turn
     /// admission holds while applying pending rewinds, refused while the conversation has active work
     /// (D1.9), and validated so that the next admission can apply it. The files move with no lock held:
-    /// the claim refuses admissions and other rewinds until the rewind is recorded.
+    /// the claim refuses admissions and other rewinds until the rewind is recorded. With
+    /// <paramref name="filesCheckpointId"/> (/undo over the user's own sync or milestone) the files and branch go to
+    /// that checkpoint while the transcript is rewound to <paramref name="checkpointId"/>'s run.
     /// </summary>
     internal async Task<CodingRestoreOutcome> RewindAsync(Guid ownerUserId, Guid conversationId, Guid checkpointId, string scope,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, Guid? filesCheckpointId = null)
     {
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
         var checkpoint = await Store.GetCheckpointAsync(ownerUserId, conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
+        var files = filesCheckpointId is { } filesId
+            ? await Store.GetCheckpointAsync(ownerUserId, conversationId, filesId, cancellationToken)
+              ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.")
+            : null;
         Guid claim;
         await using (var ownerDb = await Store.BeginAsync(ownerUserId, cancellationToken))
         {
@@ -1181,7 +1235,8 @@ internal sealed partial class CodingService(
         try
         {
             // The files moved: the rewind is recorded whatever the request does.
-            return await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, claim);
+            return await RestoreAsync(Worktree(branch), files ?? checkpoint, null, scope, "user", cancellationToken, claim,
+                files is null ? null : checkpoint);
         }
         catch
         {
@@ -1389,18 +1444,23 @@ internal sealed partial class CodingService(
     /// <summary>
     /// /undo: undoes the newest committed turn that is still part of the conversation, rewinding files and
     /// conversation to the state before it (files only when only the branch creation precedes it). Repeated, it
-    /// steps back one turn each time; turns an earlier rewind hid are never a target.
+    /// steps back one turn each time; turns an earlier rewind hid are never a target. When the user synced or saved
+    /// a milestone between that state and the undone turn, the files and branch go to that checkpoint (how they were
+    /// when the undone turn started) and the transcript to the same turn as otherwise, so the user's commit or
+    /// rebase is kept (<see cref="CodingStore.FindUndoTargetAsync"/>).
     /// </summary>
     internal async Task<CodingRestoreOutcome> UndoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var (target, any, rewound) = await Store.FindUndoTargetAsync(ownerUserId, conversationId, cancellationToken);
+        var (target, any, rewound, files) = await Store.FindUndoTargetAsync(ownerUserId, conversationId, cancellationToken);
         if (!any) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
-        if (target is { } checkpoint) return await RewindAsync(ownerUserId, conversationId, checkpoint, "files_and_conversation", cancellationToken);
+        if (target is { } checkpoint)
+            return await RewindAsync(ownerUserId, conversationId, checkpoint, "files_and_conversation", cancellationToken, files);
         // A files-only restore would replace the open rewind and so lose the transcript part of it.
         if (rewound)
             throw new CodingConflictException(
                 "Nothing earlier to undo: the conversation is already rewound to its first committed turn. /redo returns what was undone; the files of the branch start can be restored from Checkpoints.");
+        if (files is { } own) return await RewindAsync(ownerUserId, conversationId, own, "files", cancellationToken);
         var start = await Store.GetBaseCheckpointAsync(ownerUserId, conversationId, cancellationToken)
             ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
         return await RewindAsync(ownerUserId, conversationId, start.Id, "files", cancellationToken);
@@ -1520,9 +1580,10 @@ internal sealed partial class CodingService(
     /// git_sync (GAP-REPORT §4.4): brings the base branch (the default branch, or an isolated subagent's source branch)
     /// into the conversation branch, keeping conflict state in <c>coding_conversations.sync_operation</c> until
     /// continue/abort settles it. A completed sync is recorded as a branch-commit checkpoint. Continue and abort also drive
-    /// a squash merge from a subagent (<see cref="SquashAsync"/>).
+    /// a squash merge from a subagent (<see cref="SquashAsync"/>). <paramref name="runId"/> is the run whose tool called;
+    /// null for the user's own sync (<see cref="SyncWithBaseAsync"/>), whose checkpoint then has no run.
     /// </summary>
-    internal async Task<GitSyncOutcome> SyncAsync(CodingWorktree worktree, string action, string? strategy, Guid runId,
+    internal async Task<GitSyncOutcome> SyncAsync(CodingWorktree worktree, string action, string? strategy, Guid? runId,
         int? runSequence, string agentName, CancellationToken cancellationToken)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
@@ -1532,7 +1593,9 @@ internal sealed partial class CodingService(
         GitSyncOutcome outcome;
         bool merge;
         if (action != "start" && branch.SyncOperation == "squash")
-            return await ContinueOrAbortSquashAsync(worktree, branch, action, runId, runSequence, agentName, cancellationToken);
+            return await ContinueOrAbortSquashAsync(worktree, branch, action,
+                runId ?? throw new InvalidOperationException("A merge from a subagent is continued or aborted by a run."), runSequence, agentName,
+                cancellationToken);
         // An isolated member whose parent is merging its branch (a squash left in conflicts) syncs after that merge ends: the
         // merge records the member's merged state when it completes, which a sync now would leave behind (RecordSyncedSourceAsync).
         if (action != "abort" && await IsBeingMergedAsync(branch, cancellationToken))
@@ -1547,7 +1610,7 @@ internal sealed partial class CodingService(
                     throw new CodingConflictException($"The worktree is not on {branch.BranchName}; run `git switch {branch.BranchName}` first.");
                 var tree = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
                 if (tree.TreeSha != await engine.TreeOfAsync(root, await engine.HeadAsync(root, cancellationToken), cancellationToken))
-                    throw new CodingConflictException(
+                    throw new CodingUncommittedChangesException(
                         "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then start the sync.");
                 merge = strategy == "merge";
                 outcome = await engine.StartSyncAsync(root, worktree.ServerAdministration, branch.BaseBranch, merge,
@@ -1589,6 +1652,143 @@ internal sealed partial class CodingService(
         if (outcome.Status is "completed" or "up_to_date") await RecordSyncedSourceAsync(worktree, branch, cancellationToken);
         Notify(branch.OwnerUserId, branch.ConversationId);
         return outcome;
+    }
+
+    /// <summary>
+    /// The user's "Sync with base" (coding bar): the rebase <c>git_sync start</c> performs, outside any run. Checked and
+    /// claimed under the conversation row lock like a rewind (idle, settled, Build mode), refused with uncommitted changes
+    /// or while the agent's sync is unfinished. A clean rebase is recorded as a <c>sync</c> checkpoint without a run and the
+    /// moved tip is handed to the upstream push queue (a rewrite: an open pull request is force-updated with a lease). A
+    /// conflicting one is aborted (branch and files as before) and thrown as <see cref="CodingSyncConflictException"/>:
+    /// resolving conflicts needs a turn. A rebase that fails for another reason is undone the same way and refused with
+    /// git's diagnostic (<see cref="CodingConflictException"/>). Once claimed it runs to its end whatever the request does.
+    /// </summary>
+    internal async Task<CodingDirectSync> SyncWithBaseAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        var branch = await RequireUserWorktreeAsync(ownerUserId, conversationId, "sync", cancellationToken);
+        var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "sync", cancellationToken);
+        try
+        {
+            branch = await RequireNoAgentSyncAsync(branch, "sync");
+            var worktree = Worktree(branch);
+            var agentName = await AgentNameAsync(ownerUserId, branch.AgentId, CancellationToken.None);
+            GitSyncOutcome outcome;
+            try
+            {
+                outcome = await SyncAsync(worktree, "start", "rebase", null, null, agentName, CancellationToken.None);
+            }
+            catch (CodingUncommittedChangesException)
+            {
+                throw new CodingConflictException(
+                    "This conversation has uncommitted changes. Save a milestone in the Checkpoints pane (or send a message so the turn commits them), then sync.");
+            }
+            catch (GitOperationException failure)
+            {
+                // git refused or failed before any stop it could report as one (for example a file git does not track
+                // stands where the base branch adds one): whatever it began is undone before the refusal.
+                using (await gates.EnterAsync(conversationId, CancellationToken.None))
+                    await engine.AbortSyncAsync(worktree.Root, worktree.ServerAdministration, merge: false, CancellationToken.None);
+                throw SyncFailed(branch.BaseBranch, failure.Message);
+            }
+            if (outcome.Status == "conflicts")
+            {
+                await SyncAsync(worktree, "abort", null, null, null, agentName, CancellationToken.None);
+                // A rebase that stopped without a conflicted file stopped for another reason, which git's message says.
+                throw outcome.Conflicts.Count == 0
+                    ? SyncFailed(branch.BaseBranch, outcome.Message ?? "git rebase stopped without naming a reason")
+                    : new CodingSyncConflictException(outcome.Conflicts, branch.BaseBranch);
+            }
+            if (outcome.Status == "completed") await QueueMovedTipAsync(branch, CancellationToken.None);
+            var (ahead, behind) = await engine.AheadBehindAsync(worktree.Root, $"refs/heads/{branch.BaseBranch}", CancellationToken.None);
+            return new(outcome.Status == "completed" ? "synced" : "up_to_date", ahead, behind);
+        }
+        finally
+        {
+            await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
+        }
+    }
+
+    // The user's sync failed for a reason other than conflicts, after the rebase (if one began) was undone: a refusal
+    // (409) that carries git's own words, because only they name the file or the cause.
+    private static CodingConflictException SyncFailed(string baseBranch, string detail) => new(
+        $"Syncing with {baseBranch} failed and nothing was changed: {TextBounds.BoundDiagnostic(detail, 600)} " +
+        "If git names files that would be overwritten, move or delete them and sync again; otherwise ask the agent to sync, which can look into it in a turn.");
+
+    /// <summary>
+    /// The user's milestone (Checkpoints pane): the commit <c>git_checkpoint save</c> makes, outside any run, recorded as a
+    /// <c>milestone</c> checkpoint without a run. Checked and claimed like the user's sync (idle, settled, Build mode); null
+    /// when nothing changed since the last commit. The new tip is handed to the upstream push queue.
+    /// </summary>
+    internal async Task<CodingCheckpoint?> SaveUserMilestoneAsync(Guid ownerUserId, Guid conversationId, string label,
+        CancellationToken cancellationToken)
+    {
+        var branch = await RequireUserWorktreeAsync(ownerUserId, conversationId, "save", cancellationToken);
+        var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "save a milestone", cancellationToken);
+        try
+        {
+            branch = await RequireNoAgentSyncAsync(branch, "save the milestone");
+            var saved = await SaveMilestoneAsync(Worktree(branch), null, null, label,
+                await AgentNameAsync(ownerUserId, branch.AgentId, CancellationToken.None), CancellationToken.None);
+            if (saved is null) return null;
+            await QueueMovedTipAsync(branch, CancellationToken.None);
+            Notify(ownerUserId, conversationId);
+            return saved;
+        }
+        finally
+        {
+            await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
+        }
+    }
+
+    // Under the claim (no run can change it now): a rebase or merge the agent's git_sync left in conflicts owns the
+    // worktree until a turn continues or aborts it.
+    private async Task<CodingBranch> RequireNoAgentSyncAsync(CodingBranch branch, string then)
+    {
+        branch = await Store.GetBranchAsync(branch.OwnerUserId, branch.ConversationId, CancellationToken.None) ?? branch;
+        return branch.SyncOperation is null ? branch : throw new CodingConflictException(
+            $"A {branch.SyncOperation} the agent started is still in progress in this conversation. Ask the agent to continue or abort it, then {then}.");
+    }
+
+    // The branch of a user action that writes the worktree outside a run (sync, milestone). A removed worktree is refused
+    // as everywhere (409 worktree_removed); one never created is not created for this: no turn has worked in it yet.
+    private async Task<CodingBranch> RequireUserWorktreeAsync(Guid ownerUserId, Guid conversationId, string operation,
+        CancellationToken cancellationToken)
+    {
+        var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
+        if (branch is { ConversationExists: true, WorktreeState: "pending" })
+            throw new CodingConflictException(
+                $"This conversation's worktree is not created yet, so there is nothing to {operation}. Send a message first: the first turn creates it.");
+        return await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+    }
+
+    // The claim of a user action that changes files or history outside a run, taken like a rewind's: under the
+    // conversation row lock, with no active work, in Build mode (the effective one, which a run's tools would be refused
+    // in: an isolated member follows its parents) and after the last turn settled. The caller releases it.
+    private async Task<Guid> ClaimIdleBuildConversationAsync(Guid ownerUserId, Guid conversationId, string operation,
+        CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await Store.BeginAsync(ownerUserId, cancellationToken);
+        await CodingStore.LockIdleConversationAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, operation, cancellationToken);
+        // Mode changes take this row lock too, so the mode read here holds until the claim is committed.
+        if (await Store.FindCodingConversationAsync(ownerUserId, conversationId, cancellationToken) is { Mode: CodingMode.Plan })
+            throw new CodingConflictException($"Plan mode changes no files or history, so it cannot {operation}. Switch to Build first.");
+        RequireSettled(conversationId, operation);
+        var claim = await CodingStore.ClaimGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, cancellationToken);
+        await ownerDb.CommitAsync(cancellationToken);
+        return claim;
+    }
+
+    /// <summary>
+    /// Hands a branch tip that moved since the last hand-over to the upstream push queue (it only queues; the upstream
+    /// worker pushes while the branch has an open pull request). Called when a run settles and after the user's own sync
+    /// or milestone; a rewritten history is pushed with a lease.
+    /// </summary>
+    internal async Task QueueMovedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        if (upstream is null || await UnnotifiedTipAsync(branch, cancellationToken) is not { } moved) return;
+        await upstream.UpdateAfterTurnCommitAsync(branch.OwnerUserId, branch.ProjectId, branch.ConversationId, moved.Tip, moved.Rewritten,
+            cancellationToken);
+        await Store.SetNotifiedTipAsync(branch.OwnerUserId, branch.ConversationId, moved.Tip, cancellationToken);
     }
 
     internal async Task<string> AgentNameAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
@@ -1781,6 +1981,20 @@ internal sealed partial class CodingService(
     /// <summary>Republishes the conversation's coding state (project diagnostics recorded a new analysis).</summary>
     internal void NotifyChanged(Guid ownerUserId, Guid conversationId) => Notify(ownerUserId, conversationId);
 
+}
+
+/// <summary>The user's sync: the branch was rebased onto its base (<c>synced</c>) or already contained it; counts are afterwards.</summary>
+internal sealed record CodingDirectSync(string Status, int Ahead, int Behind);
+
+/// <summary>git_sync start refused uncommitted changes; the user's sync says what a user does about them.</summary>
+internal sealed class CodingUncommittedChangesException(string message) : CodingConflictException(message);
+
+/// <summary>The user's sync met conflicts, which need a turn to resolve; the rebase was aborted and nothing was changed.</summary>
+internal sealed class CodingSyncConflictException(IReadOnlyList<string> conflicts, string baseBranch) : CodingConflictException(
+    $"Syncing with {baseBranch} conflicts in {conflicts.Count} {(conflicts.Count == 1 ? "file" : "files")}; nothing was changed. " +
+    "Ask the agent to sync: it resolves the conflicts in a turn.")
+{
+    internal IReadOnlyList<string> Conflicts { get; } = conflicts;
 }
 
 internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(

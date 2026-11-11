@@ -113,6 +113,18 @@ internal sealed class UserNotificationBroadcaster : IDisposable
     internal void NotifyAttentionChanged(Guid ownerUserId) =>
         Broadcast(ownerUserId, new(null, true));
 
+    /// <summary>A conversation of the owner's list was created, changed or deleted (ConversationDirectoryListener).</summary>
+    internal void NotifyConversationChanged(Guid ownerUserId, ConversationDirectoryChange change) =>
+        Broadcast(ownerUserId, new(null, false, change));
+
+    /// <summary>Conversation list changes may have been missed: every subscriber rereads its list.</summary>
+    internal void NotifyConversationsResync()
+    {
+        Channel<Event>[] channels;
+        lock (_gate) channels = [.. _owners.Values.SelectMany(owner => owner.Values)];
+        foreach (var channel in channels) channel.Writer.TryWrite(new(null, false, ConversationDirectoryChange.Resync));
+    }
+
     private void Broadcast(Guid ownerUserId, Event value)
     {
         Channel<Event>[] channels;
@@ -149,7 +161,7 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         foreach (var channel in channels) channel.Writer.TryComplete();
     }
 
-    internal sealed record Event(UserNotification? Notification, bool AttentionChanged)
+    internal sealed record Event(UserNotification? Notification, bool AttentionChanged, ConversationDirectoryChange? Conversation = null)
     {
         internal bool InvalidatesAttention => AttentionChanged || Notification?.Kind == "needs_input";
     }
@@ -160,6 +172,7 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         private readonly Guid _ownerUserId;
         private readonly Guid _id;
         private int _droppedAttention;
+        private int _droppedConversations;
 
         internal Subscription(UserNotificationBroadcaster owner, Guid ownerUserId, Guid id)
         {
@@ -176,6 +189,8 @@ internal sealed class UserNotificationBroadcaster : IDisposable
             {
                 if (dropped.InvalidatesAttention)
                     Interlocked.Exchange(ref _droppedAttention, 1);
+                if (dropped.Conversation is not null)
+                    Interlocked.Exchange(ref _droppedConversations, 1);
             });
         }
 
@@ -191,6 +206,9 @@ internal sealed class UserNotificationBroadcaster : IDisposable
         }
 
         internal bool ConsumeDroppedAttention() => Interlocked.Exchange(ref _droppedAttention, 0) != 0;
+
+        // A dropped conversation list change is recovered as one resync, like a dropped attention change.
+        internal bool ConsumeDroppedConversations() => Interlocked.Exchange(ref _droppedConversations, 0) != 0;
 
         public void Dispose() => _owner.Unsubscribe(_ownerUserId, _id);
     }
@@ -453,6 +471,10 @@ internal static class UserNotificationEndpoints
                         await WriteEventAsync(response, "notification", item.Notification, cancellationToken);
                     if (subscription.ShouldRefreshAttention(item))
                         await publishAttention(cancellationToken);
+                    if (item.Conversation is not null)
+                        await WriteEventAsync(response, "conversations-changed", item.Conversation, cancellationToken);
+                    if (subscription.ConsumeDroppedConversations())
+                        await WriteEventAsync(response, "conversations-changed", ConversationDirectoryChange.Resync, cancellationToken);
                     read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
                 }
                 if (heartbeat.IsCompleted)
@@ -462,6 +484,8 @@ internal static class UserNotificationEndpoints
                     // queue. Recover that invalidation even if no more events arrive.
                     if (subscription.ConsumeDroppedAttention())
                         await publishAttention(cancellationToken);
+                    if (subscription.ConsumeDroppedConversations())
+                        await WriteEventAsync(response, "conversations-changed", ConversationDirectoryChange.Resync, cancellationToken);
                     await response.WriteAsync(": keepalive\n\n", cancellationToken);
                     var flush = await response.BodyWriter.FlushAsync(cancellationToken);
                     if (flush.IsCanceled || flush.IsCompleted)
@@ -528,7 +552,7 @@ internal static class UserNotificationEndpoints
             if (!await PendingUserQuestionStore.ClearAsync(
                     ownerDb.Connection, ownerDb.Transaction, currentIdentity.User.Id, conversationId,
                     executionId, cancellationToken))
-                return Results.NotFound();
+                return ApiErrors.NotFound("question");
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.NoContent();
@@ -647,7 +671,7 @@ internal static class UserNotificationEndpoints
         command.Parameters.AddWithValue("id", subscriptionId);
         command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 0
-            ? Results.NotFound()
+            ? ApiErrors.NotFound("notification subscription")
             : Results.NoContent();
     }
 

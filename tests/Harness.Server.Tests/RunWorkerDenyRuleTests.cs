@@ -70,7 +70,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             try
             {
                 var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
-                var secrets = await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null, fixture.AgentId,
+                var secrets = await store.CreateAsync(fixture.UserId, administrator: false, new(DenyRuleScope.Agent, null, fixture.AgentId,
                     new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "secrets/**", "Vault copies only."), true, null),
                     TestContext.Current.CancellationToken);
                 Assert.Equal(DenyRuleMutationStatus.Succeeded, secrets.Status);
@@ -159,7 +159,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             try
             {
                 var store = new DenyRuleStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"));
-                Assert.Equal(DenyRuleMutationStatus.Succeeded, (await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null,
+                Assert.Equal(DenyRuleMutationStatus.Succeeded, (await store.CreateAsync(fixture.UserId, administrator: false, new(DenyRuleScope.Agent, null,
                     fixture.AgentId, new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "docs/SUBAGENTS.md", "Not for members."),
                     true, null), TestContext.Current.CancellationToken)).Status);
                 var workspace = Workspace(fixture);

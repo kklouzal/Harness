@@ -5,7 +5,7 @@ import fs from 'node:fs/promises'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import { defaultActiveMemoryView } from './companion-test-fixture.mjs'
+import { defaultActiveMemoryView, noInstructionFiles } from './companion-test-fixture.mjs'
 import { sectionPool } from './smoke-pool-fixture.mjs'
 import { fixtureRoutes } from './session-test-fixture.mjs'
 
@@ -22,7 +22,7 @@ const initialAgents = [
   { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null },
   { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null },
 ]
-const agentWrite = pathname => pathname.startsWith('/api/agents') && !pathname.endsWith('/active-memory')
+const agentWrite = pathname => pathname.startsWith('/api/agents') && !/\/(active-memory|instruction-files)$/.test(pathname)
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
 import { sessionTransport } from '/src/sessionTransport.ts'
@@ -92,6 +92,8 @@ async function runScenario(index, name, body) {
   page.setDefaultTimeout(10_000)
   const errors = [], writes = [], owned = new Set()
   let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, gone = false, createdCount = 0
+  // The Instruction files section's read: a body, or a status to fail with; `reads` counts them.
+  const instructions = { reply: null, reads: 0 }
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
@@ -105,6 +107,13 @@ async function runScenario(index, name, body) {
     // scenarios count only agent writes.
     if (/^\/api\/agents\/[^/]+\/active-memory$/.test(url.pathname) && request.method() === 'GET')
       return route.fulfill({ json: defaultActiveMemoryView })
+    const instructionRead = /^\/api\/agents\/([^/]+)\/instruction-files$/.exec(url.pathname)
+    if (instructionRead && request.method() === 'GET') {
+      instructions.reads++
+      return typeof instructions.reply === 'number'
+        ? route.fulfill({ status: instructions.reply, json: { error: 'Controlled instruction files failure.' } })
+        : route.fulfill({ json: instructions.reply ?? noInstructionFiles(instructionRead[1]) })
+    }
     const write = { path: url.pathname, method: request.method(), body: request.postDataJSON() }
     writes.push(write)
     const pending = held
@@ -148,7 +157,7 @@ async function runScenario(index, name, body) {
   try {
     await page.goto(`${origin}/${htmlName}`)
     await page.locator('#edit-agent-name').waitFor()
-    await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache,
+    await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache, instructions,
       invalidateNext: () => { invalid = true }, failNext: () => { failed = true }, goneNext: () => { gone = true } })
     assert.deepEqual(errors, [])
     results[index] = { check: name, passed: true }
@@ -423,6 +432,48 @@ try {
     const surface = await box('.agent-prompt-surface'), prompt = await box('#edit-agent-prompt'), next = await box('.agent-limits-surface')
     assert.ok(prompt.bottom <= surface.bottom, JSON.stringify({ surface, prompt }))
     assert.ok(surface.bottom <= next.top, JSON.stringify({ surface, next }))
+  })
+
+  await scenario('Instruction files lists what runs are given, shows file text as plain text on demand, and says when it cannot read', async ({ page, writes, instructions }) => {
+    const section = page.getByRole('region', { name: 'Instruction files' })
+    await section.getByText('No instruction file at the workspace root').waitFor()
+    assert.match(await section.textContent(), new RegExp(`/workspaces/${agentA}`))
+    const text = '# Rules\n<img src=x onerror="window.injected=1"> **bold** [link](https://example.invalid)\n'
+    instructions.reply = { available: true, workspacePath: `/workspaces/${agentA}`, deliveryLimitBytes: 32768, files: [
+      { name: 'AGENTS.md', conversations: true, members: false, sizeBytes: 40000, omittedBytes: 7232, modifiedAt: '2026-11-10T12:00:00Z', content: text, problem: null },
+      { name: 'SUBAGENTS.md', conversations: false, members: true, sizeBytes: null, omittedBytes: null, modifiedAt: null, content: null, problem: 'it is not valid UTF-8 text' }] }
+    await section.getByRole('button', { name: 'Refresh' }).click()
+    await section.getByText('40,000 bytes: the first 32,768 bytes are delivered').waitFor()
+    await section.getByText('Not delivered: it is not valid UTF-8 text.').waitFor()
+    assert.deepEqual(await section.locator('.instruction-file-head').allTextContents(),
+      ['AGENTS.mdConversations (subagent members get SUBAGENTS.md instead)', 'SUBAGENTS.mdSubagent members only'])
+    // Collapsed until asked for, opened from the keyboard, and never markup.
+    const delivered = section.getByLabel('Delivered text of AGENTS.md')
+    assert.equal(await delivered.isVisible(), false)
+    await section.getByText('Show the delivered text of AGENTS.md').focus()
+    await page.keyboard.press('Enter')
+    await delivered.waitFor()
+    assert.equal(await delivered.textContent(), text)
+    assert.equal(await delivered.locator('*').count(), 0)
+    assert.equal(await page.evaluate(() => window.injected), undefined)
+    assert.equal(await section.locator('details').count(), 1)
+
+    instructions.reply = { available: false, workspacePath: `/workspaces/${agentA}`, deliveryLimitBytes: 32768, files: [] }
+    await section.getByRole('button', { name: 'Refresh' }).click()
+    await section.getByText('The workspace cannot be read right now').waitFor()
+    assert.equal(await section.locator('.instruction-file-list').count(), 0)
+
+    instructions.reply = 503
+    await section.getByRole('button', { name: 'Refresh' }).click()
+    await section.getByRole('alert').getByText('Controlled instruction files failure.').waitFor()
+    instructions.reply = null
+    await section.getByRole('alert').getByRole('button', { name: 'Retry' }).click()
+    await section.getByText('No instruction file at the workspace root').waitFor()
+    await section.getByRole('alert').waitFor({ state: 'detached' })
+    // No read is an agent write, and the draft is untouched.
+    assert.ok(instructions.reads >= 5, String(instructions.reads))
+    assert.deepEqual(writes, [])
+    assert.equal(await page.getByRole('button', { name: 'Save changes' }).isDisabled(), true)
   })
   await scenarios.settle()
 } finally {

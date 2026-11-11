@@ -1443,8 +1443,9 @@ public sealed class ProviderRegistryTests
                 Assert.Equal(HttpStatusCode.Conflict, turn.StatusCode);
                 return (await turn.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString();
             }
-            var agent = (await PostgresTestSupport.CreateConversation(client)).AgentId;
-            var started = Guid.Empty;
+            // A conversation started while the preference was usable: it keeps that provider.
+            var existing = await PostgresTestSupport.CreateConversation(client);
+            var (agent, started) = (existing.AgentId, existing.Id);
             foreach (var (change, cause) in new (object, string)[]
                      {
                          (Configured(preferred with { Enabled = false }, new { baseUrl = "https://preferred.invalid", useFor = "conversations" }), "is disabled"),
@@ -1452,12 +1453,17 @@ public sealed class ProviderRegistryTests
                      })
             {
                 await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{preferred.Id}", change));
-                // A new conversation still lands on it, and its first turn says which provider, why and where to change it.
+                // A new conversation would take it (the preference is not replaced by the instance default), so the
+                // create itself is refused, with the provider, the cause and where to change it; nothing is created.
                 using (var created = await client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title = "Stale default" }))
                 {
-                    Assert.Equal(HttpStatusCode.Created, created.StatusCode);
-                    started = (await created.Content.ReadFromJsonAsync<ConversationResponse>())!.Id;
+                    Assert.Equal(HttpStatusCode.Conflict, created.StatusCode);
+                    var refusal = await created.Content.ReadFromJsonAsync<JsonElement>();
+                    Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers.", refusal.GetProperty("error").GetString());
+                    Assert.Equal("default_provider_unusable", refusal.GetProperty("code").GetString());
                 }
+                Assert.Single((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent}/conversations"))!);
+                // The conversation that already has it says the same at its next turn.
                 Assert.Equal($"Your default provider Preferred {cause}. Choose another under Account → Providers, "
                     + "then choose a provider for this conversation or start a new one.", await TurnRefusalAsync(started));
                 var stale = await DefaultChatAsync();
@@ -1475,6 +1481,12 @@ public sealed class ProviderRegistryTests
             var cleared = await DefaultChatAsync();
             Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalProviderId").ValueKind);
             Assert.Equal(JsonValueKind.Null, cleared.GetProperty("personalUnavailable").ValueKind);
+            // New conversations are created again, on the instance default.
+            using (var created = await client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title = "After the change" }))
+            {
+                Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                Assert.NotEqual(preferred.Id, (await created.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("providerId").GetGuid());
+            }
             // The conversation started on it keeps it, now as its own selection only.
             Assert.Equal("This conversation's provider Preferred is no longer used for conversations. Choose another provider for this conversation, "
                 + "or ask an Administrator to change its Use for in Settings → Providers.", await TurnRefusalAsync(started));
