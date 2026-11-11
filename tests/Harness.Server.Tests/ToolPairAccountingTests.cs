@@ -31,13 +31,113 @@ public sealed class ToolPairAccountingTests
     public Task ActiveLedgerIsCountedOnceAsGuidanceWithoutAnActiveCompaction() =>
         CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
 
+    // Below the trigger the one window is the whole current context; above it the
+    // per-pair call and pair windows follow that count.
+    [PostgreSqlTheory]
+    [InlineData(70)]
+    [InlineData(1)]
+    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow(int triggerPercentage) =>
+        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: triggerPercentage == 1 ? 1 : 0, malformed: true,
+            triggerPercentage: triggerPercentage);
+
+    // The trigger is the exact count of the current context. Here it is below 70% of
+    // 20,000 while the old per-window sum (which counts the anchor user turn twice) was
+    // above it and summarized a pair; then growth past the trigger summarizes.
     [PostgreSqlFact]
-    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow() =>
-        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, malformed: true);
+    public async Task ExactCountBelowTheTriggerSummarizesNothingUntilTheContextGrowsPastIt()
+    {
+        var connectionString = InstanceScope.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"pair-boundary-{Guid.NewGuid():N}", "Pair boundary owner");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new CountingPlugin(provider.Type);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 10, 16);
+            var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters,
+                new ProviderCompactionService(policy, registry, adapters),
+                NullLogger<ToolPairCompactionMaintenance>.Instance);
+            var conversation = Guid.NewGuid();
+            var activeRun = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var command = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Boundary', 'System.');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Boundary');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, started_at, completed_at)
+                VALUES (@run, @owner, @conversation, 'succeeded', now() - interval '5 minutes',
+                        now() - interval '5 minutes', now() - interval '4 minutes');
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
+                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', repeat('u', 3000), now() - interval '5 minutes'),
+                       (@assistant, @owner, @conversation, @run, 1, 'assistant', 'a', now() - interval '4 minutes');
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, provider_turn_id, assistant_message_id, provider_tool_name,
+                    provider_arguments_json, provider_result_content,
+                    command, status, stdout, stderr, exit_code, requested_at, started_at, completed_at)
+                SELECT gen_random_uuid(), @owner, @agent, @conversation, @run, n, n + 1,
+                       'call-' || n::text, @turn, @assistant, 'exec', '{}', repeat('r', 3000),
+                       'recorded command', 'succeeded', '', '', 0,
+                       now() - interval '4 minutes', now() - interval '4 minutes', now() - interval '4 minutes'
+                FROM generate_series(1,2) n;
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                VALUES (@active_run, @owner, @conversation, 'running', now());
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('v', 3000));
+                """, connection))
+            {
+                command.Parameters.AddWithValue("agent", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("run", Guid.NewGuid());
+                command.Parameters.AddWithValue("active_run", activeRun);
+                command.Parameters.AddWithValue("assistant", Guid.NewGuid());
+                command.Parameters.AddWithValue("turn", Guid.NewGuid());
+                await command.ExecuteNonQueryAsync();
+            }
+            async Task<long> SummariesAsync()
+            {
+                await using var count = new NpgsqlCommand("""
+                    SELECT count(*) FROM tool_executions
+                    WHERE conversation_id=@conversation AND provider_pair_summary IS NOT NULL;
+                    """, connection);
+                count.Parameters.AddWithValue("conversation", conversation);
+                return (long)(await count.ExecuteScalarAsync())!;
+            }
+
+            await maintenance.MaintainConversationAsync(owner.Id, conversation, provider, DateTime.UtcNow, CancellationToken.None);
+            Assert.Equal((0L, 0), (await SummariesAsync(), plugin.Completions));
+            var exact = Assert.Single(plugin.Counted);
+            Assert.InRange(1 + HarnessTranscript.MeasureUtf8(exact), 12_000, 13_999);
+
+            // The current turn grows by 3,000 tokens: the exact count passes 14,000.
+            await using (var grow = new NpgsqlCommand(
+                "UPDATE messages SET content=repeat('v', 6000) WHERE run_id=@active_run", connection))
+            {
+                grow.Parameters.AddWithValue("active_run", activeRun);
+                await grow.ExecuteNonQueryAsync();
+            }
+            plugin.Counted.Clear();
+            await maintenance.MaintainConversationAsync(owner.Id, conversation, provider, DateTime.UtcNow, CancellationToken.None);
+            Assert.InRange(1 + HarnessTranscript.MeasureUtf8(plugin.Counted[0]), 14_000, 20_000);
+            Assert.Equal(2, plugin.Completions);
+            Assert.Equal(2L, await SummariesAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
 
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool ledger = false, bool malformed = false)
+        bool native = false, bool ledger = false, bool malformed = false, int triggerPercentage = 70)
     {
         var connectionString = InstanceScope.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -50,7 +150,7 @@ public sealed class ToolPairAccountingTests
                 await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
             var plugin = new CountingPlugin(provider.Type);
             var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
-            var policy = new CompactionPolicySettings(70, 10, 16);
+            var policy = new CompactionPolicySettings(triggerPercentage, 10, 16);
             var service = new ProviderCompactionService(policy, registry, adapters);
             var settings = new GoalLedgerSettings(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>());
             var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
@@ -128,21 +228,21 @@ public sealed class ToolPairAccountingTests
             count.Parameters.AddWithValue("conversation", conversation);
             count.Parameters.AddWithValue("owner", owner.Id);
             Assert.Equal((long)expectedSummaries, await count.ExecuteScalarAsync());
-            Assert.Equal(assistantBytes >= 15_000 ? 2 : 0, plugin.Completions);
+            Assert.Equal(assistantBytes >= 15_000 || triggerPercentage == 1 ? 2 : 0, plugin.Completions);
             if (malformed)
             {
-                var windows = plugin.Counted.Where(messages => messages.Any(m => m.ToolCalls.Any(c => c.CallId == "call-1"))).ToArray();
-                Assert.Equal(2, windows.Length);
-                foreach (var window in windows)
+                // The whole-context count carries the full pair; above the trigger the
+                // call window (no result) and the pair window follow (a summary's own window aside).
+                var windows = plugin.Counted.Where(messages => messages.SelectMany(m => m.ToolCalls).Any(c => c.CallId == "call-1"
+                    && c.ArgumentsJson != HarnessTranscript.SummaryDerivedArguments())).ToArray();
+                int[] expected = triggerPercentage == 1 ? [resultBytes, 0, resultBytes] : [resultBytes];
+                Assert.Equal(expected, windows.Select(window =>
                 {
-                    var call = Assert.Single(window.SelectMany(m => m.ToolCalls));
+                    var call = Assert.Single(window.SelectMany(m => m.ToolCalls), c => c.CallId == "call-1");
                     Assert.Equal("{}", call.ArgumentsJson);
-                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
+                    using var result = JsonDocument.Parse(Assert.Single(window,
+                        m => m.Kind == HarnessMessageKind.ToolResult && m.ToolCallId == "call-1").Content!);
                     Assert.Equal("{bad", result.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
-                }
-                Assert.Equal(new[] { 0, resultBytes }, windows.Select(window =>
-                {
-                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
                     return result.RootElement.GetProperty("receivedResult").GetString()!.Length;
                 }));
                 await using var original = new NpgsqlCommand("""
