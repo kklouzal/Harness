@@ -247,6 +247,8 @@ export type Conversation = {
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
+  /** When its newest turn started, from the agent's conversation list; absent on other reads and before any turn. */
+  lastActivityAt?: string | null
 }
 
 /** Canonical context choices for one owned conversation, read independently

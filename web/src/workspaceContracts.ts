@@ -41,12 +41,15 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
       || !(value.projectId === null || id(value.projectId))
       // Required: a missing parent would list a subagent child in the rail. A child never has a project.
       || !(value.parentConversationId === null || id(value.parentConversationId) && value.parentConversationId !== value.id
-        && value.projectId === null))
+        && value.projectId === null)
+      || !(value.lastActivityAt === undefined || value.lastActivityAt === null
+        || typeof value.lastActivityAt === 'string' && !Number.isNaN(Date.parse(value.lastActivityAt))))
     throw new Error('Conversation data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, agentId: value.agentId, title: value.title,
     providerId: value.providerId, providerName: value.providerName, selectedModel: value.selectedModel,
     reasoningEffort: value.reasoningEffort, projectId: value.projectId, parentConversationId: value.parentConversationId,
+    ...(typeof value.lastActivityAt === 'string' ? { lastActivityAt: value.lastActivityAt } : {}),
   }
 }
 

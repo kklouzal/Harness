@@ -10,7 +10,7 @@ import {
 } from './messageBody.ts'
 
 // The oracle is the durable renderer: MessageBody parses the whole text at once.
-const whole = (content: string) => renderToStaticMarkup(createElement(MessageBody, { content, kind: 'assistant' }))
+const whole = (content: string) => renderToStaticMarkup(createElement(MessageBody, { content, kind: 'message' }))
 const inner = (html: string) => html.replace(/^<div class="assistant-message-body">/, '').replace(/<\/div>$/, '')
 const parseTail = (tail: string): StreamedTailParse => {
   let parse: StreamedTailParse | null = null

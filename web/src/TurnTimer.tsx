@@ -13,7 +13,7 @@ export function TurnTimer({ run }: { run: Run }) {
   const hours = Math.floor(seconds / 3600)
   const minutes = Math.floor(seconds / 60) % 60
   const elapsed = `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`
-  return <span className="turn-timer" role="timer" aria-live="off"
+  return <span className={running ? 'turn-timer running' : 'turn-timer'} role="timer" aria-live="off"
     aria-label={`${running ? 'Current' : 'Last'} turn elapsed time: ${elapsed}`}
     title={`${running ? 'Current' : 'Last'} turn · includes queue time`}>{elapsed}</span>
 }

@@ -451,7 +451,7 @@ try {
   // held read's transient diagnosis while preserving the bounded receipt.
   await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
   assert.match(await fallbackRow.textContent(), /Fallback known summary/)
-  assert.equal(await page.getByRole('button', { name: 'Cancel run', exact: true }).count(), 0)
+  assert.equal(await page.getByRole('button', { name: 'Stop', exact: true }).count(), 0)
   checks.push('Failed-bootstrap repair keeps live updates visible and preserves known terminal receipts after another failure')
 
   hold = true

@@ -35,6 +35,7 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { JumpToLatest } from './AppPrimitives.tsx'
 import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
@@ -553,6 +554,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           {history.olderError && <p role="alert">{history.olderError}</p>}
         </div>}
         {view.loading && messages.length === 0 && <p className="muted" role="status">Loading the subagent’s transcript…</p>}
+        {!view.loading && !view.problem && rows.length === 0 && !history.hasOlder && <p className="muted">No messages yet. This subagent has not received its task or produced output.</p>}
         <ChatTranscript
           activeQuestionId={null}
           answerQuestion={answerNothing}
@@ -586,6 +588,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           providerActivity={providerActivity}
           toolCallStarts={visibleToolCallStarts}
         />
+        <JumpToLatest following={history.following} jump={history.forceBottom} />
       </div>
     </div></McpLiveContext.Provider>
   </>

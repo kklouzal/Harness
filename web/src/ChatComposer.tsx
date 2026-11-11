@@ -1,6 +1,6 @@
 import { lazy, memo, useLayoutEffect, useRef, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
-import { shouldSubmitComposerKey } from './appState.ts'
+import { COMPOSER_MAX_LENGTH, composerLengthNote, composerPasteAttachesFiles, shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
@@ -35,6 +35,9 @@ type ChatComposerProps = {
   queuedTurns: QueuedTurn[]
   failedQueuedTurn: QueuedTurn | null
   steeringQueuedTurnId: string | null
+  /** The active run's provider takes no message mid-run (native Claude Code): steering stops the run and sends the
+   * message as the next turn, so the action is named for what it does. */
+  steerInterrupts: boolean
   stagedAttachments: Attachment[]
   uploadingAttachments: boolean
   attachmentError: string | null
@@ -77,7 +80,7 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, steerInterrupts, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, attachmentLimitsText, attachmentNotices, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -127,6 +130,7 @@ export const ChatComposer = memo(function ChatComposer({
   })
   const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
   return (<>
     <form className="message-form" onSubmit={postMessage}>
@@ -165,7 +169,7 @@ export const ChatComposer = memo(function ChatComposer({
         aria-describedby="message-queue-status"
         aria-keyshortcuts="Enter"
         id="message"
-        maxLength={20000}
+        maxLength={COMPOSER_MAX_LENGTH}
         rows={2}
         value={messageContent}
         onChange={(event) => {
@@ -176,7 +180,7 @@ export const ChatComposer = memo(function ChatComposer({
         }}
         onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
           const files = Array.from(event.clipboardData.files)
-          if (files.length === 0) return
+          if (!composerPasteAttachesFiles(event.clipboardData.types, files.length, event.clipboardData.getData('text/plain'))) return
           event.preventDefault()
           void uploadAttachments(files)
         }}
@@ -240,6 +244,7 @@ export const ChatComposer = memo(function ChatComposer({
           ))}
         </ul>
       )}
+      {lengthNote && <p className="attachment-notice composer-length-note" role="status">{lengthNote}</p>}
       {attachmentNotices.map((notice) => <p className="attachment-notice" key={notice} role="status">{notice}</p>)}
       {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
       <div className="queue-status" id="message-queue-status">
@@ -294,16 +299,18 @@ export const ChatComposer = memo(function ChatComposer({
                   {index === 0 && activeRun?.status === 'running'
                     && turn.phase !== 'editing' && !turn.steerRunId && !turn.answerToQuestionId && !turn.resumeRunId && (
                       <button
-                        aria-label="Steer active run with first queued turn"
+                        aria-label={steerInterrupts ? 'Stop the active run and send the first queued turn now' : 'Steer active run with first queued turn'}
                         className="queue-steer"
                         disabled={Boolean(steeringQueuedTurnId)
                           || (turn.attachmentIds?.length ?? 0) > 0}
                         onClick={() => void steerQueuedHead()}
                         title={(turn.attachmentIds?.length ?? 0) > 0
                           ? 'Queued messages with files run as normal turns so attachments are preserved.'
-                          : 'Send this queued message into the active run. Providers whose tools Harness runs receive it after the current tool step; if the run finishes first, it becomes the next turn.'}
+                          : steerInterrupts
+                            ? 'This provider cannot take a message while it works: this stops the active run and sends the queued message as the next turn.'
+                            : 'Send this queued message into the active run. Providers whose tools Harness runs receive it after the current tool step; if the run finishes first, it becomes the next turn.'}
                         type="button"
-                      >Steer</button>
+                      >{steerInterrupts ? 'Interrupt' : 'Steer'}</button>
                     )}
                   {turn.phase !== 'editing' && !turn.steerRunId && (
                     <button
@@ -326,24 +333,8 @@ export const ChatComposer = memo(function ChatComposer({
         </ol>
       )}
       <div className="composer-actions">
-        <div className="composer-view-toggles">
-          <label className="reasoning-expand-toggle">
-            <input
-              checked={expandReasoningBlocks}
-              onChange={(event) => setExpandReasoningBlocks(event.target.checked)}
-              type="checkbox"
-            />
-            Expand Reasoning
-          </label>
-          <label className="reasoning-expand-toggle" title="Show everything Harness adds to the model's input, where and when it was added.">
-            <input
-              checked={showInjections}
-              onChange={(event) => setShowInjections(event.target.checked)}
-              type="checkbox"
-            />
-            Show Injections
-          </label>
-        </div>
+        <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
+          setShowInjections={setShowInjections} showInjections={showInjections} />
         <ConfirmButton
           key={selectedConversationId}
           className="manual-compaction"
@@ -362,8 +353,8 @@ export const ChatComposer = memo(function ChatComposer({
         >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
         <button className="message-submit" disabled={editedTurn
           ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
-          : !executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+          : !executionScopesReady && !editedQueuedTurn || clearingContext || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun) || pendingCompaction || manualCompacting, queuedTurns.length)}
         </button>
       </div>
     </form>
@@ -377,3 +368,21 @@ export const ChatComposer = memo(function ChatComposer({
       /></LazyView>}
   </>)
 })
+
+/** Expand Reasoning and Show Injections: how the transcript is shown. They sit in the composer, and beside the
+ * read-only note of a subagent's transcript, which has no composer. */
+export function TranscriptViewToggles({ expandReasoningBlocks, showInjections, setExpandReasoningBlocks, setShowInjections }: {
+  expandReasoningBlocks: boolean; showInjections: boolean
+  setExpandReasoningBlocks: (value: boolean) => void; setShowInjections: (value: boolean) => void
+}) {
+  return <div className="composer-view-toggles">
+    <label className="reasoning-expand-toggle">
+      <input checked={expandReasoningBlocks} onChange={(event) => setExpandReasoningBlocks(event.target.checked)} type="checkbox" />
+      Expand Reasoning
+    </label>
+    <label className="reasoning-expand-toggle" title="Show everything Harness adds to the model's input, where and when it was added.">
+      <input checked={showInjections} onChange={(event) => setShowInjections(event.target.checked)} type="checkbox" />
+      Show Injections
+    </label>
+  </div>
+}

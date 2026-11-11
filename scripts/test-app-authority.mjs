@@ -286,7 +286,7 @@ try {
   await page.locator('#conversation-provider').selectOption(codexProviderId)
   await page.waitForFunction(id => document.querySelector('#conversation-provider')?.value === id && !document.querySelector('#conversation-provider')?.disabled, codexProviderId)
   currentRunId = 'run-b'; runStatus = 'running'; await emit()
-  await page.getByRole('button', { name: 'Cancel run', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor()
   await page.locator('#message').fill('one ambiguous steering request')
   await page.getByRole('button', { name: 'Queue', exact: true }).click()
   await page.getByRole('button', { name: 'Steer active run with first queued turn' }).click()

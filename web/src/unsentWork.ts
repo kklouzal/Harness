@@ -243,3 +243,12 @@ export function resolveUnsentNavigation(
   if (!unsentNavigationMatchesLoad(request, load, currentLoadGeneration) || request.conversationId === null) return null
   return safeUnsentRoute({ agentId: request.agentId, conversationId: request.conversationId }, [{ id: load.agentId }], conversations, load.agentId)
 }
+
+/**
+ * Whether closing or leaving the page now would lose work the user already committed to: queued messages (kept only for
+ * a reload of this tab, and sent only by this tab) and files chosen but not yet uploaded (held in memory). A draft
+ * alone does not ask: it is restored by a reload, and a prompt on every typed character's worth of text would be noise.
+ */
+export function leavingLosesUnsentWork(queues: Readonly<Record<string, readonly unknown[]>>, pendingFiles: PendingAttachmentWork | null): boolean {
+  return (pendingFiles !== null && pendingFiles.fileCount > 0) || Object.values(queues).some((queue) => queue.length > 0)
+}

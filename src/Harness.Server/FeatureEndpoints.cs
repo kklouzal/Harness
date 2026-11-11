@@ -22,6 +22,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
+        app.MapGet("/api/conversations/search", SearchConversationsAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
@@ -29,6 +30,10 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapConversationMaintenanceFailures();
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
+        // Keyed by the caller's own id: another account's conversation reads as "nothing running, no outcome".
+        app.MapGet("/api/conversations/{conversationId:guid}/compactions/manual",
+            (Guid conversationId, CurrentIdentity currentIdentity, ManualConversationCompactionService manualCompaction) =>
+                Results.Ok(manualCompaction.State(currentIdentity.User.Id, conversationId)));
         app.MapPost("/api/conversations/{conversationId:guid}/context-reset", ResetConversationContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
@@ -1356,7 +1361,8 @@ internal static class FeatureEndpoints
             );
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
-                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id
+                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
+                   (SELECT max(r.created_at) FROM runs r WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id)
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN team_members t ON t.conversation_id = c.id
@@ -1382,10 +1388,58 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            conversations.Add(ReadConversationResponse(reader));
+            // The list alone carries the newest turn's time: the rail orders by it.
+            conversations.Add(ReadConversationResponse(reader) with { LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10) });
         }
 
         return Results.Ok(conversations);
+    }
+
+    internal const int MaxConversationSearchLength = 100;
+    internal const int MaxConversationSearchResults = 50;
+
+    internal sealed record ConversationSearchResult(
+        Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt);
+
+    // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title contains the text
+    // (case-insensitive, the text taken literally), most recently active first. The same conversations the rails list:
+    // no cron-job conversations and no subagent children. Titles only: an account has at most a few thousand
+    // conversations, which the owner index reads directly; searching message text needs a text index of its own.
+    private static async Task<IResult> SearchConversationsAsync(
+        string? q, int? limit, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var text = q?.Trim() ?? string.Empty;
+        if (text.Length is 0 or > MaxConversationSearchLength || !TextBounds.IsPersistable(text))
+            return Results.BadRequest(new { error = $"q must contain 1 to {MaxConversationSearchLength} characters." });
+        if (limit is < 1 or > MaxConversationSearchResults)
+            return Results.BadRequest(new { error = $"limit must be between 1 and {MaxConversationSearchResults}." });
+        const string sql = """
+            SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, activity.last_activity_at
+            FROM conversations c
+            INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
+            LEFT JOIN LATERAL (
+                SELECT max(r.created_at) AS last_activity_at FROM runs r
+                WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id) activity ON true
+            WHERE c.owner_user_id=@owner
+              AND c.title ILIKE '%' || @pattern || '%' ESCAPE '\'
+              AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
+              AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
+            ORDER BY activity.last_activity_at DESC NULLS LAST, c.title, c.id
+            LIMIT @limit;
+            """;
+        var results = new List<ConversationSearchResult>();
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        // LIKE wildcards in the text are matched as themselves.
+        command.Parameters.AddWithValue("pattern", text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_"));
+        command.Parameters.AddWithValue("limit", limit ?? 20);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
+        return Results.Ok(results);
     }
 
     private static async Task<IResult> DeleteAgentAsync(
@@ -2687,10 +2741,15 @@ internal static class FeatureEndpoints
     internal static IResult? AdmissionFailure(ConversationTurnAdmissionOutcome outcome) => outcome.Status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
-        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
+        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(new
+        {
+            error = "This conversation no longer exists. It may have been deleted from another tab or device.",
+            code = "conversation_not_found"
+        }),
         ConversationTurnAdmissionStatus.ContentConflict => Results.Conflict(new
         {
-            error = "This request ID was already used with different turn content."
+            error = "An earlier attempt to send this message was already accepted with different text. Reload the conversation to see what was sent; delete this copy, or send the new text as a separate message.",
+            code = "request_content_conflict"
         }),
         ConversationTurnAdmissionStatus.AttachmentConflict => Results.Conflict(new
         {
@@ -2723,12 +2782,13 @@ internal static class FeatureEndpoints
         }),
         ConversationTurnAdmissionStatus.StaleQuestion => Results.Conflict(new
         {
-            error = "This question is no longer pending. Review the queued answer before sending a new turn.",
+            error = "This question is no longer pending: it was already answered or dismissed.",
             code = "stale_question"
         }),
         ConversationTurnAdmissionStatus.RequestConflict => Results.Conflict(new
         {
-            error = "This request ID was already used for this conversation."
+            error = "This message was already sent to this conversation in another form. Reload the conversation to see it before sending it again.",
+            code = "request_conflict"
         }),
         ConversationTurnAdmissionStatus.SelectionChanged => Results.Conflict(new
         {
@@ -3057,7 +3117,7 @@ internal static class FeatureEndpoints
             existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            return Results.Conflict(new { error = "This run is already terminal and cannot be cancelled." });
+            return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 
         RunResponse response;
@@ -3452,7 +3512,10 @@ internal static class FeatureEndpoints
     internal sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId,
-        Guid? ParentConversationId);
+        Guid? ParentConversationId,
+        // When the conversation's newest turn started; only GET /api/agents/{id}/conversations sets it (null there: no turn yet).
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        DateTime? LastActivityAt = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

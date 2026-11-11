@@ -57,3 +57,45 @@ export function turnEditNotice(edit: TurnEdit): string {
     : ''
   return `${hidden} (they stay collapsed in the transcript), then sends the edited text as a new turn.${files}${attachments}`
 }
+
+// A reload keeps the composer's text (the composer session) but would lose the fact that it is an edit: the old message
+// text would then be sent as a new, duplicate message and the draft the edit replaced would be gone. The edit is
+// therefore kept per tab beside the composer session and restored with it.
+export const TURN_EDIT_KEY = 'harness.turn-edit.v1'
+
+export type TurnEditStore = { read: () => TurnEdit | null; write: (edit: TurnEdit | null) => void }
+
+const MAX_ID_LENGTH = 200, MAX_DRAFT_LENGTH = 20_000
+
+export function decodeTurnEdit(raw: string | null): TurnEdit | null {
+  if (raw === null) return null
+  let value: unknown
+  try { value = JSON.parse(raw) } catch { return null }
+  if (typeof value !== 'object' || value === null) return null
+  const edit = value as Record<string, unknown>
+  const id = (candidate: unknown): candidate is string => typeof candidate === 'string' && candidate.length > 0 && candidate.length <= MAX_ID_LENGTH
+  const count = (candidate: unknown): candidate is number => typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0
+  if (!id(edit.conversationId) || !id(edit.runId) || !id(edit.messageId) || !id(edit.requestId)
+      || typeof edit.createdAt !== 'string' || Number.isNaN(Date.parse(edit.createdAt))
+      || !count(edit.hiddenTurns) || edit.hiddenTurns < 1 || !count(edit.attachments)
+      || typeof edit.previousDraft !== 'string' || edit.previousDraft.length > MAX_DRAFT_LENGTH
+      || !(edit.coding === null || typeof edit.coding === 'boolean')) return null
+  return {
+    conversationId: edit.conversationId, runId: edit.runId, messageId: edit.messageId, createdAt: edit.createdAt,
+    hiddenTurns: edit.hiddenTurns, attachments: edit.attachments, previousDraft: edit.previousDraft, requestId: edit.requestId,
+    coding: edit.coding,
+  }
+}
+
+/** Storage failures are not errors here: without storage an edit simply does not survive a reload. */
+export function turnEditStore(storage: () => Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>): TurnEditStore {
+  return {
+    read: () => { try { return decodeTurnEdit(storage().getItem(TURN_EDIT_KEY)) } catch { return null } },
+    write: (edit) => {
+      try {
+        if (edit) storage().setItem(TURN_EDIT_KEY, JSON.stringify(edit))
+        else storage().removeItem(TURN_EDIT_KEY)
+      } catch { /* see above */ }
+    },
+  }
+}

@@ -251,7 +251,7 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
           const removable = item.routeStatus !== 'routable'
           return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
             <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
-              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued
+              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued{item.queuedCount > 0 && item.headStatus === 'ready' ? ' (sent when you open it)' : ''}
               {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
               {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
             </button>

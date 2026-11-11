@@ -92,7 +92,7 @@ internal static class CommandEndpoints
         if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(new(contention))!;
         if (result.Turn is { } turn)
             return await AdmitAsync(configuration, turnAdmission, staging, loggerFactory, owner, conversationId,
-                definition.Name, turn, request.RequestId, cancellationToken);
+                definition.Name, turn, request.RequestId, request.ResumeRunId, cancellationToken);
         if (definition.Kind == CommandKind.Turn && result.Status == CommandStatus.Failed)
             return Results.UnprocessableEntity(new { error = result.Message, code = result.Disposition });
         if (result.CreatedConversationId is { } created)
@@ -118,6 +118,7 @@ internal static class CommandEndpoints
         string name,
         CommandTurn turn,
         string? requestId,
+        Guid? resumeRunId,
         CancellationToken cancellationToken)
     {
         if (turn.SeparateAgentId is not { } agentId)
@@ -153,7 +154,7 @@ internal static class CommandEndpoints
                     staged.Add(result.Attachment!.Id);
                 }
                 outcome = await turnAdmission.AdmitAsync(owner, conversationId, turn.Content, requestId, staged,
-                    cancellationToken, modelSelection: turn.Model);
+                    cancellationToken, resumeRunId: resumeRunId, modelSelection: turn.Model);
             }
             catch (AttachmentPublicationUnconfirmedException failure)
             {
@@ -388,7 +389,8 @@ internal static class CommandEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    internal sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId);
+    /// <param name="ResumeRunId">The context a turn command continues (the composer's "Context to continue"), as for POST /turns.</param>
+    internal sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId, Guid? ResumeRunId = null);
     internal sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
     private sealed record CommandListResponse(
         IReadOnlyList<CommandResponse> Commands, IReadOnlyList<CommandDiagnosticResponse> Diagnostics);

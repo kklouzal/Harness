@@ -8,6 +8,7 @@ import {
   type ComposerSessionState,
 } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
+import { turnEditStore } from './turnEdit.ts'
 import {
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
@@ -18,6 +19,7 @@ import {
   unsentNavigationMatchesLoad,
   type UnsentNavigationRequest,
   type PendingAttachmentWork,
+  leavingLosesUnsentWork,
 } from './unsentWork.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { sessionEventSource } from './sessionEventStream.ts'
@@ -32,6 +34,7 @@ import {
   notificationText,
   type AttentionRequest,
   type HarnessNotification,
+  toastRepeatsVisibleChat,
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
@@ -177,6 +180,7 @@ export function App({ session }: { session: AccountSession }) {
       return { failed: true, session: decodeComposerSession(null) }
     }
   })
+  const [turnEdits] = useState(() => turnEditStore(() => scopedStorage(sessionStorage, session.scope)))
   const [apiStatus, setApiStatus] = useState<Health>('checking')
   const [databaseStatus, setDatabaseStatus] = useState<Health>('checking')
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
@@ -252,10 +256,13 @@ export function App({ session }: { session: AccountSession }) {
   )
   const [contextControlRevision, setContextControlRevision] = useState(0)
   const [loadingAgents, setLoadingAgents] = useState(true)
+  const [agentsLoadFailed, setAgentsLoadFailed] = useState(false)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [errors, setErrors] = useState<ErrorChannels>(emptyErrors)
   const selectedConversationIdRef = useRef(selectedConversationId)
   const selectedAgentIdRef = useRef(selectedAgentId)
+  const chatActiveRef = useRef(activeView === 'chat')
+  useEffect(() => { chatActiveRef.current = activeView === 'chat' }, [activeView])
   const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
   const conversationsRef = useRef(conversations)
@@ -314,6 +321,15 @@ export function App({ session }: { session: AccountSession }) {
     conversationsRef.current = conversations
     composerSessionRef.current = composerSession
   })
+
+  // The browser's own "leave this page?" prompt while queued messages or unsent files would be lost with the tab.
+  const leavingLosesWork = leavingLosesUnsentWork(queuedTurnsByConversation, pendingAttachmentWork)
+  useEffect(() => {
+    if (!leavingLosesWork) return
+    const ask = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', ask)
+    return () => window.removeEventListener('beforeunload', ask)
+  }, [leavingLosesWork])
 
   useEffect(() => {
     try {
@@ -473,6 +489,7 @@ export function App({ session }: { session: AccountSession }) {
     api<unknown>('/api/agents', { signal: controller.signal })
       .then((value) => {
         const items = decodeAgents(value)
+        setAgentsLoadFailed(false)
         setAgents(items)
         const requestedAgent = initialNotificationRouteRef.current?.agentId
         const requestedMatch = items.find((agent) => agent.id === requestedAgent)
@@ -491,8 +508,11 @@ export function App({ session }: { session: AccountSession }) {
         if (firstAgent) setSelectedAgentId(firstAgent.id)
         setWorkspaceNavigationReady(true)
       })
-      .catch((reason: Error) => !controller.signal.aborted &&
-        setChannelError('bootstrap', reason.message))
+      .catch((reason: Error) => {
+        if (controller.signal.aborted) return
+        setAgentsLoadFailed(true)
+        setChannelError('bootstrap', reason.message)
+      })
       .finally(() => !controller.signal.aborted && setLoadingAgents(false))
 
     void loadProviderPlugins(controller.signal)
@@ -534,6 +554,8 @@ export function App({ session }: { session: AccountSession }) {
       try {
         const parsed: unknown = JSON.parse((event as MessageEvent).data)
         if (!isHarnessNotification(parsed)) return
+        if (toastRepeatsVisibleChat(parsed, { chatActive: chatActiveRef.current,
+          selectedConversationId: selectedConversationIdRef.current, pageVisible: document.visibilityState === 'visible' })) return
         setToasts((current) => current.some((item) => item.id === parsed.id)
           ? current
           : [...current.slice(-3), parsed])
@@ -1001,6 +1023,8 @@ export function App({ session }: { session: AccountSession }) {
         controls={controls}
         conversations={conversations}
         initialQueues={composerRecovery.session.queues}
+        turnEdits={turnEdits}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
         attention={attention}

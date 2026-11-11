@@ -341,7 +341,8 @@ internal sealed class ConversationTurnAdmissionService(
             scope.Parameters.Add("resume", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
             await using var reader = await scope.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)
-                || (expectedQuestionId is null && resumeRunId is null && reader.GetBoolean(2)))
+                // An edited turn names its context itself: the ordinary one its target belongs to.
+                || (expectedQuestionId is null && resumeRunId is null && editRewind is null && reader.GetBoolean(2)))
                 return new(ConversationTurnAdmissionStatus.ScopeSelectionRequired);
             executionScopeId = reader.GetGuid(0);
         }

@@ -100,7 +100,14 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       if (turn.waitForInternalWake !== undefined && turn.waitForInternalWake !== true) continue
       if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
       let phase = turn.phase as QueuedTurn['phase']; let error = turn.error as string | undefined; let retryAfterRunId = turn.retryAfterRunId as string | null | undefined; const steerRunId = turn.steerRunId as string | undefined; const answerToQuestionId = turn.answerToQuestionId as string | undefined
-      if (phase === 'dispatching') { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR; retryAfterRunId = undefined }
+      // A reload interrupted this send. A turn's id is its request ID, and admission replays a request it already
+      // admitted (the same turn comes back, nothing is sent twice), so the turn is simply sent again. A steering
+      // attempt is not resent blindly: where it went decides what Retry does (ChatWorkspace retryFailedQueuedTurn).
+      if (phase === 'dispatching') {
+        retryAfterRunId = undefined
+        if (steerRunId === undefined) { phase = 'pending'; error = undefined }
+        else { phase = 'failed'; error = AMBIGUOUS_DISPATCH_ERROR }
+      }
       if (phase === 'editing') {
         if (editingTurnRecovered) {
           phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined

@@ -89,8 +89,11 @@ export const toolBubblePresentation = (tool: {
   exitCode: number | null
   providerToolName: string | null
   command: string | null
+  startedAt?: string | null
+  completedAt?: string | null
 }) => {
   const name = tool.providerToolName ?? 'exec'
+  const duration = tool.startedAt && tool.completedAt ? toolDurationText(Date.parse(tool.completedAt) - Date.parse(tool.startedAt)) : null
   const displayName = name === 'exec_interactive'
     ? 'interactive terminal'
     : name === 'playwright_page' || name === 'playwright_act' || name === 'playwright_inspect' ? 'browser' : name
@@ -111,10 +114,21 @@ export const toolBubblePresentation = (tool: {
         : tool.status === 'succeeded' && name === 'exec'
           ? 'Exec request completed. Check command or background-job results and test assertions before treating the work as verified.'
           : null,
-    summary: `${displayName} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
+    summary: `${displayName} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${duration ? ` · ${duration}` : ''}${
       tool.command && tool.command !== name ? ` · ${tool.command}` : ''
     }`,
   }
+}
+
+/** How long a finished tool call ran, for its summary line; null when the times are unusable. */
+export function toolDurationText(milliseconds: number): string | null {
+  if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
+  const seconds = milliseconds / 1000
+  if (seconds < 10) return `${seconds.toFixed(1)} s`
+  if (seconds < 60) return `${Math.round(seconds)} s`
+  const whole = Math.round(seconds)
+  if (whole < 3600) return `${Math.floor(whole / 60)} min ${String(whole % 60).padStart(2, '0')} s`
+  return `${Math.floor(whole / 3600)} h ${String(Math.floor(whole % 3600 / 60)).padStart(2, '0')} min`
 }
 
 export const isTerminalToolStatus = (status: string): boolean =>
@@ -197,6 +211,28 @@ export function shouldSubmitComposerKey(
   return key === 'Enter' && !shiftKey && !isComposing && keyCode !== 229
 }
 
+/**
+ * Whether a paste into the composer attaches the clipboard's files instead of inserting text. Office applications put
+ * a rendered picture beside the text of copied cells or paragraphs (plain text, HTML and an image): that is a text
+ * paste. A copied image (HTML without plain text) or copied files (no HTML) are attached.
+ */
+export function composerPasteAttachesFiles(types: readonly string[], fileCount: number, plainText: string): boolean {
+  if (fileCount === 0) return false
+  return !(types.includes('text/html') && plainText.trim().length > 0)
+}
+
+/** The composer's message limit (server MaxMessageLength). */
+export const COMPOSER_MAX_LENGTH = 20_000
+
+/** The remaining-length note shown from 90 % of the limit, else null. The text box stops accepting input at the limit,
+ * so a paste that reached it was cut. */
+export function composerLengthNote(length: number, limit = COMPOSER_MAX_LENGTH): string | null {
+  if (length < limit * 0.9) return null
+  return length >= limit
+    ? `${limit.toLocaleString('en-US')} character limit reached. Text beyond it was not added: attach long text as a file.`
+    : `${length.toLocaleString('en-US')} / ${limit.toLocaleString('en-US')} characters`
+}
+
 export type RequestGuard = ReadonlySet<string>
 
 export function acquireRequest(current: RequestGuard, resourceId: string): RequestGuard {
@@ -271,7 +307,8 @@ export function reconcileConversationResource<T extends ConversationResource>(
 ): T[] {
   if (updated.agentId !== listedAgentId) return current
   const reconciled = current.some((item) => item.id === updated.id)
-    ? current.map((item) => item.id === updated.id ? updated : item)
+    // A single-conversation response carries no list-only fields (lastActivityAt): the listed row's are kept.
+    ? current.map((item) => item.id === updated.id ? { ...item, ...updated } : item)
     : [...current, updated]
   return reconciled.sort(
     (left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id),

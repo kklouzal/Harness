@@ -67,6 +67,16 @@ export function useChatHistory<T extends Row>(
   const anchor = useRef<Anchor | null>(null)
   const [selection, setSelection] = useState<{ key: string; start: string | null } | null>(null)
   const [request, setRequest] = useState<{ key: string; loading: boolean; error: string | null } | null>(null)
+  // Whether the view follows the newest rows, for the owner's "Jump to latest" control. Set only when the lock flips.
+  const [following, publishFollowing] = useState(true)
+  const followingNow = useRef(true)
+  // Called from layout effects and observers on every observation: an update is scheduled only when the lock flips, so
+  // an unchanged observation never asks React for a (synchronous) render that would also flush the owner's pending work.
+  const setFollowing = (value: boolean) => {
+    if (followingNow.current === value) return
+    followingNow.current = value
+    publishFollowing(value)
+  }
   const controller = useRef<AbortController | null>(null)
   const revealing = useRef(false)
   const loadedRows = useRef(false)
@@ -89,6 +99,7 @@ export function useChatHistory<T extends Row>(
     revealing.current = true
     anchor.current = captureAnchor(element)
     scroll.current = { ...scroll.current, locked: false }
+    setFollowing(false)
     setSelection({ key: current.conversationKey, start: current.window.startKey })
     setRequest({ key: current.conversationKey, loading: true, error: null })
   }
@@ -102,6 +113,7 @@ export function useChatHistory<T extends Row>(
     const element = messagesRef.current
     if (element) scroll.current = applyChatScroll(lockChatScroll(scroll.current, latest.current.conversationKey, element), element)
     else scroll.current = { ...scroll.current, locked: true }
+    setFollowing(true)
     // Following again; the cleared selection need not change the mounted rows, so no commit may report it.
     latest.current.onFollow?.()
   }
@@ -129,6 +141,7 @@ export function useChatHistory<T extends Row>(
       if (decision.readerMoved || !anchor.current) anchor.current = captureAnchor(element)
       scroll.current = { ...scroll.current, scrollTop: element.scrollTop }
     } else anchor.current = null
+    setFollowing(scroll.current.locked)
     if (inputEnd.current !== null) { clearTimeout(inputEnd.current); inputEnd.current = null }
     if (scroll.current.locked && Number.isFinite(scroll.current.intentUntil) && scroll.current.intentUntil > now)
       // The input's end pins the bottom again unless the reader left it by then.
@@ -292,5 +305,5 @@ export function useChatHistory<T extends Row>(
     })
   })
 
-  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom }
+  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom, following }
 }

@@ -1023,13 +1023,14 @@ export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }
   if (!attachment.previewable || failed) return null
   const source = sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)
   if (attachment.kind === 'image') {
-    return <img
+    // The inline image is capped in size; the link opens the picture itself in a new tab.
+    return <a className="attachment-image-link" href={source} rel="noopener noreferrer" target="_blank" title={`Open ${attachment.fileName} at full size in a new tab`}><img
       alt={attachment.fileName}
       className="attachment-image"
       loading="lazy"
       onError={() => setFailed(true)}
       src={source}
-    />
+    /></a>
   }
   if (attachment.kind === 'video') {
     return <video
@@ -1062,4 +1063,11 @@ export function attachmentKindLabel(kind: Attachment['kind']): string {
     video: 'Video',
     audio: 'Audio',
   }[kind]
+}
+
+/** "Jump to latest" for a transcript the reader has scrolled away from (useChatHistory `following`). It sits in a
+ * zero-height sticky row at the end of the scroller's content, so showing it never changes the transcript's height. */
+export function JumpToLatest({ following, jump }: { following: boolean; jump: () => void }) {
+  if (following) return null
+  return <div className="jump-to-latest"><button onClick={jump} type="button">Jump to latest ↓</button></div>
 }
