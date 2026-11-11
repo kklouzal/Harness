@@ -150,8 +150,12 @@ export const ChatComposer = memo(function ChatComposer({
   const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
   const lengthNote = composerLengthNote(messageContent.length)
   const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
+  // Typing on a short phone screen, styles.css sets aside the view toggles, the composer's label, the pane switch and
+  // the Runtime strip; More (shown only then) brings them back until focus leaves the composer.
+  const [moreShown, setMoreShown] = useState(false)
   return (<>
-    <form className="message-form" onSubmit={postMessage}>
+    <form className="message-form" data-composer-more={moreShown || undefined} onSubmit={postMessage}
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMoreShown(false) }}>
       <label htmlFor="message">{messageLabel}</label>
       {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
         <label>
@@ -359,6 +363,11 @@ export const ChatComposer = memo(function ChatComposer({
         </ol>
       )}
       <div className="composer-actions">
+        {/* A press keeps the focus (and the on-screen keyboard) in the message box. */}
+        <button aria-expanded={moreShown} className="composer-more" onClick={() => setMoreShown((shown) => !shown)}
+          onMouseDown={(event) => event.preventDefault()} title="Show the view toggles, the Runtime strip and the way back to the list while typing" type="button">
+          More
+        </button>
         <TranscriptViewToggles expandReasoningBlocks={expandReasoningBlocks} setExpandReasoningBlocks={setExpandReasoningBlocks}
           setShowInjections={setShowInjections} showInjections={showInjections} />
         <ConfirmButton

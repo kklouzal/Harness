@@ -1665,6 +1665,8 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .context-injection > pre { max-height: 28rem; margin: 0; padding: var(--space-2) var(--space-3); overflow: auto; border-top: 1px dashed var(--color-border); color: var(--color-text-soft); font-size: var(--text-2xs); white-space: pre-wrap; overflow-wrap: anywhere; }
 .context-injection-outside { margin-bottom: var(--space-3); font-size: var(--text-xs); color: var(--color-muted); }
 .context-injection-outside > details > summary { cursor: pointer; }
+/* More appears only while typing on a short phone screen (the compact layout below). */
+.composer-more { display: none; }
 .manual-compaction, .message-submit { white-space: nowrap; }
 .manual-compaction { min-height: var(--control-height-sm); padding: 0 0.625rem; border-color: var(--color-border); color: var(--color-text-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
 .message-submit { min-width: 5rem; min-height: 2rem; border-radius: 0.625rem; }
@@ -2470,6 +2472,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .composer-actions > .confirm-action > button, .composer-actions > .manual-compaction { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .composer-actions > .manual-compaction { grid-column: 4; }
   .composer-actions > .message-submit { grid-column: 5; min-width: 4rem; margin-right: var(--space-3); }
+  .composer-actions > .composer-more { order: 9; grid-column: 2; justify-self: start; min-height: 2.5rem; margin-block: var(--space-2); padding: 0 0.625rem; border-color: var(--color-border); color: var(--color-text-soft); background: transparent; box-shadow: none; font-size: var(--text-xs); }
   .composer-actions > .confirm-action[data-armed] { order: 9; grid-column: 1 / -1; margin: var(--space-2) var(--space-3) 0; }
   .composer-actions > .confirm-action[data-armed] > button { grid-column: auto; margin: 0; }
   .queued-turn-list li { grid-template-columns: minmax(0, 1fr) auto; }
@@ -2843,8 +2846,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 /* Short phone heights (the on-screen keyboard is open, or the phone lies on its side): the transcript keeps most of the
    height. The conversation header is one row (its title, then the settings and MCP buttons beside it), the pane switch
    and the Runtime strip are lower, and the composer is one line with its action row until it has focus; its view
-   toggles show while it has focus, and its status line (measurements, no control) only on a taller screen. Every
-   control stays in the page and in the Tab order. "Short" is the visible height (viewportFit.ts sets the attribute): the
+   toggles show through More while it has focus, and its status line (measurements, no control) only on a taller screen. Every
+   control stays in the page and in the Tab order (while typing, behind More). "Short" is the visible height (viewportFit.ts sets the attribute): the
    layout viewport where the browser shrinks it for the keyboard (index.html asks for interactive-widget=resizes-content),
    the visual viewport on iOS Safari, which keeps the layout's height and covers it. */
 @media (max-width: 720px) {
@@ -2870,4 +2873,16 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   :root[data-viewport-short] .composer-actions > .confirm-action > button, :root[data-viewport-short] .composer-actions > .manual-compaction, :root[data-viewport-short] .composer-actions > .message-submit, :root[data-viewport-short] .message-form > .attachment-controls { margin-block: var(--space-1); }
   :root[data-viewport-short] .jobs-inspector.collapsed .jobs-inspector-header { min-height: 2rem; padding-block: 0; }
   :root[data-viewport-short] .jobs-inspector.collapsed .jobs-inspector-toggle { padding-block: var(--space-1); }
+  /* Typing (the composer has focus) on a short screen: the conversation, the message box and its action row (attach,
+     Clear Ctx, Compact, Send; Stop stays in the header) keep the height. The view toggles, the box's visible label (its
+     name stays), the pane switch and the Runtime strip step aside until focus leaves the composer or the screen is tall
+     again. More, the one control added to the row then, brings them all back while typing. The pane switch and the
+     Runtime strip are only out of sight, so Tab and a screen reader still reach them, and focus there (outside the
+     composer) shows them again; the toggles are inside the composer, so they are hidden and More (beside them in the
+     Tab order) shows them. */
+  :root[data-viewport-short] .workspace-frame:has(.message-form:focus-within:not([data-composer-more])) > :is(.workspace-pane-switch, .jobs-inspector) { position: absolute; width: 1px; height: 1px; min-width: 0; min-height: 0; margin: 0; padding: 0; border: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) .composer-actions > .composer-view-toggles { display: none; }
+  :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) > label[for="message"] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  :root[data-viewport-short] .message-form:focus-within:not([data-composer-more]) textarea { margin-top: var(--space-2); }
+  :root[data-viewport-short] .message-form:focus-within .composer-actions > .composer-more { display: inline-flex; margin-block: var(--space-1); }
 }
