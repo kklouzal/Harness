@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
-import { createEventStreamParser, sessionEventSource } from './sessionEventStream.ts'
+import { createEventStreamParser, sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { SessionTransport } from './sessionTransport.ts'
 
 const alice = { sessionContext: 'aaaaaaaa-0000-4000-8000-000000000001', userId: 'alice' }
@@ -135,6 +135,24 @@ test('a refused or wrong response is a failure for the owner, not an open stream
   await until(() => lifecycle.length === 3)
   assert.deepEqual(lifecycle, ['disconnect', 'disconnect', 'open'])
   stop()
+})
+
+test('a permanent refusal is told apart, and an owner that ends on it is never reconnected', async () => {
+  let requests = 0
+  const { transport } = fixture([
+    () => { requests += 1; return new Response('<html>', { headers: { 'Content-Type': 'text/html' } }) },
+    () => { requests += 1; return Response.json({ error: 'The terminal session was not found.' }, { status: 404 }) },
+    () => { requests += 1; return stream().response },
+  ])
+  transport.bind(alice)
+  const refusals: (number | null)[] = []
+  // As a terminal view does: any other failure reconnects, a refusal for good ends the stream.
+  openReconnectingEventSource(sessionEventSource('/api/conversations/1/terminals/2/events', transport), () => undefined, () => undefined,
+    (event) => { refusals.push(streamRefusal(event)); return streamRefusal(event) === null ? undefined : false }, backoff)
+  await until(() => refusals.length === 2)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.deepEqual(refusals, [null, 404])
+  assert.equal(requests, 2, 'the stream was requested again after the refusal')
 })
 
 test('a suspension closes the stream, and it reopens only after the session is confirmed', async () => {

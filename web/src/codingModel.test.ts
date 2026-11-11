@@ -4,7 +4,7 @@ import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } 
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
   gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
-  storageSourceLabel, storageUsage,
+  storageSourceLabel, storageUsage, syncRequestText, tokenExpired, withPreparedMessage,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -180,4 +180,20 @@ test('tree reads wait for the project and, on a share, for its first storage rea
   assert.equal(treeWait(true, observeStorage(undefined, { type: 'refused', message: 'offline' })), 'offline')
   assert.equal(treeWait(true, observeStorage(checking, { type: 'read_failed', message: 'Network down.' })), null,
     'a failed storage read leaves the decision to the tree routes, whose 503 marks the share offline')
+})
+
+test('a saved token whose expiry has passed is expired; no known expiry never is', () => {
+  const now = Date.parse('2026-11-11T00:00:00Z')
+  assert.equal(tokenExpired('2026-11-10T23:59:59Z', now), true)
+  assert.equal(tokenExpired('2026-11-11T00:00:01Z', now), false)
+  assert.equal(tokenExpired(null, now), false)
+})
+
+test('a prepared request joins the draft once, after what is already written', () => {
+  const text = syncRequestText('main')
+  assert.match(text, /^Bring the latest main into this branch with git_sync/)
+  assert.equal(withPreparedMessage('', text), text)
+  assert.equal(withPreparedMessage('  \n', text), text)
+  assert.equal(withPreparedMessage('Also fix the tests.\n', text), `Also fix the tests.\n\n${text}`)
+  assert.equal(withPreparedMessage(`Also fix the tests.\n\n${text}`, text), `Also fix the tests.\n\n${text}`)
 })

@@ -98,6 +98,7 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
 
   private async run(path: string, binding: SessionBinding | null, transport: SessionTransport): Promise<void> {
     // A suspension closes this connection. The owner's reconnect then waits in the transport for the outcome.
+    let refused: number | null = null
     let interrupted = false
     const stopWatching = transport.onSuspend(() => { interrupted = true; this.abort.abort() })
     try {
@@ -112,12 +113,14 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
         const type = response.headers.get('Content-Type') ?? ''
         if (!response.ok || !response.body || !/^text\/event-stream\b/i.test(type)) {
           void response.body?.cancel().catch(() => undefined)
+          // A refusal that another attempt cannot change (the stream's subject is gone or its cursor invalid).
+          if (response.status === 400 || response.status === 404 || response.status === 409 || response.status === 410) refused = response.status
           return
         }
         this.onopen?.(new Event('open'))
         await this.read(response.body)
       }, binding)
-      if (!this.abort.signal.aborted || interrupted) this.fail()
+      if (!this.abort.signal.aborted || interrupted) this.fail(refused)
     } catch (failure) {
       // A connection of an ended session stays closed: nothing may reconnect it to whoever is signed in now.
       if (failure instanceof SessionEndedError) return
@@ -144,8 +147,10 @@ class FetchEventSource extends EventTarget implements EventSourceConnection {
     }
   }
 
-  private fail(): void {
-    this.onerror?.(new Event('error'))
+  private fail(refused: number | null = null): void {
+    const event = new Event('error')
+    if (refused !== null) Object.defineProperty(event, STREAM_REFUSAL, { value: refused })
+    this.onerror?.(event)
   }
 }
 
@@ -157,3 +162,9 @@ export function sessionEventSource(path: string | (() => string), transport: Ses
   const binding = transport.current()
   return () => new FetchEventSource(typeof path === 'string' ? path : path(), binding, transport)
 }
+
+const STREAM_REFUSAL = Symbol('streamRefusal')
+
+/** The HTTP status of a stream request the server refused for good (400, 404, 409, 410), or null for any other failure. */
+export const streamRefusal = (event: Event): number | null =>
+  (event as Event & { [STREAM_REFUSAL]?: number })[STREAM_REFUSAL] ?? null

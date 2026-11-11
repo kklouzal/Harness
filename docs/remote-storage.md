@@ -335,7 +335,10 @@ retransmits and logs "not responding", so they cannot bound a stall. The bound c
 watchdog: a share that stays silent for `ProjectStorage:StallAbortSeconds` (30 s) is force-detached
 (`MNT_FORCE|MNT_DETACH`), which aborts in-flight NFS requests with `EIO`, so blocked threads in the
 server and processes in the owner's execution container fail clearly instead of hanging. The share is remounted
-automatically when it answers again (with backoff from 10 s to 5 minutes for repeated failures).
+automatically when it answers again (with backoff from 10 s to 5 minutes for repeated failures); **Check now**
+(`GET .../storage?refresh=true`) probes at once and, for a share that is not mounted, tries the mount at once instead
+of at the end of that backoff. While Harness itself left the share unmounted, request-path probes keep the reason it
+published (the mount error, the detach) instead of replacing it with "The share is not mounted."
 
 Measured with `scripts/test-storage-helper` (disposable local containers on Linux 7.0: kernel
 nfsd with NFS traffic silently dropped at the server, Samba frozen with `docker pause`). The

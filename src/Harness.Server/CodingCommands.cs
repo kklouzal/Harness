@@ -24,7 +24,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     public IEnumerable<CommandDefinition> Commands =>
     [
         new("plan", "Switch this coding conversation to Plan mode", CommandKind.Control, PlanAsync,
-            new("cancel", "cancel: also cancel running background commands", "[cancel]"),
+            new("cancel", "cancel: also cancel running background commands and close open terminals", "[cancel]"),
             Availability: CodingConversation, HelpSummary: "plan without changing files", LongRunning: true),
         new("build", "Switch this coding conversation to Build mode", CommandKind.Control, BuildAsync,
             Availability: CodingConversation, HelpSummary: "allow changes again"),

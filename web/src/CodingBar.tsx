@@ -5,7 +5,7 @@ import {
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
+  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
@@ -39,6 +39,8 @@ type CodingBarProps = {
   storage: ProjectStorageView | null
   /** Check now: re-probes the share. */
   checkStorage: () => void
+  /** Puts a request to the agent into the message box (kept after any text already there) and focuses it. */
+  prepareMessage: (text: string) => void
 }
 
 /**
@@ -48,7 +50,7 @@ type CodingBarProps = {
  */
 export const CodingBar = memo(function CodingBar({
   snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, stateError, retryState, project, upstream, pullRequest, pullRequestError, pullRequestAction,
-  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage,
+  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage, prepareMessage,
 }: CodingBarProps) {
   const offline = storage?.state === 'offline'
   const [issuesOpen, setIssuesOpen] = useState(false)
@@ -82,6 +84,13 @@ export const CodingBar = memo(function CodingBar({
           ]}
           value={mode.mode}
         />
+        {/* Bringing the base branch in is the agent's work (git_sync: it resolves conflicts in a turn); the bar only writes the request. */}
+        {git && git.behind > 0 && snapshot.worktreeState !== 'removed' && <button className="ghost-button sync-request" disabled={mode.mode === 'plan'}
+          onClick={() => prepareMessage(syncRequestText(snapshot.base))} type="button"
+          title={mode.mode === 'plan' ? `Plan mode changes no files: switch to Build to bring in ${snapshot.base}.`
+            : `Writes a request in the message box: the agent brings the latest ${snapshot.base} into this branch and resolves conflicts. Nothing is sent until you send it.`}>
+          <Icon name="refresh" /><span>Sync with {snapshot.base}</span>
+        </button>}
         <button className="ghost-button" disabled={offline} onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog"
           title={offline ? 'The plan file is on the share, which is offline.' : undefined}>
           <Icon name="file" /><span>Plan file</span>

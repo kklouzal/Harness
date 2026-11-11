@@ -38,7 +38,8 @@ export function openReconnectingEventSource(
   create: () => EventSourceConnection,
   configure: (connection: EventSourceConnection) => void,
   onOpen: () => void,
-  onDisconnect: () => void,
+  /** Called on each failure; returning false ends the stream instead of reconnecting (the failure is permanent). */
+  onDisconnect: (event: Event) => boolean | void,
   backoff: ReconnectBackoff = DEFAULT_RECONNECT_BACKOFF,
 ): () => void {
   let connection: EventSourceConnection | null = null
@@ -56,11 +57,11 @@ export function openReconnectingEventSource(
       failures = 0
       onOpen()
     }
-    current.onerror = () => {
+    current.onerror = (event) => {
       if (stopped || connection !== current) return
       current.close()
       connection = null
-      onDisconnect()
+      if (onDisconnect(event) === false) { stopped = true; return }
       failures += 1
       retryTimer = setTimeout(() => {
         retryTimer = null

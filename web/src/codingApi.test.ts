@@ -36,7 +36,8 @@ const snapshot = (overrides: Record<string, unknown> = {}) => ({
   pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()],
   terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], projectDiagnosticsRevision: null, ...overrides,
 })
-const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, ...overrides })
+const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, running: false,
+  needsInput: false, ...overrides })
 const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
   checkpointId: id(103), sequence: 3, restoredFileCount: 2, createdAt: stamp, ...overrides })
 
@@ -83,9 +84,10 @@ test('project create bodies validate the source and branch', () => {
   assert.throws(() => projectCreateBody({ ...draft, name: ' ' }), /project name/)
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
   // CodingSchema.IsValidDefaultBranch, as for a rename: no *.lock, no "..", not HEAD, at most 63 characters.
-  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/'])
+  // `harness` would collide with the conversation branches (harness/<slug>): git cannot hold both refs.
+  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/', 'harness', 'Harness'])
     assert.throws(() => projectCreateBody({ ...draft, defaultBranch }), /simple branch/, defaultBranch)
-  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63)])
+  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63), 'harness-main'])
     assert.equal(projectCreateBody({ ...draft, defaultBranch }).defaultBranch, defaultBranch)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
@@ -148,6 +150,26 @@ test('conversation rows carry ahead/behind and their pull request', () => {
   assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
     { title: null, agentId: id(2), forkFromCheckpointId: null })
   assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
+})
+
+test('conversation rows say whether a turn is working and whether a question waits', () => {
+  const [idle, working, asking] = decodeCodingConversations([row(), row({ conversationId: id(11), running: true }),
+    row({ conversationId: id(12), needsInput: true })], id(1))
+  assert.deepEqual([idle?.running, idle?.needsInput], [false, false])
+  assert.deepEqual([working?.running, working?.needsInput], [true, false])
+  assert.deepEqual([asking?.running, asking?.needsInput], [false, true])
+  for (const change of [{ running: undefined }, { needsInput: undefined }, { running: 1 }, { needsInput: 'yes' }, { running: null }])
+    assert.throws(() => decodeCodingConversations([row(change)], id(1)), JSON.stringify(change))
+})
+
+test('maintenance\'s transient worktree states decode: a worktree being cleaned is present, one being removed is removed', () => {
+  // The server reports `reclaiming` and `removing` while maintenance holds a worktree; one such row must not fail the list or the state frame.
+  const rows = decodeCodingConversations([row({ worktree: { state: 'reclaiming', error: null } }),
+    row({ conversationId: id(11), worktree: { state: 'removing', error: null } })], id(1))
+  assert.deepEqual(rows.map(item => item.worktree.state), ['present', 'removed'])
+  assert.equal(decodeCodingSnapshot(snapshot({ worktreeState: 'reclaiming' })).worktreeState, 'present')
+  assert.equal(decodeCodingSnapshot(snapshot({ worktreeState: 'removing' })).worktreeState, 'removed')
+  assert.equal(isCodingSnapshot(snapshot({ worktreeState: 'toString' })), false)
 })
 
 test('the snapshot coding section is strict and bounded', () => {
@@ -452,6 +474,10 @@ test('paths encode their parameters', () => {
     assert.throws(() => defaultBranchBody(name, 4), /simple branch/, name)
   assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
   assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
+  // Check now probes the share only; Measure now also schedules the measurement (the server's default for refresh).
+  assert.equal(codingPaths.storage(id(1)), `/api/projects/${id(1)}/storage`)
+  assert.equal(codingPaths.storage(id(1), 'check'), `/api/projects/${id(1)}/storage?refresh=true&measure=false`)
+  assert.equal(codingPaths.storage(id(1), 'measure'), `/api/projects/${id(1)}/storage?refresh=true`)
 })
 
 const totals = (overrides: Record<string, unknown> = {}) => ({ error: 1, warning: 1, information: 0, hint: 0, ...overrides })

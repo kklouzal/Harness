@@ -74,7 +74,7 @@ export function terminalStatusText(status: TerminalStatus, readOnly: boolean, ex
     case 'live': return `Connected · ${access}`
     case 'connecting': return 'Connecting…'
     case 'reconnecting': return 'Reconnecting…'
-    case 'unavailable': return 'Terminal output is unavailable'
+    case 'unavailable': return 'This terminal is no longer available. Close it and open a new one.'
     case 'ended':
       if (!exit) return 'Terminal ended'
       if (exit.status === 'succeeded' || exit.status === 'failed')

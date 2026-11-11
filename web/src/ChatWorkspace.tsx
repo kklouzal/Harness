@@ -189,7 +189,7 @@ import { ConversationManageControls, ConversationRail } from './ConversationRail
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type ParkedBranch, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary, treeWait } from './codingModel.ts'
+import { rewindSummary, treeWait, withPreparedMessage } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
@@ -1856,6 +1856,40 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  /** Conversations the server deleted: their drafts, queued turns, staged attachments and list rows go with them. */
+  function forgetDeletedConversations(deleted: readonly { agentId: string; conversationId: string }[]) {
+    const ids = deleted.map(item => item.conversationId)
+    const staged = pendingAttachmentBatchRef.current
+    if (staged && deleted.some(item => item.conversationId === staged.conversationId && item.agentId === staged.agentId)) discardAttachmentBatch()
+    setComposerDrafts((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, drafts: current }, ids,
+    ).drafts)
+    setQueuedTurnsByConversation((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, queues: current }, ids,
+    ).queues)
+    setComposerConversations((current) => removeConversationsFromComposerSession(
+      { ...composerSessionRef.current, conversations: current }, ids,
+    ).conversations)
+    const agentId = selectedAgentIdRef.current
+    if (deleted.some(item => item.agentId === agentId))
+      setConversations((current) => current.filter((item) => !deleted.some(gone => gone.conversationId === item.id && gone.agentId === agentId)))
+  }
+
+  /** The shown conversation was deleted: `next` is selected (null: none) and the deleted one's transcript is dropped. */
+  function showAfterDeletedConversation(next: string | null) {
+    setSelectedConversationId(next)
+    setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
+    setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setPendingCards(null)
+  }
+
+  /** Project settings deleted these conversations with their project (ProjectDialogs DeleteProject). */
+  function projectConversationsDeleted(deleted: readonly { agentId: string; conversationId: string }[]) {
+    forgetDeletedConversations(deleted)
+    // A coding conversation has no neighbour to fall back to (appState adjacentConversationIdAfterDelete).
+    if (deleted.some(item => item.conversationId === selectedConversationIdRef.current && item.agentId === selectedAgentIdRef.current))
+      showAfterDeletedConversation(null)
+  }
+
   async function deleteConversation() {
     if (!canDeleteConversation({
       selectedAgentId,
@@ -1879,25 +1913,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setChannelError('mutation', null)
     try {
       await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
-      if (pendingAttachmentBatchRef.current?.conversationId === conversationId
-          && pendingAttachmentBatchRef.current.agentId === agentId) discardAttachmentBatch()
-      setComposerDrafts((current) => removeConversationsFromComposerSession(
-        { ...composerSessionRef.current, drafts: current }, [conversationId],
-      ).drafts)
-      setQueuedTurnsByConversation((current) => removeConversationsFromComposerSession(
-        { ...composerSessionRef.current, queues: current }, [conversationId],
-      ).queues)
-      setComposerConversations((current) => removeConversationsFromComposerSession(
-        { ...composerSessionRef.current, conversations: current }, [conversationId],
-      ).conversations)
-      if (selectedAgentIdRef.current === agentId)
-        setConversations((current) => current.filter((item) => item.id !== conversationId))
+      forgetDeletedConversations([{ agentId, conversationId }])
       if (codingProjectId) codingProjects.reloadConversations(codingProjectId)
-      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
-        setSelectedConversationId(adjacentConversationId)
-        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
-        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setPendingCards(null)
-      }
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
+        showAfterDeletedConversation(adjacentConversationId)
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
         setChannelError(
@@ -3074,6 +3093,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       fork: { checkpoint, conversationTitle: selectedConversation?.title ?? 'this conversation' } })
   })
   const openCodingBarSettings = useStableCallback((tab: ProjectSettingsTab) => { if (codingProject) openProjectSettings(codingProject, tab) })
+  const prepareCodingMessage = useStableCallback((text: string) => {
+    const conversationId = selectedConversationIdRef.current
+    if (!conversationId) return
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, withPreparedMessage(composerDraft(current, conversationId), text)))
+    document.querySelector<HTMLTextAreaElement>('.message-form textarea')?.focus()
+  })
   const toggleCodingInspector = useStableCallback(() => setCodingInspector(current => ({ ...current, open: !current.open })))
   const setCodingInspectorTab = useStableCallback((tab: CodingInspectorTab) => setCodingInspector(current => ({ ...current, tab })))
   const [revealedProjectId, setRevealedProjectId] = useState<string | null>(null)
@@ -3105,10 +3130,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       { value: 'coding', label: <><Icon name="code" />Coding</>, title: 'Projects: each conversation works on its own git branch' },
     ]} value={chatMode} />
   </div>, [chatMode, switchChatMode])
+  // The selected row's working and needs-input state: the transcript's runs and the attention read, as booleans so
+  // the memoized rail re-renders only when one flips.
+  const codingRunning = activeRun !== null
+  const codingNeedsInput = pendingQuestionExecutionId !== null
   const codingRailSelected = useMemo(() => selectedCoding && codingSession.mode ? {
     snapshot: selectedCoding, mode: codingSession.mode.mode, state: codingSession.state?.value ?? null,
-    pullRequest: codingSession.pullRequest?.value ?? null,
-  } : null, [codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
+    pullRequest: codingSession.pullRequest?.value ?? null, running: codingRunning, needsInput: codingNeedsInput,
+  } : null, [codingNeedsInput, codingRunning, codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
   const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
     conversationId={selectedConversation.id}
     conversationDeletionAllowed={conversationDeletionAllowed}
@@ -3370,6 +3399,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           modeSwitch={codingSession.modeSwitch}
           openPullRequest={codingSession.openPullRequest}
           openSettings={openCodingBarSettings}
+          prepareMessage={prepareCodingMessage}
           project={codingProject}
           pullRequest={codingSession.pullRequest?.value ?? null}
           pullRequestAction={codingSession.action?.kind === 'pull-request' ? codingSession.action : null}
@@ -3657,6 +3687,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       created={codingConversationCreated} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
       project={codingDialog.project} />}
     {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
+      conversations={codingProjects.conversations[settingsProject.id]} conversationsDeleted={projectConversationsDeleted}
+      reloadConversations={() => codingProjects.reloadConversations(settingsProject.id)}
       deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}
       initialTab={codingDialog.tab} openRules={openProjectRules && (project => { setCodingDialog(null); openProjectRules(project) })} project={settingsProject}
       providers={enabledProviders} reloadUpstream={() => codingProjects.reloadUpstream(settingsProject.id)}

@@ -19,6 +19,7 @@ public sealed class ProjectDiagnosticsSchedulerTests
     private sealed class GatedExecutor : IProjectAnalysisExecutor
     {
         internal readonly ConcurrentQueue<(Guid Worktree, bool Requested)> Calls = new();
+        internal readonly ConcurrentQueue<Guid> Reruns = new();
         internal readonly ConcurrentQueue<Guid> Cancelled = new();
         private int _running;
         internal int MaximumConcurrent;
@@ -26,9 +27,10 @@ public sealed class ProjectDiagnosticsSchedulerTests
         internal readonly SemaphoreSlim Started = new(0);
         internal readonly SemaphoreSlim Finished = new(0);
 
-        public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
+        public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, bool rerun, CancellationToken cancellationToken)
         {
             Calls.Enqueue((conversationId, requested));
+            if (rerun) Reruns.Enqueue(conversationId);
             var running = Interlocked.Increment(ref _running);
             lock (this) MaximumConcurrent = Math.Max(MaximumConcurrent, running);
             Started.Release();
@@ -109,6 +111,15 @@ public sealed class ProjectDiagnosticsSchedulerTests
             scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested); // pulls the ten-minute debounce in
             await WaitAsync(executor.Finished);
             Assert.Equal([(worktree, true)], executor.Calls);
+            Assert.Empty(executor.Reruns);
+
+            // The owner's Re-run is a request that also re-analyses an unchanged tree; the flag is spent by its run.
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Rerun);
+            await WaitAsync(executor.Finished);
+            scheduler.Request(Owner, worktree, ProjectAnalysisTrigger.Requested);
+            await WaitAsync(executor.Finished);
+            Assert.Equal([(worktree, true), (worktree, true), (worktree, true)], executor.Calls);
+            Assert.Equal([worktree], executor.Reruns);
             await scheduler.StopAsync(Token);
         }
     }

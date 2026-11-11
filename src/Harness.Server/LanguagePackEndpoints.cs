@@ -148,10 +148,12 @@ internal static class LanguagePackEndpoints
             // The language server's idle grace as the execution container applies it (the installed version's
             // manifest when installed); null: the runtime default, limits.idleSeconds of /runtime.
             idleSeconds = (installed?.Manifest ?? manifest).LanguageServer.IdleTimeoutMinutes * 60,
-            installed = installed is null || row?.InstalledAt is null ? null : (object)new
+            // What the tools volume publishes is what agents use, so it is the installed pack even when its row has no
+            // date (an install whose bookkeeping failed after the publish): it stays removable and its state is honest.
+            installed = installed is null ? null : (object)new
             {
                 version = installed.Version,
-                installedAt = row.InstalledAt,
+                installedAt = row?.InstalledAt,
                 current = installed.Manifest.Sha256 == manifest.Sha256
             },
             operation = row?.Operation is null ? null : (object)new

@@ -240,7 +240,7 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'mcp' && mcp.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'accounts' && <AccountsSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
-        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings agents={settings.agents} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
           clearProjectFilter={settings.clearRulesProjectFilter} projectFilter={settings.rulesProjectFilter} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}

@@ -290,9 +290,15 @@ internal static partial class CodingSchema
         END $upstream_keys$;
         """;
 
+    /// <summary>What every default-branch refusal says the name must be.</summary>
+    internal const string DefaultBranchRule =
+        "a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters) other than 'harness', which holds the conversation branches";
+
+    // `harness` (in any case: a share may fold case) cannot exist beside the conversation branches `harness/<slug>`:
+    // git stores a branch as a file, so no worktree could ever be created.
     internal static bool IsValidDefaultBranch(string? name) =>
         name is not null && DefaultBranchPattern().IsMatch(name) && !name.EndsWith(".lock", StringComparison.Ordinal)
-        && !name.Contains("..", StringComparison.Ordinal) && name != "HEAD";
+        && !name.Contains("..", StringComparison.Ordinal) && name != "HEAD" && !name.Equals("harness", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// <c>harness/&lt;slug&gt;-&lt;first 8 hex of the conversation id&gt;</c>: lowercase ASCII letters,
@@ -982,6 +988,32 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
+    /// What the project rail says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
+    /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: the <c>pending_user_questions</c> row the
+    /// attention list reads, <see cref="AttentionPages"/>). Only conversations with either are returned.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<Guid, (bool Running, bool NeedsInput)>> ListConversationActivityAsync(Guid ownerUserId,
+        Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT b.conversation_id, work.running, question.pending
+            FROM project_branches b
+            CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = b.conversation_id
+                AND r.status IN ('queued', 'running')) AS running) work
+            CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM pending_user_questions q WHERE q.conversation_id = b.conversation_id
+                AND q.owner_user_id = b.owner_user_id) AS pending) question
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND (work.running OR question.pending);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var activity = new Dictionary<Guid, (bool, bool)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) activity[reader.GetGuid(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
+        return activity;
+    }
+
+    /// <summary>
     /// Records that the turn commit of a channel-originated run was attempted, releasing its final
     /// channel reply (<see cref="CodingChannelReplies"/>). Runs from other surfaces need no record.
     /// </summary>
@@ -1055,7 +1087,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// Switches the mode under the conversation lock; refused while a turn is active or queued. Returns the unchanged mode with the running
+    /// Switches the mode under the conversation lock; refused while a turn is active or queued, and to Plan while a
+    /// subagent of the conversation is unsettled. Returns the unchanged mode with the running
     /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
     /// terminals that block a switch to Plan; terminals always block, because their sandbox
     /// cannot be narrowed and closing them is the caller's confirmed step.
@@ -1089,7 +1122,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         var target = CodingModes.Name(mode);
         if (current == target) return (mode, revision, [], []);
         await using (var active = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running'));
+            SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running')),
+                EXISTS(SELECT 1 FROM subagent_tasks WHERE parent_conversation_id = @id AND settled_at IS NULL);
             SELECT id FROM exec_jobs WHERE conversation_id = @id
                 AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
             ORDER BY created_at, id;
@@ -1102,6 +1136,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             if (reader.GetBoolean(0))
                 throw new CodingConflictException(
                     "The conversation has an active or queued turn. Its mode is fixed for that turn; wait for it to finish or stop it, then switch.");
+            // A member's run keeps the mode (and the write access) it started with, like a turn: Plan would not hold
+            // while it works. Rewinds refuse on the same condition.
+            if (mode == CodingMode.Plan && reader.GetBoolean(1))
+                throw new CodingConflictException(
+                    "A subagent of this conversation is still working with the Build-mode access it started with. Wait for it to finish or stop it, then switch to Plan.");
             await reader.NextResultAsync(cancellationToken);
             var jobs = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken)) jobs.Add(reader.GetGuid(0));
@@ -1249,6 +1288,19 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return page.Count == 0 ? null : page[0];
     }
 
+    /// <summary>The branch-creation checkpoint (null once retention removed it).</summary>
+    internal async Task<CodingCheckpoint?> GetBaseCheckpointAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {CheckpointColumns} FROM coding_checkpoints k
+            WHERE k.conversation_id = @conversation AND k.kind = 'base' ORDER BY k.sequence LIMIT 1;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
     /// <summary>Newest first; <paramref name="beforeSequence"/> pages backwards.</summary>
     internal async Task<IReadOnlyList<CodingCheckpoint>> ListCheckpointsAsync(Guid ownerUserId, Guid conversationId, int limit,
         int? beforeSequence, CancellationToken cancellationToken)
@@ -1267,6 +1319,39 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) checkpoints.Add(ReadCheckpoint(reader, 0));
         return checkpoints;
+    }
+
+    /// <summary>
+    /// What /undo steps back to. The transcript's states are one checkpoint per run that is still visible: its turn
+    /// commit or, for a run an applied rewind cut, the newest checkpoint of the part that rewind kept (runs a rewind
+    /// hid have none: their checkpoint rows stay, but they are no longer part of the conversation). The target is
+    /// the state before the current one: with an open files-and-conversation rewind the current state is its
+    /// checkpoint, otherwise the newest state. <c>Target</c> null: only the branch creation precedes the current
+    /// state. <c>Any</c> false: no turn has a state at all. <c>Rewound</c>: a files-and-conversation rewind is open.
+    /// </summary>
+    internal async Task<(Guid? Target, bool Any, bool Rewound)> FindUndoTargetAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT k.sequence FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
+            WHERE w.conversation_id = @conversation AND w.state = 'pending';
+            SELECT DISTINCT ON (r.id) k.sequence, k.id
+            FROM coding_checkpoints k JOIN runs r ON r.id = k.run_id AND r.conversation_id = k.conversation_id
+            WHERE k.conversation_id = @conversation AND k.ref_deleted_at IS NULL AND r.transcript_hidden_by IS NULL
+              AND CASE WHEN r.visible_through_sequence IS NULL THEN k.kind = 'turn'
+                  ELSE k.kind <> 'turn' AND k.run_sequence <= r.visible_through_sequence END
+            ORDER BY r.id, k.sequence DESC;
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        int? pending = await reader.ReadAsync(cancellationToken) ? reader.GetInt32(0) : null;
+        await reader.NextResultAsync(cancellationToken);
+        var states = new List<(int Sequence, Guid Id)>();
+        while (await reader.ReadAsync(cancellationToken)) states.Add((reader.GetInt32(0), reader.GetGuid(1)));
+        states.Sort((left, right) => right.Sequence.CompareTo(left.Sequence));
+        // With an open rewind the current state is its checkpoint; otherwise it is the newest state.
+        var earlier = pending is { } current ? states.Where(state => state.Sequence < current).ToList() : states.Skip(1).ToList();
+        return (earlier.Count > 0 ? earlier[0].Id : null, states.Count > 0, pending is not null);
     }
 
     /// <summary>Branch-commit checkpoints at or before <paramref name="sequence"/>, newest first.</summary>

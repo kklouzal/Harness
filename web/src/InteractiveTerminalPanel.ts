@@ -8,7 +8,7 @@ import {
   type InteractiveTerminalEvent,
 } from './interactiveTerminal.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
-import { sessionEventSource } from './sessionEventStream.ts'
+import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import {
   terminalBinaryBytes, terminalTabLeavesFocus, terminalTextBytes, type TerminalStatus,
 } from './codingTerminal.ts'
@@ -218,7 +218,13 @@ export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed
             events.addEventListener('terminal-state', consume)
           },
           () => report('live'),
-          () => report('reconnecting'),
+          // The server no longer has this terminal (its Pod stopped, the session was removed) or the cursor: another
+          // attempt gets the same answer, so the view says so instead of reconnecting for ever.
+          (event) => {
+            if (streamRefusal(event) === null) { report('reconnecting'); return }
+            report('unavailable')
+            return false
+          },
         )
       } catch {
         stopEvents()

@@ -314,7 +314,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         var result = await RunAsync(root, arguments, token: token);
         Require("list changed files", result);
         if (result.StdoutTruncated)
-            throw new GitOperationException("Too many files differ to restore in one operation; restore by path instead.");
+            throw new GitOperationException("Too many files differ from this checkpoint to restore in one operation. Rewind to a nearer checkpoint first, or ask the agent to restore the paths it needs with git_checkpoint.");
         return Encoding.UTF8.GetString(result.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries);
     }
 
