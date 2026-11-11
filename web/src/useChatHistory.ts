@@ -1,9 +1,9 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
-  applyChatScroll, beginChatScrollInput, createChatScrollState, lockChatScroll, observeChatScroll,
+  applyChatScroll, beginChatScrollInput, createChatScrollState, lockChatScroll, LOCK_THRESHOLD, observeChatScroll,
   releaseChatScrollInput, scrollsUp,
 } from './chatScroll.ts'
-import { windowTranscript } from './transcriptWindow.ts'
+import { revealWindowStart, windowTranscript } from './transcriptWindow.ts'
 
 type Row = { key: string; kind: string }
 // The row at the scroller's top and its offset in the content; the row element is kept while its scroller is mounted,
@@ -13,6 +13,8 @@ const topThreshold = 32
 // How far (CSS px, on each axis) a middle press may move and still toggle autoscroll on release: Chromium's
 // kNoMiddleClickAutoscrollRadius. A press that once moved further autoscrolls only while held.
 const autoscrollRadius = 15
+// How long a revealed row stays marked (CSS: [data-found]).
+const FOUND_MARK_MS = 2600
 
 // Only mounted rows are inspected, using binary search rather than measuring
 // every message on each scroll. The row identity survives prepends and SSE merges.
@@ -52,7 +54,12 @@ const inTextField = (target: EventTarget | null) =>
  * `loadEarlier` reads what precedes the loaded rows: an older summary boundary, or (resolving true) an older window of
  * history rows, which is then shown at once instead of reading on to the next boundary. `onFollow` is called after a
  * commit, a resize or a scroll that leaves the view following the newest rows (locked, no older section opened, nothing
- * loading): the owner may then let go of older history (historyWindow.ts releasedHistoryFloor). */
+ * loading): the owner may then let go of older history (historyWindow.ts releasedHistoryFloor).
+ *
+ * `reveal(key)` shows one loaded row (a search hit): it mounts the section that holds the row, lets go of the bottom,
+ * puts the row near the top of the view, marks it for a moment and moves focus to it. The view then behaves as if the
+ * reader had scrolled there: it holds that position against layout above it and follows again once they return to the
+ * bottom. */
 export function useChatHistory<T extends Row>(
   rows: T[], conversationKey: string,
   hasEarlier: boolean, loadEarlier: (signal: AbortSignal) => Promise<boolean | void>,
@@ -80,14 +87,19 @@ export function useChatHistory<T extends Row>(
   const controller = useRef<AbortController | null>(null)
   const revealing = useRef(false)
   const loadedRows = useRef(false)
+  // The row reveal() is showing, until its element is mounted and placed; the counter commits a reveal whose row is
+  // already mounted (no row or selection changes then).
+  const found = useRef<string | null>(null)
+  const foundMark = useRef<{ row: HTMLElement; timer: ReturnType<typeof setTimeout> } | null>(null)
+  const [, setFoundRequests] = useState(0)
   const selectedStart = selection?.key === conversationKey ? selection.start : undefined
   const window = useMemo(() => windowTranscript(rows, selectedStart, retainedKey), [rows, selectedStart, retainedKey])
   const loadingOlder = request?.key === conversationKey && request.loading
   const olderError = request?.key === conversationKey ? request.error : null
   const hasOlder = window.hasOlder || hasEarlier
   // Observers and listeners outlive renders: everything they read comes from here or from refs.
-  const latest = useRef({ conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined })
-  useLayoutEffect(() => { latest.current = { conversationKey, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined } })
+  const latest = useRef({ conversationKey, rows, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined })
+  useLayoutEffect(() => { latest.current = { conversationKey, rows, window, hasEarlier, loadEarlier, onFollow, pinned: selectedStart !== undefined } })
   const follow = () => {
     if (scroll.current.locked && !revealing.current && !latest.current.pinned) latest.current.onFollow?.()
   }
@@ -104,7 +116,32 @@ export function useChatHistory<T extends Row>(
     setRequest({ key: current.conversationKey, loading: true, error: null })
   }
 
+  const clearFoundMark = () => {
+    if (!foundMark.current) return
+    clearTimeout(foundMark.current.timer)
+    foundMark.current.row.removeAttribute('data-found')
+    foundMark.current = null
+  }
+
+  const reveal = (key: string): boolean => {
+    const current = latest.current
+    const start = revealWindowStart(current.rows, key)
+    if (start === undefined) return false
+    controller.current?.abort(); controller.current = null
+    revealing.current = false
+    loadedRows.current = false
+    found.current = key
+    anchor.current = null
+    scroll.current = { ...scroll.current, locked: false }
+    setFollowing(false)
+    setRequest(null)
+    setSelection({ key: current.conversationKey, start })
+    setFoundRequests((count) => count + 1)
+    return true
+  }
+
   const forceBottom = () => {
+    found.current = null
     controller.current?.abort(); controller.current = null
     revealing.current = false
     loadedRows.current = false
@@ -132,7 +169,8 @@ export function useChatHistory<T extends Row>(
     let decision = observeChatScroll(before, current.conversationKey, element, now, restored)
     // A reveal of older history (loadOlder) places the view itself, at its anchor. Arriving near the bottom meanwhile, by a
     // clamp or scroll anchoring while its rows change, is not the reader returning there: locking would cancel the reveal.
-    if (revealing.current && !before.locked && decision.state.locked && before.conversationKey === current.conversationKey)
+    // The same holds while a found row (reveal) waits for its element.
+    if ((revealing.current || found.current !== null) && !before.locked && decision.state.locked && before.conversationKey === current.conversationKey)
       decision = { state: { ...decision.state, locked: false }, scrollTop: null, readerMoved: false }
     scroll.current = applyChatScroll(decision, element)
     if (!scroll.current.locked) {
@@ -267,7 +305,32 @@ export function useChatHistory<T extends Row>(
   // paint). Every other size change - streamed partials, expanded details, a resized viewport - reaches observe through
   // the observer after the browser's own layout, so unrelated parent renders never force a transcript layout.
   useLayoutEffect(observe, [window.rows, conversationKey])
+  // After that observation: a revealed row, once mounted, is placed below the top edge (a quarter of the view at most,
+  // so what precedes it shows it in context) and becomes the held reading position. A row in the last screenful
+  // leaves the view at the bottom, which keeps following.
   useLayoutEffect(() => {
+    const key = found.current
+    const element = messagesRef.current
+    if (key === null || !element || element.clientHeight === 0) return
+    const row = element.querySelector<HTMLElement>(`[data-transcript-key="${CSS.escape(key)}"]`)
+    if (!row) return
+    found.current = null
+    const contentTop = row.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop
+    element.scrollTop = Math.max(0, contentTop - Math.min(96, element.clientHeight / 4))
+    const atBottom = element.scrollHeight - element.clientHeight - element.scrollTop <= LOCK_THRESHOLD
+    scroll.current = { ...scroll.current, conversationKey, locked: atBottom, scrollTop: element.scrollTop,
+      scrollHeight: element.scrollHeight, clientHeight: element.clientHeight, intentUntil: -Infinity }
+    anchor.current = atBottom ? null : { key, row, contentTop }
+    setFollowing(atBottom)
+    clearFoundMark()
+    row.setAttribute('data-found', '')
+    row.tabIndex = -1
+    row.focus({ preventScroll: true })
+    foundMark.current = { row, timer: setTimeout(() => { row.removeAttribute('data-found'); foundMark.current = null }, FOUND_MARK_MS) }
+  })
+  useLayoutEffect(() => clearFoundMark, [])
+  useLayoutEffect(() => {
+    found.current = null
     controller.current?.abort()
     controller.current = null
     revealing.current = false
@@ -305,5 +368,5 @@ export function useChatHistory<T extends Row>(
     })
   })
 
-  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom, following }
+  return { rows: window.rows, hasOlder, loadingOlder, olderError, loadOlder, scrollerRef, contentRef, forceBottom, following, reveal }
 }

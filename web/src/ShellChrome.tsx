@@ -2,6 +2,7 @@ import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { BrandMark, Icon, workspaceViewIcons } from './icons.tsx'
 import type { Agent, CurrentUser, Health, ProviderOutage, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
+import { chatSetupCopy, type ChatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
 import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
 import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
@@ -21,6 +22,10 @@ type ShellHeaderProps = {
   apiStatus: Health
   databaseStatus: Health
   providerStatus: ProviderStatus | null
+  /** What a conversation still needs before it can start (chatSetup.ts); the menu says so in place of provider facts. */
+  setup: ChatSetupNeed | null
+  administrator: boolean
+  openSetup: (target: ChatSetupTarget) => void
   /** Shared providers down now (GET /api/provider-outages); null before the first read. */
   providerOutages: ProviderOutage[] | 'unavailable' | null
   currentUser: CurrentUser
@@ -55,9 +60,12 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, views, attention, apiStatus, databaseStatus, providerStatus, providerOutages, currentUser, selectView,
+  activeView, views, attention, apiStatus, databaseStatus, providerStatus, setup, administrator, openSetup, providerOutages, currentUser, selectView,
   refreshProviderStatus, refreshProviderOutages, openPalette, paletteShortcut,
 }: ShellHeaderProps) {
+  // No provider is chosen for new conversations: not an outage, a setup step. The menu names it and where to do it.
+  const unconfigured = providerStatus?.notConfigured === true
+  const providerSetup = unconfigured && (setup === 'provider' || setup === 'provider-choice') ? chatSetupCopy(setup, administrator) : null
   const [menuOpen, setMenuOpen] = useState(false)
   // An Administrator's untriaged feedback, on the Settings entry that leads to it.
   const newFeedback = useFeedbackShell()?.newCount ?? 0
@@ -144,25 +152,38 @@ export const ShellHeader = memo(function ShellHeader({
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
-          <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' ? 'checking' : 'ready'}`} aria-hidden="true" />
+          <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' || unconfigured ? 'checking' : 'ready'}`} aria-hidden="true" />
           <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
           {/* The workspace default chat provider, not the open conversation's. */}
-          <span className="status-provider" title="Default provider">{providerStatus?.provider ?? 'Provider checking'}</span>
-          <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
+          {unconfigured
+            ? <strong className="status-setup">{providerSetup?.statusLabel ?? 'No provider'}</strong>
+            : <>
+              <span className="status-provider" title="Default provider">{providerStatus?.provider ?? 'Provider checking'}</span>
+              <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
+            </>}
         </summary>
         <dl className="status-list" aria-label="System status">
           <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
           <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
-          <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
-          <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
-          <div><dt>Context</dt><dd>{providerStatus
+          {unconfigured ? <div className="status-setup-row"><dt>Default provider</dt><dd>
+            <span>{providerSetup?.description ?? 'No provider is chosen for new conversations yet.'}</span>
+            {providerSetup?.actions.map((action) => <button className="link-button" key={action.target} type="button" onClick={(event) => {
+              const details = event.currentTarget.closest('details')
+              if (details) details.open = false
+              openSetup(action.target)
+            }}>{action.label}</button>)}
+          </dd></div> : <>
+            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+            <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+            <div><dt>Context</dt><dd>{providerStatus
             ? providerStatus.contextMaximum === null
               ? providerStatus.contextCapabilityStatus
               : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
             : 'checking'}</dd></div>
-          <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
-          <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
-          <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
+            <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
+            <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
+            <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
+          </>}
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
           {providerOutages === 'unavailable'

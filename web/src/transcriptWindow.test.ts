@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { prepareTranscript, renderTranscript } from './transcriptView.ts'
-import { windowTranscript } from './transcriptWindow.ts'
+import { revealWindowStart, windowTranscript } from './transcriptWindow.ts'
 
 const messages = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, runId: null, runSequence: null, createdAt: `2026-01-01T00:00:0${i}Z` }))
 const compactions = messages.slice(0, 3).map((m) => ({ id: m.id, cutoffKind: 'ordinary_turn' as const, cutoffSourceId: m.id, createdAt: m.createdAt }))
@@ -105,4 +105,18 @@ test('keeps all row kinds and intact tool groups at first tool position; only vi
   assert.deepEqual(rendered, ['reasoning', 'compaction', 'failure'])
   assert.match(html, /data-transcript-key="reasoning:thought"/)
   assert.doesNotMatch(html, /data-transcript-key="message:/)
+})
+
+test('revealing a row mounts the section that holds it', () => {
+  const rows = ['message:1', 'compaction:a', 'message:2', 'message:3', 'compaction:b', 'message:4'].map((key) => ({ key, kind: key.split(':')[0]! }))
+  // The newest boundary at or before the row; the whole loaded transcript when none precedes it; undefined when not loaded.
+  assert.equal(revealWindowStart(rows, 'message:3'), 'compaction:a')
+  assert.equal(revealWindowStart(rows, 'compaction:b'), 'compaction:b')
+  assert.equal(revealWindowStart(rows, 'message:4'), 'compaction:b')
+  assert.equal(revealWindowStart(rows, 'message:1'), null)
+  assert.equal(revealWindowStart(rows, 'message:9'), undefined)
+  for (const key of ['message:1', 'message:3', 'message:4']) {
+    const start = revealWindowStart(rows, key)
+    assert.ok(windowTranscript(rows, start).rows.some((row) => row.key === key))
+  }
 })

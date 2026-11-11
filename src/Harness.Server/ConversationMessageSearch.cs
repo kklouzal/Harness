@@ -41,7 +41,7 @@ internal static class ConversationMessageSearch
 
     internal sealed record Hit(
         Guid ConversationId, Guid AgentId, string AgentName, string Title, Guid? ProjectId,
-        Guid MessageId, string Role, DateTime CreatedAt, string Snippet);
+        Guid MessageId, Guid? RunId, string Role, DateTime CreatedAt, string Snippet);
 
     /// <summary>
     /// The to_tsquery('simple') text for what the user typed: each word (letters and digits; anything else separates)
@@ -78,12 +78,13 @@ internal static class ConversationMessageSearch
             // Punctuation only: nothing to look for, which is an empty result rather than an error.
             if (PrefixQuery(text) is not { } query) return Results.Ok(Array.Empty<Hit>());
             // The newest matching messages first (found through the index, then ordered), their snippets only for the
-            // rows returned. The same conversations the rails list (no cron-job conversations, no subagent children),
+            // rows returned. Each hit names its run (null for a message without one), which is the history position
+            // a page opens the conversation at (docs/api.md "History windows"). The same conversations the rails list (no cron-job conversations, no subagent children),
             // and nothing a rewind hid.
             var sql = $"""
                 WITH query AS (SELECT to_tsquery('simple', @query) AS terms),
                 found AS (
-                    SELECT m.id, m.conversation_id, m.role, m.created_at, m.content
+                    SELECT m.id, m.conversation_id, m.run_id, m.role, m.created_at, m.content
                     FROM messages m, query
                     WHERE m.owner_user_id=@owner
                       AND {IndexedVector("m.")} @@ query.terms
@@ -93,7 +94,7 @@ internal static class ConversationMessageSearch
                       AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=m.conversation_id)
                     ORDER BY m.created_at DESC, m.id
                     LIMIT @limit)
-                SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, found.id, found.role, found.created_at,
+                SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, found.id, found.role, found.created_at, found.run_id,
                        ts_headline('simple', left(found.content, 20000), query.terms,
                            'MaxWords=24, MinWords=8, MaxFragments=1, StartSel="", StopSel=""')
                 FROM found
@@ -112,8 +113,9 @@ internal static class ConversationMessageSearch
             await using var reader = await command.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
                 hits.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5), reader.GetString(6), reader.GetDateTime(7),
-                    string.Join(' ', reader.GetString(8).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))));
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5), reader.IsDBNull(8) ? null : reader.GetGuid(8),
+                    reader.GetString(6), reader.GetDateTime(7),
+                    string.Join(' ', reader.GetString(9).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))));
             return Results.Ok(hits);
         });
 }

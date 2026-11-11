@@ -9,6 +9,10 @@ using System.Text.Json.Serialization;
 /// <see cref="ConversationDirectoryListener"/> passes it to the owner's notification stream
 /// (<c>conversations-changed</c>, docs/api.md), whichever writer made the change: the web, a command, a channel, a
 /// provider retirement, a cascade. Identifiers only; no title or other content leaves the database this way.
+/// Schema 25 adds the list's order: a row trigger on <c>runs</c> announces each new run (a turn, whoever started it:
+/// this page, another tab or device, a channel, a queued message's promotion, a timer or a scheduled result) as
+/// <c>activity</c> with the run's start, which is the conversation's <see cref="LastActivitySql"/> from then on, so
+/// every open page moves that conversation to the top of its list without rereading it.
 /// </summary>
 internal static class ConversationDirectory
 {
@@ -45,6 +49,29 @@ internal static class ConversationDirectory
             EXECUTE FUNCTION harness_notify_conversation_directory();
         """;
 
+    // Schema 25. No table is read: the run row carries the owner and the conversation, and a page matches the
+    // conversation against the list it shows (a subagent's or a scheduled job's own conversation is in none).
+    internal const string ActivitySchemaSql = """
+        CREATE OR REPLACE FUNCTION harness_notify_conversation_activity() RETURNS trigger AS $function$
+        BEGIN
+            -- Delivered at this transaction's commit, nothing on rollback (ConversationDirectoryListener).
+            PERFORM pg_notify('harness_conversation_directory', json_build_object(
+                'owner', NEW.owner_user_id, 'conversation', NEW.conversation_id, 'change', 'activity', 'at', NEW.created_at)::text);
+            RETURN NULL;
+        END;
+        $function$ LANGUAGE plpgsql;
+
+        DROP TRIGGER IF EXISTS runs_directory_activity ON runs;
+        CREATE TRIGGER runs_directory_activity AFTER INSERT ON runs
+            FOR EACH ROW EXECUTE FUNCTION harness_notify_conversation_activity();
+
+        """;
+
+    internal const string ActivityDownSql = """
+        DROP TRIGGER IF EXISTS runs_directory_activity ON runs;
+        DROP FUNCTION IF EXISTS harness_notify_conversation_activity();
+        """;
+
     /// <summary>
     /// When the conversation was last active, for a query whose conversation row is aliased <c>c</c>: its newest
     /// run's start, else its creation; null only for a conversation older than schema 21 without a turn.
@@ -54,11 +81,13 @@ internal static class ConversationDirectory
 }
 
 /// <summary>One <c>conversations-changed</c> event: a conversation of <c>AgentId</c> was created, changed or deleted,
-/// or (<see cref="Resync"/>, no identifiers) changes may have been missed and the page rereads its list.</summary>
+/// a turn started in a conversation at <c>At</c> (<c>activity</c>: the conversation and the time, no agent), or
+/// (<see cref="Resync"/>, no identifiers) changes may have been missed and the page rereads its list.</summary>
 internal sealed record ConversationDirectoryChange(
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? AgentId,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? ConversationId,
-    string Change)
+    string Change,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? At = null)
 {
     internal static readonly ConversationDirectoryChange Resync = new(null, null, "resync");
 }
@@ -78,6 +107,12 @@ internal sealed class ConversationDirectoryListener(
         Notice? notice = null;
         try { notice = JsonSerializer.Deserialize<Notice>(payload, Json); }
         catch (JsonException) { }
+        if (notice is { Owner: var runOwner, Conversation: var active, Change: "activity", At: { } at }
+            && runOwner != Guid.Empty && active != Guid.Empty)
+        {
+            broadcaster.NotifyConversationChanged(runOwner, new(null, active, "activity", at.ToUniversalTime()));
+            return;
+        }
         if (notice is not { Owner: var owner, Agent: var agent, Conversation: var conversation, Change: "created" or "changed" or "deleted" }
             || owner == Guid.Empty || agent == Guid.Empty || conversation == Guid.Empty)
         {
@@ -88,5 +123,5 @@ internal sealed class ConversationDirectoryListener(
         broadcaster.NotifyConversationChanged(owner, new(agent, conversation, notice.Change));
     }
 
-    private sealed record Notice(Guid Owner, Guid Agent, Guid Conversation, string Change);
+    private sealed record Notice(Guid Owner, Guid Agent, Guid Conversation, string Change, DateTimeOffset? At = null);
 }

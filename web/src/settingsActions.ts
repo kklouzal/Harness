@@ -7,7 +7,10 @@ import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletio
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
   decodeProviderStatus,
+  defaultProviderPath,
   providerDraft,
+  providerDraftServesChat,
+  providerSupportsPurpose,
   providerRequest,
   reorderedProviderIds,
   validateProviderDraft,
@@ -263,6 +266,12 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     }
     const editorGeneration = providerEditorGenerationRef.current
     const operation = editing ? `edit:${editing.id}` : 'add'
+    // The first provider that can chat is what new conversations need, and nothing else could be meant: it becomes
+    // their default with the save, so a new installation can chat without a second, undiscovered step. A later
+    // provider never takes the role by itself (having none chosen is a state an Administrator may want).
+    const firstChatProvider = !editing && providerForm.enabled && providerDraftServesChat(providerForm, providerPlugins)
+      && !providers.some((provider) => provider.isDefaultChat || provider.enabled
+        && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat', provider.useFor))
     providerMutationPendingRef.current = true
     providerLoadGenerationRef.current += 1
     setProvidersLoading(false)
@@ -287,6 +296,15 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
         if (!(error instanceof AcknowledgedResponseError)) throw error
         unreadableReceipt = true
       }
+      let madeChatDefault = false
+      if (createdId && firstChatProvider) {
+        try {
+          await api<void>(defaultProviderPath('chat', createdId), { method: 'PUT' })
+          madeChatDefault = true
+        } catch {
+          // The provider exists; the notice below says how to choose it.
+        }
+      }
       // Acknowledgement belongs to this write; the list read is ancillary.
       acknowledgeContextControlChange()
       // Navigation may have opened another form while the request was pending.
@@ -296,8 +314,18 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       }
       setProviderNotice(unreadableReceipt
         ? `${editing ? 'Provider update' : 'Provider creation'} for “${providerForm.name.trim()}” was acknowledged, but its response could not be read. Inspect the registry before making another change.`
-        : editing ? 'Provider saved.' : 'Provider added.')
+        : editing ? 'Provider saved.'
+          : madeChatDefault ? 'Provider added. New conversations use it: it is the first provider that can chat. Connections → Default providers changes that.'
+            : firstChatProvider && createdId ? 'Provider added. Choose it for new conversations with Set chat default below.'
+              : 'Provider added.')
       const refreshed = await Promise.allSettled([loadProviders(), refreshGoalLedgerDeployment()])
+      if (madeChatDefault) {
+        try {
+          setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
+        } catch {
+          // Informational: the shell rereads it with the provider list.
+        }
+      }
       if (refreshed.some((result) => result.status === 'rejected'))
         setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')
     } catch (error) {

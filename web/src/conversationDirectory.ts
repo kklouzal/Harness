@@ -3,10 +3,14 @@ import { isRecord } from './jsonValues.ts'
 // The `conversations-changed` event of /api/notifications/events/v2 (docs/api.md): a conversation of one of the
 // account's agents was created, changed (title, provider, model, thinking level) or deleted, by any writer: another
 // tab or device, a command, a channel. The page keeps the list it shows in step without reloading it: a reload
-// resets the selection and the composer, and a change made elsewhere must not.
+// resets the selection and the composer, and a change made elsewhere must not. `activity` says a turn started in a
+// conversation (in another tab, on a channel, from the queue or a timer): the list orders by that time, so the row
+// moves up at once, with no read.
 
 export type ConversationDirectoryChange =
   | { change: 'created' | 'changed' | 'deleted'; agentId: string; conversationId: string }
+  /** A run of the conversation started at `at`. */
+  | { change: 'activity'; conversationId: string; at: string }
   /** Changes may have been missed (the stream reconnected or dropped events): reread the list. */
   | { change: 'resync' }
 
@@ -19,6 +23,9 @@ export function decodeConversationDirectoryChange(data: unknown): ConversationDi
   try { value = JSON.parse(data) } catch { return null }
   if (!isRecord(value)) return null
   if (value.change === 'resync') return { change: 'resync' }
+  if (value.change === 'activity')
+    return isId(value.conversationId) && typeof value.at === 'string' && value.at.length <= 64 && !Number.isNaN(Date.parse(value.at))
+      ? { change: 'activity', conversationId: value.conversationId, at: value.at } : null
   if ((value.change !== 'created' && value.change !== 'changed' && value.change !== 'deleted')
       || !isId(value.agentId) || !isId(value.conversationId)) return null
   return { change: value.change, agentId: value.agentId, conversationId: value.conversationId }
@@ -26,12 +33,15 @@ export function decodeConversationDirectoryChange(data: unknown): ConversationDi
 
 /**
  * What the page showing `listedAgentId`'s conversations does with a change: drop the deleted row (`remove`), read
- * the list again (`reread`; `authoritative` when rows missing from it are gone), or nothing for another agent's.
+ * the list again (`reread`; `authoritative` when rows missing from it are gone), date a listed row's newest turn
+ * (`activity`, see stampConversationActivity), or nothing for another agent's.
  */
 export function conversationDirectoryStep(change: ConversationDirectoryChange, listedAgentId: string | null):
-  { kind: 'ignore' } | { kind: 'remove'; conversationId: string } | { kind: 'reread'; authoritative: boolean } {
+  { kind: 'ignore' } | { kind: 'remove'; conversationId: string } | { kind: 'reread'; authoritative: boolean }
+  | { kind: 'activity'; conversationId: string; at: string } {
   if (listedAgentId === null) return { kind: 'ignore' }
   if (change.change === 'resync') return { kind: 'reread', authoritative: true }
+  if (change.change === 'activity') return { kind: 'activity', conversationId: change.conversationId, at: change.at }
   if (change.agentId !== listedAgentId) return { kind: 'ignore' }
   return change.change === 'deleted'
     ? { kind: 'remove', conversationId: change.conversationId }
@@ -72,6 +82,17 @@ export function mergeConversationDirectory<T extends DirectoryRow>(
   }
   merged.sort((left, right) => left.title.localeCompare(right.title) || left.id.localeCompare(right.id))
   return { conversations: merged, removed, changedProjects: [...changedProjects] }
+}
+
+/**
+ * The list after a turn started in `conversationId` at `at`: that row carries the time when it is later than the one
+ * it has. The same list (by identity) when the conversation is not listed (another agent's, a subagent's, a scheduled
+ * job's) or already carries that turn, so nothing re-renders.
+ */
+export function stampConversationActivity<T extends DirectoryRow>(current: T[], conversationId: string, at: string): T[] {
+  const listed = current.find((row) => row.id === conversationId)
+  if (!listed || listed.lastActivityAt && Date.parse(listed.lastActivityAt) >= Date.parse(at)) return current
+  return current.map((row) => row === listed ? { ...row, lastActivityAt: at } : row)
 }
 
 export type DirectoryRefresher = {

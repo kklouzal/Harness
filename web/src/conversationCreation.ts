@@ -95,7 +95,10 @@ export function decodeConversationSearch(value: unknown): ConversationSearchHit[
 
 /** One hit of `GET /api/conversations/message-search`: a message whose text holds every searched word. */
 export type MessageSearchHit = { conversationId: string; agentId: string; agentName: string; title: string; projectId: string | null
-  messageId: string; role: string; createdAt: string; snippet: string }
+  messageId: string
+  /** The message's run: the history position its conversation is read from to show it (null: a message without a run). */
+  runId: string | null
+  role: string; createdAt: string; snippet: string }
 
 export const messageSearchPath = (query: string, limit = 20) =>
   `/api/conversations/message-search?q=${encodeURIComponent(query.trim())}&limit=${limit}`
@@ -107,10 +110,11 @@ export function decodeMessageSearch(value: unknown): MessageSearchHit[] {
     const text = (candidate: unknown): candidate is string => typeof candidate === 'string' && candidate.length > 0
     if (typeof hit !== 'object' || hit === null || !text(hit.conversationId) || !text(hit.agentId) || !text(hit.agentName) || !text(hit.title)
         || !text(hit.messageId) || !text(hit.role) || !text(hit.createdAt) || Number.isNaN(Date.parse(hit.createdAt)) || typeof hit.snippet !== 'string'
-        || !(hit.projectId === null || hit.projectId === undefined || text(hit.projectId)))
+        || !(hit.projectId === null || hit.projectId === undefined || text(hit.projectId))
+        || !(hit.runId === null || hit.runId === undefined || text(hit.runId)))
       throw new Error('Message search returned invalid data.')
     return { conversationId: hit.conversationId, agentId: hit.agentId, agentName: hit.agentName, title: hit.title,
-      projectId: typeof hit.projectId === 'string' ? hit.projectId : null, messageId: hit.messageId, role: hit.role,
+      projectId: typeof hit.projectId === 'string' ? hit.projectId : null, messageId: hit.messageId, runId: typeof hit.runId === 'string' ? hit.runId : null, role: hit.role,
       createdAt: hit.createdAt, snippet: hit.snippet }
   })
 }

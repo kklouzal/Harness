@@ -141,11 +141,26 @@ test('a message the server cannot hold behind the running work waits here for th
   await settled()
   await settled()
   assert.deepEqual(unavailable.queue(), [{ ...turn, phase: 'waiting-for-terminal', retryAfterRunId: 'run-active' }])
-  const full = environment([turn], async () => { throw new ApiError('This conversation already has 20 queued messages.', 409, 'queue_full') },
-    { activeRun, latestRun: activeRun, runs: [activeRun] })
+  // The server's bound is backpressure: the message waits here for the running work's end (which sends one of the
+  // server's and makes room), without a failure to retry.
+  const full = environment([turn], async (path) => {
+    if (path.endsWith('/queue')) throw new ApiError('This conversation already has 20 queued messages.', 409, 'queue_full')
+    return [runRow('running')]
+  }, { activeRun, latestRun: activeRun, runs: [activeRun] })
   dispatchQueuedHead(full.value)
   await settled()
-  assert.deepEqual(full.queue(), [{ ...turn, phase: 'failed', error: 'This conversation already has 20 queued messages.' }])
+  await settled()
+  assert.deepEqual(full.queue(), [{ ...turn, phase: 'waiting-for-terminal', retryAfterRunId: 'run-active' }])
+  // With nothing running the full queue is a held one, which only the person can shorten: the refusal says so.
+  const ended = { ...activeRun, status: 'succeeded' as const }
+  const heldFull = environment([turn], async (path) => {
+    if (path.endsWith('/queue')) throw new ApiError('This conversation already has 20 queued messages.', 409, 'queue_full')
+    return [runRow('succeeded')]
+  }, { activeRun, latestRun: activeRun, runs: [ended] })
+  dispatchQueuedHead(heldFull.value)
+  await settled()
+  await settled()
+  assert.equal(heldFull.queue()[0]!.phase === 'failed' ? heldFull.queue()[0]!.error : heldFull.queue()[0]!.phase, 'This conversation already has 20 queued messages.')
   // An acknowledgement that cannot be read keeps the message: Retry sends the same request ID again.
   const unreadable = environment([turn], async () => ({ disposition: 'queued' }), { activeRun, latestRun: activeRun, runs: [activeRun] })
   dispatchQueuedHead(unreadable.value)

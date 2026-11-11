@@ -576,6 +576,69 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id", kept.Id));
     }
 
+    // A held queue blocks nothing an idle conversation offers (the web enables these while one is held): the context
+    // can be cleared or compacted with the queue left as it is, and an edited message is a turn like any other the
+    // person sends, which the held messages follow.
+    [PostgreSqlFact]
+    public async Task AHeldQueueLeavesClearCompactAndEditAndResendWorkingAndFollowsTheEditedTurn()
+    {
+        // Edit and resend resolves the conversation's workspace (a coding conversation restores files there).
+        var workspace = Path.Combine(Path.GetTempPath(), $"harness-queue-held-{Guid.NewGuid():N}");
+        try
+        {
+            await using var fixture = await Fixture.CreateAsync("queue-held-idle-actions", workspaceRoot: workspace);
+            await HeldQueueIdleActionsAsync(fixture);
+        }
+        finally { if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true); }
+    }
+
+    private static async Task HeldQueueIdleActionsAsync(Fixture fixture)
+    {
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var first = await fixture.StartRunAsync("First question");
+        await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", first));
+        var stopped = await fixture.StartRunAsync("Second question");
+        await EnqueueAsync(client, conversation.Id, "Typed while it worked", "held-1");
+        var queue = fixture.Factory.Services.GetRequiredService<ConversationTurnQueueService>();
+        var cancellation = fixture.Factory.Services.GetRequiredService<RunCancellationCoordinator>();
+        Assert.True(await queue.StopAndHoldAsync(fixture.Owner, conversation.Id, cancellation, TestContext.Current.CancellationToken));
+        Assert.Equal("stopped", (await fixture.LiveStateAsync(conversation.Id)).GetProperty("queueHold").GetString());
+        async Task AssertHeldAsync()
+        {
+            var state = await fixture.LiveStateAsync(conversation.Id);
+            Assert.Equal("stopped", state.GetProperty("queueHold").GetString());
+            Assert.Equal(["Typed while it worked"], state.GetProperty("queuedTurns").EnumerateArray().Select(entry => entry.GetProperty("content").GetString()!));
+            Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id));
+        }
+
+        // Compact and Clear are not refused for the queue, start no turn and leave it held.
+        using (var compact = await client.PostAsync($"/api/conversations/{conversation.Id}/compactions", null))
+            Assert.DoesNotContain("queue", await compact.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        await AssertHeldAsync();
+        using (var clear = await client.PostAsync($"/api/conversations/{conversation.Id}/context-reset", null))
+            Assert.True(clear.IsSuccessStatusCode, await clear.Content.ReadAsStringAsync());
+        await AssertHeldAsync();
+
+        // Edit and resend of the first message: its turn starts at once, and the held message is the turn after it.
+        Guid edited;
+        using (var edit = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/edit-turn",
+                   new { runId = first, content = "First question, reworded", requestId = "held-edit" }))
+        {
+            var text = await edit.Content.ReadAsStringAsync();
+            Assert.True(edit.StatusCode == HttpStatusCode.Accepted, text);
+            using var body = JsonDocument.Parse(text);
+            edited = body.RootElement.GetProperty("run").GetProperty("id").GetGuid();
+        }
+        var during = await fixture.LiveStateAsync(conversation.Id);
+        Assert.False(during.TryGetProperty("queueHold", out _));
+        Assert.Equal(["Typed while it worked"], during.GetProperty("queuedTurns").EnumerateArray().Select(entry => entry.GetProperty("content").GetString()!));
+        await ExecuteAsync(cs, "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ("run", edited));
+        var followed = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id);
+        Assert.Equal("Typed while it worked", await ScalarAsync<string>(cs, "SELECT content FROM messages WHERE run_id=@id AND role='user' AND run_sequence=0", followed));
+        // Nothing waits any more (the live state omits an empty queue).
+        Assert.False((await fixture.LiveStateAsync(conversation.Id)).TryGetProperty("queuedTurns", out _));
+    }
+
     // R4: a message queued before the run asked its question was typed without knowing the question. It does not
     // answer or remove the question: the queue waits until the question is answered or dismissed, then goes on in order.
     [PostgreSqlFact]
@@ -727,13 +790,13 @@ public sealed class ConversationTurnQueuePostgreSqlTests
 
         /// <summary><paramref name="scoped"/>: the server's sessions carry a name of this fixture's own, so a barrier
         /// that waits for blocked sessions sees only them.</summary>
-        internal static async Task<Fixture> CreateAsync(string name, bool scoped = false)
+        internal static async Task<Fixture> CreateAsync(string name, bool scoped = false, string? workspaceRoot = null)
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             var applicationName = $"{name}-{Guid.NewGuid():N}";
             var serverCs = scoped ? new NpgsqlConnectionStringBuilder(cs) { ApplicationName = applicationName }.ConnectionString : cs;
             var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(serverCs, applicationName, "Turn Queue"));
-            var factory = new DatabaseApplicationFactory(serverCs, owner);
+            var factory = new DatabaseApplicationFactory(serverCs, owner, workspaceRoot);
             var client = factory.CreateClient();
             return new(cs, applicationName, factory, client, owner.Id, await PostgresTestSupport.CreateConversation(client));
         }

@@ -12,7 +12,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyFourPostgreSqlTests
 {
-    internal const string RestoreSchemaTwentyThreeSql = """
+    internal const string RestoreSchemaTwentyThreeSql = SchemaVersionTwentyFivePostgreSqlTests.RestoreSchemaTwentyFourSql + """
         UPDATE harness_schema_version SET version = 23;
         ALTER TABLE coding_checkpoints DROP COLUMN noted_at;
         """;

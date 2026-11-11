@@ -40,3 +40,12 @@ export function windowTranscript<Row extends { key: string; kind: string }>(
     hasOlder: start > 0,
   }
 }
+
+/** The window start (windowTranscript's `startKey`) that mounts the row `key`: the newest summary boundary at or before
+ * it, or null (the whole loaded transcript) when none precedes it; undefined when the row is not loaded. */
+export function revealWindowStart<Row extends { key: string; kind: string }>(rows: readonly Row[], key: string): string | null | undefined {
+  const index = rows.findIndex((row) => row.key === key)
+  if (index < 0) return undefined
+  for (let at = index; at > 0; at -= 1) if (rows[at]!.kind === 'compaction') return rows[at]!.key
+  return null
+}
