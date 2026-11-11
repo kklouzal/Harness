@@ -15,10 +15,12 @@ const shaPattern = /^[0-9a-f]{40}$/
 const branchPattern = /^harness\/(?:[a-z0-9][a-z0-9-]{0,62}|sub\/[a-z0-9][a-z0-9-]{0,62}\/[a-z][a-z0-9-]{0,22}[0-9])$/
 /** A project's default branch (CodingSchema.IsValidDefaultBranch). */
 const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
-/** CodingSchema.IsValidDefaultBranch: the pattern, and not `*.lock`, `..` or `HEAD`. */
-const isDefaultBranchName = (name: string) =>
+/** CodingSchema.IsValidDefaultBranch: the pattern, and not `*.lock`, `..`, `HEAD` or `harness` (the conversation branches' namespace). */
+const isDefaultBranchName = (name: string) => isStoredDefaultBranch(name) && name.toLowerCase() !== 'harness'
+/** What a stored project may carry (a project created before `harness` was refused still lists). */
+const isStoredDefaultBranch = (name: string) =>
   DEFAULT_BRANCH_PATTERN.test(name) && !name.endsWith('.lock') && !name.includes('..') && name !== 'HEAD'
-const defaultBranchError = 'The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”, at most 63 characters.'
+const defaultBranchError = 'The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”, at most 63 characters, and not “harness” (conversation branches live under it).'
 const codePattern = /^[a-z][a-z_]{0,63}$/
 /** The only upstream address form the server accepts (GitHubRepository.TryParse). */
 const githubUrl = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/[A-Za-z0-9._-]{1,100}?(?:\.git)?$/i
@@ -130,7 +132,7 @@ export function decodeProject(value: unknown): CodingProject {
   const label = 'The project'
   const language = isRecord(value) ? decodeProjectLanguage(value.language) : null
   if (!isRecord(value) || language === null || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
-    || typeof value.defaultBranch !== 'string' || !isDefaultBranchName(value.defaultBranch)
+    || typeof value.defaultBranch !== 'string' || !isStoredDefaultBranch(value.defaultBranch)
     || !optionalId(value.defaultAgentId) || !optionalId(value.defaultProviderId) || !optionalText(value.defaultModel, 500)
     || (value.defaultModel !== null && value.defaultProviderId === null)
     || !isOneOf(storageKinds, value.storageKind) || !isOneOf(['creating', 'ready'] as const, value.state)
@@ -313,6 +315,14 @@ export type CodingConversation = {
 }
 
 const worktreeStates = ['pending', 'present', 'removed'] as const
+/**
+ * The server's transient maintenance states (docs/coding.md "Maintenance and storage") as the views treat them: a
+ * worktree being cleaned (`reclaiming`) is still there, and one being removed (`removing`) is already refused as
+ * removed by every read. A failed removal goes back to `present` in a later snapshot.
+ */
+const transientWorktreeStates: Record<string, WorktreeState> = { reclaiming: 'present', removing: 'removed' }
+const worktreeState = (value: unknown): WorktreeState | null =>
+  isOneOf(worktreeStates, value) ? value : typeof value === 'string' && Object.hasOwn(transientWorktreeStates, value) ? transientWorktreeStates[value]! : null
 const modes = ['plan', 'build'] as const
 /** `squash`: a merge from an isolated subagent's branch (git_sync start source). */
 const syncOperations = ['rebase', 'merge', 'squash'] as const
@@ -323,7 +333,7 @@ function decodeCodingConversation(value: unknown, projectId?: string): CodingCon
     || (projectId !== undefined && value.projectId !== projectId) || !isId(value.agentId)
     || !optionalText(value.title, MAX_CODING_TITLE_LENGTH) || typeof value.branchName !== 'string'
     || !branchPattern.test(value.branchName) || !isSha(value.baseCommit) || !optionalId(value.forkedFromCheckpointId)
-    || !isOneOf(branchStatuses, value.status) || !isRecord(value.worktree) || !isOneOf(worktreeStates, value.worktree.state)
+    || !isOneOf(branchStatuses, value.status) || !isRecord(value.worktree) || worktreeState(value.worktree.state) === null
     || !optionalText(value.worktree.error, 1000) || !isOneOf(modes, value.mode)
     || !Number.isSafeInteger(value.modeRevision) || (value.modeRevision as number) < 1
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation))
@@ -331,7 +341,7 @@ function decodeCodingConversation(value: unknown, projectId?: string): CodingCon
   return {
     conversationId: value.conversationId, projectId: value.projectId, agentId: value.agentId, title: value.title,
     branchName: value.branchName, baseCommit: value.baseCommit, forkedFromCheckpointId: value.forkedFromCheckpointId,
-    status: value.status, worktree: { state: value.worktree.state, error: value.worktree.error as string | null },
+    status: value.status, worktree: { state: worktreeState(value.worktree.state)!, error: value.worktree.error as string | null },
     mode: value.mode, modeRevision: value.modeRevision as number, syncOperation: value.syncOperation,
     lastActivityAt: value.lastActivityAt, createdAt: value.createdAt,
   }
@@ -527,7 +537,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     || typeof value.branch !== 'string' || !branchPattern.test(value.branch) || typeof value.base !== 'string'
     || !DEFAULT_BRANCH_PATTERN.test(value.base) || !optionalSha(value.mainCommit)
     || !isOneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
-    || (value.modeRevision as number) < 1 || !isOneOf(worktreeStates, value.worktreeState)
+    || (value.modeRevision as number) < 1 || worktreeState(value.worktreeState) === null
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
     || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
     || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS
@@ -539,7 +549,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
   return {
     projectId: value.projectId, projectName: value.projectName, branch: value.branch, base: value.base,
     mainCommit: value.mainCommit as string | null, mode: value.mode,
-    modeRevision: value.modeRevision as number, worktreeState: value.worktreeState, syncOperation: value.syncOperation,
+    modeRevision: value.modeRevision as number, worktreeState: worktreeState(value.worktreeState)!, syncOperation: value.syncOperation,
     checkpointCount: value.checkpointCount, latestCheckpoint, pendingRewind: decodePendingRewind(value.pendingRewind, label),
     buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),

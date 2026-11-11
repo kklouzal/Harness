@@ -317,6 +317,9 @@ export function diffBlocks(added: number, removed: number): ('add' | 'remove' | 
   return [...Array<'add'>(adds).fill('add'), ...Array<'remove'>(removes).fill('remove'), ...Array<'none'>(5 - scale).fill('none')]
 }
 
+/** True when the saved GitHub token's known expiry has passed (GitHub reports it on each use; null: no expiry known). */
+export const tokenExpired = (expiresAt: string | null, now: number) => expiresAt !== null && Date.parse(expiresAt) <= now
+
 /** Upstream fetch-interval choices; null is manual sync only. */
 export const fetchIntervals: readonly { seconds: number | null; label: string }[] = [
   { seconds: null, label: 'Manual only' }, { seconds: 300, label: 'Every 5 minutes' }, { seconds: 900, label: 'Every 15 minutes' },

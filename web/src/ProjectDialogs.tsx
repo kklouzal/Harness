@@ -9,7 +9,7 @@ import {
   type ProjectSettingsDraft, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
 import {
-  fetchIntervals, gitConfigFacts, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
+  fetchIntervals, gitConfigFacts, tokenExpired, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
 } from './codingModel.ts'
 import {
   DEFAULT_SMB_MODE, expectedStorageDifferences, forcedStorageOptions, isStorageOffline, nfsIntegerOptions, nfsVersions, smbCacheModes,
@@ -768,8 +768,10 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
     ? <span className="tone-badge tone-danger">Token storage unavailable on this server</span>
     : !view.credentialConfigured ? <span className="tone-badge tone-neutral">No token</span>
       : !view.credentialUsable ? <span className="tone-badge tone-danger">Saved token unusable: enter it again</span>
-        : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
-          ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
+        : tokenExpired(view.credentialExpiresAt, Date.now())
+          ? <span className="tone-badge tone-danger">Token expired {new Date(view.credentialExpiresAt!).toLocaleDateString()}: replace it</span>
+          : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
+            ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
   return <form className="dialog-form plain" id={formId} onSubmit={save}>
     <p className="muted">{view.configured
       ? <>Pull requests from this project go to <a href={view.url ?? undefined} rel="noopener noreferrer" target="_blank">
@@ -955,6 +957,9 @@ function ShareLocation({ project, location, check, checking, reread, saved }: {
   </section>
 }
 
+const isCredentialField = (field: StorageField | null) =>
+  field === 'credential.username' || field === 'credential.password' || field === 'credential.domain'
+
 /** Replace the SMB credential (PUT .../{id} `storageCredential: replace`): write-only, an offline share is remounted with it at once. */
 function ShareCredential({ project, credential, offline, reread, saved }: {
   project: CodingProject
@@ -1013,7 +1018,8 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
           <small>{offline ? 'The share is offline: Harness mounts it with the new credential as soon as it is saved.'
             : 'Used from the next mount (after a restart or an outage); the current mount stays.'}</small>
         </fieldset>
-        {error && error.field === null && <p className="error" role="alert">{error.message}</p>}
+        {/* A refusal that names no credential input (the location is no longer approved, the share is offline) is shown whole. */}
+        {error && !isCredentialField(error.field) && <p className="error" role="alert">{error.message}</p>}
         <div className="dialog-actions">
           <button className="secondary-button" disabled={busy} onClick={() => { setDraft(null); setError(null) }} type="button">Cancel</button>
           <button className="primary-button" disabled={busy} type="submit">{busy ? 'Saving…' : 'Save credential'}</button>

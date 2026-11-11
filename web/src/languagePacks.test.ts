@@ -5,6 +5,7 @@ import {
   languagePackIdleGrace,
   languagePackInstallLabel,
   languagePackProgress,
+  languagePackSessionAgent,
   languagePacksNeedPolling,
   languagePackState,
   readLanguagePack,
@@ -115,7 +116,7 @@ test('tools volume availability must be explicit', () => {
 const runtime = {
   status: 'available', error: null,
   limits: { maxSessions: 4, memoryBudgetBytes: 2_147_483_648, idleSeconds: 600 },
-  sessions: [{ packId: 'python', packVersion: '2026.10.1', agentId: 'agent-1', state: 'ready', rssBytes: 104_857_600,
+  sessions: [{ packId: 'python', packVersion: '2026.10.1', root: 'worktree', agentId: 'agent-1', state: 'ready', rssBytes: 104_857_600,
     startedAt: '2026-10-26T12:00:00Z', lastUsedAt: '2026-10-26T12:05:00Z', restarts: 0, openDocuments: 3, error: null }],
 }
 
@@ -199,4 +200,12 @@ test('an acknowledged pack replaces only its own catalog entry', () => {
 
 test('digests are abbreviated for display only', () => {
   assert.equal(shortDigest(digest), 'abababababab…')
+})
+
+test('a session names its agent and what it serves, never a bare ID for a listed agent', () => {
+  const agents = [{ id: 'agent-1', name: 'Coder' }]
+  assert.equal(languagePackSessionAgent({ agentId: 'agent-1', root: 'worktree' }, agents), 'Coder · coding worktree')
+  assert.equal(languagePackSessionAgent({ agentId: 'agent-1', root: 'agent' }, agents), 'Coder · workspace')
+  assert.equal(languagePackSessionAgent({ agentId: 'agent-9', root: 'agent' }, agents), 'Agent agent-9 · workspace')
+  assert.throws(() => readLanguagePackRuntime({ ...runtime, sessions: [{ ...runtime.sessions[0], root: 'project' }] }), /sessions\[0\]\.root/)
 })

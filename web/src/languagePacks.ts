@@ -49,6 +49,8 @@ export type LanguagePackSessionState = 'starting' | 'ready' | 'restarting' | 'fa
 export type LanguagePackSession = {
   packId: string
   packVersion: string
+  /** What the session serves: an agent's workspace or a coding conversation's worktree. */
+  root: 'agent' | 'worktree'
   agentId: string
   state: LanguagePackSessionState
   rssBytes: number | null
@@ -222,6 +224,7 @@ export function readLanguagePackRuntime(value: unknown): LanguagePackRuntime {
       return {
         packId: typeof s.packId === 'string' && LANGUAGE_PACK_ID_PATTERN.test(s.packId) ? s.packId : fail(`${path}.packId`),
         packVersion: name(s.packVersion, `${path}.packVersion`),
+        root: oneOf(s.root, ['agent', 'worktree'] as const, `${path}.root`),
         agentId: name(s.agentId, `${path}.agentId`),
         state: oneOf(s.state, sessionStates, `${path}.state`),
         rssBytes: s.rssBytes === null ? null : count(s.rssBytes, `${path}.rssBytes`),
@@ -301,4 +304,10 @@ export function languagePackIdleGrace(pack: LanguagePack, defaultSeconds: number
 /** Abbreviated digest for display; the full value stays available to the reader. */
 export function shortDigest(digest: string): string {
   return digest.slice(0, 12) + '…'
+}
+
+/** The Agent cell of a language server session: the agent's name (its ID only when the agent is not listed) and what the session serves. */
+export function languagePackSessionAgent(session: Pick<LanguagePackSession, 'agentId' | 'root'>, agents: readonly { id: string; name: string }[]): string {
+  const agent = agents.find(item => item.id === session.agentId)?.name ?? `Agent ${session.agentId}`
+  return `${agent} · ${session.root === 'worktree' ? 'coding worktree' : 'workspace'}`
 }

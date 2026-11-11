@@ -1775,16 +1775,22 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 
 /* Coding inspector: tabbed panes in the chat inspector column. */
 [data-view="chat"]:has(> .coding-inspector.open) { grid-template-columns: var(--rail-width) minmax(22rem, 1fr) clamp(22rem, 34vw, 40rem); }
-.coding-inspector-header { flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2); }
+.coding-inspector-header { flex-wrap: wrap; justify-content: flex-start; gap: var(--space-2); container: coding-inspector-header / inline-size; }
 .coding-inspector-back { display: none; }
-.coding-inspector-tabs { display: flex; min-width: 0; flex: 1 1 auto; gap: 0.125rem; overflow-x: auto; scrollbar-width: none; }
-.coding-inspector-tabs [role="tab"] { min-width: 0; min-height: 2rem; flex: 1 1 auto; gap: 0.375rem; padding: 0 0.625rem; border-color: transparent; border-radius: var(--radius-control); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); white-space: nowrap; }
+/* Tabs keep their content's width (never squeezed into each other); the strip scrolls when it must and the shown tab is brought into view. */
+.coding-inspector-tabs { display: flex; min-width: 0; flex: 1 1 0; gap: 0.125rem; overflow-x: auto; scrollbar-width: none; }
+.coding-inspector-tabs [role="tab"] { min-height: 2rem; flex: 0 0 auto; gap: 0.375rem; padding: 0 0.625rem; border-color: transparent; border-radius: var(--radius-control); color: var(--color-muted-strong); background: transparent; box-shadow: none; font-size: var(--text-xs); white-space: nowrap; }
 .coding-inspector-tabs [role="tab"]:hover { border-color: transparent; color: var(--color-text); background: var(--color-surface-hover); }
 .coding-inspector-tabs [role="tab"][aria-selected="true"] { border-color: var(--color-border-strong); color: var(--color-text); background: var(--color-surface-raised); box-shadow: var(--highlight), var(--shadow-sm); }
 .coding-inspector-tabs [role="tab"][aria-selected="true"] > .icon:first-child { color: var(--color-accent); }
 .coding-tab-count { min-width: 1.125rem; padding: 0 0.3rem; border-radius: var(--radius-pill); color: var(--color-muted-strong); background: var(--color-inset); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; line-height: 1.125rem; }
 .coding-tab-warning { color: var(--color-attention); }
 .coding-inspector.open .jobs-inspector-toggle { flex: none; margin-left: auto; }
+/* Six labelled tabs need about 46rem; a narrower inspector names only the shown tab (the others keep their icon, count and tooltip). */
+@container coding-inspector-header (max-width: 46rem) {
+  .coding-inspector-tabs [role="tab"] { padding: 0 var(--space-2); }
+  .coding-inspector-tabs [role="tab"]:not([aria-selected="true"]) .coding-tab-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 .coding-pane-content { display: grid; align-content: start; gap: var(--space-3); padding: var(--space-3); }
 .coding-pane-toolbar { display: flex; align-items: center; gap: var(--space-2); }
 .coding-pane-toolbar .segmented-control { flex: 1 1 auto; }
@@ -1925,6 +1931,12 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .problem-row + .problem-row { border-top: 1px solid var(--color-divider); }
 .problem-position { color: var(--color-muted); font-family: var(--font-mono); font-size: var(--text-2xs); font-variant-numeric: tabular-nums; }
 .problem-message { min-width: 0; color: var(--color-text-item); overflow-wrap: anywhere; white-space: pre-wrap; }
+.problem-open { display: inline; min-width: 0; min-height: 0; padding: 0; border: 0; border-radius: var(--radius-xs); color: inherit; text-align: left; background: transparent; box-shadow: none; font: inherit; text-decoration: underline dotted; text-underline-offset: 0.2em; }
+.diff-file-path.problem-open { font-family: var(--font-mono); font-size: var(--text-2xs); }
+.problem-open:hover:not(:disabled) { border: 0; color: var(--color-accent-hover); background: transparent; }
+.diff-file-open { margin: 0; padding: 0.25rem var(--space-3); border-top: 1px solid var(--color-divider); }
+.file-line.target { background: color-mix(in srgb, var(--color-attention) 18%, transparent); }
+.file-line.target::before { color: var(--color-text); font-weight: 650; }
 .problem-meta { grid-column: 3; color: var(--color-muted); font-size: var(--text-2xs); overflow-wrap: anywhere; }
 
 /* Wider ranges: icon navigation keeps the current view's label; the tagline leaves first. */
@@ -2105,7 +2117,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .workspace-pane-switch .pane-switch-hide { transform: rotate(180deg); }
   .jobs-inspector { max-height: min(22rem, 42dvh); }
   .workspace-frame > .coding-inspector.open { min-height: 0; max-height: none; flex: 1 1 0; }
-  .coding-inspector-tabs [role="tab"] { padding: 0 var(--space-2); }
   .coding-bar { padding: var(--space-2) var(--space-3); }
   .coding-bar-actions { margin-left: 0; }
   .branch-chip { max-width: 100%; flex: 1 1 100%; }
@@ -2202,8 +2213,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .surface-header { gap: var(--space-2); }
   .provider-detail-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .storage-metrics, .channel-runtime-card dl, .cron-duration-fields { grid-template-columns: minmax(0, 1fr); }
-  .coding-tab-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
-  .coding-inspector-tabs [role="tab"][aria-selected="true"] .coding-tab-label { position: static; width: auto; height: auto; overflow: visible; clip-path: none; }
   .mode-toggle { flex: 1 1 auto; }
   .chat-mode-switch button { padding-inline: var(--space-2); }
 }
@@ -2213,6 +2222,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
    otherwise paints a Canvas-coloured backplate behind the text, hiding HighlightText on Highlight. Status dots
    keep their hue because the label beside them is the accessible text and the colour is the at-a-glance cue. */
 @media (forced-colors: active) {
+  .file-line.target { outline: 1px solid Highlight; outline-offset: -1px; }
   :is(.primary-navigation button[aria-current="page"], .workspace-row[aria-current="true"], .job-list-row[aria-current="true"],
     .settings-navigation button[aria-current="true"], .settings-registry-tabs button[aria-current="true"], .wiki-topic-page button.selected,
     .provider-rail-card.selected .provider-card-select) { forced-color-adjust: none; border-color: Highlight; color: HighlightText; background: Highlight; box-shadow: none; }

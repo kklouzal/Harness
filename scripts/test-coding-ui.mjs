@@ -509,6 +509,11 @@ async function route(state, request) {
       if (path === 'README.md') return json({ commit, path, size: readme.length, binary: false, content: readme, truncated: false })
       if (path === 'notes.txt' && worktree) return json({ commit, path, size: 18, binary: false, content: 'not committed yet\n', truncated: false })
       if (path === ' odd\\name.txt ' && worktree) return json({ commit, path, size: 4, binary: false, content: 'odd\n', truncated: false })
+      // Working-tree files that Problems and Changes open in Files.
+      if (path === 'src/app.py' && worktree) return json({ commit, path, size: 400, binary: false, truncated: false,
+        content: Array.from({ length: 40 }, (_, i) => i === 2 ? 'value = parse(text)' : `# app line ${i + 1}`).join('\n') + '\n' })
+      if (path === 'src/codingApi.ts' && worktree) return json({ commit, path, size: 60, binary: false, truncated: false,
+        content: "export const codingPaths = {}\nexport type Mode = 'plan' | 'build'\n" })
       return json({ error: 'The path is not a file at this ref.' }, 404)
     }
   }
@@ -1064,6 +1069,19 @@ try {
       assert.match(await files.nth(0).textContent(), /README\.md.*\+2.*−1/)
       await inspector.locator('.diff-file', { hasText: 'codingApi.ts' }).locator('summary').click()
       await inspector.locator('.file-diff-row.file-diff-add', { hasText: 'export const codingPaths' }).waitFor()
+      // The six tabs never squeeze into each other: each shows its whole content, in order, on one row with the
+      // collapse control, and every tab has a tooltip (the unselected ones show only their icon at this width).
+      const strip = await inspector.locator('.coding-inspector-tabs [role="tab"]').evaluateAll(tabs => tabs.map(tab => {
+        const box = tab.getBoundingClientRect()
+        return { left: box.left, right: box.right, top: box.top, clipped: tab.scrollWidth > tab.clientWidth + 1, title: tab.title }
+      }))
+      assert.deepEqual(strip.map(tab => tab.title), ['Changes', 'Checkpoints', 'Files', 'Problems', 'Terminal', 'Runtime'])
+      for (const [index, tab] of strip.entries()) {
+        assert.equal(tab.clipped, false, `the ${tab.title} tab's content overflows it`)
+        if (index > 0) assert.ok(tab.left >= strip[index - 1].right - 0.5, `the ${tab.title} tab overlaps the one before it`)
+      }
+      const toggleTop = await inspector.locator('.jobs-inspector-toggle').evaluate(element => element.getBoundingClientRect().top)
+      assert.ok(Math.abs(toggleTop - strip[0].top) < 8, 'the collapse control wrapped below the tabs')
       await shot('desktop-changes')
       await inspector.getByRole('button', { name: 'Uncommitted' }).click()
       await inspector.getByText('Nothing changed since the latest turn commit.').waitFor()
@@ -1752,6 +1770,49 @@ try {
       await shot('desktop-problems-clean')
     })
     await check('problems: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 4c. From a problem (or a changed file) to the file itself: Files opens the working-tree file at the problem's line.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: addProblems })
+    const inspector = page.locator('.coding-inspector')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    const fileReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/file`).map(r => r.search)
+    await check('a problem\'s position opens its file in Files at that line; All files and the tabs then behave as usual', async () => {
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('button', { name: '3:7, open src/app.py at line 3' }).click()
+      assert.equal(await inspector.getByRole('tab', { name: /^Files/ }).getAttribute('aria-selected'), 'true')
+      const target = inspector.locator('.file-line.target')
+      await target.waitFor()
+      assert.equal(await target.textContent(), 'value = parse(text)\n')
+      assert.equal(await target.getAttribute('aria-current'), 'location')
+      assert.equal(await inspector.locator('.file-line.target').count(), 1)
+      assert.match(await inspector.locator('.file-viewer-header small').textContent(), /40 lines\s+· at line 3$/)
+      assert.ok(fileReads().at(-1).includes(`ref=worktree&conversationId=${c1}`) && fileReads().at(-1).includes('path=src%2Fapp.py'), fileReads().at(-1))
+      assert.equal(await inspector.getByRole('group', { name: 'Files at' }).getByRole('button', { pressed: true }).textContent(), 'Working tree')
+      await shot('desktop-problem-file')
+      // The file's name alone opens it without a marked line; choosing Files by hand shows the tree, not the last request.
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('button', { name: 'Open src/app.py in Files' }).click()
+      await inspector.locator('.file-line', { hasText: 'value = parse(text)' }).waitFor()
+      assert.equal(await inspector.locator('.file-line.target').count(), 0)
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('tab', { name: /^Files/ }).click()
+      await inspector.locator('.file-tree-file', { hasText: 'README.md' }).waitFor()
+      assert.equal(await inspector.locator('.file-viewer').count(), 0)
+    })
+    await check('a changed file opens in Files from its diff; a deleted one offers nothing to open', async () => {
+      await inspector.getByRole('tab', { name: /^Changes/ }).click()
+      await inspector.locator('.diff-file', { hasText: 'codingApi.ts' }).locator('summary').click()
+      await inspector.locator('.diff-file', { hasText: 'old.txt' }).locator('summary').click()
+      assert.equal(await inspector.getByRole('button', { name: /in Files$/ }).count(), 1)
+      await inspector.getByRole('button', { name: 'Open codingApi.ts in Files' }).click()
+      await inspector.locator('.file-line', { hasText: 'export const codingPaths' }).waitFor()
+      assert.equal(await inspector.locator('.file-viewer-path').getAttribute('title'), 'src/codingApi.ts')
+    })
+    await check('problem files: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 

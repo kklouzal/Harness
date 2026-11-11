@@ -10,6 +10,7 @@ import {
   languagePackIdleGrace,
   languagePackInstallLabel,
   languagePackProgress,
+  languagePackSessionAgent,
   languagePacksNeedPolling,
   languagePackState,
   readLanguagePack,
@@ -28,7 +29,7 @@ const when = (timestamp: string) => new Date(timestamp).toLocaleString()
 
 /** Installation-wide language packs on the shared tools volume, and the language
  * server sessions currently running from them. Unmounting stops every request. */
-export function LanguagePackSettings({ request = api }: { request?: typeof api }) {
+export function LanguagePackSettings({ agents, request = api }: { agents: readonly { id: string; name: string }[]; request?: typeof api }) {
   const [catalog, setCatalog] = useState<LanguagePackCatalog | null>(null)
   // Mounting starts the initial load; never paint the failed-load recovery state first.
   const [loading, setLoading] = useState(true)
@@ -145,7 +146,7 @@ export function LanguagePackSettings({ request = api }: { request?: typeof api }
         actions={<button type="button" disabled={runtimeLoading} onClick={() => { if (lifetime.current) void loadRuntime(lifetime.current.signal) }}>Refresh sessions</button>} />
       {runtimeLoading && <p className="muted" role="status">Loading language server sessions…</p>}
       {runtimeError && <p className="error" role="alert">{runtimeError}</p>}
-      {runtime && <LanguagePackRuntimeStatus runtime={runtime} />}
+      {runtime && <LanguagePackRuntimeStatus agents={agents} runtime={runtime} />}
     </section>
   </div>
 }
@@ -222,7 +223,7 @@ function LanguagePackCard({ pack, busy, installable, defaultIdleSeconds, onChang
   </article>
 }
 
-function LanguagePackRuntimeStatus({ runtime }: { runtime: LanguagePackRuntime }) {
+function LanguagePackRuntimeStatus({ runtime, agents }: { runtime: LanguagePackRuntime; agents: readonly { id: string; name: string }[] }) {
   return <>
     {runtime.status === 'unavailable' && <p className="muted">Language servers are unavailable{runtime.error ? `: ${runtime.error}` : '.'}</p>}
     {runtime.status === 'available' && runtime.error && <p className="muted">{runtime.error}</p>}
@@ -235,9 +236,9 @@ function LanguagePackRuntimeStatus({ runtime }: { runtime: LanguagePackRuntime }
       <table>
         <thead><tr><th scope="col">Pack</th><th scope="col">Agent</th><th scope="col">State</th><th scope="col">Memory</th>
           <th scope="col">Open documents</th><th scope="col">Restarts</th><th scope="col">Started</th><th scope="col">Last used</th></tr></thead>
-        <tbody>{runtime.sessions.map(session => <tr key={`${session.agentId}\n${session.packId}\n${session.startedAt}`}>
+        <tbody>{runtime.sessions.map(session => <tr key={`${session.agentId}\n${session.root}\n${session.packId}\n${session.startedAt}`}>
           <td>{session.packId} v{session.packVersion}</td>
-          <td><code>{session.agentId}</code></td>
+          <td>{languagePackSessionAgent(session, agents)}</td>
           <td>{session.state}{session.error && <small className="language-pack-session-error">{session.error}</small>}</td>
           <td>{session.rssBytes === null ? 'Unknown' : compactByteCount(session.rssBytes)}</td>
           <td>{session.openDocuments.toLocaleString()}</td>

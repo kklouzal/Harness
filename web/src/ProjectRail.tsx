@@ -87,7 +87,7 @@ export const ProjectRail = memo(function ProjectRail({
       {modeSwitch}
       <button aria-haspopup="dialog" className="rail-action" onClick={createProject} type="button">
         <span className="rail-action-icon"><Icon name="plus" /></span>
-        <span><strong>New project</strong><small>Empty, or copied from an agent workspace</small></span>
+        <span><strong>New project</strong><small>Empty, copied from an agent workspace, or cloned from GitHub</small></span>
       </button>
       {notice}
       {/* Status lines stay outside the list: a list owns only its items. */}

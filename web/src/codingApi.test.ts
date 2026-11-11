@@ -83,9 +83,10 @@ test('project create bodies validate the source and branch', () => {
   assert.throws(() => projectCreateBody({ ...draft, name: ' ' }), /project name/)
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
   // CodingSchema.IsValidDefaultBranch, as for a rename: no *.lock, no "..", not HEAD, at most 63 characters.
-  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/'])
+  // `harness` would collide with the conversation branches (harness/<slug>): git cannot hold both refs.
+  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/', 'harness', 'Harness'])
     assert.throws(() => projectCreateBody({ ...draft, defaultBranch }), /simple branch/, defaultBranch)
-  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63)])
+  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63), 'harness-main'])
     assert.equal(projectCreateBody({ ...draft, defaultBranch }).defaultBranch, defaultBranch)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
@@ -148,6 +149,16 @@ test('conversation rows carry ahead/behind and their pull request', () => {
   assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
     { title: null, agentId: id(2), forkFromCheckpointId: null })
   assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
+})
+
+test('maintenance\'s transient worktree states decode: a worktree being cleaned is present, one being removed is removed', () => {
+  // The server reports `reclaiming` and `removing` while maintenance holds a worktree; one such row must not fail the list or the state frame.
+  const rows = decodeCodingConversations([row({ worktree: { state: 'reclaiming', error: null } }),
+    row({ conversationId: id(11), worktree: { state: 'removing', error: null } })], id(1))
+  assert.deepEqual(rows.map(item => item.worktree.state), ['present', 'removed'])
+  assert.equal(decodeCodingSnapshot(snapshot({ worktreeState: 'reclaiming' })).worktreeState, 'present')
+  assert.equal(decodeCodingSnapshot(snapshot({ worktreeState: 'removing' })).worktreeState, 'removed')
+  assert.equal(isCodingSnapshot(snapshot({ worktreeState: 'toString' })), false)
 })
 
 test('the snapshot coding section is strict and bounded', () => {
