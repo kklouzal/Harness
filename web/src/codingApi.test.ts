@@ -152,6 +152,9 @@ test('conversation rows carry ahead/behind and their pull request', () => {
 
 test('the snapshot coding section is strict and bounded', () => {
   assert.equal(decodeCodingSnapshot(snapshot()).mode, 'plan')
+  // An isolated subagent's base is its parent's branch, as GET .../coding reports it; anything else is still refused.
+  assert.equal(decodeCodingSnapshot(snapshot({ base: 'harness/add-the-coding-ui-1000' })).base, 'harness/add-the-coding-ui-1000')
+  assert.equal(isCodingSnapshot(snapshot({ base: 'not a branch' })), false)
   assert.equal(isCodingSnapshot(snapshot({ checkpointCount: 0, latestCheckpoint: null })), true)
   for (const change of [{ checkpointCount: 0 }, { latestCheckpoint: null }, { diagnostics: Array.from({ length: 11 }, (_, n) => diagnostic({ id: id(300 + n) })) },
     { diagnostics: [diagnostic({ kind: 'unknown' })] }, { diagnostics: [diagnostic({ code: 'Bad-Code' })] }, { mode: 'Plan' },

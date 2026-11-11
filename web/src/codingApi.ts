@@ -525,7 +525,8 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
   const label = 'The coding state'
   if (!isRecord(value) || !isId(value.projectId) || !isText(value.projectName, MAX_PROJECT_NAME_LENGTH)
     || typeof value.branch !== 'string' || !branchPattern.test(value.branch) || typeof value.base !== 'string'
-    || !DEFAULT_BRANCH_PATTERN.test(value.base) || !optionalSha(value.mainCommit)
+    // The default branch, or for an isolated subagent's conversation its parent's branch (as GET .../coding's base).
+    || !(DEFAULT_BRANCH_PATTERN.test(value.base) || branchPattern.test(value.base)) || !optionalSha(value.mainCommit)
     || !isOneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
     || (value.modeRevision as number) < 1 || !isOneOf(worktreeStates, value.worktreeState)
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)

@@ -54,6 +54,20 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 import { SubagentTranscript, type TranscriptSubject } from './SubagentViews.tsx'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
+
+/**
+ * An unsaved editor draft, kept per agent while this view is not showing it. The view unmounts when the user goes to
+ * another workspace and resets when the agent changes; without this either one discarded a half-written prompt silently.
+ * It lives for the page's lifetime only (a reload starts clean) and is restored when its agent's jobs are next shown, for
+ * an edit only while the job still has the revision the draft was based on.
+ */
+type KeptCronDraft = {
+  mode: 'create' | 'edit'; jobId: string | null; revision: number | null
+  prompt: string; cadence: DurationParts; maximumDuration: DurationParts; isolated: boolean; oneShot: boolean
+  nodeId: string | null; nextRun: string; nextRunEdited: boolean; selection: ConversationProviderSelection | null
+}
+const keptCronDrafts = new Map<string, KeptCronDraft>()
 
 /** The job's private conversation, shown read-only as SubagentTranscript shows a subagent's. */
 const RUN_HISTORY: TranscriptSubject = { noun: 'scheduled job', viewing: 'Run history:', bannerLabel: 'Run history', backLabel: 'Back to schedule',
@@ -136,6 +150,13 @@ export function CronJobsView({
   const [nextRun, setNextRun] = useState('')
   const [nextRunEdited, setNextRunEdited] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  // Whether the open editor holds edits that were not saved (a new job counts once anything was entered).
+  const [dirty, setDirty] = useState(false)
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  const draftAtRisk = dirty && formMode !== 'closed'
+  // The current draft when it is worth keeping, read by the agent effect's cleanup (leaving the view or the agent).
+  const keptDraftRef = useRef<KeptCronDraft | null>(null)
+  const pendingRestoreRef = useRef<KeptCronDraft | null>(null)
   const [catalog, setCatalog] = useState<ProviderModelCatalog | null>(null)
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [catalogError, setCatalogError] = useState<string | null>(null)
@@ -160,6 +181,10 @@ export function CronJobsView({
   const draftGenerationRef = useRef(0)
   const loadGenerationRef = useRef(0)
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
+  keptDraftRef.current = dirty && formMode !== 'closed' && (formMode === 'create' || editRevision !== null) ? {
+    mode: formMode, jobId: formMode === 'edit' ? editRevision!.id : null, revision: formMode === 'edit' ? editRevision!.revision : null,
+    prompt, cadence, maximumDuration, isolated, oneShot, nodeId, nextRun, nextRunEdited, selection,
+  } : null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
     const plugin = providerPlugins.find((item) => item.type === provider.type)
     return provider.enabled && providerSupportsPurpose(plugin, 'chat', provider.useFor)
@@ -237,7 +262,14 @@ export function CronJobsView({
     setLoadError(null)
     setError(null)
     setNotice(null)
+    setDirty(false)
     if (!agent) return
+    const agentId = agent.id
+    const kept = keptCronDrafts.get(agentId) ?? null
+    keptCronDrafts.delete(agentId)
+    // A new job's draft returns at once; an edit waits for the list, which says whether its job is unchanged.
+    if (kept?.mode === 'create') restoreDraft(kept)
+    pendingRestoreRef.current = kept
 
     const controller = new AbortController()
     let announceLoading = true
@@ -252,6 +284,14 @@ export function CronJobsView({
         setJobs(current => mergeCronJobSnapshot(current, loaded))
         jobsRef.current = loaded // read by the next poll delay before the commit
         setLoadError(null)
+        const restore = pendingRestoreRef.current
+        if (restore?.mode === 'edit') {
+          pendingRestoreRef.current = null
+          const job = loaded.find((item) => item.id === restore.jobId)
+          if (job && job.revision === restore.revision && !cronJobIsActive(job)) restoreDraft(restore)
+          else setNotice(job ? 'This job changed while you were away, so your unsaved edits to it were not restored.'
+            : 'The job you were editing no longer exists; your unsaved edits to it were dropped.')
+        }
         if (selectedJobIdRef.current
             && !loaded.some((job) => job.id === selectedJobIdRef.current)) {
           editorGenerationRef.current += 1
@@ -267,7 +307,13 @@ export function CronJobsView({
       }
     }
     pollWhileVisible(refresh, () => cronPollDelay(jobsRef.current, Date.now()), controller.signal)
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      // Leaving this agent's jobs (another workspace, another agent): the unsaved draft waits for the return. An edit
+      // whose restore is still pending (the list had not loaded yet) is kept as it was.
+      const draft = keptDraftRef.current ?? pendingRestoreRef.current
+      if (draft) keptCronDrafts.set(agentId, draft)
+    }
   }, [agent?.id, request])
 
   useEffect(() => {
@@ -311,6 +357,34 @@ export function CronJobsView({
     return () => controller.abort()
   }, [formMode, request, selection?.providerId, selection?.model])
 
+  // A restored new-job draft is the editor's own from the render that shows it (until then the cleanup above keeps it).
+  useEffect(() => {
+    if (dirty && pendingRestoreRef.current?.mode === 'create') pendingRestoreRef.current = null
+  }, [dirty])
+
+  function restoreDraft(draft: KeptCronDraft) {
+    editorGenerationRef.current += 1
+    setUnconfirmedWrite(false)
+    setEditRevision(draft.mode === 'edit' ? { id: draft.jobId!, revision: draft.revision! } : null)
+    setSelectedJobId(draft.jobId)
+    setPrompt(draft.prompt)
+    setCadence(draft.cadence)
+    setMaximumDuration(draft.maximumDuration)
+    setIsolated(draft.isolated)
+    setOneShot(draft.oneShot)
+    setNodeId(draft.nodeId)
+    setNextRun(draft.nextRun)
+    setNextRunEdited(draft.nextRunEdited)
+    setPromptEdited(true)
+    setSaveAttempted(false)
+    setSelection(draft.selection)
+    defaultSelectionOnCatalog.current = false
+    setHistoryOpen(false)
+    setFormMode(draft.mode)
+    setDirty(true)
+    setNotice('Your unsaved changes were kept while you were away. Save the job, or choose another to discard them.')
+  }
+
   // Back to schedule: the keyboard position returns to the control that opened the history.
   const returnFromHistory = useRef(false)
   function closeHistory() {
@@ -338,6 +412,7 @@ export function CronJobsView({
     setNextRun('')
     setNextRunEdited(false)
     setHistoryOpen(false)
+    setDirty(false)
     setPromptEdited(false)
     setSaveAttempted(false)
     setSelection(provider ? { providerId: provider.id, model: provider.model, reasoningEffort: null } : null)
@@ -361,6 +436,7 @@ export function CronJobsView({
     setNextRun('')
     setNextRunEdited(false)
     setHistoryOpen(false)
+    setDirty(false)
     setPromptEdited(false)
     setSaveAttempted(false)
     setSelection({
@@ -668,6 +744,7 @@ export function CronJobsView({
         editorGenerationRef.current += 1
         setSelectedJobId(null)
         setFormMode('closed')
+        setDirty(false)
       }
       const success = 'Scheduled job and its execution history deleted.'
       setNotice(success)
@@ -699,7 +776,7 @@ export function CronJobsView({
           title="Cron jobs"
           titleId="cron-title"
         />
-        <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={openCreate} type="button">
+        <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={() => confirmDiscard(draftAtRisk, openCreate)} type="button">
           <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
           <span className="row-arrow" aria-hidden="true">›</span>
@@ -712,7 +789,7 @@ export function CronJobsView({
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
-            <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => openEdit(job)} type="button">
+            <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => confirmDiscard(draftAtRisk, () => openEdit(job))} type="button">
               <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)}</small><small>{cronScheduleSummary(job, rowNextRun)}{job.node?.id ? ` · on ${nodeOptionLabel(job.node)}` : ''}</small></span>
             </button>
           ))}
@@ -724,6 +801,7 @@ export function CronJobsView({
         {loadError && <p className="error workspace-feedback" role="alert">{loadError}</p>}
         {error && <p className="error workspace-feedback" role="alert">{error}</p>}
         {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
+        {discardDialog}
         {loading && jobs.length === 0 && formMode === 'closed' ? (
           <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
@@ -739,7 +817,7 @@ export function CronJobsView({
             <p className="subagent-read-only" role="note">Every run of this job, oldest first. It takes no messages here, except the answer to a question it asked; change its prompt or schedule under Back to schedule.</p>
           </div>
         ) : (
-          <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null) }} onSubmit={save}>
+          <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null); setDirty(true) }} onSubmit={save}>
             <WorkspaceHeader
               actions={<>
                 {selectedJob && cronJobIsActive(selectedJob) && <button disabled={mutatingJobId !== null || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void cancel(selectedJob)} type="button">{mutatingJobId === selectedJob.id || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}
@@ -782,7 +860,7 @@ export function CronJobsView({
               </section>
               <section aria-labelledby="cron-node-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Where this job’s commands and file tools execute." title="Node" titleId="cron-node-title" />
-                <NodeSelectField assignment={{ nodeId: selectedJob?.nodeId ?? null, node: selectedJob?.node ?? null }} disabled={saving} id="cron-node" onChange={(value) => { setNodeId(value); draftGenerationRef.current += 1; setNotice(null); setError(null) }} request={request} value={nodeId} />
+                <NodeSelectField assignment={{ nodeId: selectedJob?.nodeId ?? null, node: selectedJob?.node ?? null }} disabled={saving} id="cron-node" onChange={(value) => { setNodeId(value); draftGenerationRef.current += 1; setNotice(null); setError(null); setDirty(true) }} request={request} value={nodeId} />
               </section>
               <section aria-labelledby="cron-timing-title" className={`${workspaceClasses.surface} cron-timing-controls`}>
                 <WorkspaceSurfaceHeader description="Runs repeat at the cadence, counted from the next run. Without a next run time, the first run is due one cadence after creation or a cadence change." title="Timing" titleId="cron-timing-title" />

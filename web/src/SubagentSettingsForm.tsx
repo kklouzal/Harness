@@ -32,6 +32,8 @@ export function SubagentSettingsForm() {
     return () => controller.abort()
   }, [attempt])
   const invalid = draft ? subagentSettingsError(draft) : null
+  // As the runtime form above it: nothing to save or discard until a limit differs from the saved one.
+  const dirty = Boolean(draft && saved && subagentLimits.some(limit => draft[limit.key] !== String(saved[limit.key])))
   const save = async (event: FormEvent) => {
     event.preventDefault()
     if (!draft || !saved || invalid) return
@@ -61,8 +63,9 @@ export function SubagentSettingsForm() {
       {error && <p className="error" role="alert">{error}</p>}
       {reloadOffered && <div className="form-actions"><button className="secondary-button" disabled={busy} onClick={() => { setStatus(null); setAttempt(value => value + 1) }} type="button">
         {draft ? 'Reload saved limits' : 'Retry'}</button></div>}
-      {status && <p className="muted" role="status">{status}</p>}
-      {draft && <div className="form-actions"><button disabled={busy || Boolean(invalid)} type="submit">{busy ? 'Saving…' : 'Save subagent limits'}</button></div>}
+      {status && <p className="workspace-success" role="status">{status}</p>}
+      {draft && <div className="form-actions"><button disabled={busy || Boolean(invalid) || !dirty} type="submit">{busy ? 'Saving…' : 'Save subagent limits'}</button>
+        <button className="secondary-button" disabled={busy || !dirty} onClick={() => { if (saved) setDraft(draftOf(saved)); setStatus(null); if (!reloadOffered) setError(null) }} type="button">Discard changes</button></div>}
     </form>
   )
 }

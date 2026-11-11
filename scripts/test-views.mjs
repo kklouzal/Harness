@@ -70,7 +70,18 @@ function Injections() {
   const state = useContextInjections(fixture.conversationId, true, 'transcript', true)
   return h('p', null, state.error ?? state.injections.length + ' injections')
 }
+// Cron as the App hosts it: the view unmounts when the user goes to another workspace, and its agent can change.
+function CronHost() {
+  const [shown, setShown] = useState(true)
+  const [agent, setAgent] = useState(fixture.agent)
+  return h('div', null,
+    h('nav', { 'aria-label': 'Fixture shell' },
+      h('button', { type: 'button', onClick: () => setShown((value) => !value) }, shown ? 'Leave Cron' : 'Return to Cron'),
+      h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
+    shown && h(CronJobsView, { administrator: true, agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }))
+}
 const views = {
+  'cron-host': () => h(CronHost),
   wiki: () => h(Wiki),
   channels: () => h(Channels),
   cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
@@ -1348,6 +1359,77 @@ try {
         assert.equal(await page.getByLabel('Next run').isDisabled(), true)
       })
     }, { eventStreams: true })
+  // Unsaved edits: a switch inside the view asks first; leaving the view or the agent keeps the draft for the return.
+  const otherAgentId = '11111111-1111-4111-8111-111111111112'
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2)]
+  await scenario('Cron unsaved edits', 'cron-host', { agent: { id: agentId, name: 'Fixture agent' }, otherAgent: { id: otherAgentId, name: 'Other agent' },
+    providers: [provider], providerPlugins: [providerPlugin] }, async (request, raw) => request.path === `/api/agents/${otherAgentId}/cron-jobs` ? { json: [] } : cronRunsRoutes(request, raw),
+    async ({ page, check }) => {
+      const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+      const row = (n) => rail.getByRole('button', { name: new RegExp(`Scheduled prompt ${n}`) })
+      const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      const kept = page.getByRole('status').filter({ hasText: 'Your unsaved changes were kept while you were away.' })
+      await check('choosing another job or Add cron job with unsaved edits asks first; Keep editing changes nothing', async () => {
+        await row(1).click()
+        await row(2).click()
+        assert.equal(await dialog.count(), 0, 'a clean editor switches at once')
+        await page.locator('#cron-prompt').fill('Half-written change')
+        await row(1).click()
+        await dialog.waitFor()
+        await dialog.getByRole('button', { name: 'Keep editing', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Half-written change')
+        assert.equal(await row(2).getAttribute('aria-current'), 'true')
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        await dialog.waitFor()
+        await page.keyboard.press('Escape')
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Half-written change')
+        await row(1).click()
+        await dialog.getByRole('button', { name: 'Discard', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Scheduled prompt 1')
+      })
+      await check('an unsaved edit survives leaving the Cron view and returns with a notice', async () => {
+        await page.locator('#cron-prompt').fill('Edited before leaving')
+        await page.getByLabel('Days').first().fill('2')
+        await page.getByRole('button', { name: 'Leave Cron', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        await page.getByRole('button', { name: 'Return to Cron', exact: true }).click()
+        await kept.waitFor()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Edited before leaving')
+        assert.equal(await page.getByLabel('Days').first().inputValue(), '2')
+        assert.equal(await row(1).getAttribute('aria-current'), 'true')
+        // It is still an unsaved draft: switching away asks, and saving sends it against the revision it was based on.
+        await row(2).click()
+        await dialog.getByRole('button', { name: 'Keep editing', exact: true }).click()
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.deepEqual([cronRuns.posts[0].prompt, cronRuns.posts[0].intervalSeconds, cronRuns.posts[0].expectedRevision], ['Edited before leaving', 172_800, 3])
+        await row(2).click()
+        assert.equal(await dialog.count(), 0, 'a saved editor is clean again')
+      })
+      await check('a new job\'s draft survives a change of agent and is not offered to the other agent', async () => {
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        await page.locator('#cron-prompt').fill('A new job, not saved yet')
+        await page.getByRole('button', { name: 'Switch agent', exact: true }).click()
+        await page.getByText('No cron jobs yet.', { exact: true }).waitFor()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        await page.getByRole('button', { name: 'Switch agent', exact: true }).click()
+        await kept.waitFor()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'A new job, not saved yet')
+        assert.match(await page.getByRole('heading', { name: 'Add cron job' }).textContent(), /Add cron job/)
+      })
+      await check('an edit whose job changed meanwhile is not restored over the newer job, and says so', async () => {
+        await row(1).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+        await page.locator('#cron-prompt').fill('Based on an old revision')
+        await page.getByRole('button', { name: 'Leave Cron', exact: true }).click()
+        cronRuns.jobs[0].revision += 1
+        await page.getByRole('button', { name: 'Return to Cron', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'This job changed while you were away, so your unsaved edits to it were not restored.' }).waitFor()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+      })
+    })
   cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') })]
   await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
     async ({ page, check, shot }) => {

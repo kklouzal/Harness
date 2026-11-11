@@ -30,7 +30,7 @@ const names = [
   'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setNodeId', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
   'nextRun', 'nextRunEdited', 'nextRunError', 'setNextRun', 'setNextRunEdited', 'setHistoryOpen',
-  'validateCronNextRun', 'localDateTimeInputValue',
+  'validateCronNextRun', 'localDateTimeInputValue', 'setDirty',
 ]
 const js = stripTypeScriptTypes(`function create({${names.join(',')}}) {
 ${source.slice(editStart, editEnd)}
@@ -68,7 +68,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
     prompt: 'draft', cadence: durationParts(3600), maximumDuration: durationParts(600),
     isolated: false, oneShot: false, nodeId: null, selection: { providerId: 'provider', model: 'model', reasoningEffort: null },
-    promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyOpen: false,
+    promptEdited: true, saveAttempted: false, nextRun: '', nextRunEdited: false, historyOpen: false, dirty: false,
   }
   const env: Record<string, unknown> = {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,

@@ -1102,7 +1102,8 @@ internal static class CodingStateSnapshot
         long? problemsRevision;
         int count, parked;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.id, p.name, b.branch_name, p.default_branch, cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
+            -- The base as GET .../coding reports it (CodingBranch.BaseBranch): an isolated subagent's is its source's branch.
+            SELECT p.id, p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
                 (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit,
                 (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id),
                 -- Isolated subagents' parked branches (GET .../coding lists them): a change re-reads that view.
@@ -1111,6 +1112,7 @@ internal static class CodingStateSnapshot
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
+            LEFT JOIN project_branches source ON source.conversation_id = b.source_conversation_id
             WHERE cc.conversation_id = @conversation AND cc.owner_user_id = @owner;
             """, connection, transaction))
         {
