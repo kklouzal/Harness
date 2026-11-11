@@ -221,7 +221,9 @@ export function App({ session }: { session: AccountSession }) {
   const setActiveView = useStableCallback((view: WorkspaceViewId) => whenLeaveAllowed(view, () => setActiveViewNow(view)))
   // A view change removes the old view, and the question about leaving returns focus to a control that may be hidden
   // by then (the phone menu's row, a rail row behind the pane): focus that fell to <body> goes to the workspace, where
-  // navigation puts it, so the next Tab starts in the view and not at the top of the page.
+  // navigation puts it, so the next Tab starts in the view and not at the top of the page. While the next view's code
+  // is still loading, the old view is hidden, not removed, and the browser drops focus from its control only some
+  // time later: a focused control that is no longer rendered counts as lost too, whichever of the two comes first.
   const leaveQuestionOpen = leaveDialog !== null
   const focusSettledRef = useRef({ view: activeView, asking: false })
   useEffect(() => {
@@ -232,7 +234,8 @@ export function App({ session }: { session: AccountSession }) {
     let task = 0
     const frame = window.requestAnimationFrame(() => {
       task = window.setTimeout(() => {
-        if (document.activeElement === null || document.activeElement === document.body) document.getElementById('workspace')?.focus()
+        const focused = document.activeElement
+        if (focused === null || focused === document.body || focused.getClientRects().length === 0) document.getElementById('workspace')?.focus()
       }, 0)
     })
     return () => { window.cancelAnimationFrame(frame); window.clearTimeout(task) }
