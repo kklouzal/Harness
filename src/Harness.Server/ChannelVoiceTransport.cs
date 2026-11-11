@@ -747,8 +747,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await reader.NextResultAsync(cancellationToken);
         // The stored reply, as the terminal projection reads it: a row begun while its run streamed holds only the
         // reply's start. A run that neither succeeded nor failed (cancelled before it was spoken) says nothing more.
-        var status = await reader.ReadAsync(cancellationToken) ? reader.GetString(0) : null;
-        var reply = status switch
+        // A run this owner cannot read (none: the row's run is its own and deleting it deletes the row) gives nothing of
+        // its own; the row says what it holds, as a row without a run does.
+        string? status = null;
+        var found = await reader.ReadAsync(cancellationToken);
+        if (found) status = reader.GetString(0);
+        var reply = !found ? item.Content : status switch
         {
             "succeeded" => reader.IsDBNull(1) ? item.Content : reader.GetString(1),
             "failed" => FailureNotice,
