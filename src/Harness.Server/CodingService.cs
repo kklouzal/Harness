@@ -998,8 +998,14 @@ internal sealed partial class CodingService(
         return (reader.GetString(0), request);
     }
 
-    /// <summary>A named milestone commit on the branch (git_checkpoint save).</summary>
-    internal async Task<CodingCheckpoint?> SaveMilestoneAsync(CodingWorktree worktree, Guid runId, int? runSequence, string message,
+    /// <summary>What git_checkpoint save and the user's milestone answer when the worktree equals the branch tip.</summary>
+    internal const string NothingToSave = "Nothing changed since the last commit.";
+
+    /// <summary>
+    /// A named milestone commit on the branch (git_checkpoint save, and the user's own milestone:
+    /// <see cref="SaveUserMilestoneAsync"/>, with no run). Null when nothing changed since the last commit.
+    /// </summary>
+    internal async Task<CodingCheckpoint?> SaveMilestoneAsync(CodingWorktree worktree, Guid? runId, int? runSequence, string message,
         string agentName, CancellationToken cancellationToken)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
@@ -1015,7 +1021,7 @@ internal sealed partial class CodingService(
         var stats = await engine.DiffStatsAsync(worktree.Root, tipTree, tree.TreeSha, cancellationToken);
         var id = Guid.NewGuid();
         var commit = await engine.CommitTreeAsync(worktree.Root, tree.TreeSha, [tip],
-            $"{message}\n\nHarness-Run: {runId:D}\nHarness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}",
+            $"{message}\n\n{(runId is { } run ? $"Harness-Run: {run:D}\n" : "")}Harness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}",
             engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
         await engine.MoveRefAsync(worktree.Root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
         await engine.ResetIndexAsync(worktree.Root, cancellationToken);
@@ -1608,10 +1614,7 @@ internal sealed partial class CodingService(
         var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "sync", cancellationToken);
         try
         {
-            branch = await Store.GetBranchAsync(ownerUserId, conversationId, CancellationToken.None) ?? branch;
-            if (branch.SyncOperation is not null)
-                throw new CodingConflictException(
-                    $"A {branch.SyncOperation} the agent started is still in progress in this conversation. Ask the agent to continue or abort it, then sync.");
+            branch = await RequireNoAgentSyncAsync(branch, "sync");
             var worktree = Worktree(branch);
             var agentName = await AgentNameAsync(ownerUserId, branch.AgentId, CancellationToken.None);
             GitSyncOutcome outcome;
@@ -1637,6 +1640,41 @@ internal sealed partial class CodingService(
         {
             await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
         }
+    }
+
+    /// <summary>
+    /// The user's milestone (Checkpoints pane): the commit <c>git_checkpoint save</c> makes, outside any run, recorded as a
+    /// <c>milestone</c> checkpoint without a run. Checked and claimed like the user's sync (idle, settled, Build mode); null
+    /// when nothing changed since the last commit. The new tip is handed to the upstream push queue.
+    /// </summary>
+    internal async Task<CodingCheckpoint?> SaveUserMilestoneAsync(Guid ownerUserId, Guid conversationId, string label,
+        CancellationToken cancellationToken)
+    {
+        var branch = await RequireUserWorktreeAsync(ownerUserId, conversationId, "save", cancellationToken);
+        var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "save a milestone", cancellationToken);
+        try
+        {
+            branch = await RequireNoAgentSyncAsync(branch, "save the milestone");
+            var saved = await SaveMilestoneAsync(Worktree(branch), null, null, label,
+                await AgentNameAsync(ownerUserId, branch.AgentId, CancellationToken.None), CancellationToken.None);
+            if (saved is null) return null;
+            await QueueMovedTipAsync(branch, CancellationToken.None);
+            Notify(ownerUserId, conversationId);
+            return saved;
+        }
+        finally
+        {
+            await Store.ReleaseGitOperationAsync(ownerUserId, conversationId, claim);
+        }
+    }
+
+    // Under the claim (no run can change it now): a rebase or merge the agent's git_sync left in conflicts owns the
+    // worktree until a turn continues or aborts it.
+    private async Task<CodingBranch> RequireNoAgentSyncAsync(CodingBranch branch, string then)
+    {
+        branch = await Store.GetBranchAsync(branch.OwnerUserId, branch.ConversationId, CancellationToken.None) ?? branch;
+        return branch.SyncOperation is null ? branch : throw new CodingConflictException(
+            $"A {branch.SyncOperation} the agent started is still in progress in this conversation. Ask the agent to continue or abort it, then {then}.");
     }
 
     // The branch of a user action that writes the worktree outside a run (sync, milestone). A removed worktree is refused

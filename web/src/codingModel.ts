@@ -76,6 +76,17 @@ export function conversationRewindUnavailable(checkpoint: Pick<CodingCheckpoint,
     : 'This milestone was saved outside any turn, so only its files can be restored.'
 }
 
+/** Why a milestone cannot be saved now (the server would refuse it), shown as text under the control; null when it can. */
+export function milestoneDisabledReason(state: { runActive: boolean; plan: boolean; offline: boolean }): string | null {
+  if (state.offline) return 'Milestones can be saved again when the share answers.'
+  if (state.runActive) return 'A milestone can be saved once the current turn finishes.'
+  if (state.plan) return 'Plan mode changes no files: switch to Build to save a milestone.'
+  return null
+}
+
+/** The user's milestone save as the Checkpoints pane shows it: busy, then what happened until the next save. */
+export type MilestoneAction = { busy: boolean; error: string | null; note: string | null }
+
 export const changeSummary = (item: { filesChanged: number; insertions: number; deletions: number }) =>
   item.filesChanged === 0 ? 'No file changes'
     : `${item.filesChanged} ${item.filesChanged === 1 ? 'file' : 'files'} · +${item.insertions} −${item.deletions}`

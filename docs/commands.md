@@ -23,9 +23,9 @@ In a coding conversation (not its subagent transcripts), including one created b
 |---|---|
 | `/plan [cancel]` | Plan mode; refused while a turn is active or a subagent is still working; with running background commands or open Build-mode terminals it needs `cancel`, which cancels the commands and closes the terminals. |
 | `/build` | Build mode. |
-| `/undo` | Undoes the newest committed turn still in the conversation: rewinds files and conversation to the state before it (files only when only the branch creation precedes it). Repeated, it steps back one turn each time (refused at the first committed turn, where `/redo` returns what was undone); turns an earlier rewind hid are never its target. |
+| `/undo` | Undoes the newest committed turn still in the conversation: rewinds files and conversation to the state before it (files only when only the branch creation precedes it). A sync or milestone the user made outside a turn is stepped over (it belongs to no turn). Repeated, it steps back one turn each time (refused at the first committed turn, where `/redo` returns what was undone); turns an earlier rewind hid are never its target. |
 | `/redo` | Redoes the last rewind until the next message. Rewinds redo newest first: after two `/undo`, one `/redo` returns the last undone turn (the earlier undo stays in effect, files and transcript alike) and a second returns everything. |
-| `/checkpoints` | The ten newest checkpoints. |
+| `/checkpoints` | The ten newest checkpoints, the user's own syncs and milestones included. |
 | `/diff` | A stat summary of the branch against its base. |
 
 Built-in names and aliases are reserved: no template can replace them. In a delegated (subagent) transcript only `/stop`, `/status` and `/help` are available: its templates and MCP prompts are neither listed nor resolved (no template directory, execution root or prompt listing is read), and invoking one answers `unknown_command`. A subagent's MCP selection is its parent's; the MCP panel shows it read-only.

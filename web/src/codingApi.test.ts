@@ -8,7 +8,7 @@ import {
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
   MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
-  decodeSyncResult, syncConflicts,
+  decodeMilestoneSaved, decodeSyncResult, syncConflicts,
 } from './codingApi.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -579,4 +579,16 @@ test('the user\'s sync decodes its two outcomes strictly, and its conflict refus
   assert.equal(syncConflicts(refusal(409, 'turn_settling', { conflicts: ['a'] })), null)
   assert.equal(syncConflicts(refusal(409, null, null)), null)
   assert.equal(syncConflicts(new Error('offline')), null)
+})
+
+test('a saved milestone is a milestone checkpoint without a run; nothing to save carries the server\'s note', () => {
+  const saved = { id: id(40), sequence: 7, kind: 'milestone', runId: null, runSequence: null, label: 'Parser works', commit: sha('c'), filesChanged: 2,
+    insertions: 5, deletions: 1, omittedFiles: [], available: true, createdAt: '2026-11-11T10:00:00Z' }
+  assert.deepEqual(decodeMilestoneSaved({ status: 'saved', checkpoint: saved, note: null }), { status: 'saved', checkpoint: saved })
+  assert.deepEqual(decodeMilestoneSaved({ status: 'no_changes', checkpoint: null, note: 'Nothing changed since the last commit.' }),
+    { status: 'no_changes', note: 'Nothing changed since the last commit.' })
+  for (const bad of [{ status: 'saved', checkpoint: null }, { status: 'saved', checkpoint: { ...saved, kind: 'turn' } },
+    { status: 'saved', checkpoint: { ...saved, runId: id(41) } }, { status: 'saved', checkpoint: { ...saved, label: null } },
+    { status: 'no_changes', checkpoint: null, note: null }, { status: 'no_changes', checkpoint: saved, note: 'x' }, { status: 'kept', checkpoint: saved }])
+    assert.throws(() => decodeMilestoneSaved(bad), JSON.stringify(bad))
 })

@@ -444,6 +444,24 @@ function decodeCheckpoint(value: unknown): CodingCheckpoint {
 
 export type CheckpointPage = { checkpoints: CodingCheckpoint[]; more: boolean }
 
+/** A milestone's name as the server takes it: one line of 1 to this many characters after trimming. */
+export const MAX_CHECKPOINT_LABEL_LENGTH = 200
+
+/**
+ * POST .../checkpoints (the user's milestone): the recorded checkpoint, which has no run, or the server's note when
+ * nothing was uncommitted (nothing is recorded then).
+ */
+export type MilestoneSaved = { status: 'saved'; checkpoint: CodingCheckpoint } | { status: 'no_changes'; note: string }
+
+export function decodeMilestoneSaved(value: unknown): MilestoneSaved {
+  if (isRecord(value) && value.status === 'no_changes' && value.checkpoint === null && isText(value.note, 500))
+    return { status: 'no_changes', note: value.note }
+  if (!isRecord(value) || value.status !== 'saved') invalid('The saved milestone')
+  const checkpoint = decodeCheckpoint(value.checkpoint)
+  if (checkpoint.kind !== 'milestone' || checkpoint.runId !== null || checkpoint.label === null) invalid('The saved milestone')
+  return { status: 'saved', checkpoint }
+}
+
 export function decodeCheckpointPage(value: unknown): CheckpointPage {
   if (!isRecord(value) || typeof value.more !== 'boolean') invalid('The checkpoint list')
   const checkpoints = list(value.checkpoints, decodeCheckpoint, 'The checkpoint list', item => item.id)
@@ -1436,6 +1454,8 @@ export const codingPaths = {
   mode: (conversationId: string) => `/api/conversations/${segment(conversationId)}/coding/mode`,
   checkpoints: (conversationId: string, before?: number) =>
     `/api/conversations/${segment(conversationId)}/checkpoints?limit=50${before === undefined ? '' : `&before=${before}`}`,
+  /** POST: the user's milestone. */
+  milestones: (conversationId: string) => `/api/conversations/${segment(conversationId)}/checkpoints`,
   checkpointDiff: (conversationId: string, checkpointId: string) =>
     `/api/conversations/${segment(conversationId)}/checkpoints/${segment(checkpointId)}/diff?maxBytes=${MAX_DIFF_BYTES}`,
   diff: (conversationId: string, base: 'base' | 'head', options: { path?: string } = {}) =>

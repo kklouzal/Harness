@@ -187,6 +187,7 @@ public sealed class EndpointClassificationTests
         "POST /api/auth/logout",
         "POST /api/auth/reauthenticate",
         "POST /api/conversations/{conversationId}/attachments",
+        "POST /api/conversations/{conversationId}/checkpoints",
         "POST /api/conversations/{conversationId}/coding/sync",
         "POST /api/conversations/{conversationId}/commands",
         "POST /api/conversations/{conversationId}/compactions",

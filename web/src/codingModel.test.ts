@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, conversationRewindUnavailable, diffBlocks, effectiveMode,
-  gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
+  gitConfigFacts, groupCheckpoints, milestoneDisabledReason, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
   decodeExecutionEnvironment, isFinishedConversation, quarantineNotice, readShowFinished, SHOW_FINISHED_KEY, storageSourceLabel, storageUsage, syncDisabledReason, syncOutcomeText, syncRequestText, tokenExpired, withPreparedMessage, writeShowFinished,
   type ModeSwitch,
 } from './codingModel.ts'
@@ -257,4 +257,12 @@ test('the bar\'s sync says why it cannot run and what a finished sync did', () =
   assert.equal(syncOutcomeText({ status: 'conflicts', conflicts: ['a.ts', 'b.ts'] }, 'main'), 'Sync with main stopped: 2 files conflict with the latest main. Nothing was changed.')
   assert.equal(syncOutcomeText({ status: 'conflicts', conflicts: [] }, 'main'), 'Sync with main stopped: some files conflict with the latest main. Nothing was changed.')
   assert.equal(syncOutcomeText({ status: 'failed', message: 'Cannot sync while…' }, 'main'), 'Cannot sync while…')
+})
+
+test('a milestone says why it cannot be saved', () => {
+  const idle = { runActive: false, plan: false, offline: false }
+  assert.equal(milestoneDisabledReason(idle), null)
+  assert.equal(milestoneDisabledReason({ ...idle, runActive: true }), 'A milestone can be saved once the current turn finishes.')
+  assert.equal(milestoneDisabledReason({ ...idle, plan: true }), 'Plan mode changes no files: switch to Build to save a milestone.')
+  assert.equal(milestoneDisabledReason({ runActive: true, plan: true, offline: true }), 'Milestones can be saved again when the share answers.')
 })

@@ -345,7 +345,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
             var saved = await service.SaveMilestoneAsync(Worktree, claim.Id, runSequence, arguments.Message!,
                 await AgentNameAsync(cancellationToken), cancellationToken);
             return saved is null
-                ? ModelInputJson.Serialize(new { action = "save", status = "no_changes", note = "Nothing changed since the last commit." })
+                ? ModelInputJson.Serialize(new { action = "save", status = "no_changes", note = CodingService.NothingToSave })
                 : ModelInputJson.Serialize(new { action = "save", status = "saved", checkpoint = Summary(saved) });
         }
         CodingCheckpoint? checkpoint = null;

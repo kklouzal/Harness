@@ -117,6 +117,8 @@ function fixture() {
     syncConflicts: {},
     /** While set, every sync is refused (409) with this text. */
     syncRefusal: null,
+    /** While true, a milestone save (POST .../checkpoints) finds nothing uncommitted. */
+    milestoneNothing: false,
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
     problems: {},
   }
@@ -590,7 +592,7 @@ async function route(state, request) {
     const entry = Object.values(state.projectConversations).flat().find(item => item.conversationId === id)
     const offline = entry && shareOffline(state, entry.projectId)
     if (offline && (['diff', 'rewind', 'rewind/redo', 'coding/sync'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
-      || (tail === 'pull-request' && method === 'POST') || (tail === 'terminals' && method === 'POST'))) {
+      || (['pull-request', 'terminals', 'checkpoints'].includes(tail) && method === 'POST'))) {
       if (method !== 'GET') body()
       return offlineRefusal(state, entry.projectId)
     }
@@ -693,6 +695,14 @@ async function route(state, request) {
       if (!view?.applies) return json({ error: 'No installed language pack applies to this project.', code: 'no_language_pack' }, 409)
       if (view.activity === 'idle') view.activity = 'queued'
       return json({ activity: view.activity }, 202)
+    }
+    // The user's milestone (CodingService.SaveUserMilestoneAsync): a milestone checkpoint without a run, or nothing to save.
+    if (tail === 'checkpoints' && method === 'POST') {
+      const request = body()
+      if (state.milestoneNothing) return json({ status: 'no_changes', checkpoint: null, note: 'Nothing changed since the last commit.' })
+      const item = checkpoint(state.checkpoints[id][0].sequence + 1, 'milestone', null, request.label, 48, 2, 6, 1)
+      state.checkpoints[id].unshift(item)
+      return json({ status: 'saved', checkpoint: item, note: null })
     }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
@@ -1349,6 +1359,13 @@ try {
       } })
       await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
       await emitState(c1, agentA)
+      await check('while a turn runs a milestone cannot be saved, and the pane says so as text', async () => {
+        const inspector = page.locator('.coding-inspector')
+        await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+        await inspector.getByText('A milestone can be saved once the current turn finishes.').waitFor()
+        assert.equal(await inspector.getByLabel('Milestone name').isDisabled(), true)
+        assert.equal(await inspector.getByRole('button', { name: 'Save milestone' }).isDisabled(), true)
+      })
       await check('while a turn runs the sync is disabled and says when it is available', async () => {
         const sync = page.locator('.coding-bar').getByRole('button', { name: 'Sync with main' })
         await sync.waitFor()
@@ -1360,6 +1377,68 @@ try {
       await check('sync while running: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
       await context.close()
     }
+  })
+
+  // 2m. The user's milestone (docs/coding.md): a name and Enter save it; nothing uncommitted is said, not an error; the
+  // milestone is its own timeline entry and restores files only; Plan mode disables the control with the reason as text.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+    const name = inspector.getByLabel('Milestone name')
+    const save = inspector.getByRole('button', { name: 'Save milestone' })
+    const saves = () => state.bodies.filter(item => item.method === 'POST' && item.path === `/api/conversations/${c1}/checkpoints`).map(item => item.body)
+    await check('Save milestone needs a name; with nothing uncommitted the server\'s answer is shown and the name is kept', async () => {
+      await inspector.getByText('Commits the changes no turn has committed yet to this branch under that name, as a checkpoint you can return to.').waitFor()
+      assert.equal(await save.isDisabled(), true, 'no name yet')
+      assert.equal(await name.getAttribute('maxlength'), '200')
+      state.milestoneNothing = true
+      await name.fill('  Parser works  ')
+      await name.press('Enter')
+      await inspector.getByRole('status').filter({ hasText: 'Nothing changed since the last commit. There is nothing to save.' }).waitFor()
+      assert.equal(await name.inputValue(), '  Parser works  ')
+      assert.deepEqual(saves(), [{ label: 'Parser works' }], 'the name is sent trimmed')
+      await shot('desktop-milestone-nothing')
+    })
+    await check('a saved milestone is its own timeline entry, and only its files can be restored', async () => {
+      state.milestoneNothing = false
+      await name.press('Enter')
+      await inspector.getByRole('status').filter({ hasText: 'Saved as checkpoint #7.' }).waitFor()
+      assert.equal(await name.inputValue(), '', 'the name is cleared once saved')
+      await emitState(c1, agentA)
+      const entry = inspector.getByRole('button', { name: /Milestone: Parser works #7/ })
+      await entry.waitFor()
+      assert.equal((await inspector.locator('.checkpoint-group').first().locator('strong').first().textContent()).trim(), 'Milestone: Parser works #7')
+      await shot('desktop-milestone-saved')
+      await entry.click()
+      await inspector.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
+      await inspector.getByText('Changes in this milestone').waitFor()
+      assert.equal(await inspector.getByRole('button', { name: 'Rewind files & conversation' }).count(), 0)
+      await inspector.getByRole('button', { name: 'Fork new conversation' }).waitFor()
+      await inspector.getByRole('button', { name: 'Rewind files only' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
+      await dialog.getByText('Milestone #7', { exact: false }).waitFor()
+      assert.deepEqual(await dialog.getByRole('radio').evaluateAll(radios => radios.map(radio => radio.closest('label').querySelector('strong').textContent)), ['Files only'])
+      await dialog.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
+      await shot('desktop-milestone-rewind')
+      await dialog.getByRole('button', { name: 'Rewind files' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body), [{ checkpointId: uuid(107), scope: 'files' }])
+    })
+    await check('in Plan mode the milestone control is disabled and says what to do', async () => {
+      await bar.getByRole('button', { name: 'Plan', exact: true }).click()
+      await bar.getByRole('alert').getByRole('button', { name: 'Cancel 1 job and switch' }).click()
+      await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
+      await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').waitFor()
+      assert.equal(await name.isDisabled(), true)
+      assert.equal(await name.getAttribute('aria-describedby'), await inspector.getByText('Plan mode changes no files: switch to Build to save a milestone.').getAttribute('id'))
+      assert.equal(saves().length, 2)
+    })
+    await check('milestone: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
   })
 
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.

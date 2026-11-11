@@ -32,6 +32,7 @@ internal static class CodingEndpoints
         app.MapPut("/api/conversations/{conversationId:guid}/coding/mode", SetModeAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/coding/sync", SyncAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints", ListCheckpointsAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/checkpoints", SaveMilestoneAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints/{checkpointId:guid}/diff", CheckpointDiffAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
@@ -82,6 +83,8 @@ internal static class CodingEndpoints
     internal sealed record ModeRequest(string? Mode, long? Revision, bool? CancelRunning);
 
     internal sealed record RewindRequest(Guid? CheckpointId, string? Scope);
+
+    internal sealed record MilestoneRequest(string? Label);
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -661,6 +664,24 @@ internal static class CodingEndpoints
         var page = await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, size + 1, before, cancellationToken);
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
     }
+
+    /// <summary>
+    /// The user's milestone: <c>{ label }</c> (one line, 1 to <see cref="CodingSchema.MaximumCheckpointLabelLength"/>
+    /// characters after trimming; the rule of <c>git_checkpoint save</c>) commits the uncommitted changes under that name:
+    /// <c>{ status: saved, checkpoint }</c>, or <c>{ status: no_changes, checkpoint: null, note }</c> when there are none.
+    /// </summary>
+    private static Task<IResult> SaveMilestoneAsync(Guid conversationId, MilestoneRequest request, CodingService service,
+        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        var label = request.Label?.Trim();
+        if (string.IsNullOrEmpty(label) || label.Length > CodingSchema.MaximumCheckpointLabelLength || !TextBounds.IsPersistable(label)
+            || label.Any(char.IsControl))
+            return Invalid($"label must be one line of 1 to {CodingSchema.MaximumCheckpointLabelLength} characters after trimming.");
+        var saved = await service.SaveUserMilestoneAsync(identity.User.Id, conversationId, label, cancellationToken);
+        return Results.Ok(saved is null
+            ? new { status = "no_changes", checkpoint = (object?)null, note = (string?)CodingService.NothingToSave }
+            : new { status = "saved", checkpoint = (object?)CheckpointResponse(saved), note = (string?)null });
+    });
 
     /// <summary>
     /// A checkpoint's change, from the base that its recorded stats count: a turn commit or a

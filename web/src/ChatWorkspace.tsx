@@ -3838,6 +3838,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         conversationId={selectedConversationId}
         diagnostics={selectedCoding.diagnostics}
         fork={forkCodingConversation}
+        milestoneAction={codingSession.milestone}
         mode={codingSession.mode?.mode ?? selectedCoding.mode}
         open={codingInspector.open}
         pendingRewind={codingSession.pendingRewind}
@@ -3853,6 +3854,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         rewind={codingSession.rewind}
         rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}
         runtime={codingRuntime}
+        saveMilestone={codingSession.saveMilestone}
         runtimeCount={visibleExecJobs.length + interactiveSessions.length}
         setTab={setCodingInspectorTab}
         tab={codingInspector.tab}

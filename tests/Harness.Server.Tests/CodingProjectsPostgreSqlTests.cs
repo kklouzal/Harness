@@ -358,6 +358,7 @@ public sealed class CodingProjectsPostgreSqlTests
                     (HttpMethod.Put, $"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }),
                     (HttpMethod.Post, $"/api/conversations/{conversation}/coding/sync", new { }),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints", null),
+                    (HttpMethod.Post, $"/api/conversations/{conversation}/checkpoints", new { label = "Mine now" }),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints/{unknown}/diff", null),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/diff", null),
                     (HttpMethod.Post, $"/api/conversations/{conversation}/rewind", new { checkpointId = unknown, scope = "files" }),
@@ -2203,6 +2204,62 @@ public sealed class CodingProjectsPostgreSqlTests
             AssertRefused(HttpStatusCode.Conflict, "worktree is not created yet", await SyncInAsync("pending"));
             var removed = await SyncInAsync("removed");
             Assert.Equal((HttpStatusCode.Conflict, "worktree_removed"), (removed.Status, removed.Body.GetProperty("code").GetString()));
+        }
+
+        [PostgreSqlFact]
+        public async Task TheUsersMilestoneCommitsUncommittedChangesHasNoRunAndRestoresFilesOnly()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-user-milestone");
+            var rig = await RigAsync(harness);
+            await rig.TurnAsync("one");
+
+            // Nothing uncommitted: the tool's answer, and no checkpoint. A label is one line of 1 to 200 characters.
+            var (status, body) = await rig.PostAsync("checkpoints", new { label = "Nothing yet" });
+            Assert.Equal((HttpStatusCode.OK, "no_changes", CodingService.NothingToSave, JsonValueKind.Null),
+                (status, body.GetProperty("status").GetString(), body.GetProperty("note").GetString(), body.GetProperty("checkpoint").ValueKind));
+            foreach (var label in new[] { "", "   ", new string('x', CodingSchema.MaximumCheckpointLabelLength + 1), "two\nlines" })
+                AssertRefused(HttpStatusCode.BadRequest, "label must be one line of 1 to 200 characters", await rig.PostAsync("checkpoints", new { label }));
+            AssertRefused(HttpStatusCode.BadRequest, "label must be one line", await rig.PostAsync("checkpoints", new { }));
+
+            // Refused while a turn is queued and in Plan mode, where the tool is refused too.
+            var queued = await AdmitTurnAsync(harness, rig.Conversation, "two");
+            AssertRefused(HttpStatusCode.Conflict, "Cannot save a milestone while the conversation has an active or queued turn",
+                await rig.PostAsync("checkpoints", new { label = "Busy" }));
+            await FinishRunAsync(harness, queued);
+            await rig.SetModeAsync("plan");
+            AssertRefused(HttpStatusCode.Conflict, "Switch to Build first", await rig.PostAsync("checkpoints", new { label = "Planning" }));
+            await rig.SetModeAsync("build");
+
+            // Uncommitted work (what a closed terminal or a finished background command leaves) becomes a commit on the
+            // branch under the trimmed label: a milestone checkpoint without a run, listed first, its tip queued upstream.
+            await File.WriteAllTextAsync(rig.File, "milestone\n", Token);
+            (status, body) = await rig.PostAsync("checkpoints", new { label = "  Parser works  " });
+            Assert.Equal((HttpStatusCode.OK, "saved"), (status, body.GetProperty("status").GetString()));
+            var saved = body.GetProperty("checkpoint");
+            Assert.Equal(("milestone", JsonValueKind.Null, "Parser works", 1),
+                (saved.GetProperty("kind").GetString(), saved.GetProperty("runId").ValueKind, saved.GetProperty("label").GetString(), saved.GetProperty("filesChanged").GetInt32()));
+            var commit = saved.GetProperty("commit").GetString()!;
+            Assert.Equal(commit, await rig.HeadAsync());
+            Assert.Equal("Parser works", await GitAsync(harness, rig.Worktree.Root, "log", "-1", "--format=%s"));
+            var message = await GitAsync(harness, rig.Worktree.Root, "log", "-1", "--format=%B");
+            Assert.Contains($"Harness-Checkpoint: {saved.GetProperty("id").GetGuid():D}", message, StringComparison.Ordinal);
+            Assert.DoesNotContain("Harness-Run", message, StringComparison.Ordinal);
+            Assert.Empty((await harness.Service.Engine.StatusAsync(rig.Worktree.Root, 10, Token)).Item1);
+            var listed = (await GetJsonAsync(harness, $"/api/conversations/{rig.Conversation}/checkpoints")).GetProperty("checkpoints")[0];
+            Assert.Equal(saved.GetProperty("id").GetGuid(), listed.GetProperty("id").GetGuid());
+            Assert.Equal(commit, await harness.Store.NotifiedTipAsync(harness.Owner.Id, rig.Conversation, Token));
+
+            // After a later turn the conversation cannot rewind to the milestone (it belongs to no turn); its files can be
+            // restored, which also takes the branch back to its commit.
+            await rig.TurnAsync("three");
+            var milestone = saved.GetProperty("id").GetGuid();
+            AssertRefused(HttpStatusCode.BadRequest, "This milestone was made outside any turn, so only its files can be restored",
+                await rig.PostAsync("rewind", new { checkpointId = milestone, scope = "files_and_conversation" }));
+            (status, body) = await rig.PostAsync("rewind", new { checkpointId = milestone, scope = "files" });
+            Assert.Equal((HttpStatusCode.OK, commit), (status, body.GetProperty("branchResetTo").GetString()));
+            Assert.Equal("milestone\n", await File.ReadAllTextAsync(rig.File, Token));
+            Assert.Equal(commit, await rig.HeadAsync());
         }
     }
 }
