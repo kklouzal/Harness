@@ -36,11 +36,11 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         {
             return words switch
             {
-                [] => await ListAsync(route, cancellationToken),
+                [] => await ListAsync(route, invocation.Surface, cancellationToken),
                 ["on" or "off", var server] => await SwitchServerAsync(route, server, words[0] == "on", cancellationToken),
                 ["tools", var server] => await ToolsAsync(route, server, cancellationToken),
                 ["tool", var server, var tool, "on" or "off"] => await SwitchToolAsync(route, server, tool, words[3] == "on", cancellationToken),
-                ["status", var server] => await StatusAsync(route, server, cancellationToken),
+                ["status", var server] => await StatusAsync(route, server, invocation.Surface, cancellationToken),
                 ["reconnect", var server] => await ReconnectAsync(route, server, cancellationToken),
                 _ => CommandResult.Failed("mcp_usage",
                     "Use /mcp, /mcp on|off <server>, /mcp tools <server>, /mcp tool <server> <tool> on|off, /mcp status <server> or /mcp reconnect <server>.")
@@ -56,7 +56,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         await Selections.GetAsync(route.OwnerUserId, route.ConversationId, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
         ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
-    private async Task<CommandResult> ListAsync(CommandRoute route, CancellationToken token)
+    private async Task<CommandResult> ListAsync(CommandRoute route, CommandSurface surface, CancellationToken token)
     {
         var view = await ViewAsync(route, token);
         if (view.Servers.Count == 0)
@@ -64,7 +64,8 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var text = new StringBuilder("MCP servers in this conversation:\n");
         foreach (var server in view.Servers)
             text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
-                .Append(", ").Append(Label(server.Status)).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
+                .Append(", ").Append(Label(server.Status)).Append(OwnerSignIn(surface, server) is null ? "" : " by this channel’s owner")
+                .Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
                 .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
                 .Append(server.TokenEstimate > 0 ? $", {ApproximateTokens(server.TokenEstimate)}" : "").Append('\n');
         if (view.Locked) text.Append("Changes wait until the current work finishes.\n");
@@ -113,13 +114,13 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
             ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
-    private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CancellationToken token)
+    private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CommandSurface surface, CancellationToken token)
     {
         var server = Find(await ViewAsync(route, token), serverName);
         var row = await Store.GetServerAsync(server.ServerId, token)
             ?? throw new McpException("server_not_found", $"MCP server '{serverName}' was removed.");
         return CommandResult.Completed("mcp_status",
-            $"{server.Name}: {Label(server.Status)}{(server.LastError is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
+            $"{server.Name}: {Label(server.Status)}{((OwnerSignIn(surface, server) ?? server.LastError) is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
             $"{row.ToolCount} tools known, {server.Tools.Count(tool => tool.Enabled)} on here, {row.PendingCount} awaiting review" +
             (row.Config.ProtocolEra is { } era ? $", protocol {era}" : "") + ".");
     }
@@ -140,6 +141,18 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
             $"MCP server '{config.Name}' is connected{(row is null ? "" : $" with {row.ToolCount} tools ({row.PendingCount} awaiting review)")}.",
             conversationChanged: true);
     }
+
+    /// <summary>
+    /// On a channel, what a per-account server (docs/mcp.md#per-account-credentials) says while the account the
+    /// conversation runs as has not entered its own credential: the person typing may be anyone in the channel, so
+    /// "your sign-in" would be wrong. Null on the web (the reader is that account) and wherever the credential is there.
+    /// </summary>
+    internal static string? OwnerSignIn(CommandSurface surface, McpSelectionStore.ServerView server) =>
+        surface == CommandSurface.Channel && server is { PerAccount: true, OwnCredential: false, Status: McpStatus.NeedsAuth }
+            ? $"MCP server '{server.Name}' uses per-account credentials, and this channel runs as the account that owns its binding. "
+                + "That account enters its own in the Harness web app (Account → MCP servers); until then the server’s tools are not offered here. "
+                + "Nobody else’s sign-in is used, whoever is speaking."
+            : null;
 
     /// <summary>
     /// A token estimate as the conversation's MCP panel shows it (web <c>approximateTokens</c> in mcp.ts: the same
