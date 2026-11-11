@@ -90,7 +90,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
   return <section aria-labelledby={titleId} className={`${workspaceClasses.surface} memory-status-section memory-index`}>
     <WorkspaceSurfaceHeader
       actions={<button disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">{loading ? 'Refreshing…' : 'Refresh'}</button>}
-      description="Finished messages are indexed so memory_search and active memory can find past conversations. This is separate from the Wiki."
+      description="Finished messages are indexed so the agent’s memory search and active memory can find past conversations. This is separate from the Wiki."
       title="Conversation search index"
       titleId={titleId}
     />

@@ -3,7 +3,7 @@ import test from 'node:test'
 
 import type { MemoryMaintenanceStatus } from './appTypes.ts'
 import {
-  curationQueueLabel, curationStateLabel, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, memoryAttentionCount, memoryStatusSummary, relativeWhen,
+  curationQueueLabel, curationStateLabel, describeBlockedCheckAdvice, describeConsolidationNext, describeCurationFailed, describeCurationWait, describeDreamBacklog, describeDreamWait, describeNextCycle, describeNextRetry, describeRoutine, describeRoutineFailure, memoryAttentionCount, memoryStatusSummary, relativeWhen,
   requeueableFailed, sortDreamTranscripts,
 } from './memoryStatus.ts'
 
@@ -133,7 +133,9 @@ test('an unusable curator provider names the growing pause and where to look', (
 test('a counted failure says the others wait and what five attempts lead to', () => {
   const text = describeCurationWait({ headLastError: 'wiki_validation_failed', nextRetryAt: null }, now)
   assert.equal(text, 'The oldest request failed (wiki edit failed validation) and is waiting to be tried again. Requests are applied in order, so the others wait behind it. '
-    + 'After five failed attempts it is marked failed, with the requests curated in the same batch, and the rest continue.')
+    + 'A request that has failed is curated on its own from then on; after five failed attempts it is marked failed and the rest continue.')
+  // A batch no longer fails together after five attempts (MemoryEditQueue.ClaimBatchAsync claims a failed request alone).
+  assert.doesNotMatch(text, /same batch/)
   // An older server sends no cause.
   assert.equal(describeCurationWait({ nextRetryAt: null }, now), 'The oldest request is waiting to be tried again. Requests are applied in order, so the others wait behind it.')
 })
@@ -166,5 +168,48 @@ test('a queued consolidation says what it waits for', () => {
   assert.match(describeConsolidationNext(status({ consolidation: { ...queued, nextDueAt: '2026-11-10T19:00:00Z' }, activeDreamTranscripts: 0 }), now)!, /^Queued\. It is tried again at /)
   assert.equal(describeConsolidationNext(status({ consolidation: { ...routine, status: 'processing' } }), now), 'Running now')
   assert.match(describeConsolidationNext(status({ consolidation: { ...routine, status: 'succeeded', nextDueAt: '2026-11-11T06:00:00Z' } }), now)!, / \(in 12 hours\)$/)
+  // A window whose next midnight has passed is due at the next scheduling scan; the page never shows a next run in the past.
+  for (const state of ['succeeded', 'failed'] as const)
+    assert.equal(describeConsolidationNext(status({ consolidation: { ...routine, status: state, nextDueAt: '2026-11-10T06:00:00Z' } }), now), 'Due now; the next scheduling check starts it.')
   assert.equal(describeConsolidationNext(status({ consolidation: null }), now), null)
+})
+
+test('the next retry is never "next now", and blocked checks say what a requeue does', () => {
+  assert.equal(describeNextRetry('2026-11-10T18:00:25Z', now), 'within a minute')
+  assert.equal(describeNextRetry('2026-11-10T18:10:00Z', now), 'in 10 minutes')
+  assert.equal(describeBlockedCheckAdvice([{ error: 'wiki_validation_failed', count: 2 }]), null)
+  assert.equal(describeBlockedCheckAdvice(undefined), null)
+  assert.match(describeBlockedCheckAdvice([{ error: 'semantic_review_blocked', count: 5 }])!, /^Requests the check blocked failed together, on the first attempt\. After a requeue each is curated and checked on its own/)
+})
+
+// Each state a nightly routine's row can be in (MemoryMaintenanceCoordinator.ProcessOneAsync and the store's transitions).
+test('a routine line says why a queued run is not running and when a finished one is not complete', () => {
+  const consolidation = { ...routine, callLimit: 6, providerCalls: 6, databasePageLimit: 2048 }
+  assert.equal(describeRoutine(null, now), 'Has not run yet.')
+  assert.equal(describeRoutine({ ...routine, status: 'processing', completedAt: null, providerCalls: 2 }, now), 'Running now · 2 model calls')
+  // Queued and claimable: nothing more to say.
+  assert.equal(describeRoutine({ ...routine, status: 'pending', completedAt: null, providerCalls: 0, nextDueAt: '2026-11-10T17:59:00Z' }, now), 'Queued · 0 model calls')
+  // DeferAsync: the curator model was busy or down; no error, no attempt.
+  assert.equal(describeRoutine({ ...routine, status: 'pending', completedAt: null, providerCalls: 1, nextDueAt: '2026-11-10T18:00:30Z' }, now),
+    'Waiting for the curator model, which is busy or not answering · 1 model call')
+  // FailOrRetryAsync below the limit: pending with the error kept.
+  assert.equal(describeRoutine({ ...routine, status: 'pending', completedAt: null, providerCalls: 1, attempts: 2, lastError: 'provider_unavailable', nextDueAt: '2026-11-10T18:01:00Z' }, now),
+    'Trying again after a failure (provider unavailable) · 2 of 5 attempts failed · 1 model call')
+  assert.match(describeRoutine({ ...routine, status: 'failed', attempts: 5, lastError: 'provider_transport' }, now), /^Failed: provider connection failed · .+ · 7 model calls$/)
+  // A consolidation window closed at its nightly limit has not finished its pass.
+  assert.match(describeRoutine({ ...consolidation, consolidationComplete: false }, now), /^Stopped at tonight’s limit; the pass continues tomorrow · .+ · 6 of 6 model calls$/)
+  assert.match(describeRoutine({ ...consolidation, consolidationComplete: true }, now), /^Finished · .+ · 6 of 6 model calls$/)
+  // Dreaming has no nightly call limit and no pass to complete.
+  assert.match(describeRoutine(routine, now), /^Finished · /)
+})
+
+test('a failed routine says when it runs again and, for a provider failure, what to check', () => {
+  const again = 'It runs again after the next midnight.'
+  // No enabled memory curator provider, or one that does not answer: both are things the owner can fix.
+  for (const category of ['provider_unavailable', 'provider_transport', 'provider_timeout', 'provider_protocol'])
+    assert.match(describeRoutineFailure({ ...routine, status: 'failed', lastError: category }, again),
+      /^The latest run failed: .+\. It runs again after the next midnight\. Check in Settings that a memory curator provider is set, enabled and answering\.$/)
+  assert.equal(describeRoutineFailure({ ...routine, status: 'failed', lastError: 'context_unavailable' }, again),
+    'The latest run failed: provider could not measure or admit the context. It runs again after the next midnight.')
+  assert.equal(describeRoutineFailure({ ...routine, status: 'failed', lastError: null }, again), 'The latest run failed. It runs again after the next midnight.')
 })

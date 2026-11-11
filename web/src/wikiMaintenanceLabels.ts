@@ -31,3 +31,14 @@ export const labeledMaintenanceFailures: readonly string[] = Object.keys(failure
 export function maintenanceFailureLabel(category: string): string {
   return Object.hasOwn(failureLabels, category) ? failureLabels[category]! : category.replaceAll('_', ' ')
 }
+
+// Failures of the curator provider itself, which the owner can act on in Settings. For a nightly routine,
+// provider_unavailable also covers no enabled memory curator provider (MemoryMaintenanceCoordinator.ResolveProviderAsync).
+const providerFailures: ReadonlySet<string> = new Set(['provider_timeout', 'provider_transport', 'provider_unavailable', 'provider_failure', 'provider_protocol', 'invalid_provider_response'])
+
+/** What the owner can check for a stored failure category; null when the category is not about the provider. */
+export function maintenanceFailureAdvice(category: string): string | null {
+  return providerFailures.has(category)
+    ? 'Check in Settings that a memory curator provider is set, enabled and answering.'
+    : null
+}
