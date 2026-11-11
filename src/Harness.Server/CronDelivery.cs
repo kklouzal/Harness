@@ -77,9 +77,10 @@ internal sealed class CronDelivery(
                         AND recent.owner_user_id=j.owner_user_id AND recent.binding_id=origin_event.binding_id
                         AND recent.created_at > clock_timestamp() - @minimum_interval) END,
                 COALESCE(r.completed_at, clock_timestamp()),
-                -- A newer ended run of the same job is also waiting: only the newest result is posted to a channel.
-                EXISTS (SELECT 1 FROM cron_job_runs newer JOIN runs newer_run ON newer_run.id=newer.run_id
-                    WHERE newer.cron_job_id=j.id AND newer.delivery IS NULL AND newer_run.status IN ('succeeded','failed','cancelled')
+                -- A newer result of the same job was posted: only the newest result is posted to a channel. A newer run that
+                -- had nothing to report supersedes nothing, so the last real result is not lost behind it.
+                EXISTS (SELECT 1 FROM cron_job_runs newer
+                    WHERE newer.cron_job_id=j.id AND newer.delivery='delivered'
                       AND (newer.created_at, newer.run_id) > (cr.created_at, cr.run_id))
             FROM cron_jobs j
             JOIN cron_job_runs cr ON cr.cron_job_id=j.id
@@ -90,7 +91,8 @@ internal sealed class CronDelivery(
             WHERE j.owner_user_id=@owner AND j.deliver_to_origin AND cr.delivery IS NULL
               AND r.status IN ('succeeded','failed','cancelled')
             -- A run that must wait goes behind the others, so one long turn or one busy channel does not hold every job's results.
-            ORDER BY 14, cr.created_at, cr.run_id
+            -- A web origin takes its results in order; a channel's are decided newest first, so the newest is the one posted.
+            ORDER BY 14, CASE WHEN j.origin_event_id IS NULL THEN cr.created_at END, cr.created_at DESC, cr.run_id DESC
             LIMIT 1 FOR UPDATE OF cr SKIP LOCKED;
             """, connection, transaction))
         {

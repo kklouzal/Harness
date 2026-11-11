@@ -107,8 +107,6 @@ export type SettingsWorkspaceHandle = {
   openProjectRules(project: RulesProjectFilter): void
   /** Show one Settings section, closing any open provider (the "Go to" palette). */
   openSection(section: SettingsSection): void
-  /** Whether a Settings form holds edits that leaving Settings would drop (for the shell's leave question). */
-  hasUnsavedChanges(): boolean
 }
 
 export type RulesProjectFilter = { id: string; name: string }
@@ -163,8 +161,7 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
     if (section === 'channels' || section === 'mcp') settings.openSettingsRegistry(section)
     else settings.openSettingsSection(section)
   })
-  const hasUnsavedChanges = useStableCallback(() => settings.hasUnsavedChanges())
-  useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection, hasUnsavedChanges }), [open, openProjectRules, openSection, hasUnsavedChanges])
+  useImperativeHandle(props.ref, () => ({ open, openProjectRules, openSection }), [open, openProjectRules, openSection])
   // Which shared providers are down now, for their cards: read each time Settings is shown, and only when there is a
   // provider to mark.
   const hasProviders = props.providers.length > 0
@@ -757,7 +754,6 @@ function useSettingsController({
     openSettingsSection: (section: SettingsSection) => leavingForm(() => openSettingsSection(section)),
     closeProviderFormAsking: () => leavingForm(closeProviderForm),
     reportUnsavedChanges,
-    hasUnsavedChanges,
     discardDialog,
     providerDiscoveryConnectionStatus,
     providerError,

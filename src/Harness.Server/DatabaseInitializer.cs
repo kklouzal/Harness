@@ -3679,6 +3679,13 @@ internal sealed class DatabaseInitializer(
         WHERE type = 'llama.cpp-reranker';
         """;
 
+    // A step's duration grows with the data (schema 21 builds the message text index: 46 s per 150,000 messages measured,
+    // ConversationMessageSearch), so no statement of the migration may end at Npgsql's default command timeout of 30 s,
+    // which would roll the whole migration back on a database large enough. The job has no client-side limit; every
+    // command created on this connection inherits that.
+    internal static string MigrationConnectionString(string connectionString) =>
+        new NpgsqlConnectionStringBuilder(connectionString) { CommandTimeout = 0 }.ConnectionString;
+
     // Serialized by one advisory lock, so a repeated job cannot interleave with another.
     private const long MigrationLockKey = 0x48524E534D494752; // "HRNSMIGR"
 
@@ -3688,7 +3695,7 @@ internal sealed class DatabaseInitializer(
             configuration.GetConnectionString("PostgresMigration") ?? configuration.GetConnectionString("Postgres"),
             "ConnectionStrings:PostgresMigration");
 
-        await using var connection = new NpgsqlConnection(connectionString);
+        await using var connection = new NpgsqlConnection(MigrationConnectionString(connectionString));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using (var guard = new NpgsqlCommand("SELECT pg_advisory_xact_lock(@key)", connection, transaction))

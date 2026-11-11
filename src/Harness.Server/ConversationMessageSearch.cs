@@ -5,7 +5,7 @@ using Npgsql;
 // account searching what it wrote and was told in the web app: it is not a model memory lookup, reads no memory index
 // and is offered to no agent, so the multi-user memory rule (docs/memory.md) does not apply to it.
 //
-// Index: GIN over to_tsvector('simple', content) (messages_content_search_idx, schema version 18). Measured on 150,000
+// Index: GIN over to_tsvector('simple', left(content, 100000)) (messages_content_search_idx, schema version 21). Measured on 150,000
 // synthetic messages (average 1,554 characters, 253 MB of table) in the local test PostgreSQL:
 //   no index, ILIKE '%text%'      0.9-1.05 s per query (parallel sequential scan)
 //   pg_trgm GIN                   index 239 MB (94 % of the table), built in 76 s; a rare substring 0.3 ms, but a
@@ -14,15 +14,27 @@ using Npgsql;
 //                                 77 % of all messages contain 77 ms; ts_headline for the 20 returned rows adds ~10 ms
 // So words (with a prefix match on each, which is how people type a search) rather than arbitrary substrings.
 // 'simple' keeps every word as written (no language stemming or stop words): messages mix languages, code and names.
+//
+// Only a message's first MaximumIndexedCharacters are indexed and searched. A tsvector holds at most 1,048,575 bytes of
+// words and positions and PostgreSQL refuses to build a larger one, while a message may hold 1 MiB: unbounded, a 900 KB
+// message of distinct short tokens (a pasted log, table or dump) needs 1.46 MB, so the index build of the migration
+// would fail on such a row and so would every later insert of one. The worst text found for the bound (address-like
+// tokens, which the parser also splits into host and path) needs 0.37 MB for 100,000 characters.
 internal static class ConversationMessageSearch
 {
     internal const int MaxQueryLength = 100;
     internal const int MaxResults = 50;
     internal const int MaxTerms = 8;
+    internal const int MaximumIndexedCharacters = 100_000;
 
-    internal const string SchemaSql = """
+    // The indexed expression for a messages row under the given alias prefix ("" or "m."); the query must repeat it
+    // exactly for the planner to use the index.
+    private static string IndexedVector(string prefix) => $"to_tsvector('simple', left({prefix}content, {MaximumIndexedCharacters}))";
+
+    internal static readonly string SchemaSql = $"""
         CREATE INDEX IF NOT EXISTS messages_content_search_idx
-            ON messages USING gin (to_tsvector('simple', content));
+            ON messages USING gin (({IndexedVector("")}));
+
         """;
 
     internal const string DownSql = "DROP INDEX IF EXISTS messages_content_search_idx;";
@@ -68,13 +80,13 @@ internal static class ConversationMessageSearch
             // The newest matching messages first (found through the index, then ordered), their snippets only for the
             // rows returned. The same conversations the rails list (no cron-job conversations, no subagent children),
             // and nothing a rewind hid.
-            const string sql = """
+            var sql = $"""
                 WITH query AS (SELECT to_tsquery('simple', @query) AS terms),
                 found AS (
                     SELECT m.id, m.conversation_id, m.role, m.created_at, m.content
                     FROM messages m, query
                     WHERE m.owner_user_id=@owner
-                      AND to_tsvector('simple', m.content) @@ query.terms
+                      AND {IndexedVector("m.")} @@ query.terms
                       AND m.transcript_hidden_by IS NULL
                       AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=m.run_id AND r.transcript_hidden_by IS NOT NULL)
                       AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=m.conversation_id)
