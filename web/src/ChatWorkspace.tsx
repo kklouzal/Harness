@@ -863,7 +863,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
     : null
   const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
-  const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
+  // Provider, model, thinking, node and MCP choices apply to the next run, so they wait while messages are about to
+  // be sent; a held queue (queueBlocksIdleActions) follows the person's next turn, which then uses the new choice.
+  const selectionBusy = Boolean(activeRun) || queueBlocksIdleActions
+  const conversationSelectionLocked = switchingProvider || selectionBusy
   const conversationNode = useConversationNode({
     conversationId: shownSubagent?.conversationId ?? selectedConversation?.id ?? null, active, locked: conversationSelectionLocked,
   })
@@ -3848,7 +3851,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
             </div>
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
-              locked={Boolean(activeRun) || queuedTurns.length > 0} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
+              locked={selectionBusy} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button"
               title="Stop this response (the /stop command does the same). Queued messages are sent next.">
               {cancellingRunId === activeRun.id ? 'Stopping…' : 'Stop'}
@@ -3884,7 +3887,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {selectedConversation && <ConversationNodeNotes state={conversationNode} />}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
-        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note selection-locked">{conversationSelectionLockedNote}</p>}
+        {selectedConversation && selectionBusy && <p className="provider-switch-note selection-locked">{conversationSelectionLockedNote}</p>}
         {selectedConversation && !shownSubagent && goalLedger && <GoalLedgerInspector
           conversationId={selectedConversation.id} goalLedger={goalLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (
