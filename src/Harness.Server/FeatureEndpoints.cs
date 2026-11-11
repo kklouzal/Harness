@@ -857,7 +857,9 @@ internal static class FeatureEndpoints
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
-            return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
+            // The form's own connection settings were tried (an Administrator's, not yet saved): say what to check.
+            return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable",
+                "No model list could be read from this server. Check the address and the authentication, and that the server is running; you can also type the model's name.", []));
         }
     }
 
@@ -1618,7 +1620,9 @@ internal static class FeatureEndpoints
             // No personal or instance default exists yet, as on a new installation (spec AC21). The person can act on this; a 500 says nothing.
             return Results.Conflict(new
             {
-                error = "No chat service is available yet. Sign in to a personal provider under Account, or ask an Administrator to add one.",
+                error = currentIdentity.User.Role == AccountRoles.Administrator
+                    ? "No provider is set up for new conversations yet. Add one under Settings → Connections (it is chosen for new conversations there), or sign in to a personal provider under Account."
+                    : "No provider is available to your account yet. Ask an Administrator to add one, or sign in to a personal provider under Account.",
                 code = "no_chat_provider"
             });
         }

@@ -549,8 +549,10 @@ app.MapGet("/api/provider/status", async (
         cancellationToken);
     if (provider is null)
     {
+        // Not an outage: nothing is chosen for this account's new conversations yet (a new installation, or an account
+        // without a personal provider where no shared default is set). The code lets the page say what to do.
         return Results.Json(
-            new { error = "The default chat provider is unavailable." },
+            new { error = "No provider is set up for new conversations yet.", code = "no_chat_provider" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
     }
     if (ProviderScope.IsNative(provider.Type))

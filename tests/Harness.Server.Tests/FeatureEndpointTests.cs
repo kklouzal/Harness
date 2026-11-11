@@ -955,6 +955,8 @@ public sealed class FeatureEndpointTests
             Assert.Equal("user", words.GetProperty("role").GetString());
             Assert.Contains("Plan it", words.GetProperty("snippet").GetString(), StringComparison.Ordinal);
             Assert.Equal(run.Message.Id, words.GetProperty("messageId").GetGuid());
+            // The hit names its run: the history position the page opens the conversation at.
+            Assert.Equal(run.Run.Id, words.GetProperty("runId").GetGuid());
             Assert.Empty((await SearchMessages("plan nothing")).EnumerateArray());
             Assert.Empty((await SearchMessages("carefully")).EnumerateArray());
             // Punctuation and query syntax are separators, never operators.
