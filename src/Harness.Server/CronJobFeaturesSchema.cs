@@ -111,5 +111,34 @@ internal static class CronJobFeaturesSchema
                  WHERE j.conversation_id=p_conversation AND j.owner_user_id=p_owner AND j.deliver_to_origin),
                 FALSE)
         $body$;
+
+        -- Tool switches (ChannelToolSwitches): the same job takes its origin binding's switched-off tools at each run's claim,
+        -- so a tool the binding's owner turned off for the channel cannot act through a scheduled result either. Replaces the
+        -- function ChannelToolSwitches.SchemaSql defines; that step is replayed before this one on every migration.
+        CREATE OR REPLACE FUNCTION harness_run_disabled_tools(p_owner uuid, p_conversation uuid)
+            RETURNS text[] LANGUAGE plpgsql STABLE AS $body$
+        DECLARE
+            result text[];
+        BEGIN
+            SELECT parent.disabled_tools INTO result
+            FROM subagent_tasks task JOIN runs parent ON parent.id = task.parent_run_id
+            WHERE task.child_conversation_id = p_conversation AND task.owner_user_id = p_owner
+            ORDER BY task.created_at DESC, task.id DESC LIMIT 1;
+            IF FOUND THEN RETURN COALESCE(result, '{}'); END IF;
+            SELECT b.disabled_tools INTO result FROM channel_bindings b
+            WHERE b.conversation_id = p_conversation AND b.owner_user_id = p_owner;
+            IF FOUND THEN RETURN result; END IF;
+            SELECT b.disabled_tools INTO result FROM channel_binding_subconversations sc
+            JOIN channel_bindings b ON b.id = sc.binding_id AND b.owner_user_id = sc.owner_user_id
+            WHERE sc.conversation_id = p_conversation AND sc.owner_user_id = p_owner;
+            IF FOUND THEN RETURN result; END IF;
+            -- A job that posts its results to a channel runs under that binding's switches, as the binding's own runs do.
+            SELECT b.disabled_tools INTO result FROM cron_jobs j
+            JOIN channel_inbound_events e ON e.id = j.origin_event_id AND e.owner_user_id = j.owner_user_id
+            JOIN channel_bindings b ON b.id = e.binding_id AND b.owner_user_id = j.owner_user_id
+            WHERE j.conversation_id = p_conversation AND j.owner_user_id = p_owner AND j.deliver_to_origin;
+            IF FOUND THEN RETURN result; END IF;
+            RETURN '{}';
+        END $body$;
         """;
 }
