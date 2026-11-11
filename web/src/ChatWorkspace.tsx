@@ -96,7 +96,7 @@ import {
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
-import { sessionEventSource, STREAM_REFUSED_EVENT } from './sessionEventStream.ts'
+import { sessionEventSource, streamRefusal } from './sessionEventStream.ts'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { AttentionView } from './ConversationRail.tsx'
@@ -1406,16 +1406,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         events.addEventListener('tool-call-started', consumeToolCallStart)
         events.addEventListener('provider-progress', consumeProviderProgress)
         events.addEventListener('tool-progress', consumeToolProgress)
-        // 404: the conversation was deleted elsewhere. Its stream can never open again, so the reconnects stop,
-        // the transcript says why, and the rail rereads its list (which drops the row).
-        events.addEventListener(STREAM_REFUSED_EVENT, (event) => {
-          if ((event as MessageEvent).data !== '404' || !isCurrentLifecycle()) return
-          stopEvents?.()
-          reportedSetupFailure = true
-          setChannelError('conversation',
-            'This conversation no longer exists: it was deleted from another tab or device. Choose another conversation.', { conversationId })
-          setConversationListRevision((revision) => revision + 1)
-        })
       },
       () => {
         liveConnected = true
@@ -1430,17 +1420,29 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           mcpLive.clearProgress()
         }
       },
-      () => {
+      (event) => {
         liveConnected = false
         resetPartial()
-        if (isCurrentLifecycle() && !loadState.restFailed) {
-          reportedSetupFailure = true
-          setChannelError(
-            'conversation',
-            'Live updates disconnected; reconnecting in the background.',
-            { conversationId },
-          )
+        if (streamRefusal(event) !== 404) {
+          if (isCurrentLifecycle() && !loadState.restFailed) {
+            reportedSetupFailure = true
+            setChannelError(
+              'conversation',
+              'Live updates disconnected; reconnecting in the background.',
+              { conversationId },
+            )
+          }
+          return
         }
+        // 404: the conversation was deleted elsewhere. Its stream can never open again, so the reconnects stop,
+        // the transcript says why, and the rail rereads its list (which drops the row).
+        if (isCurrentLifecycle()) {
+          reportedSetupFailure = true
+          setChannelError('conversation',
+            'This conversation no longer exists: it was deleted from another tab or device. Choose another conversation.', { conversationId })
+          setConversationListRevision((revision) => revision + 1)
+        }
+        return false
       },
     ) }
     openEvents()
