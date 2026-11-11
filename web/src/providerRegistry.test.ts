@@ -1038,3 +1038,12 @@ test('the shell status describes a registered provider by its id, not by the typ
   assert.equal(statusDescribesProvider(null, { id: 'p-1', model: 'model.gguf' }), false)
   assert.equal(statusDescribesProvider(status, null), false)
 })
+
+test('the status menu names the default provider, not its type', async () => {
+  const { providerStatusName } = await import('./providerRegistry.ts')
+  const status = decodeProviderStatus({ ...globalStatus, providerId: 'p-1' })
+  assert.equal(providerStatusName(status, [{ id: 'p-2', name: 'Other' }, { id: 'p-1', name: 'GB10 gemma' }]), 'GB10 gemma')
+  // Not in the list (not read yet) or no id: the reported type, as before.
+  assert.equal(providerStatusName(status, []), status.provider)
+  assert.equal(providerStatusName(decodeProviderStatus(globalStatus), [{ id: 'p-1', name: 'GB10 gemma' }]), status.provider)
+})

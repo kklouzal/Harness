@@ -6,6 +6,7 @@ import { AccountSessionBoundary } from './AccountSessionBoundary'
 import { createBrowserSessionController, retireLegacyBrowserState } from './accountSessionBrowser.ts'
 import { captureCapabilityFragment } from './capabilityFragment.ts'
 import { retireWithClearSiteData, takeUpgradeReloadFlag, upgradeReloadAddress } from './clientUpgrade.ts'
+import { installViewportFit } from './viewportFit.ts'
 import './styles.css'
 
 // Before anything else can observe the address or storage.
@@ -13,6 +14,8 @@ const arrivedHash = window.location.hash
 const upgradeReloaded = takeUpgradeReloadFlag(window)
 const capability = captureCapabilityFragment(window)
 retireLegacyBrowserState()
+// Before the first paint, so a short window starts in the compact layout; for the page's lifetime.
+installViewportFit(window)
 
 // No account is admitted until the upgrade entry has run; a replaced document never starts one at all.
 void retireWithClearSiteData({

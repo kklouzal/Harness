@@ -194,7 +194,7 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
         {!sshPane && actionError && <p className="error" role="alert">{actionError}</p>}
         {pane.kind === 'list' && <>
           <UnavailableNotice openHttpsSettings={openHttpsSettings} support={support} />
-          <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />
+          {(list !== null || !listError) && <DeviceTable devices={devices} loaded={list !== null} now={now} openDevice={(id) => setPane({ kind: 'device', id })} remove={(id) => void remove(id)} removing={removing} support={support} />}
         </>}
         {pane.kind === 'device' && (shownDevice
           ? <DeviceDetails device={shownDevice} now={now} openConversation={openConversation} remove={(id) => void remove(id)} removing={removing} request={request} support={support} />

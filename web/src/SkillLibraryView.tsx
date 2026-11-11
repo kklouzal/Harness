@@ -252,7 +252,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
           <h3 id="skill-mining-title" tabIndex={-1}>Learning from conversations</h3>
           <p className="muted">New work is learned from automatically. Older conversations are read only when you ask, which uses the skill-learning provider.</p>
           {mining?.learningProviderReady === false && !learningOff &&
-            <p className="storage-warning" role="status">No usable skill-learning provider is selected, so nothing can be learned. Choose one in Settings → Connections.</p>}
+            <p className="storage-warning" role="status">No usable skill-learning provider is selected, so nothing can be learned. An Administrator chooses one in Settings → Connections.</p>}
           <div className={`${workspaceClasses.toolbar} skill-library-actions`}>
             <ConfirmButton confirmLabel="Confirm mining" disabled={miningBlocked}
               message="Read eligible past conversations of all your agents for reusable procedures? This uses the skill-learning provider."

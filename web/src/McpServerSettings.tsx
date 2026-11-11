@@ -54,7 +54,7 @@ import {
   type McpTool,
 } from './mcpRegistry.ts'
 import { KeyboardScrollable } from './messageBody.ts'
-import { openAccountMcpServers } from './mcpAccountLink.ts'
+import { openAccountMcpServers } from './accountPanelLink.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'

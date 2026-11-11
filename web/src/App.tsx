@@ -41,6 +41,7 @@ import type { AttentionView } from './ConversationRail.tsx'
 import { settingsPaletteSections } from './settingsSections.ts'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, providerSupportsPurpose, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
+import { openAccountPanel } from './accountPanelLink.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
@@ -277,6 +278,8 @@ export function App({ session }: { session: AccountSession }) {
   // Each list has its own read generation; only Settings shows a loading state, for the shared catalog it manages.
   const providerLoadGenerationRef = useRef(0)
   const [sharedProvidersLoading, setSharedProvidersLoading] = useState(false)
+  // The latest read of the shared catalog failed: Settings then does not call the (unknown) list empty.
+  const [sharedProvidersReadFailed, setSharedProvidersReadFailed] = useState(false)
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
@@ -497,7 +500,8 @@ export function App({ session }: { session: AccountSession }) {
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
     decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins),
     setProviders: (catalog) => { setSharedProviders(catalog.providers); setUnavailableDefaultRoles(catalog.unavailableDefaultRoles) },
-    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError,
+    setProvidersReadFailed: setSharedProvidersReadFailed, setSelectedSettingsProviderId, api,
   })
   const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
@@ -1006,7 +1010,17 @@ export function App({ session }: { session: AccountSession }) {
         setSettingsRegistry('providers')
         selectView('settings')
       })
+    } else if (target === 'account') {
+      // Providers is where an account chooses its own default or signs in to Codex or Claude Code.
+      whenLeaveAllowed('account', () => openAccountPanel('providers'))
     } else selectView(target)
+  })
+  // Account → Providers changed what this account can chat with (a default, a configuration, a sign-in): the pickers
+  // read the visible list again, and the system status is read again too. Not through the list's change (the effect
+  // below): that follows the list's content, which a sign-in or Check now does not change although the status does.
+  const accountProvidersChanged = useStableCallback(() => {
+    void loadVisibleProviders()
+    refreshProviderStatus()
   })
   // What a conversation still needs before it can start (no provider, none chosen, no agent); null once it can.
   const chatSetup = useMemo(() => chatSetupNeed({
@@ -1020,14 +1034,16 @@ export function App({ session }: { session: AccountSession }) {
   // The provider may have been added, chosen or signed in to in another view (Settings, Account) or by someone else:
   // each return to Chat while a provider hint shows reads again, so the hint leaves without a reload. A change of the
   // provider list rereads the status too, in either direction (the default was removed, or the first one was added).
+  // A reread that returns the same list (each entry to Settings reads it) is no change.
   const providerHintShown = chatSetup === 'provider' || chatSetup === 'provider-choice'
+  const providerListKey = useMemo(() => JSON.stringify(providers), [providers])
   const providerListReadsRef = useRef(0)
   useEffect(() => {
     if (!providersLoaded) return
     providerListReadsRef.current += 1
     // The first list arrives beside the bootstrap's own status read.
     if (providerListReadsRef.current > 1) refreshProviderStatus()
-  }, [providers, providersLoaded, refreshProviderStatus])
+  }, [providerListKey, providersLoaded, refreshProviderStatus])
   useEffect(() => {
     if (activeView !== 'chat' || !providerHintShown) return
     refreshProviderStatus()
@@ -1179,6 +1195,7 @@ export function App({ session }: { session: AccountSession }) {
         attention={attentionNeeded}
         providerOutages={providerOutages}
         providerStatus={providerStatus}
+        providers={providers}
         setup={chatSetup}
         administrator={administrator}
         openSetup={openSetup}
@@ -1224,6 +1241,7 @@ export function App({ session }: { session: AccountSession }) {
               administrator={administrator}
               agent={cronAgent}
               agents={agents}
+              agentsLoadFailed={agentsLoadFailed}
               loadingAgents={loadingAgents}
               onOpenAgents={openAgents}
               onSelectAgent={setCronAgentId}
@@ -1283,6 +1301,7 @@ export function App({ session }: { session: AccountSession }) {
         composerSession={composerSession}
         controls={controls}
         conversations={conversations}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         pendingAttachmentWork={pendingAttachmentWork}
       />
@@ -1291,6 +1310,7 @@ export function App({ session }: { session: AccountSession }) {
         agentPlacesRef={agentPlacesRef}
         agents={agents}
         chatAgentId={selectedAgentId}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         openConversation={stableOpenChannelConversation}
         rememberWikiPage={rememberWikiPage}
@@ -1299,7 +1319,7 @@ export function App({ session }: { session: AccountSession }) {
       />
       {/* Mounted at its first visit, then kept for the session so a native sign-in survives other views. */}
       {accountVisited && <div className="retained-workspace" hidden={activeView !== 'account'}>
-        <LazyView label="Account"><AccountView active={activeView === 'account'} /></LazyView>
+        <LazyView label="Account"><AccountView active={activeView === 'account'} onProvidersChanged={accountProvidersChanged} /></LazyView>
       </div>}
       {administrator && (
         <SettingsWorkspace
@@ -1317,6 +1337,7 @@ export function App({ session }: { session: AccountSession }) {
           providerOutages={providerOutages}
           refreshProviderOutages={refreshProviderOutages}
           providersLoading={sharedProvidersLoading}
+          providersReadFailed={sharedProvidersReadFailed}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}
           selectedSettingsProviderId={selectedSettingsProviderId}

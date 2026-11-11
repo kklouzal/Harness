@@ -4,6 +4,7 @@ import {
   accountAuthenticationReady,
   applyChannelAuthentication,
   bindingDisabledTools,
+  bindingPlaceText,
   bindingToolsSummary,
   bindingVoiceJoined,
   bindingVoiceSummary,
@@ -487,4 +488,12 @@ test('channel failures decode without message text and are described in words', 
   for (const invalid of [null, { failures: [] }, { limit: 50, total: 0, failures: [{ id: 'a', direction: 'inbound', status: 'failed', reason: null, detail: null, at, bindingName: null }] }, { limit: 50, total: 1, failures: [{ id: 'a', direction: 'sideways', status: 'failed', reason: null, detail: null, at, bindingName: null }] },
     { limit: 50, total: 1, failures: [{ id: 'a', direction: 'inbound', status: 'failed', reason: null, detail: null, at: 'never', bindingName: null }] }])
     assert.throws(() => decodeChannelFailures(invalid), /invalid/)
+})
+
+test('a binding detail names its place without Cloak IDs', () => {
+  const group = { displayName: 'Build room', conversationKind: 'group' as const, nativeThreadId: null }
+  assert.equal(bindingPlaceText(group), '“Build room” in Harness; Cloak does not send the server and channel names here (Edit shows the IDs)')
+  assert.match(bindingPlaceText({ ...group, nativeThreadId: '9876543210' }), /server, channel and thread names/)
+  assert.match(bindingPlaceText({ ...group, conversationKind: 'direct' }), /direct-message channel’s name/)
+  for (const text of [bindingPlaceText(group), bindingPlaceText({ ...group, nativeThreadId: '9876543210' })]) assert.doesNotMatch(text, /\d{4,}/)
 })

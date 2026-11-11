@@ -55,6 +55,8 @@ export type ProviderListEnvironment<List = ProviderRecord[]> = {
   selectableProviders?: (list: List) => ProviderRecord[]
   setProvidersLoading: Setter<boolean>
   setProviderError: Setter<string | null>
+  /** Whether the latest current read failed (true) or published a list (false), so an empty list is not shown as "none". */
+  setProvidersReadFailed?: (failed: boolean) => void
   setSelectedSettingsProviderId: Setter<string | null>
   api: typeof defaultApi
 }
@@ -78,12 +80,14 @@ export function createProviderListLoader<List = ProviderRecord[]>(environment: P
         providerListPath, signal ? { signal } : undefined), plugins)
       if (!isCurrent()) return false
       setProviders(loaded)
+      environment.setProvidersReadFailed?.(false)
       const providers = selectable(loaded)
       setSelectedSettingsProviderId((current) => providers.some((provider) => provider.id === current)
         ? current
         : null)
       return true
     } catch (error) {
+      if (isCurrent()) environment.setProvidersReadFailed?.(true)
       // A refusal or a network failure speaks for itself; an answer the page cannot read needs a next step.
       if (isCurrent()) setProviderError(error instanceof ApiError || !(error instanceof Error) || error.name !== 'Error'
         ? error instanceof Error ? error.message : 'Providers could not be loaded.'

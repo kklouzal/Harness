@@ -749,3 +749,18 @@ test('a credential that fails validation sends nothing', async () => {
   assert.equal(f.pending.length, 0)
   assert.equal(f.state.providerFormErrors.credential, 'Enter the password.')
 })
+
+test('a failed provider-list read is reported as failed, and the next published list clears it', async () => {
+  const reads: boolean[] = []
+  let answer: () => Promise<unknown> = () => Promise.reject(new Error('Network down'))
+  const loadProviders = createProviderListLoader({
+    providerPlugins: plugins, providerLoadGenerationRef: { current: 0 }, providerListPath: '/api/admin/providers',
+    decodeProviderList: decodeProviders, setProviders: () => undefined, setProvidersLoading: () => undefined,
+    setProviderError: () => undefined, setProvidersReadFailed: (failed: boolean) => reads.push(failed),
+    setSelectedSettingsProviderId: () => undefined, api: (() => answer()) as never,
+  })
+  assert.equal(await loadProviders(), false)
+  answer = () => Promise.resolve([])
+  assert.equal(await loadProviders(), true)
+  assert.deepEqual(reads, [true, false])
+})

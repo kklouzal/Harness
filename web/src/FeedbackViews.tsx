@@ -17,6 +17,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { formatDateTime } from './dateTime.ts'
 import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
 /** One list, read a page at a time, newest first; `reload` starts again from the newest. */
 function useFeedbackList(path: (before: string | null) => string) {
@@ -138,10 +139,19 @@ export function FeedbackAdmin() {
   const [generation, setGeneration] = useState(0)
   // The link that opened the review, in the list or on an overview card: Close returns to it.
   const opener = useRef<HTMLElement | null>(null)
-  const open = useCallback((id: string) => {
-    opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
-    setSelected(id)
-  }, [])
+  // Opening another submission or closing this one replaces the review panel: typed text there is asked about first.
+  const reviewUnsaved = useRef(false)
+  const setReviewUnsaved = useCallback((unsaved: boolean) => { reviewUnsaved.current = unsaved }, [])
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  const leaveReview = (proceed: () => void) => confirmDiscard(reviewUnsaved.current, proceed)
+  const open = (id: string) => {
+    if (id === selected) return
+    const from = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    leaveReview(() => {
+      opener.current = from
+      setSelected(id)
+    })
+  }
   const baseId = useId()
   const categoryId = useId()
   const loadSummary = useCallback(async (signal?: AbortSignal) => {
@@ -201,14 +211,16 @@ export function FeedbackAdmin() {
       </div>
     </section>
     {selected && <FeedbackReviewPanel configured={summary?.curation.configured ?? false} id={selected} key={selected}
-      notConfiguredReason={summary?.curation.reason ?? null} onChanged={changed} onOpen={setSelected}
-      onClose={() => {
+      notConfiguredReason={summary?.curation.reason ?? null} onChanged={changed} onOpen={(id) => leaveReview(() => setSelected(id))}
+      onUnsaved={setReviewUnsaved}
+      onClose={() => leaveReview(() => {
         // Back to the link that opened it; a list or overview drawn again since has a new link for the same submission.
         const opened = selected
         setSelected(null)
         requestAnimationFrame(() => (opener.current?.isConnected ? opener.current
           : document.querySelector<HTMLElement>(`[data-feedback-open="${CSS.escape(opened)}"]`))?.focus())
-      }} />}
+      })} />}
+    {discardDialog}
   </>
 }
 

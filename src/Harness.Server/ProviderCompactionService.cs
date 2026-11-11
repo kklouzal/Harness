@@ -467,21 +467,24 @@ internal sealed class ProviderCompactionService
             {
                 Options = await GetCompletionOptionsAsync(admission.ContextMaximum, cancellationToken)
             };
-        var chunks = new List<PreparedConversationSummary>();
+        var chunks = new List<(PreparedConversationSummary Prepared, int Offset, int Length)>();
+        // The request states the length its result is held to (ParseCompletion's spill limit of that target).
+        Task<PreparedConversationSummary?> PrepareAsync(int offset, int length, int target) =>
+            TryPrepareConversationAsync(provider, () => BuildBoundedConversationRequest(
+                contract,
+                $"Summarize this chronological fragment concisely, within {target} characters. A fragment may start or end " +
+                "inside a message or tool result; preserve identifiers and uncertainty. Return only the plain-text summary.",
+                reference + $"\nFRAGMENT OFFSET {offset}, LENGTH {length}:\n" +
+                EscapeConversationDelimiter(evidence.Substring(offset, length)), hint),
+                admission, target, cancellationToken);
         async Task<bool> VisitAsync(int offset, int length, int depth)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (chunks.Count >= maxChunks) return false;
-            var prepared = await TryPrepareConversationAsync(provider, () => BuildBoundedConversationRequest(
-                contract,
-                "Summarize this chronological fragment concisely. A fragment may start or end inside a message or tool result; " +
-                "preserve identifiers and uncertainty. Return only the plain-text summary.",
-                reference + $"\nFRAGMENT OFFSET {offset}, LENGTH {length}:\n" +
-                EscapeConversationDelimiter(evidence.Substring(offset, length)), hint),
-                admission, targetCharacters, cancellationToken);
+            var prepared = await PrepareAsync(offset, length, targetCharacters);
             if (prepared is not null)
             {
-                chunks.Add(prepared);
+                chunks.Add((prepared, offset, length));
                 return true;
             }
             if (length < 2 || depth >= 16) return false;
@@ -492,20 +495,23 @@ internal sealed class ProviderCompactionService
                 && await VisitAsync(offset + half, length - half, depth + 1);
         }
         if (!await VisitAsync(0, evidence.Length, 0)) return null;
-        if (chunks.Count == 1) return chunks[0];
+        if (chunks.Count == 1) return chunks[0].Prepared;
         // The complete slot is the ordered concatenation of all fragment results.
         // Divide its target across fragments so a pathological provider that fills
         // every allowance still produces a bounded candidate for exact context
-        // measurement and the durable slot limit.
+        // measurement and the durable slot limit. Each fragment's request is built
+        // again with its own target in it and measured again: its prompt changes by a
+        // number's digits while its completion allowance shrinks or stays the same.
         var fragmentTarget = Math.Max(RuntimeSettingsDefaults.MinimumSummaryTargetCharacters,
             targetCharacters / chunks.Count);
         var fragmentCompletion = ReasoningBudgetPolicy.CompletionAllowance(
             ConversationCompletionTokens(fragmentTarget), admission.Options!.ThinkingTokenBudget);
-        var boundedChunks = chunks.Select(chunk => chunk with
+        var boundedChunks = new PreparedConversationSummary[chunks.Count];
+        for (var index = 0; index < chunks.Count; index++)
         {
-            RequestedCompletionTokens = fragmentCompletion,
-            TargetCharacters = fragmentTarget
-        }).ToArray();
+            if (await PrepareAsync(chunks[index].Offset, chunks[index].Length, fragmentTarget) is not { } bounded) return null;
+            boundedChunks[index] = bounded;
+        }
         return new PreparedConversationSummary([], 0, fragmentCompletion, targetCharacters,
             boundedChunks, admission.ContextMaximum, hint, Options: admission.Options);
     }

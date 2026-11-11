@@ -1612,8 +1612,8 @@ public sealed class CodingProjectsPostgreSqlTests
                        new { checkpointId = step.Id, scope = "files" }, Token))
                 Assert.Equal(HttpStatusCode.OK, rewound.StatusCode);
             var pending = (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding")).GetProperty("pendingRewind");
-            Assert.Equal(("files", step.Id, step.Sequence, 1), (pending.GetProperty("scope").GetString(), pending.GetProperty("checkpointId").GetGuid(),
-                pending.GetProperty("sequence").GetInt32(), pending.GetProperty("restoredFileCount").GetInt32()));
+            Assert.Equal(("files", step.Id, step.Sequence, 1, true), (pending.GetProperty("scope").GetString(), pending.GetProperty("checkpointId").GetGuid(),
+                pending.GetProperty("sequence").GetInt32(), pending.GetProperty("restoredFileCount").GetInt32(), pending.GetProperty("redoable").GetBoolean()));
             var streamed = await SnapshotAsync(harness, conversation);
             Assert.NotNull(streamed.PendingRewind);
             Assert.Equal(branch.BaseCommit, (await harness.Service.Engine.HeadAsync(worktree.Root, Token)));
@@ -2365,6 +2365,49 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal([turn2.RunId!.Value], await HiddenRunsAsync(harness, rig.Conversation));
             Assert.Equal(own.CommitSha, await rig.HeadAsync());
             Assert.Equal("mine\n", await File.ReadAllTextAsync(other, Token));
+        }
+
+        // T1, T2, /undo, then the user's own milestone or sync: the branch moved on from the tip the rewind left, so a redo
+        // would drop that commit. The redo ends (as a turn ends it) instead of being offered and refused for good; the banner
+        // still names the rewind, which the next message applies, hiding T2 and keeping the files.
+        [PostgreSqlTheory]
+        [InlineData("milestone")]
+        [InlineData("sync")]
+        public async Task TheUsersMilestoneOrSyncDuringAnOpenRewindEndsItsRedo(string kind)
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-rewind-then-own-" + kind);
+            var rig = await RigAsync(harness);
+            await rig.TurnAsync("one");
+            var turn2 = await rig.TurnAsync("two");
+            await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            var open = await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal(("files_and_conversation", true), (open?.Scope, open?.Redoable));
+
+            var other = Path.Combine(rig.Worktree.ServerPath, "other.txt");
+            if (kind == "milestone")
+            {
+                await File.WriteAllTextAsync(other, "mine\n", Token);
+                Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("checkpoints", new { label = "Mine" })).Status);
+            }
+            else
+            {
+                await rig.AdvanceMainAsync("other.txt", "mine\n");
+                Assert.Equal(HttpStatusCode.OK, (await rig.PostAsync("coding/sync")).Status);
+            }
+            var tip = await rig.HeadAsync();
+
+            var pending = (await GetJsonAsync(harness, $"/api/conversations/{rig.Conversation}/coding")).GetProperty("pendingRewind");
+            Assert.Equal((open!.RewindId, false), (pending.GetProperty("rewindId").GetGuid(), pending.GetProperty("redoable").GetBoolean()));
+            var refused = await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.RedoAsync(harness.Owner.Id, rig.Conversation, Token));
+            Assert.Contains("you synced or saved a milestone since", refused.Message, StringComparison.Ordinal);
+            Assert.Equal(tip, await rig.HeadAsync());
+            Assert.Equal("mine\n", await File.ReadAllTextAsync(other, Token));
+
+            await AdmitTurnAsync(harness, rig.Conversation, "three");
+            Assert.Equal([turn2.RunId!.Value], await HiddenRunsAsync(harness, rig.Conversation));
+            Assert.Null(await harness.Store.PendingRewindAsync(harness.Owner.Id, rig.Conversation, Token));
+            Assert.Equal(tip, await rig.HeadAsync());
         }
 
         // Stepping: with a milestone before each of two turns, each /undo lands on the milestone before the turn it undoes,

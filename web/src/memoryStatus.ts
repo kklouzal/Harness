@@ -145,7 +145,7 @@ export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 
   if (curation.headLastError === null)
     return 'Nothing has failed. The curator model is busy with other work or is not answering, so the curator put its batch back and looks again about every 30 seconds. No attempt is used up.'
   if (curation.headLastError === 'provider_unavailable')
-    return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatDateTime(next)}` : ''}; none is lost and no attempt is used up. If this lasts, check the memory curator provider in Settings.`
+    return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatDateTime(next)}` : ''}; none is lost and no attempt is used up. If this lasts, an Administrator should check the memory curator provider in Settings → Connections.`
   const again = `waiting to be tried again${next ? ` at ${formatDateTime(next)}` : ''}. Requests are applied in order, so the others wait behind it.`
   if (curation.headLastError === undefined) return `The oldest request is ${again}`
   return `The oldest request failed (${maintenanceFailureLabel(curation.headLastError)}) and is ${again} A request that has failed is curated on its own from then on; after five failed attempts it is marked failed and the rest continue.`
@@ -163,7 +163,7 @@ export function describeCurationFailed(failed: number, breakdown: string, requeu
   const rest = replaced === 0 ? (failed === 1 ? 'It is' : 'They are') : requeueable === 1 ? 'The other one is' : `The other ${requeueable.toLocaleString()} are`
   return `${plural(failed, 'request')} failed${breakdown ? `: ${breakdown}` : ''}.${superseded} ${rest} not tried again by ${requeueable === 1 ? 'itself' : 'themselves'}. `
     + 'A failed Remember stays findable by the agent’s memory search but is not in the Wiki; a failed Correct or Forget changed nothing. '
-    + 'Fix the cause (for a provider failure, the memory curator provider in Settings), then requeue.'
+    + 'Fix the cause (for a provider failure, the memory curator provider, which an Administrator sets in Settings → Connections), then requeue.'
 }
 
 /** "in 10 minutes" for the queue's next retry; under a minute away it is "within a minute", not "now". */

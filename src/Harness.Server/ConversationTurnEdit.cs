@@ -77,7 +77,8 @@ internal sealed class ConversationTurnEditService(
             {
                 // The claim keeps the conversation as these checks found it; git runs after this commit.
                 var claim = await coding.ClaimEditTurnAsync(connection, transaction, ownerUserId, conversationId, runId, cancellationToken);
-                await transaction.CommitAsync(cancellationToken);
+                // Not cancellable: a claim committed under a cancelled request would have no one to release it.
+                await transaction.CommitAsync(CancellationToken.None);
                 var (restore, codingAdmission) = await coding.EditTurnAsync(ownerUserId, conversationId, runId, claim,
                     (admitting, within) => AdmitWithinAsync(admitting, within, null), cancellationToken);
                 if (codingAdmission.Status != ConversationTurnAdmissionStatus.Admitted)

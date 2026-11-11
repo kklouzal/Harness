@@ -9,6 +9,7 @@ import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
 import { FeedbackButton, useFeedbackShell } from './FeedbackDialog.tsx'
 import { formatDateTime } from './dateTime.ts'
+import { providerStatusName } from './providerRegistry.ts'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
 type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removalWarning: string | null }
@@ -22,6 +23,8 @@ type ShellHeaderProps = {
   apiStatus: Health
   databaseStatus: Health
   providerStatus: ProviderStatus | null
+  /** The providers this account can use, to name the default provider (the status reports only its type). */
+  providers: readonly { id: string; name: string }[]
   /** What a conversation still needs before it can start (chatSetup.ts); the menu says so in place of provider facts. */
   setup: ChatSetupNeed | null
   administrator: boolean
@@ -60,7 +63,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * collapses behind a menu button naming the current view; choosing a view, Escape or
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
-  activeView, views, attention, apiStatus, databaseStatus, providerStatus, setup, administrator, openSetup, providerOutages, currentUser, selectView,
+  activeView, views, attention, apiStatus, databaseStatus, providerStatus, providers, setup, administrator, openSetup, providerOutages, currentUser, selectView,
   refreshProviderStatus, refreshProviderOutages, openPalette, paletteShortcut,
 }: ShellHeaderProps) {
   // No provider is chosen for new conversations: not an outage, a setup step. The menu names it and where to do it.
@@ -158,7 +161,7 @@ export const ShellHeader = memo(function ShellHeader({
           {unconfigured
             ? <strong className="status-setup">{providerSetup?.statusLabel ?? 'No provider'}</strong>
             : <>
-              <span className="status-provider" title="Default provider">{providerStatus?.provider ?? 'Provider checking'}</span>
+              <span className="status-provider" title="Default provider">{providerStatus ? providerStatusName(providerStatus, providers) : 'Provider checking'}</span>
               <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
             </>}
         </summary>
@@ -173,7 +176,7 @@ export const ShellHeader = memo(function ShellHeader({
               openSetup(action.target)
             }}>{action.label}</button>)}
           </dd></div> : <>
-            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+            <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatusName(providerStatus, providers)} · ${providerStatus.status}` : 'checking'}</dd></div>
             <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
             <div><dt>Context</dt><dd>{providerStatus
             ? providerStatus.contextMaximum === null
@@ -182,7 +185,6 @@ export const ShellHeader = memo(function ShellHeader({
             : 'checking'}</dd></div>
             <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
             <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
-            <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
           </>}
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}

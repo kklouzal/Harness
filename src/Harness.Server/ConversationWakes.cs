@@ -940,8 +940,12 @@ internal sealed class ConversationWakeStore(
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND {{UnsuppressedWakeSql}}
               AND (NOT @passive_only OR NOT {{AutonomousWakeSql}})
-              AND wake.channel_origin_event_id IS NOT DISTINCT FROM (
+              -- Housekeeping without a channel event (a runtime notice with no source run, a cancelled timer's among them)
+              -- answers no event and never starts a run, so any turn takes it.
+              AND (wake.channel_origin_event_id IS NOT DISTINCT FROM (
                   SELECT channel_origin_event_id FROM runs WHERE id=@run_id)
+                  OR (wake.kind='runtime' AND wake.channel_origin_event_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM runs housekeeping_source WHERE housekeeping_source.id=wake.source_id)))
               AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
             ORDER BY wake.wake_at, wake.created_at, wake.id
             FOR UPDATE OF wake
@@ -1350,20 +1354,40 @@ internal static class ConversationWakeEndpoints
         return reason.Length == 0 ? null : reason;
     }
 
-    /// <summary>Deletes the timer if it has not fired (or been handed to a running turn); false when there is none to cancel.</summary>
+    /// <summary>
+    /// Deletes the timer if it has not fired (or been handed to a running turn); false when there is none to cancel. A timer
+    /// that still stood in the conversation's own scope leaves a passive notice in its place (a runtime wake: it starts no run
+    /// and reaches the next turn at its input, whatever channel event that turn answers), so the agent does not go on
+    /// believing it will be woken.
+    /// </summary>
     internal static async Task<bool> CancelPendingAsync(string connectionString, Guid ownerUserId, Guid conversationId, Guid wakeId,
         CancellationToken cancellationToken)
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            DELETE FROM conversation_wakes
-            WHERE id=@wake AND owner_user_id=@owner AND conversation_id=@conversation AND kind='timer'
-              AND delivered_at IS NULL AND steering_run_id IS NULL;
+        await using var command = new NpgsqlCommand($"""
+            WITH timer AS (
+                SELECT wake.id, wake.execution_scope_id, {ConversationWakeStore.UnsuppressedWakeSql} AS standing
+                FROM conversation_wakes wake
+                WHERE wake.id=@wake AND wake.owner_user_id=@owner AND wake.conversation_id=@conversation AND wake.kind='timer'
+                  AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+                FOR UPDATE OF wake),
+            cancelled AS (
+                DELETE FROM conversation_wakes cancelled_wake USING timer WHERE cancelled_wake.id=timer.id
+                RETURNING timer.id, timer.execution_scope_id, timer.standing),
+            noticed AS (
+                -- Its source is the timer's own id, which no run has: an ordinary scope's runtime notice that never wakes.
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,execution_scope_id,kind,source_id,content,wake_at)
+                SELECT gen_random_uuid(),@owner,@conversation,cancelled.execution_scope_id,'runtime',cancelled.id,@notice,clock_timestamp()
+                FROM cancelled JOIN execution_scopes scope ON scope.id=cancelled.execution_scope_id AND scope.kind='ordinary'
+                WHERE cancelled.standing
+                ON CONFLICT (kind,source_id) DO NOTHING)
+            SELECT count(*) FROM cancelled;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("wake", wakeId);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        command.Parameters.AddWithValue("notice", YieldUntilTool.CancelledContent(wakeId));
+        return await command.ExecuteScalarAsync(cancellationToken) is 1L;
     }
 
     private static async Task<IResult> ReadAsync(Guid conversationId, HttpContext context, IConfiguration configuration,

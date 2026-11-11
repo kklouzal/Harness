@@ -294,7 +294,7 @@ public sealed class CronDeliveryPostgreSqlTests
             await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET status='failed', last_error='The reply was older than the reply age limit.' WHERE source_cron_run_id=@run", ("run", first));
             Assert.True(await FinishedAsync());
             var failed = (await f.Store.GetAsync(f.Owner, job.Id, token))!.LastRun!;
-            Assert.Equal(("unavailable", "The channel message was not sent: The reply was older than the reply age limit."), (failed.Delivery, failed.DeliveryDetail));
+            Assert.Equal(("unavailable", "The channel message was not sent. The reply was older than the reply age limit."), (failed.Delivery, failed.DeliveryDetail));
 
             // The channel takes one scheduled message every five minutes: a result that ends sooner waits, and when a newer
             // one of the same job is waiting too, only the newest is posted.

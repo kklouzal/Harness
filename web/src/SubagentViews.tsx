@@ -2,7 +2,7 @@
 // read-only messages (TeamMessages.tsx), and the read-only transcript of a selected child conversation. The child's transcript has its own live state, read from the
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
 import { liveTailCompactions } from './compactionHistory.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
@@ -260,9 +260,11 @@ const historyProblem = (noun: string) => `The ${noun}’s full history could not
  * historyWindow.ts) is read only when that live window is partial, after a reconnect, or when the server invalidates it.
  */
 export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active,
-  subject = SUBAGENT_SUBJECT }: {
+  subject = SUBAGENT_SUBJECT, summary = null }: {
   /** Whose transcript this is, for its texts; a subagent's when omitted. */
   subject?: TranscriptSubject
+  /** Shown under the banner, above the transcript (Cron's list of runs). */
+  summary?: ReactNode
   conversationId: string
   /** From the parent's list or a lookup; a status of null is read from the child's own run. */
   details: { title: string; status: SubagentStatus | null; error: string | null; waiting: Pick<Subagent, 'parentHandle' | 'waitingFor'> | 'unknown'
@@ -630,6 +632,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
       ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
       title={details.title} />
+    {summary}
     {(question.problem ?? question.readProblem) && <div className="subagent-view-problem" role="alert"><p>{question.problem ?? question.readProblem}</p></div>}
     {view.problem && <div className="subagent-view-problem" role="status">
       <p>{view.problem}</p>

@@ -40,6 +40,8 @@ type AgentsWorkspaceProps = {
   controls: WorkspaceControls
   agents: Agent[]
   loadingAgents: boolean
+  /** The agent list failed to load: it is not empty, so nothing invites creating a first agent. */
+  agentsLoadFailed?: boolean
   agentMutations: RequestGuard
   /** Read for the deletion warning only while the view is shown. */
   conversations: Conversation[]
@@ -49,7 +51,7 @@ type AgentsWorkspaceProps = {
 
 /** Agent directory, creation and editing. Drafts survive switching views. */
 export const AgentsWorkspace = memo(function AgentsWorkspace({
-  active, controls, agents, loadingAgents, agentMutations, conversations, composerSession, pendingAttachmentWork,
+  active, controls, agents, loadingAgents, agentsLoadFailed = false, agentMutations, conversations, composerSession, pendingAttachmentWork,
 }: AgentsWorkspaceProps) {
   const {
     selectedAgentIdRef: chatAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents,
@@ -121,8 +123,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     : false
 
   useEffect(() => {
-    if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
-  }, [loadingAgents, agents.length])
+    if (!loadingAgents && !agentsLoadFailed && agents.length === 0) setCreateAgentOpen(true)
+  }, [loadingAgents, agentsLoadFailed, agents.length])
 
   async function createAgent(event: FormEvent) {
     event.preventDefault()
@@ -358,7 +360,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         </div>
         <div className={workspaceClasses.list} aria-busy={loadingAgents}>
           {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
-          {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">No agents yet. Use the create form above to add your first.</p>}
+          {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">{agentsLoadFailed ? 'The agent list could not be read.' : 'No agents yet. Use the create form above to add your first.'}</p>}
           {agents.map((agent) => (
             <button
               aria-current={agent.id === editingAgentId ? 'true' : undefined}
@@ -438,8 +440,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           </>
         ) : (
           <WorkspaceEmptyState
-            description={loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}
-            title={loadingAgents ? 'Loading agents…' : 'No agent selected'}
+            description={loadingAgents ? 'The editor will be ready shortly.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Select an agent or create a new one.'}
+            title={loadingAgents ? 'Loading agents…' : agentsLoadFailed ? 'Agents could not be loaded' : 'No agent selected'}
           />
         )}
       </WorkspaceContent>

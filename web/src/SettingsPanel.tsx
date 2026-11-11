@@ -100,7 +100,7 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
 
 function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { openProviderForm, openSettingsRegistry, openSettingsSection, providerFormMode, providerMutation,
-    providerPlugins, providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
+    providerPlugins, providers, providersLoading, providersReadFailed, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
   const newFeedback = useFeedbackShell()?.newCount ?? 0
   const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
@@ -137,7 +137,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
       </button>
       <div className="provider-rail-list settings-registry-list" aria-busy={providersLoading}>
       {providersLoading && <p className="muted" role="status">Loading providers…</p>}
-      {!providersLoading && providers.length === 0 && <p className="muted">No providers registered.</p>}
+      {!providersLoading && providers.length === 0 && <p className="muted">{providersReadFailed ? 'The provider list could not be read.' : 'No providers registered.'}</p>}
       {providers.map((provider, index) => (
         <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
           <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
@@ -501,13 +501,14 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
  * what". A provider's own page keeps its Set and Clear buttons for the same routes.
  */
 function ProviderRolesCard({ settings }: { settings: SettingsController }) {
-  const { mutateProvider, openProviderForm, providerMutation, providerPlugins, providers, providersLoading, unavailableDefaultRoles } = settings
+  const { mutateProvider, openProviderForm, providerMutation, providerPlugins, providers, providersLoading, providersReadFailed, unavailableDefaultRoles } = settings
   const plugin = (provider: ProviderRecord) => providerPlugins.find((item) => item.type === provider.type)
   return (
     <section aria-labelledby="provider-roles-title" className={`${workspaceClasses.surface} provider-roles`}>
       <WorkspaceSurfaceHeader description="Which provider does each job for this Harness. Conversations can still choose their own provider." meta="Providers" title="Default providers" titleId="provider-roles-title" />
       {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
-      {!providersLoading && providers.length === 0 && <div className="provider-roles-empty">
+      {!providersLoading && providers.length === 0 && providersReadFailed && <p className="muted">The provider list could not be read, so the roles cannot be shown.</p>}
+      {!providersLoading && providers.length === 0 && !providersReadFailed && <div className="provider-roles-empty">
         <p>No provider is registered yet. Add the model server this Harness should talk to; it becomes available for the roles below.</p>
         <button onClick={() => openProviderForm()} type="button">Add provider</button>
       </div>}

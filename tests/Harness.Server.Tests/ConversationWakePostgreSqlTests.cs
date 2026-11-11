@@ -687,6 +687,16 @@ public sealed class ConversationWakePostgreSqlTests
             Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
             Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
 
+            // The agent is told: a passive notice takes the timer's place. It starts no run, and the conversation's next turn
+            // takes it at its input, once.
+            var store = new ConversationWakeStore(configuration, wakeSignal);
+            Assert.Null(await store.PeekDueAsync(owner.Id, now.AddHours(2), token));
+            var claim = await ClaimAsync(connectionString, runId);
+            var notice = await store.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow.AddSeconds(5), token, passiveOnly: true);
+            Assert.NotNull(notice);
+            Assert.Contains(YieldUntilTool.CancelledContent(scheduled.WakeId), notice.Content, StringComparison.Ordinal);
+            Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow.AddSeconds(5), token, passiveOnly: true));
+
             Assert.Equal("Check it.", ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nWake reason\nReason: Check it.\n\nContinue."));
             Assert.Null(ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nNo reason line."));
         }
