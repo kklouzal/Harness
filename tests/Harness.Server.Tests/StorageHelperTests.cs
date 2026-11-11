@@ -745,6 +745,19 @@ public sealed class StorageHelperTests : IDisposable
         Assert.Contains("(errno 9)", failure.Message, StringComparison.Ordinal);
     }
 
+    // The errnos no local filesystem here returns from fchmod: EACCES (SMB STATUS_ACCESS_DENIED, NFS4ERR_ACCESS) and
+    // EOPNOTSUPP (NFS4ERR_ATTRNOTSUPP) answer "no modes"; EIO, ETIMEDOUT, ESTALE and EINVAL are failures.
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(13, true)]
+    [InlineData(95, true)]
+    [InlineData(5, false)]
+    [InlineData(110, false)]
+    [InlineData(116, false)]
+    [InlineData(22, false)]
+    public void CompatibilityModeProbeMapsOnlyRefusalErrnosToNoModes(int errno, bool refusal) =>
+        Assert.Equal(refusal, GitCompatibilityProbe.IsModeRefusal(new IOException("fchmod", errno)));
+
     [Fact]
     public void CompatibilityProbeRefusesAnUnwritableShare()
     {

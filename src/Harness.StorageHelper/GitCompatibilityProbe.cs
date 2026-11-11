@@ -128,12 +128,16 @@ internal static class GitCompatibilityProbe
     private static bool TrySetMode(SafeFileHandle file, uint mode)
     {
         try { Native.SetMode(file, mode); }
-        catch (IOException refused) when (refused.HResult is Native.ErrorNotPermitted or Native.ErrorAccessDenied or Native.ErrorNotSupported)
+        catch (IOException refused) when (IsModeRefusal(refused))
         {
             return false;
         }
         return true;
     }
+
+    /// <summary>A failed fchmod that answers "this share does not let modes be changed" (EPERM, EACCES, EOPNOTSUPP), as opposed to a failure.</summary>
+    internal static bool IsModeRefusal(IOException failure) =>
+        failure.HResult is Native.ErrorNotPermitted or Native.ErrorAccessDenied or Native.ErrorNotSupported;
 
     private static void Create(SafeFileHandle directory, string name, ReadOnlySpan<byte> content)
     {
