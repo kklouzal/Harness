@@ -68,6 +68,7 @@ export function MemoryWikiPanel({
   const refreshMaintenance = useCallback(() => setWikiMaintenanceRefresh((value) => value + 1), [setWikiMaintenanceRefresh])
   const attention = memoryAttentionCount(wikiMaintenance)
   const shownPageId = statusShown ? null : selectedWikiPage?.id ?? selectedWikiPageId
+  const noAgents = !loadingAgents && agents.length === 0
   return (
     <WorkspaceFrame
       labelledBy="memory-wiki-title"
@@ -101,7 +102,7 @@ export function MemoryWikiPanel({
           <nav aria-busy={wikiLoading} aria-label="Wiki topics" className="wiki-topic-navigator">
             <div className="wiki-topic-heading"><strong>{wikiQuery ? 'Search results' : 'Topics'}</strong><small>{wikiPages.length} {wikiPages.length === 1 ? 'page' : 'pages'}{wikiNext || wikiAfter ? ' on this page' : ''}</small></div>
             <div className={`${workspaceClasses.list} wiki-topic-list`}>
-              {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
+              {!selectedAgent && !loadingAgents && <p className="muted">{noAgents ? 'No agents yet.' : 'Select an agent to browse its Wiki.'}</p>}
               {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
               <WikiTopicTree pages={wikiPages} selected={shownPageId} select={selectPage} />
               {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more pages.' : wikiQuery ? 'No page matches this search.' : 'No Wiki pages yet.'}</p>}
@@ -151,7 +152,9 @@ export function MemoryWikiPanel({
           ? <WorkspaceEmptyState description="Pages appear when the agent is told to remember something, when you send a request from Memory status, or after Dreaming has reviewed its conversations." title="This agent has no Wiki pages yet">
             <button onClick={() => setStatusShown(true)} type="button">Open Memory status</button>
           </WorkspaceEmptyState>
-          : <WorkspaceEmptyState description={selectedAgent ? 'Choose a page from the list.' : 'Select an agent to read its Wiki.'} title="No wiki page selected" />)}
+          : <WorkspaceEmptyState
+            description={selectedAgent ? 'Choose a page from the list.' : loadingAgents ? 'The Wiki will be ready shortly.' : noAgents ? 'Each agent has its own Wiki. Create an agent in Agents first.' : 'Select an agent to read its Wiki.'}
+            title={selectedAgent ? 'No wiki page selected' : loadingAgents ? 'Loading agents…' : noAgents ? 'No agents yet' : 'No agent selected'} />)}
           </>}
       </WorkspaceContent>
     </WorkspaceFrame>
