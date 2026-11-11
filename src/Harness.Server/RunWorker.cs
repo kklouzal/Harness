@@ -4617,7 +4617,7 @@ internal sealed class RunWorker(
 
     // A job has a conversation of its own (cron_jobs.conversation_id), so its replies never appear where it was
     // created; without this the model promises a reminder "here" that the people there never see.
-    internal const string CronCreatedNote = "Each occurrence runs in a conversation of its own, shown in the Cron view; " +
+    internal const string CronCreatedNote = "The job's occurrences run in a conversation of the job's own, shown in the Cron view; " +
         "replies there do not appear in this conversation or its channel. Say so when confirming the schedule.";
 
     private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +

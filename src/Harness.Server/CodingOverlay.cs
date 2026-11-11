@@ -176,8 +176,10 @@ internal static class CodingOverlay
                         "get a Switch to Build control; the Plan/Build toggle and /build also switch).\n");
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
-                .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
-                .Append("git_checkpoint and git_sync. A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
+                // A member sharing its parent's worktree has git_inspect only; the notice names no tool it may lack.
+                .Append("This conversation is now in Build mode: you may change files")
+                .Append(member ? " and run commands with write access" : ", run commands with write access and use git_checkpoint and git_sync")
+                .Append(". A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
                 .Append(".\n");
         if (fork is not null)
         {

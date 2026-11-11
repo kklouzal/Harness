@@ -247,6 +247,11 @@ public sealed class CodingContractTests
         Assert.StartsWith("[Harness coding notice: Plan mode]", plan);
         Assert.Contains(CodingOverlay.PlanPath(Conversation), plan);
         Assert.StartsWith("[Harness coding notice: Build mode]", CodingOverlay.FrameContent(CodingMode.Build, "plan", Conversation, []));
+        // The root is told about its git tools; a member, which may have git_inspect only, is told about no tool it may lack.
+        Assert.Contains("use git_checkpoint and git_sync", CodingOverlay.FrameContent(CodingMode.Build, "plan", Conversation, []));
+        var memberBuild = CodingOverlay.FrameContent(CodingMode.Build, "plan", Conversation, [], null, true)!;
+        Assert.Contains("you may change files and run commands with write access. A plan", memberBuild);
+        Assert.DoesNotContain("git_", memberBuild);
         var note = CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation,
             [new(Guid.NewGuid(), 4, "turn", new DateTime(2026, 10, 26, 12, 0, 0, DateTimeKind.Utc), 3)])!;
         Assert.StartsWith("[Harness coding notice]\nThe user restored this conversation's files to checkpoint 4 (turn, 2026-10-26 12:00:00Z): 3 file(s)", note);
