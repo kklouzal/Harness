@@ -973,6 +973,9 @@ try {
     // Disable takes both actions away again.
     await page.keyboard.press('Enter')
     await card.getByText('Enabled in this browser').waitFor()
+    // Enable hands focus on a frame after its buttons appear. A press before that starts a request under the hand-off,
+    // which then finds every button disabled and settles on the card: no person presses within that frame.
+    await focusOn(page, 'Send test notification')
     await press(card.getByRole('button', { name: 'Disable desktop notifications' }))
     await card.getByText('Desktop notifications disabled for this browser.').waitFor()
     await focusOn(page, 'Enable desktop notifications')
