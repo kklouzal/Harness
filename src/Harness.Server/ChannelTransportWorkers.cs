@@ -1066,7 +1066,15 @@ internal sealed class ChannelInboxWorker(
                         && !ChannelAddressedTurns.Addresses(receipt, agentName, botId)
                         && !await HasPendingQuestionAsync(connection, transaction, receipt.OwnerUserId, conversationId, cancellationToken)
                     : !ChannelAgentNameMatcher.IsPresent(receipt.Content!, agentName))
+            {
+                // The skipped text message belongs to this conversation only (ChannelAddressedTurns.StampAsync).
+                if (addressedOnly)
+                {
+                    await ChannelAddressedTurns.StampAsync(connection, transaction, receipt.Id, conversationId, cancellationToken);
+                    await transaction.CommitAsync(cancellationToken);
+                }
                 return new(ConversationTurnAdmissionStatus.AgentNameNotPresent);
+            }
         }
         // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
         // none of which voice ingress produces) may join or replace other voice turns.

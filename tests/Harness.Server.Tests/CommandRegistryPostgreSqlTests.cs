@@ -23,6 +23,17 @@ public sealed partial class ChannelTransportPostgreSqlTests
     // Managed exec (no sidecar) in an owned workspace root, the fixture policy and a
     // model catalog of test-model and alternate-model.
     private static volatile ConversationCompactionOutcome CompactionOutcome = new("not_needed", "Nothing to do.");
+    private static volatile Func<Task<ConversationCompactionOutcome>> CompactionWork = () => Task.FromResult(CompactionOutcome);
+    private static readonly CompactionWaitClock CompactionClock = new();
+
+    /// <summary>The system clock, except that the channel /compact wait elapses at once while <see cref="Elapsed"/> is set.</summary>
+    private sealed class CompactionWaitClock : TimeProvider
+    {
+        internal volatile bool Elapsed;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            base.CreateTimer(callback, state, Elapsed && dueTime == BuiltInCommands.ChannelCompactionWait ? TimeSpan.Zero : dueTime, period);
+    }
 
     private static DatabaseApplicationFactory CommandFactory(string connectionString, CurrentUser owner, string root) =>
         new(connectionString, owner, root, services =>
@@ -34,7 +45,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             // A manual compaction that ends as the test says (not started, as in every other test, until a test starts it).
             services.RemoveAll<ManualConversationCompactionService>();
             services.AddSingleton(new ManualConversationCompactionService(
-                (_, _, _, _) => Task.FromResult(CompactionOutcome), NullLogger.Instance));
+                (_, _, _, _) => CompactionWork(), NullLogger.Instance));
+            // The test clock for /compact's wait: only that timer can be made to fire at once.
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(CompactionClock);
             services.RemoveAll<CommandInterpolationRunner>();
             services.AddSingleton(sp => new CommandInterpolationRunner(
                 new TestOwnerRuntimes(new InProcessExecRuntime(root => sp.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(root.OwnerUserId, root.AgentId))),
@@ -620,6 +634,54 @@ public sealed partial class ChannelTransportPostgreSqlTests
                         // The supervisor frees the conversation's admission after observing the result.
                         for (var attempt = 0; attempt < 500 && compaction.Operation(owner.Id, conversation.Id) is not null; attempt++)
                             await Task.Delay(10);
+                    }
+
+                    // One that outlasts the wait (the clock says 90 seconds passed): the reply says it is still running.
+                    var unfinished = new TaskCompletionSource<ConversationCompactionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    CompactionWork = () => unfinished.Task;
+                    CompactionClock.Elapsed = true;
+                    try
+                    {
+                        var slow = await ProcessAsync(Command("compact-slow", "compact"));
+                        Assert.Equal("command_compaction_started", await Disposition(slow.Id));
+                        Assert.Equal("Compacting older conversation history; it is taking a while. New messages wait until it is done, and /status shows when that is.",
+                            await Response(slow.Id));
+                    }
+                    finally
+                    {
+                        CompactionClock.Elapsed = false;
+                        unfinished.SetResult(new("not_needed", "Done late."));
+                        CompactionWork = () => Task.FromResult(CompactionOutcome);
+                    }
+                    for (var attempt = 0; attempt < 500 && compaction.Operation(owner.Id, conversation.Id) is not null; attempt++)
+                        await Task.Delay(10);
+
+                    // While a compaction is pending, /status says so (new messages wait for it).
+                    var pending = Guid.NewGuid();
+                    await using (var seed = new NpgsqlConnection(connectionString))
+                    {
+                        await seed.OpenAsync();
+                        await using var insert = new NpgsqlCommand("""
+                            INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
+                                    cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model,
+                                    provider_id, provider_name, provider_type, provider_model, provider_request_timeout_seconds)
+                                SELECT @id, c.owner_user_id, c.id, 'pending', 'ordinary_turn', gen_random_uuid(), clock_timestamp(), 1, 0,
+                                    repeat('a', 64), p.model, p.id, p.name, p.type, p.model, 60
+                                FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation AND c.owner_user_id=@owner;
+                            """, seed);
+                        insert.Parameters.AddWithValue("id", pending);
+                        insert.Parameters.AddWithValue("owner", owner.Id);
+                        insert.Parameters.AddWithValue("conversation", conversation.Id);
+                        await insert.ExecuteNonQueryAsync();
+                    }
+                    Assert.EndsWith("\nRun: idle\nCompaction: summarizing older history; new messages wait until it is done",
+                        await Response((await ProcessAsync(Command("status-compacting", "status"))).Id), StringComparison.Ordinal);
+                    await using (var seed = new NpgsqlConnection(connectionString))
+                    {
+                        await seed.OpenAsync();
+                        await using var remove = new NpgsqlCommand("DELETE FROM conversation_compactions WHERE id=@id", seed);
+                        remove.Parameters.AddWithValue("id", pending);
+                        await remove.ExecuteNonQueryAsync();
                     }
                 }
                 finally { await compaction.StopAsync(CancellationToken.None); }

@@ -78,14 +78,33 @@ internal static class ChannelAddressedTurns
         command.Parameters.AddWithValue("binding", bindingId);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) && !reader.GetBoolean(2)
-            && !Addresses(receipt, reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+        bool skip;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            skip = await reader.ReadAsync(cancellationToken) && !reader.GetBoolean(2)
+                && !Addresses(receipt, reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
+        if (skip) await StampAsync(ownerDb.Connection, null, receipt.Id, conversationId, cancellationToken);
+        return skip;
     }
 
     private static bool SameNativeId(string left, string right) =>
         string.Equals(left.Replace("-", "", StringComparison.Ordinal), right.Replace("-", "", StringComparison.Ordinal),
             StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Stamps the claimed event with the conversation it is being skipped for, before it is recorded as unaddressed.
+    /// Context is carried only within that conversation, so nothing a binding heard reaches the conversation that
+    /// replaces it (Start fresh, /new, a changed agent or project, a re-created binding): a skipped event without the
+    /// stamp is never carried.
+    /// </summary>
+    internal static async Task StampAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction, Guid eventId, Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "UPDATE channel_inbound_events SET conversation_id=@conversation WHERE id=@id AND status='processing'", connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("id", eventId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
 
     internal sealed record Skipped(Guid EventId, string NativeUserId, string Label, string Content);
 
@@ -93,7 +112,7 @@ internal static class ChannelAddressedTurns
     internal sealed record Context(IReadOnlyList<Skipped> Messages, int Omitted);
 
     /// <summary>
-    /// The unaddressed messages of this binding and thread since the conversation was started fresh (and within
+    /// The unaddressed messages that were skipped for this conversation of the binding (StampAsync; and within
     /// <see cref="MaxContextAge"/>) that no turn has carried yet, or that this event carried before (a re-admission
     /// after an edit). Only messages of allowed users were ever recorded as unaddressed.
     /// </summary>
@@ -122,8 +141,7 @@ internal static class ChannelAddressedTurns
               AND e.native_thread_id IS NOT DISTINCT FROM @thread
               AND e.created_at < @head
               AND e.created_at >= @head - @age
-              AND e.created_at >= COALESCE((SELECT max(r.created_at) FROM channel_conversation_rotations r
-                  WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation), '-infinity'::timestamp with time zone)
+              AND e.conversation_id=@conversation
             ORDER BY e.created_at DESC, e.id DESC
             LIMIT {MaxContextMessages};
             """, connection, transaction);
@@ -177,8 +195,7 @@ internal static class ChannelAddressedTurns
               AND e.native_thread_id IS NOT DISTINCT FROM @thread
               AND e.created_at < @head
               AND e.created_at >= @head - @age
-              AND e.created_at >= COALESCE((SELECT max(r.created_at) FROM channel_conversation_rotations r
-                  WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation), '-infinity'::timestamp with time zone);
+              AND e.conversation_id=@conversation;
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("binding", bindingId);

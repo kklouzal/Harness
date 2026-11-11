@@ -24,7 +24,7 @@ public sealed class CommandRegistryTests : IDisposable
         new(Configuration, modules, new CommandTemplateCatalog(null!, null!, null!));
 
     private static BuiltInCommands BuiltIns() =>
-        new(Configuration, null!, null!, null!, null!, null!, null!, null!);
+        new(Configuration, null!, null!, null!, null!, null!, null!, null!, TimeProvider.System);
 
     private sealed class Module(params CommandDefinition[] commands) : ICommandModule
     {

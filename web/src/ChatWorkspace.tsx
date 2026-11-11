@@ -325,7 +325,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
   // Bindings are an Administrator's (the same role that gets openProjectRules); nobody else has channel conversations.
-  const channelConversations = useChannelConversations(active && openProjectRules !== null, api)
+  const conversationListSignal = useMemo(() => conversations.map((conversation) => conversation.id).join(','), [conversations])
+  const channelConversations = useChannelConversations(active && openProjectRules !== null, conversationListSignal, api)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)

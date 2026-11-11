@@ -107,6 +107,32 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.True(System.Text.Encoding.UTF8.GetByteCount(bounded) < ChannelAddressedTurns.MaxContextBytes + 1024);
                 Assert.Equal(0L, await ScalarAsync<long>(connectionString,
                     "SELECT count(*) FROM channel_inbound_events WHERE owner_user_id=@id AND disposition='agent_name_not_present' AND context_event_id IS NULL", owner.Id));
+                // Every skipped message is stamped with the conversation it was skipped for.
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_inbound_events WHERE owner_user_id=@id AND disposition='agent_name_not_present' AND conversation_id IS NULL", owner.Id));
+
+                // The binding's conversation is replaced (here as an agent change does it: another agent and conversation,
+                // no rotation record). What was said for the old conversation never reaches the new one.
+                await SendAsync(Envelope("before-change", "allowed", "the old agent heard this"));
+                var replacement = await PostgresTestSupport.CreateConversation(client);
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var change = new NpgsqlCommand("""
+                        UPDATE agents SET name='Nova Two' WHERE id=@agent;
+                        UPDATE channel_bindings SET agent_id=@agent, conversation_id=@conversation WHERE id=@binding;
+                        """, connection);
+                    change.Parameters.AddWithValue("agent", replacement.AgentId);
+                    change.Parameters.AddWithValue("conversation", replacement.Id);
+                    change.Parameters.AddWithValue("binding", bindingId);
+                    await change.ExecuteNonQueryAsync();
+                }
+                await SendAsync(Envelope("after-change", "other", "the new agent may see this"));
+                var afterChange = await SendAsync(Envelope("to-new-agent", "allowed", "Nova Two, hello"));
+                Assert.Equal(ChannelAddressedTurns.Header + "]\n[user: other]: the new agent may see this\n" + ChannelAddressedTurns.Footer
+                    + "\n\n[user: allowed]: Nova Two, hello", await UserMessage(afterChange.Id));
+                Assert.Equal(1L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_inbound_events WHERE owner_user_id=@id AND native_message_id='before-change' AND context_event_id IS NULL", owner.Id));
             }
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
