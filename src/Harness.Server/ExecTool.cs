@@ -574,14 +574,12 @@ internal static class ExecTool
         return value;
     }
 
+    // The TZ commands get: the instance's zone (InstanceTimeZone: the variable when set, else this process's own zone),
+    // or the execution image's default when that zone has no name to give them.
     internal static string ConfiguredTimeZone()
     {
-        var value = Environment.GetEnvironmentVariable(TimeZoneEnvironmentVariable);
-        if (string.IsNullOrEmpty(value)) value = DefaultTimeZone;
-        if (value.Length > 128 || value.Split('/').Any(segment =>
-                segment.Length == 0 || segment is "." or ".." || segment.Any(character =>
-                    !char.IsAsciiLetterOrDigit(character) && character is not ('_' or '-' or '+' or '.'))))
-            throw new InvalidOperationException("Configured execution time zone is invalid.");
+        var value = InstanceTimeZone.Resolve(Environment.GetEnvironmentVariable(TimeZoneEnvironmentVariable), TimeZoneInfo.Local,
+            ServerTimeZoneName.InstalledLinkTable, id => File.Exists(Path.Combine("/usr/share/zoneinfo", id))).Id ?? DefaultTimeZone;
         if (!File.Exists(Path.Combine("/usr/share/zoneinfo", value)))
             throw new InvalidOperationException("Configured execution time zone is unavailable.");
         return value;

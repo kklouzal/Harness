@@ -112,4 +112,17 @@ public sealed class YieldUntilToolTests
         Assert.False(ConversationWakeStore.FitsActiveUserMessage(
             ConversationWakeStore.MaximumMessageBytes - additionBytes + 1L, content));
     }
+
+    // The reply the user reads names the wake time in the instance's zone (as the status snapshot does) and the exact UTC instant.
+    [Theory]
+    [InlineData("America/Phoenix", "2026-11-11T05:30:00Z", "Paused until 2026-11-10 22:30 MST (2026-11-11T05:30:00Z). ")]
+    [InlineData("Europe/London", "2026-07-01T08:00:30Z", "Paused until 2026-07-01 09:00 BST (2026-07-01T08:00:30Z). ")]
+    [InlineData("Europe/London", "2026-12-01T08:00:00Z", "Paused until 2026-12-01 08:00 GMT (2026-12-01T08:00:00Z). ")]
+    [InlineData("Etc/UTC", "2026-12-01T08:00:00Z", "Paused until 2026-12-01 08:00 UTC (2026-12-01T08:00:00Z). ")]
+    public void TheVisibleReplyGivesTheWakeTimeInTheInstanceZoneAndInUtc(string zone, string wakeAt, string opening)
+    {
+        var instant = DateTime.Parse(wakeAt, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.RoundtripKind);
+        Assert.Equal(opening + "Harness will wake this conversation then.\n\nReason: Check the rollout.",
+            YieldUntilTool.AssistantContent(instant, "Check the rollout.", zone));
+    }
 }

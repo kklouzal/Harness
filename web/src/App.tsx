@@ -85,6 +85,7 @@ import {
   type RequestGuard,
 } from './appState.ts'
 import { AgentsWorkspace } from './AgentsWorkspace.tsx'
+import { isRecord } from './jsonValues.ts'
 import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
 import { MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
 import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
@@ -207,6 +208,9 @@ export function App({ session }: { session: AccountSession }) {
   const [attentionRevision, setAttentionRevision] = useState(0)
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
+  // The scheduled job whose run history Cron should show (showCronRunHistory).
+  const [cronHistory, setCronHistory] = useState<{ jobId: string; token: number } | null>(null)
+  const clearCronHistory = useCallback(() => setCronHistory(null), [])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   // Settings manages the shared catalog in full; every section consumes the visible union above.
   const [sharedProviders, setSharedProviders] = useState<ProviderRecord[]>([])
@@ -666,6 +670,12 @@ export function App({ session }: { session: AccountSession }) {
           conversationListGenerationRef.current,
         )
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
+        // A scheduled job's conversation is never in this list (Cron shows it): a notification or Needs input entry
+        // naming one leads to that job's run history.
+        const unlisted = [matchingPendingLoad ? pendingRequest?.conversationId : null,
+          initialNotificationRouteRef.current?.agentId === agentId ? initialNotificationRouteRef.current.conversationId : null]
+          .find((id) => id && !items.some((conversation) => conversation.id === id))
+        if (unlisted) showCronRunHistory(agentId, unlisted)
         // A subagent child is shown inside its parent (subagentNavigation), in the parent's mode.
         const shown = (conversation: Conversation | undefined) => conversation ? subagentNavigation(items, conversation) : null
         const routed = route ? shown(items.find((conversation) => conversation.id === route.conversationId)) : null
@@ -698,8 +708,9 @@ export function App({ session }: { session: AccountSession }) {
           showTarget(target)
         } else if (restoredTarget) {
           showTarget(restoredTarget)
-        } else if (!matchingPendingLoad) {
-          // An agent change without a target returns to where this agent last was.
+        } else if (!matchingPendingLoad || unlisted) {
+          // An agent change without a target returns to where this agent last was; so does a target that is not a Chat
+          // conversation (a scheduled job's, which Cron shows), instead of leaving Chat empty.
           setSelectedConversationId(rememberedConversationId(agentPlacesRef.current[agentId], items, chatModeRef.current)
             ?? defaultModeConversationId(items, chatModeRef.current))
         }
@@ -799,6 +810,16 @@ export function App({ session }: { session: AccountSession }) {
     setActiveView('chat')
     if (agentId === selectedAgentId) setConversationListRevision((current) => current + 1)
     else setSelectedAgentId(agentId)
+  }
+
+  function showCronRunHistory(agentId: string, conversationId: string) {
+    api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`).then((value) => {
+      const job = Array.isArray(value) ? value.find((item) => isRecord(item) && item.conversationId === conversationId) : null
+      if (!isRecord(job) || typeof job.id !== 'string' || selectedAgentIdRef.current !== agentId) return
+      if (initialNotificationRouteRef.current?.conversationId === conversationId) initialNotificationRouteRef.current = null
+      setCronHistory({ jobId: job.id, token: Date.now() })
+      setActiveView('cron')
+    }).catch(() => { /* Not a scheduled job's conversation, or unreadable: Chat stays as it is. */ })
   }
 
   function openChannelConversation(agentId: string, conversationId: string) {
@@ -1001,6 +1022,8 @@ export function App({ session }: { session: AccountSession }) {
               providerPlugins={providerPlugins}
               providers={providers}
               request={api}
+              onHistoryShown={clearCronHistory}
+              showHistory={cronHistory}
             />
           </LazyView>
         ),

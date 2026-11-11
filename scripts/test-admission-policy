@@ -141,6 +141,12 @@ expect denied "a host path outside the owner's leaves" "$(variant owner-pod.json
 expect denied "host networking" "$(variant owner-pod.json '.spec.hostNetwork = true')"
 expect denied "an exec container running as root" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .securityContext.runAsUser) = 0')"
 expect denied "an owner Pod without the network-policy label" "$(variant owner-pod.json 'del(.metadata.labels["app.kubernetes.io/managed-by"])')"
+# The instance's time zone, named on the execution container only when it is not the image's default (OwnerPodTemplate).
+zone() { variant owner-pod.json "(.spec.containers[] | select(.name==\"$1\") .env) += [{\"name\":\"HARNESS_EXEC_TIME_ZONE\",\"value\":\"$2\"}]"; }
+expect admitted "the instance time zone on the execution container" "$(zone exec Europe/Berlin)"
+expect denied "a time zone that is a path" "$(zone exec /etc/localtime)"
+expect denied "a time zone on the native worker" "$(zone native Europe/Berlin)"
+expect denied "any other variable on the execution container" "$(variant owner-pod.json '(.spec.containers[] | select(.name=="exec") .env) += [{"name":"LD_PRELOAD","value":"x"}]')"
 expect denied "another node" "$(variant owner-pod.json '.spec.nodeSelector["kubernetes.io/hostname"] = "elsewhere"')"
 [[ $failures -eq 0 ]] || die "$failures admission case(s) did not match"
 echo "passed"

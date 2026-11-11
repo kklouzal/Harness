@@ -11,6 +11,8 @@ internal static class ServerTimeZoneName
         Links(Path.Combine(Environment.GetEnvironmentVariable("TZDIR") is { Length: > 0 } directory
             ? directory : "/usr/share/zoneinfo", "tzdata.zi")));
 
+    internal static IReadOnlyDictionary<string, string> InstalledLinkTable => InstalledLinks.Value;
+
     internal static string Describe(TimeZoneInfo zone, DateTime instantUtc) =>
         Describe(zone, instantUtc, InstalledLinks.Value);
 

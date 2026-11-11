@@ -6,6 +6,9 @@ import { subagentStatusLabel, type Subagent } from './subagents.ts'
 export type SubagentLinks = {
   resolve: (selector: { toolExecutionId: string } | { subagentIds: string[] }) => Promise<Subagent[]>
   open: (subagent: Subagent) => void
+  /** Shows the team's board and messages; null while the team list (which has that tab) is on the page. Once every member
+   * has retired the list is gone, and these links are the way back to what the team wrote. */
+  showTeam: (() => void) | null
 }
 
 type LinkState =
@@ -42,6 +45,7 @@ export function SubagentLink({ label, links, selector }: {
     <div className="subagent-link">
       {state.kind !== 'choices' && <button className="secondary-button" disabled={state.kind === 'loading'} onClick={resolve} type="button">
         {state.kind === 'loading' ? 'Opening…' : label}</button>}
+      {state.kind !== 'choices' && links.showTeam && <button className="secondary-button" onClick={links.showTeam} type="button">Team messages</button>}
       {state.kind === 'choices' && <ul aria-label={label} ref={choices}>
         {state.items.map(item => <li key={item.id}>
           <button className="secondary-button" onClick={() => links.open(item)} type="button">

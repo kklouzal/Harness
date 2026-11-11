@@ -163,6 +163,15 @@ public sealed partial class SubagentStoreTests
             Assert.Equal(branch.BranchName, receipt.GetProperty("branch").GetString());
             Assert.Equal(parent.BranchName, branch.BaseBranch);
             Assert.Equal(f.Parent.ConversationId, branch.SourceConversationId);
+            // The conversation snapshot's coding section names the same base as GET .../coding: the parent's branch for
+            // the member, the default branch for the parent.
+            await using (var connection = await f.Open())
+            await using (var transaction = await connection.BeginTransactionAsync(f.Token))
+            {
+                Assert.Equal(parent.BranchName, (await CodingStateSnapshot.ReadAsync(connection, transaction, f.Parent.OwnerUserId, member.Conversation, f.Token))!.Base);
+                Assert.Equal(parent.BaseBranch, (await CodingStateSnapshot.ReadAsync(connection, transaction, f.Parent.OwnerUserId, f.Parent.ConversationId, f.Token))!.Base);
+                Assert.NotEqual(parent.BranchName, parent.BaseBranch);
+            }
             Assert.Equal("worktree", await f.Scalar("SELECT isolation FROM team_members WHERE conversation_id=@c", ("c", member.Conversation)));
             // The snapshot carries the parent's uncommitted files; the parent's branch did not move.
             Assert.Equal("uncommitted parent work\n", await rig.File(member.Conversation, "draft.txt"));

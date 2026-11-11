@@ -3120,6 +3120,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 
+        await SubagentStore.MarkUserStoppedAsync(connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
         RunResponse response;
         await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {

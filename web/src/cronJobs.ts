@@ -1,4 +1,4 @@
-import { hasServerText, isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isUuid } from './jsonValues.ts'
 import { decodeNodeAssignment, type NodeAssignment } from './nodes.ts'
 
 const CRON_MINIMUM_SECONDS = 60
@@ -38,6 +38,14 @@ export type CronJob = Partial<NodeAssignment> & {
   selectedModel: string
   reasoningEffort: string | null
   lastRun: CronRun | null
+  /** The job's private conversation: every occurrence's transcript (the Cron view's run history). */
+  conversationId?: string
+  /** Why the scheduler holds this job's occurrences: its provider is disabled or no longer used for chat. */
+  held?: 'provider' | null
+  /** A one-shot job whose single occurrence was already admitted: it has no next run and is removed once its work settles. */
+  oneShotAdmitted?: boolean
+  /** The instance's IANA time zone (the agent's own clock: its status snapshot and commands); null when it has no name. */
+  instanceTimeZone?: string | null
 }
 
 /** The owned create endpoint supplies this exact relative resource Location.
@@ -60,7 +68,11 @@ export function decodeCronJob(value: unknown, agentId: string, expectedId?: stri
       || !integer(value.revision, 0, Number.MAX_SAFE_INTEGER)
       || !timestamp(value.nextRunAt) || !timestamp(value.createdAt) || !timestamp(value.updatedAt)
       || !text(value.providerId, 100) || !text(value.providerName, 100) || !text(value.selectedModel, 500)
-      || !(value.reasoningEffort === null || text(value.reasoningEffort, 100)))
+      || !(value.reasoningEffort === null || text(value.reasoningEffort, 100))
+      || !(value.conversationId === undefined || isUuid(value.conversationId))
+      || !(value.held === undefined || value.held === null || value.held === 'provider')
+      || !(value.oneShotAdmitted === undefined || typeof value.oneShotAdmitted === 'boolean')
+      || !(value.instanceTimeZone === undefined || value.instanceTimeZone === null || text(value.instanceTimeZone, 128)))
     throw new Error('Scheduled job data is invalid, stale, or belongs to another agent. Refresh the job list.')
   if (expectedRevision !== undefined && value.revision !== expectedRevision)
     throw new Error('Scheduled job changed after this write. Review the current server revision before saving this draft.')
@@ -147,11 +159,18 @@ export function cronJobIsActive(job: CronJob): boolean {
   return job.lastRun?.status === 'queued' || job.lastRun?.status === 'running'
 }
 
+/** Whether the list should be read again soon: a run is queued or running, or an occurrence is about to be admitted. */
+export function cronJobIsSettling(job: CronJob): boolean {
+  return cronJobIsActive(job) || (job.pending && job.held !== 'provider')
+}
+
 export function cronJobStatus(job: CronJob): string {
   if (job.lastRun?.status === 'running' && job.lastRun.timedOutAt) return 'Stopping timed-out run'
   if (job.lastRun?.status === 'running' && job.lastRun.cancellationRequestedAt) return 'Cancelling'
   if (job.lastRun?.status === 'running') return 'Running'
   if (job.lastRun?.status === 'queued') return 'Queued'
+  // Nothing runs while the provider cannot serve the job; said before the last run's outcome, which no longer repeats.
+  if (job.held === 'provider' && !job.oneShotAdmitted) return 'On hold: provider unavailable'
   if (job.pending) return 'One run waiting'
   if (job.lastRun?.timedOutAt) return 'Last run timed out'
   if (job.lastRun) return `Last run ${job.lastRun.status}`
@@ -161,4 +180,73 @@ export function cronJobStatus(job: CronJob): string {
 export function cronPromptPreview(prompt: string, maximum = 90): string {
   const compact = prompt.trim().replace(/\s+/g, ' ')
   return compact.length <= maximum ? compact : `${compact.slice(0, maximum - 1)}…`
+}
+
+/** A schedule time as the viewer's browser shows it, with its time zone named: "Nov 11, 2026, 9:00 AM MST". */
+export function formatCronTime(value: string, locale?: string, timeZone?: string): string {
+  return new Date(value).toLocaleString(locale, {
+    year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
+    ...(timeZone ? { timeZone } : {}),
+  })
+}
+
+/**
+ * When the job runs next, as the header says it: nothing more for a one-shot whose occurrence was admitted, on hold
+ * while its provider cannot serve it, otherwise the stored next run (an occurrence already waiting runs first).
+ */
+export function cronNextRunText(job: CronJob, format: (value: string) => string = formatCronTime): string {
+  if (job.oneShotAdmitted) return 'No further runs: this one-shot job is removed once its work settles'
+  const next = `Next run ${format(job.nextRunAt)}`
+  if (job.held === 'provider') return `On hold until its provider is available · ${next.replace('Next run', 'scheduled')}`
+  return job.pending ? `${next} · one occurrence waiting` : next
+}
+
+/** A datetime-local input's value ("2026-11-11T09:00") for an instant, in the browser's time zone. */
+export function localDateTimeInputValue(value: string | Date): string {
+  const date = typeof value === 'string' ? new Date(value) : value
+  const pad = (part: number) => String(part).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * The next-run field: empty keeps the server's rule (one cadence from now, or the current next run); otherwise a local
+ * date and time that must be in the future and within the longest cadence.
+ */
+export function validateCronNextRun(value: string, now: number): { instant: string | null; error: string | null } {
+  if (value === '') return { instant: null, error: null }
+  const time = new Date(value).getTime()
+  if (!Number.isFinite(time)) return { instant: null, error: 'Next run must be a date and time.' }
+  if (time <= now) return { instant: null, error: 'Next run must be in the future.' }
+  if (time > now + CRON_MAXIMUM_INTERVAL_SECONDS * 1_000) return { instant: null, error: 'Next run must be within 365 days.' }
+  return { instant: new Date(time).toISOString(), error: null }
+}
+
+/**
+ * A job's schedule for its list row: cadence and next run (or why there is none), then its context mode. The row's
+ * first line is its status (cronJobStatus), so a job on hold or running names no next run here.
+ */
+export function cronScheduleSummary(job: CronJob, formatNext: (value: string) => string): string {
+  const next = job.oneShotAdmitted ? 'no further runs'
+    : job.held === 'provider' || cronJobIsActive(job) ? null : `next ${formatNext(job.nextRunAt)}`
+  const cadence = job.oneShot ? 'One-shot' : `Every ${formatCronDuration(job.intervalSeconds)}`
+  return [cadence, next, job.isolated ? 'isolated' : 'continuous'].filter(Boolean).join(' · ')
+}
+
+/**
+ * A schedule time for the viewer, and in the instance's zone too when the browser is in another one (the agent reads
+ * its clock there): "Nov 11, 2026, 5:00 PM GMT+1 (9:00 AM MST for the agent)". An unknown or invalid instance zone adds nothing.
+ */
+export function formatCronTimeWithInstance(value: string, instanceTimeZone: string | null | undefined, locale?: string, timeZone?: string): string {
+  const shown = formatCronTime(value, locale, timeZone)
+  if (!instanceTimeZone) return shown
+  try {
+    const there = formatCronTime(value, locale, instanceTimeZone)
+    if (there === shown) return shown
+    const time = new Date(value).toLocaleString(locale, { hour: 'numeric', minute: '2-digit', timeZoneName: 'short', timeZone: instanceTimeZone })
+    const sameDay = new Date(value).toLocaleDateString('en-CA', { timeZone: instanceTimeZone })
+      === new Date(value).toLocaleDateString('en-CA', timeZone ? { timeZone } : {})
+    return `${shown} (${sameDay ? time : there} for the agent)`
+  } catch {
+    return shown
+  }
 }

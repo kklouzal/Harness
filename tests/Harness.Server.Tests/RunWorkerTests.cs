@@ -5389,8 +5389,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T12:01:30.000Z. Harness will wake this conversation then.\n\n" +
-                    "Reason: Check the rollout health.",
+                    // In the instance zone of this host (the format is YieldUntilToolTests's).
+                    YieldUntilTool.AssistantContent(new DateTime(2026, 9, 2, 12, 1, 30, DateTimeKind.Utc), "Check the rollout health.", InstanceTimeZone.Current),
                     state.Messages[^1]);
 
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -5589,8 +5589,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T14:05:00.000Z. Harness will wake this conversation then.\n\n" +
-                    "Reason: Recheck the canary.",
+                    // In the instance zone of this host (the format is YieldUntilToolTests's).
+                    YieldUntilTool.AssistantContent(new DateTime(2026, 9, 2, 14, 5, 0, DateTimeKind.Utc), "Recheck the canary.", InstanceTimeZone.Current),
                     state.Messages[^1]);
                 var execution = Assert.Single(
                     await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));

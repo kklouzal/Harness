@@ -9,6 +9,7 @@ internal static class CronJobEndpoints
         app.MapPut("/api/cron-jobs/{jobId:guid}", UpdateAsync);
         app.MapDelete("/api/cron-jobs/{jobId:guid}", DeleteAsync);
         app.MapPost("/api/cron-jobs/{jobId:guid}/cancel", CancelAsync);
+        app.MapPost("/api/cron-jobs/{jobId:guid}/run", RunNowAsync);
     }
 
     private static async Task<IResult> ListAsync(
@@ -49,6 +50,12 @@ internal static class CronJobEndpoints
         public CronRunRecord? LastRun => job.LastRun;
         public Guid? NodeId => job.NodeId;
         public NodeSummary Node => node;
+        public Guid ConversationId => job.ConversationId;
+        public string? Held => job.Held;
+        public bool OneShotAdmitted => job.OneShotAdmitted;
+        // The instance's time zone (the agent's status snapshot and commands use it), named when it has an IANA name, so the
+        // Cron view can show a schedule time there too when the browser is in another zone.
+        public string? InstanceTimeZone => global::InstanceTimeZone.Current.Id;
     }
 
     private static async Task<IResult> CreateAsync(
@@ -68,12 +75,14 @@ internal static class CronJobEndpoints
             request, providerRegistry, providerAdapters, providerPlugins,
             currentIdentity.User.Id, cancellationToken);
         if (validation.Error is not null) return validation.Error;
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        if (!TryNextRunAt(request.NextRunAt, now, out var nextRunAt, out var nextRunError)) return nextRunError!;
         if (request.NodeId.Set && await nodes.ValidateSelectionAsync(currentIdentity.User.Id, request.NodeId.Id, null, cancellationToken) is { } nodeRefused)
             return Results.BadRequest(new { error = nodeRefused.Message, code = nodeRefused.Code });
 
         var result = await store.CreateAsync(
-            currentIdentity.User.Id, agentId, validation.Input!,
-            timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+            currentIdentity.User.Id, agentId, validation.Input! with { NextRunAt = nextRunAt },
+            now, cancellationToken);
         if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
         if (result.Status != CronMutationStatus.Succeeded)
             return Results.Conflict(new
@@ -104,6 +113,8 @@ internal static class CronJobEndpoints
             request, providerRegistry, providerAdapters, providerPlugins,
             currentIdentity.User.Id, cancellationToken);
         if (validation.Error is not null) return validation.Error;
+        var now = timeProvider.GetUtcNow().UtcDateTime;
+        if (!TryNextRunAt(request.NextRunAt, now, out var nextRunAt, out var nextRunError)) return nextRunError!;
         if (request.NodeId.Set)
         {
             var existing = await store.GetAsync(currentIdentity.User.Id, jobId, cancellationToken);
@@ -113,7 +124,7 @@ internal static class CronJobEndpoints
 
         var result = await store.UpdateAsync(
             currentIdentity.User.Id, jobId, request.ExpectedRevision.Value,
-            validation.Input!, timeProvider.GetUtcNow().UtcDateTime,
+            validation.Input! with { NextRunAt = nextRunAt }, now,
             cancellationToken);
         if (result.Status == CronMutationStatus.NotFound) return Results.NotFound();
         if (result.Status == CronMutationStatus.Active)
@@ -175,6 +186,25 @@ internal static class CronJobEndpoints
         {
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
         }
+        wakeSignal.Signal();
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult> RunNowAsync(
+        Guid jobId,
+        CronJobStore store,
+        CurrentIdentity currentIdentity,
+        CronJobWakeSignal wakeSignal,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        var result = await store.RunNowAsync(
+            currentIdentity.User.Id, jobId, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.Active)
+            return Results.Conflict(new { error = "This scheduled job already has a queued or running run, or its one-shot run was already admitted." });
+        if (result == CronMutationStatus.Unavailable)
+            return Results.Conflict(new { error = "This scheduled job's provider is disabled or not used for chat. Enable it or choose another provider, then run the job." });
         wakeSignal.Signal();
         return Results.NoContent();
     }
@@ -259,6 +289,23 @@ internal static class CronJobEndpoints
             provider, request.Model!, reasoningEffort, request.NodeId), null);
     }
 
+    // An optional next run names one instant ("Z" or a numeric offset; a time without either is ambiguous), in the
+    // future and no further away than the longest cadence.
+    private static bool TryNextRunAt(DateTime? requested, DateTime utcNow, out DateTime? nextRunAt, out IResult? error)
+    {
+        nextRunAt = null;
+        error = null;
+        if (requested is not { } value) return true;
+        if (value.Kind == DateTimeKind.Unspecified)
+            error = Results.BadRequest(new { error = "Next run must name its time zone offset, for example 2026-01-31T14:30:00Z." });
+        else if ((value = value.ToUniversalTime()) <= utcNow)
+            error = Results.BadRequest(new { error = "Next run must be in the future." });
+        else if (value > utcNow.AddSeconds(CronSchedule.MaximumIntervalSeconds))
+            error = Results.BadRequest(new { error = "Next run must be within 365 days." });
+        else nextRunAt = value;
+        return error is null;
+    }
+
     private static CronValidationResult Invalid(string error, bool conflict = false) =>
         new(null, conflict
             ? Results.Conflict(new { error })
@@ -274,7 +321,8 @@ internal static class CronJobEndpoints
         string? Model,
         string? ReasoningEffort,
         long? ExpectedRevision,
-        NodeSelectionField NodeId = default);
+        NodeSelectionField NodeId = default,
+        DateTime? NextRunAt = null);
 
     private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
 }
