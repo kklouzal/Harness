@@ -153,7 +153,10 @@ internal sealed record CommandResult(
     bool ConversationChanged = false,
     ConversationTurnAdmissionStatus? Contention = null)
 {
-    internal CommandTone Tone => CommandTones.For(Disposition);
+    // A failure whose disposition names no tone (a usage error, an invalid template, a denied interpolation) is at least a
+    // warning: shown as plain information it reads as if the command had worked.
+    internal CommandTone Tone => CommandTones.For(Disposition) is var tone && tone == CommandTone.Info && Status == CommandStatus.Failed
+        ? CommandTone.Warning : tone;
 
     internal static CommandResult Completed(string disposition, string message, bool conversationChanged = false) =>
         new(CommandStatus.Completed, disposition, message, ConversationChanged: conversationChanged);
@@ -315,6 +318,8 @@ internal sealed class CommandRegistry
         var templates = await _templates.LoadAsync(route, this, cancellationToken);
         foreach (var template in templates.Templates)
         {
+            // A subagent template runs in a separate conversation, which a channel binding refuses (CommandExpansion).
+            if (surface == CommandSurface.Channel && template.Subagent) continue;
             var definition = templates.Definition(template);
             if (await IsAvailableAsync(definition, route, surface, cancellationToken))
                 available.Add(definition);

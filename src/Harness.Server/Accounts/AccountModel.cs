@@ -85,7 +85,7 @@ internal sealed record HarnessAccountValues(
 internal sealed record AccountSummary(
     Guid Id, string Username, string DisplayName, string Role, string State,
     DateTimeOffset CreatedAt, DateTimeOffset? ActivatedAt, bool RecoveryEmailConfirmed,
-    IReadOnlyList<string> NetworkAllowlist, AccountSettlementView? Settlement = null);
+    IReadOnlyList<string> NetworkAllowlist, AccountSettlementView? Settlement = null, DateTimeOffset? LastSignInAt = null);
 
 /// <summary>What an Administrator sees of a disablement or deletion still settling: a phase and a bounded code, no private detail.</summary>
 internal sealed record AccountSettlementView(

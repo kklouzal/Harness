@@ -350,8 +350,11 @@ public sealed partial class SubagentStoreTests
             await f.Store.ReconcileAsync(f.Token);
             Assert.Equal("running", (await RunAndReason(f, child.Id)).Status); // Below the budget.
             Assert.Contains("Team tokens this turn: 49k of the 50k budget.", (await TeamLines(f, f.Parent))!, StringComparison.Ordinal);
+            // The team list (the conversation snapshot) carries the same figures for the web.
+            Assert.Equal(new SubagentStore.TeamTokenUse(49_000, 50_000), (await f.List())!.TeamTokens);
             await f.Execute("UPDATE runs SET completion_tokens=6000,total_tokens=51000 WHERE id=@r", ("r", child.Id));
             await f.Store.ReconcileAsync(f.Token);
+            Assert.Equal(new SubagentStore.TeamTokenUse(51_000, 50_000), (await f.List())!.TeamTokens);
             Assert.Equal(("cancelled", SubagentStore.BudgetReason), await RunAndReason(f, child.Id));
             await f.Store.SettleAsync(f.Parent.OwnerUserId, child.Id, f.Token);
             await f.Store.ReconcileAsync(f.Token);

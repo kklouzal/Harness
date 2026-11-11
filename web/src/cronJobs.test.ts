@@ -6,15 +6,22 @@ import {
   acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
   cronJobIsActive,
+  cronJobIsSettling,
   cronJobStatus,
+  cronNextRunText,
   cronPromptPreview,
+  cronScheduleSummary,
   decodeCronJob,
   decodeCronJobs,
   durationParts,
   durationSeconds,
   formatCronDuration,
+  formatCronTime,
+  formatCronTimeWithInstance,
+  localDateTimeInputValue,
   mergeCronJobSnapshot,
   validateCronDuration,
+  validateCronNextRun,
   type CronJob,
 } from './cronJobs.ts'
 
@@ -126,4 +133,85 @@ test('cron acknowledgement locations admit only exact relative owned UUID resour
   for (const invalid of [null, '', '/api/cron-jobs/job-a', `${path}?edit=true`, `${path}#fragment`, `${path}/`,
     `https://external.example${path}`, `//external.example${path}`, path.replace('/cron-jobs/', '/providers/'), `${path}/../other`])
     assert.equal(acknowledgedCronJobPath(invalid), null)
+})
+
+const scheduled: CronJob = {
+  id: 'job', ownerUserId: 'owner', agentId: 'agent', prompt: 'inspect', intervalSeconds: 86_400, maxRunDurationSeconds: 60,
+  nextRunAt: '2026-11-11T16:00:00Z', isolated: false, oneShot: false, pending: false, revision: 0, createdAt: '2026-08-30T00:00:00Z',
+  updatedAt: '2026-08-30T00:00:00Z', providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null, lastRun: null,
+}
+const ended = { id: 'run', status: 'succeeded' as const, createdAt: scheduled.createdAt, startedAt: scheduled.createdAt, completedAt: scheduled.createdAt,
+  error: null, scheduledFor: scheduled.createdAt, cancellationRequestedAt: null, timedOutAt: null }
+
+test('schedule times name their time zone, so the viewer\'s zone and the server\'s cannot be confused', () => {
+  assert.equal(formatCronTime('2026-11-11T16:00:00Z', 'en-US', 'America/Phoenix'), 'Nov 11, 2026, 9:00 AM MST')
+  assert.equal(formatCronTime('2026-07-01T16:00:00Z', 'en-US', 'Europe/London'), 'Jul 1, 2026, 5:00 PM GMT+1')
+  assert.equal(formatCronTime('2026-11-11T16:00:00Z', 'en-US', 'UTC'), 'Nov 11, 2026, 4:00 PM UTC')
+})
+
+test('the next run is stated only when one will happen', () => {
+  const format = (value: string) => `<${value}>`
+  assert.equal(cronNextRunText(scheduled, format), 'Next run <2026-11-11T16:00:00Z>')
+  assert.equal(cronNextRunText({ ...scheduled, pending: true }, format), 'Next run <2026-11-11T16:00:00Z> · one occurrence waiting')
+  // A one-shot's stored next run moves on when its occurrence is admitted; it never runs again.
+  assert.equal(cronNextRunText({ ...scheduled, oneShot: true, oneShotAdmitted: true, lastRun: ended }, format),
+    'No further runs: this one-shot job is removed once its work settles')
+  assert.equal(cronNextRunText({ ...scheduled, held: 'provider' }, format),
+    'On hold until its provider is available · scheduled <2026-11-11T16:00:00Z>')
+})
+
+test('a job whose provider cannot serve it is on hold, and that is not polled as work about to start', () => {
+  assert.equal(cronJobStatus({ ...scheduled, held: 'provider', lastRun: ended }), 'On hold: provider unavailable')
+  assert.equal(cronJobStatus({ ...scheduled, held: 'provider', pending: true }), 'On hold: provider unavailable')
+  assert.equal(cronJobStatus({ ...scheduled, held: 'provider', oneShotAdmitted: true, lastRun: ended }), 'Last run succeeded')
+  assert.equal(cronJobStatus({ ...scheduled, held: 'provider', lastRun: { ...ended, status: 'running', completedAt: null } }), 'Running')
+  assert.equal(cronJobIsSettling({ ...scheduled, pending: true }), true)
+  assert.equal(cronJobIsSettling({ ...scheduled, pending: true, held: 'provider' }), false)
+  assert.equal(cronJobIsSettling({ ...scheduled, lastRun: { ...ended, status: 'queued', completedAt: null } }), true)
+  assert.equal(cronJobIsSettling(scheduled), false)
+})
+
+test('a list row gives cadence, next run and context mode', () => {
+  const next = () => 'Nov 11, 9:00 AM'
+  assert.equal(cronScheduleSummary(scheduled, next), 'Every 1d · next Nov 11, 9:00 AM · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, isolated: true, oneShot: true }, next), 'One-shot · next Nov 11, 9:00 AM · isolated')
+  assert.equal(cronScheduleSummary({ ...scheduled, oneShot: true, oneShotAdmitted: true }, next), 'One-shot · no further runs · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, held: 'provider' }, next), 'Every 1d · continuous')
+  assert.equal(cronScheduleSummary({ ...scheduled, lastRun: { ...ended, status: 'running', completedAt: null } }, next), 'Every 1d · continuous')
+})
+
+test('the next-run field is a local time that must be a future instant within the longest cadence', () => {
+  const now = Date.parse('2026-11-10T12:00:00Z')
+  assert.deepEqual(validateCronNextRun('', now), { instant: null, error: null })
+  assert.equal(validateCronNextRun('not a time', now).error, 'Next run must be a date and time.')
+  const local = (offsetMs: number) => localDateTimeInputValue(new Date(now + offsetMs))
+  assert.equal(validateCronNextRun(local(-60_000), now).error, 'Next run must be in the future.')
+  assert.equal(validateCronNextRun(local(366 * 86_400_000), now).error, 'Next run must be within 365 days.')
+  // The field has minute precision; its value names the same minute as the instant sent.
+  const accepted = validateCronNextRun(local(90 * 60_000), now)
+  assert.equal(accepted.error, null)
+  assert.equal(accepted.instant, new Date(now + 90 * 60_000).toISOString())
+  assert.equal(localDateTimeInputValue(accepted.instant!), local(90 * 60_000))
+  assert.match(local(0), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/)
+})
+
+test('the job decoder accepts the run-history fields and refuses malformed ones', () => {
+  const wire = { ...scheduled, id: 'job', agentId: 'agent', conversationId: '44444444-4444-4444-8444-444444444401', held: 'provider', oneShotAdmitted: true }
+  assert.equal(decodeCronJob(wire, 'agent').held, 'provider')
+  // A server that does not send them yet still decodes.
+  assert.equal(decodeCronJob({ ...scheduled }, 'agent').conversationId, undefined)
+  for (const bad of [{ conversationId: 'not-a-uuid' }, { held: 'quota' }, { oneShotAdmitted: 'yes' }])
+    assert.throws(() => decodeCronJob({ ...wire, ...bad }, 'agent'), /invalid/)
+})
+
+test('a viewer in another zone than the instance also sees the time the agent reads', () => {
+  const at = '2026-11-11T16:00:00Z'
+  assert.equal(formatCronTimeWithInstance(at, 'America/Phoenix', 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1 (9:00 AM MST for the agent)')
+  // Another calendar day there is said in full.
+  assert.equal(formatCronTimeWithInstance('2026-11-11T02:00:00Z', 'America/Phoenix', 'en-US', 'Europe/Berlin'),
+    'Nov 11, 2026, 3:00 AM GMT+1 (Nov 10, 2026, 7:00 PM MST for the agent)')
+  // The same zone, an unnamed instance zone or a name the browser does not know adds nothing.
+  assert.equal(formatCronTimeWithInstance(at, 'America/Phoenix', 'en-US', 'America/Phoenix'), 'Nov 11, 2026, 9:00 AM MST')
+  assert.equal(formatCronTimeWithInstance(at, null, 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
+  assert.equal(formatCronTimeWithInstance(at, 'Not/AZone', 'en-US', 'Europe/Berlin'), 'Nov 11, 2026, 5:00 PM GMT+1')
 })

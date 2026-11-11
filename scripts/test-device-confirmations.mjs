@@ -403,7 +403,7 @@ try {
     const invalidate = () => page.evaluate((match) => window.__emit(match, 'attention-invalidated', { protocol: 'attention-pages-v1' }), notifications)
     const rail = page.locator('[aria-label="Conversations with device actions waiting for approval"]')
     await check('attention: a waiting device confirmation is counted in the badge and the tab title and listed in the rail', async () => {
-      assert.equal(await page.title(), 'Harness')
+      assert.equal(await page.title(), 'Chat · Harness')
       state.approvals = [{ conversationId: chat, agentId: agentA, conversationTitle: 'Clean the build', agentName: 'Coder', count: 2,
         createdAt: stamp(3), expiresAt: later() }]
       await invalidate()
@@ -412,7 +412,7 @@ try {
       const badge = page.locator('#primary-navigation .nav-attention-count')
       assert.equal(await badge.textContent(), '2')
       assert.equal(await badge.getAttribute('aria-label'), '2 device actions need approval')
-      await page.waitForFunction(() => document.title === '(2) Harness')
+      await page.waitForFunction(() => document.title === '(2) Chat · Harness')
       await page.locator('.workspace-rail button', { hasText: 'Clean the build' }).filter({ hasNotText: 'approvals' }).getByText('Needs approval').waitFor()
     })
     await check('attention: the needs_input notification of a confirmation is toasted as needing approval and opens its conversation', async () => {
@@ -427,7 +427,7 @@ try {
       state.approvals = []
       await invalidate()
       await rail.waitFor({ state: 'detached' })
-      await page.waitForFunction(() => document.title === 'Harness')
+      await page.waitForFunction(() => document.title === 'Chat · Harness')
       assert.equal(await page.locator('#primary-navigation .nav-attention-count').count(), 0)
     })
     await check('attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))

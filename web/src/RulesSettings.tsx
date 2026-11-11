@@ -3,7 +3,7 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
-  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleKindLabel,
+  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, readRuleProjects, ruleDraft, ruleKindLabel,
   ruleRequestBody, type DenyRule, type DenyRuleList, type EvaluationDraft, type RuleDraft, type RuleEvaluation,
 } from './denyRules.ts'
 
@@ -18,6 +18,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   clearProjectFilter?: () => void
 }) {
   const [data, setData] = useState<DenyRuleList | null>(null)
+  // Project names for the project scope. They only label and offer scopes: without them a project is entered by ID.
+  const [projects, setProjects] = useState<AgentOption[]>([])
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -59,7 +61,11 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
 
   useEffect(() => {
     void load()
-    return () => { active.current?.abort(); active.current = null }
+    const projectRead = new AbortController()
+    request<unknown>('/api/projects', { signal: projectRead.signal })
+      .then(value => { if (!projectRead.signal.aborted) setProjects(readRuleProjects(value)) })
+      .catch(() => undefined)
+    return () => { projectRead.abort(); active.current?.abort(); active.current = null }
     // A Settings remount starts a new load; request is a stable injected client.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request])
@@ -137,7 +143,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     }
   }
 
-  const groups = (data ? groupRules(data.rules, agents) : [])
+  const groups = (data ? groupRules(data.rules, agents, projects) : [])
     .filter(group => !projectFilter || group.scope === 'global' || group.key === `project:${projectFilter.id}`)
     .map(group => projectFilter && group.key === `project:${projectFilter.id}` ? { ...group, title: `Project: ${projectFilter.name}` } : group)
   if (projectFilter && data && !groups.some(group => group.scope === 'project'))
@@ -146,6 +152,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   return <section aria-labelledby="rules-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
     <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
+    <p><strong>Who a rule applies to.</strong> A Global rule applies to every account on this Harness. An Agent or Project rule applies to one of your own agents or projects; other accounts’ agents and projects get the Global rules only, and User-role accounts cannot see or add rules.</p>
     <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
     <p className="muted">Shell and path rules apply only to tools running on Harness. On a device only tool rules apply, so a rule such as the seeded force-push refusal does not cover commands run there. Devices have their own protections instead: deletes outside a device’s approved folders, writes to system or protected files and commands that could break the system ask you first (Devices → device → Approved folders).</p>
     {projectFilter && <div className="rules-filter-banner" role="status">
@@ -163,7 +170,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
         <button type="button" disabled={busy} onClick={() => openEditor('new')}>Add rule</button>
         <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
       </div>
-      {editing !== null && <RuleEditor agents={agents} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
+      {editing !== null && <RuleEditor agents={agents} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
         knownTools={data.knownTools} onCancel={() => setEditing(null)} onChange={setDraft} onSave={() => void save()} />}
       {groups.map(group => <div className="deny-rule-group" key={group.key}>
         <h3>{group.title} <small>{group.description}</small></h3>
@@ -227,8 +234,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   </section>
 }
 
-function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
-  agents: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
+function RuleEditor({ agents, projects, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
+  agents: readonly AgentOption[]; projects: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
   knownTools: readonly string[]; onCancel: () => void; onChange: (draft: RuleDraft) => void; onSave: () => void
 }) {
   const set = (change: Partial<RuleDraft>) => onChange({ ...draft, ...change })
@@ -237,15 +244,23 @@ function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, o
       <legend>{isNew ? 'New rule' : 'Edit rule'}</legend>
       <label>Scope
         <select value={draft.scope} onChange={event => set({ scope: event.target.value as RuleDraft['scope'] })}>
-          <option value="global">Global</option><option value="agent">Agent</option><option value="project">Project</option>
+          <option value="global">Global: every account</option><option value="agent">Agent: one of your agents</option><option value="project">Project: one of your projects</option>
         </select></label>
       {draft.scope === 'agent' && <label>Agent
         <select value={draft.agentId} onChange={event => set({ agentId: event.target.value })}>
           <option value="">Choose an agent</option>
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select></label>}
-      {draft.scope === 'project' && <label>Project ID
-        <input value={draft.projectId} spellCheck={false} onChange={event => set({ projectId: event.target.value })} /></label>}
+      {draft.scope === 'project' && (projects.length > 0
+        ? <label>Project
+          <select value={draft.projectId} onChange={event => set({ projectId: event.target.value })}>
+            <option value="">Choose a project</option>
+            {draft.projectId && !projects.some(project => project.id === draft.projectId) && <option value={draft.projectId}>Unknown project {draft.projectId.slice(0, 8)}</option>}
+            {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+          </select></label>
+        : <label>Project ID
+          <input value={draft.projectId} spellCheck={false} onChange={event => set({ projectId: event.target.value })} aria-describedby="rule-project-help" />
+          <small id="rule-project-help">Your projects could not be listed, so enter the project’s ID.</small></label>)}
       <label>Kind
         <select value={draft.kind} onChange={event => set({ kind: event.target.value as RuleDraft['kind'] })}>
           <option value="shell">Shell command</option><option value="path">Path</option><option value="tool">Tool</option>

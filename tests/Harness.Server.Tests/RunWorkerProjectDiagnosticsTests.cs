@@ -123,7 +123,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("Second user", LastUserContent(first[0]));
                 Assert.Equal(ProjectAnalysisActivity.Queued, diagnostics.Scheduler.Activity(fixture.ConversationId));
 
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, false, token));
                 var (root, packs, changed) = Assert.Single(diagnostics.Checks.Calls);
                 // An automatic analysis's checks never start the Pod.
                 Assert.Equal(ExecRootDescriptor.Worktree(fixture.UserId, fixture.AgentId, rig.ProjectId, fixture.ConversationId, CodingMode.Plan).IfRunning(), root);
@@ -138,11 +138,16 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // Unchanged source: nothing runs again, and the cheap path does not touch git.
                 var gitCalls = rig.Runtime.Calls.Count;
-                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, false, token));
                 Assert.Equal(gitCalls, rig.Runtime.Calls.Count);
                 // An explicit request captures the tree, finds the complete analysis current, and skips too.
-                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, false, token));
                 Assert.Single(diagnostics.Checks.Calls);
+                // The owner's Re-run analyses again all the same, over the whole root: installed dependencies and the
+                // toolchain are not part of the identity, and a person asked for it.
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, true, token));
+                Assert.Equal(2, diagnostics.Checks.Calls.Count);
+                Assert.Null(diagnostics.Checks.Calls.Last().Changed);
 
                 // Turn 2: the summary frame at the input, after the coding notice's place; the system prompt is unchanged.
                 await QueueRunAsync(fixture, "Fix the errors");
@@ -173,7 +178,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // New problems after a file change: the next turn is told again.
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "src", "main.rs"), "fn main() { let y = 1; }\n", token);
                 diagnostics.Checks.Reply = changedPaths => new([Clippy(changedPaths, new ProjectCheckItem("src/main.rs", 1, 17, "warning", "unused variable: `y`", "clippy", null))]);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, false, token));
                 Assert.Equal(["src/main.rs"], diagnostics.Checks.Calls.Last().Changed);
                 await QueueRunAsync(fixture, "And now?");
                 var fourth = await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
@@ -204,7 +209,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 diagnostics.Checks.Reply = _ => new([Clippy(null, [
                     new ProjectCheckItem(longPath, 1, 1, "error", "first line\n" + new string('m', 400), "rustc", null),
                     .. Enumerable.Range(1, 1_500).Select(line => new ProjectCheckItem("a.rs", line, 1, "warning", "a", "clippy", null))])]);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, false, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, false, false, token));
                 var first = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
                 // Stored as the frame shows them: paths at 100 and messages at 160 characters, on one line.
                 var sample = first.Summary.Samples[0];
@@ -216,7 +221,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "b.rs"), "b changed\n", token);
                 diagnostics.Checks.Reply = changed => new([Clippy(changed,
                     [.. Enumerable.Range(1, 1_000).Select(line => new ProjectCheckItem("b.rs", line, 1, "warning", "b", "clippy", null))])]);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 Assert.Equal(["b.rs"], diagnostics.Checks.Calls.Last().Changed);
                 var merged = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
                 Assert.Equal(new LanguageDiagnosticTotals(1, 2_500, 0, 0), merged.Summary.Totals);
@@ -228,7 +233,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // A truncated result cannot take a merge: the next analysis covers the whole root.
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a changed\n", token);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 Assert.Null(diagnostics.Checks.Calls.Last().Changed);
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
@@ -251,7 +256,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", "", null), new("b.rs", 1, 1, "warning", "b1", "", null),
                     new("b.rs", 2, 1, "warning", "b2", "", null))]);
                 diagnostics.Listing.Reply = () => new(LanguageStatus.Ok, null, [new("a.rs", [new("hint", 1, 1, "lsp hint", "rust-analyzer", null)], true)], 1, false);
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, false, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, false, false, token);
                 var first = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
                 Assert.Equal(new LanguageDiagnosticTotals(1, 2, 0, 1), first.Summary.Totals);
                 Assert.Equal(2, first.Summary.Files);
@@ -263,7 +268,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "b.rs"), "b changed\n", token);
                 diagnostics.Checks.Reply = changed => new([Clippy(changed, new ProjectCheckItem("b.rs", 5, 1, "error", "b3", "", null))]);
                 diagnostics.Listing.Reply = () => new(LanguageStatus.Ok, null, [], 0, false); // the server idled out
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 Assert.Equal(["b.rs"], diagnostics.Checks.Calls.Last().Changed);
                 var merged = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
                 Assert.Equal(first.Revision + 1, merged.Revision);
@@ -279,7 +284,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // The runner fails: every stored check keeps its items, now with an older identity, and the attempt is incomplete.
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a changed\n", token);
                 diagnostics.Checks.Reply = _ => throw new HttpRequestException("sidecar down");
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
                 var failed = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
                 Assert.Equal(merged.Summary.Totals, failed.Summary.Totals);
                 clippy = Assert.Single(failed.Summary.Checks, check => check.Check == "clippy");
@@ -289,7 +294,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False(state.Complete);
                 // Incomplete: an explicit request at the same source runs again (scoped runs need complete results: whole root).
                 diagnostics.Checks.Reply = changed => new([new("rust", "fmt", "ok", 1, null, false, new(0, 0, 0, 0), [], ScopedPaths: changed)]);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 Assert.Null(diagnostics.Checks.Calls.Last().Changed);
                 // A whole-root answer that no longer reports clippy removes it; the language server's row is kept.
                 var whole = (await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token))!;
@@ -299,7 +304,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // A reply that breaks the contract (an unrequested pack) is refused whole; stored checks are kept.
                 await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a again\n", token);
                 diagnostics.Checks.Reply = _ => new([new("go", "vet", "ok", 1, null, false, new(0, 0, 0, 0), [])]);
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
                 var refused = (await diagnostics.Store.PageAsync(fixture.UserId, conversation, new(null, 3, 50, null), token))!;
                 var fmt = Assert.Single(refused.Checks, check => check.Check == "fmt");
                 Assert.Equal("unavailable", fmt.Status);
@@ -308,7 +313,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // A whole pack that could not run (empty check id) keeps every stored check's results, labelled with its reason.
                 diagnostics.Checks.Reply = _ => new([new("rust", "", "unavailable", 0, null, false, ProjectCheckTotals.Zero, [],
                     "The language pack is not installed.")]);
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
                 var packDown = (await diagnostics.Store.PageAsync(fixture.UserId, conversation, new(null, 3, 50, null), token))!;
                 fmt = Assert.Single(packDown.Checks, check => check.Check == "fmt");
                 Assert.Equal(("unavailable", "The language pack is not installed."), (fmt.Status, fmt.Message));
@@ -316,7 +321,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.False((await diagnostics.Store.LoadStateAsync(fixture.UserId, conversation, token)).Complete);
                 // An empty reason from the runtime is not stored as one (the cache refuses empty messages).
                 diagnostics.Checks.Reply = _ => new([new("rust", "", "failed", 0, null, false, ProjectCheckTotals.Zero, [], "")]);
-                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 fmt = Assert.Single((await diagnostics.Store.PageAsync(fixture.UserId, conversation, new(null, 3, 50, null), token))!.Checks, check => check.Check == "fmt");
                 Assert.Equal(("failed", "The pack's project checks could not run."), (fmt.Status, fmt.Message));
 
@@ -329,7 +334,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     await none.ExecuteNonQueryAsync(token);
                 }
                 var calls = diagnostics.Checks.Calls.Count;
-                Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 Assert.Equal(calls, diagnostics.Checks.Calls.Count);
                 Assert.Null(await diagnostics.Store.LoadSummaryAsync(fixture.UserId, conversation, token));
 
@@ -386,7 +391,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 diagnostics.Checks.Reply = _ => new([Clippy(null,
                     new ProjectCheckItem("src/a.rs", 2, 1, "warning", "w-a2", "clippy", null), new("src/a.rs", 1, 1, "error", "e-a1", "rustc", "E1"),
                     new("src/b/c.rs", 4, 2, "hint", "h-c4", "", null), new("tests/t.rs", 9, 9, "error", "e-t9", "", null))]);
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
                 diagnostics.Scheduler.Forget(conversation);
 
                 var page = await ToolAsync("{\"scope\":\"project\",\"limit\":2}");
@@ -417,7 +422,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // A refresh of a complete, current analysis says so and runs nothing new.
                 var refreshed = await ToolAsync("{\"scope\":\"project\",\"refresh\":true}");
                 Assert.Contains("The results are current", refreshed["note"]!.GetValue<string>());
-                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.Skipped, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token));
                 diagnostics.Scheduler.Forget(conversation);
 
                 // Files change (a checkpoint records the new tree): the cache is labelled stale and an analysis starts.
@@ -432,7 +437,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // A cursor from before a newer analysis is refused rather than skipping or repeating problems.
                 var oldCursor = stale["next_cursor"]!.GetValue<string>();
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, conversation, true, false, token);
                 var refusedCursor = await ToolAsync($"{{\"scope\":\"project\",\"cursor\":\"{oldCursor}\"}}");
                 Assert.Contains("call again without cursor", refusedCursor["error"]!.GetValue<string>());
                 Assert.Contains("not one this tool issued", (await ToolAsync("{\"scope\":\"project\",\"cursor\":\"bogus\"}"))["error"]!.GetValue<string>());
@@ -460,7 +465,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
                     FunctionCall(0, "a", FileTools.CreateName, new { path = "a.rs", content = "a\n" }));
                 diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", "", null))]);
-                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token);
+                await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, false, token);
 
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
                 await connection.OpenAsync(token);
@@ -481,7 +486,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 foreach (var table in new[] { "project_diagnostic_analyses", "project_diagnostic_checks", "project_diagnostic_items" })
                     Assert.Equal(0L, await CountAsync(fixture.ConnectionString, $"SELECT count(*) FROM {table} WHERE conversation_id = @c", fixture.ConversationId));
                 // A removed worktree is never analysed (and nothing is written for it).
-                Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
+                Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, false, token));
                 Assert.Null(await diagnostics.Store.LoadSummaryAsync(fixture.UserId, fixture.ConversationId, token));
             }
             finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
@@ -511,7 +516,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // Stopped before the analysis's first git call.
                 var stoppedGit = new TestOwnerRuntimes(rig.Runtime) { Stopped = true };
                 var language = new TestOwnerRuntimes(diagnostics.Listing);
-                Assert.Equal(ProjectAnalysisOutcome.Skipped, await Executor(stoppedGit, language).AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+                Assert.Equal(ProjectAnalysisOutcome.Skipped, await Executor(stoppedGit, language).AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, false, token));
                 Assert.Equal(0, stoppedGit.AcquireAttempts);
                 Assert.Equal(0, language.AcquireAttempts);
 
@@ -519,7 +524,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var git = new TestOwnerRuntimes(rig.Runtime);
                 var languageInner = new TestOwnerRuntimes(diagnostics.Listing);
                 Assert.Equal(ProjectAnalysisOutcome.Skipped, await Executor(git, new StopsAfterFirstLook(languageInner))
-                    .AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, token));
+                    .AnalyzeAsync(fixture.UserId, fixture.ConversationId, false, false, token));
                 Assert.Equal(0, git.AcquireAttempts);
                 Assert.Equal(0, languageInner.AcquireAttempts);
                 Assert.Empty(diagnostics.Listing.Requests);
@@ -529,7 +534,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 // A person's request does start it.
                 var requested = new TestOwnerRuntimes(rig.Runtime) { Stopped = true };
                 Assert.Equal(ProjectAnalysisOutcome.Analyzed, await Executor(requested, new TestOwnerRuntimes(diagnostics.Listing) { Stopped = true })
-                    .AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, token));
+                    .AnalyzeAsync(fixture.UserId, fixture.ConversationId, true, false, token));
                 Assert.True(requested.AcquireAttempts > 0);
                 Assert.False(Assert.Single(diagnostics.Checks.Calls).Root.RunningOnly);
             }

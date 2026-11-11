@@ -1152,3 +1152,41 @@ test('complete snapshot membership removes deleted rows after monotonic run/tool
   // preserve its newer REST-only IDs until the coalesced reconciliation completes.
   assert.deepEqual(retainCoveredMembership(reconcileRuns([currentRun, deletedRun], bufferedRuns), bufferedRuns, false), [deletedRun, currentRun])
 })
+
+test('a paste attaches files unless it is rich text that merely carries a rendered picture', async () => {
+  const { composerPasteAttachesFiles } = await import('./appState.ts')
+  assert.equal(composerPasteAttachesFiles(['text/plain'], 0, 'hello'), false)
+  // A screenshot or a copied image: no plain text.
+  assert.equal(composerPasteAttachesFiles(['Files'], 1, ''), true)
+  assert.equal(composerPasteAttachesFiles(['text/html', 'Files'], 1, ''), true)
+  // Files copied in a file manager can carry their paths as plain text, without HTML.
+  assert.equal(composerPasteAttachesFiles(['text/plain', 'Files'], 2, '/home/a.txt\n/home/b.txt'), true)
+  // Spreadsheet cells or word-processor text: text, HTML and a picture of them. The text is what was copied.
+  assert.equal(composerPasteAttachesFiles(['text/plain', 'text/html', 'text/rtf', 'Files'], 1, 'A1\tB1'), false)
+})
+
+test('the composer says how close the text is to its limit and that a paste was cut at it', async () => {
+  const { composerLengthNote, COMPOSER_MAX_LENGTH } = await import('./appState.ts')
+  assert.equal(COMPOSER_MAX_LENGTH, 20_000)
+  assert.equal(composerLengthNote(0), null)
+  assert.equal(composerLengthNote(17_999), null)
+  assert.equal(composerLengthNote(18_000), '18,000 / 20,000 characters')
+  assert.match(composerLengthNote(20_000)!, /20,000 character limit reached\. Text beyond it was not added/)
+})
+
+test('a finished tool call shows how long it ran', async () => {
+  const { toolBubblePresentation, toolDurationText } = await import('./appState.ts')
+  assert.equal(toolDurationText(0), '0.0 s')
+  assert.equal(toolDurationText(1234), '1.2 s')
+  assert.equal(toolDurationText(12_600), '13 s')
+  assert.equal(toolDurationText(125_000), '2 min 05 s')
+  assert.equal(toolDurationText(3_725_000), '1 h 02 min')
+  assert.equal(toolDurationText(-5), null)
+  assert.equal(toolDurationText(Number.NaN), null)
+  const tool = { status: 'failed', exitCode: 7, providerToolName: 'exec', command: 'curl example.com' }
+  assert.equal(toolBubblePresentation({ ...tool, startedAt: '2026-11-10T10:00:00Z', completedAt: '2026-11-10T10:00:02.500Z' }).summary,
+    'exec · failed · exit 7 · 2.5 s · curl example.com')
+  // Still running, or times unknown: no duration.
+  assert.equal(toolBubblePresentation({ ...tool, startedAt: '2026-11-10T10:00:00Z', completedAt: null }).summary, 'exec · failed · exit 7 · curl example.com')
+  assert.equal(toolBubblePresentation(tool).summary, 'exec · failed · exit 7 · curl example.com')
+})

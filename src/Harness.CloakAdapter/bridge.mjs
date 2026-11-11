@@ -28,6 +28,8 @@ import {
 const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_INBOUND_CONTENT_CHARS = 20_000
+// What a longer message ends with: the sender gets an answer that says so, where the whole message used to vanish.
+export const INBOUND_CONTENT_CUT_NOTE = '\n\n[Harness received only the first part of this message: it is longer than 20,000 characters.]'
 // Core's text plus what the projection adds: mention prefixes (at most 100 ids) and the
 // skipped-attachment note (at most MAX_OUTBOUND_ATTACHMENT_FILES lines).
 const MAX_PROJECTED_CONTENT_CHARS = MAX_CONTENT_CHARS + 131_072
@@ -3412,6 +3414,14 @@ export function attachmentMessageContent(content, attachments) {
       `[file:${attachment.nativeId}:${attachment.fileName}]`, '')
   }
   content = content.trim()
+  if (content.length > MAX_INBOUND_CONTENT_CHARS) {
+    // Like a file over its limit, a message over the limit is not dropped: its start is kept, cut between
+    // code points, and the note tells the agent (and so the sender) that the rest never arrived.
+    let end = MAX_INBOUND_CONTENT_CHARS - INBOUND_CONTENT_CUT_NOTE.length
+    const last = content.charCodeAt(end - 1)
+    if (last >= 0xd800 && last <= 0xdbff) end--
+    content = content.slice(0, end).trimEnd() + INBOUND_CONTENT_CUT_NOTE
+  }
   return content || (attachments.length > 0
     ? '[User sent attachment(s) without accompanying text.]' : content)
 }
@@ -3790,6 +3800,16 @@ export function commandEnvelope(msg, groupId, command, argument = null) {
   return command.kind === 'turn'
     ? inboundEnvelope({ ...msg, content: commandMessageText(command.name, argument) }, groupId)
     : controlEnvelope(msg, groupId, command.name, argument)
+}
+
+// What the bridge refuses before it can deliver it still gets an answer, after Core has authorized the sender: a
+// command event under a reserved name whose argument is only the reason. Nothing the person wrote is carried.
+export const REJECTED_COMMAND = 'harness-rejected'
+
+export function rejectionEnvelope(msg, groupId, reason) {
+  // The address, sender and message identity of the refused message; its content and files are left out.
+  return { ...inboundEnvelope({ ...msg, content: 'x', attachments: [] }, groupId), kind: 'command',
+    commandName: REJECTED_COMMAND, content: reason, repliedTo: null, mentions: [], attachments: [] }
 }
 
 export function commandArgumentLimit(command) {
@@ -5918,21 +5938,39 @@ const pausedNote = (music, serverId) => music.paused(serverId) ? ' Music is paus
 // "@bot /play|/playlist|/skip|/clear|/pause|/resume|/queue|/nowplaying|/shuffle|/remove|/volume" from any channel of a server (docs/channels.md, "Voice music").
 // Anyone who can mention the bot may use them; answers go to the channel the command came from.
 async function handleMusicCommand(msg, command) {
-  const music = voiceMusic, volumes = musicVolumes
-  const reply = text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) }))
-  if (!music || !volumes || !validString(msg.serverId)) return
+  if (!voiceMusic || !musicVolumes || !validString(msg.serverId)) return
   const serverId = normalizedCloakId(msg.serverId)
-  // One line in /queue: no control characters, a bounded length.
-  const requester = cleanName(msg.authorName)?.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64) || null
+  const connection = client?.voiceConnection()
+  await runMusicCommand({ music: voiceMusic, volumes: musicVolumes, serverId, command,
+    inVoice: Boolean(connection) && normalizedCloakId(connection.serverId) === serverId,
+    // One line in /queue: no control characters, a bounded length.
+    requester: cleanName(msg.authorName)?.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64) || null,
+    reply: text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) })),
+    reportError: reason => emit({ type: 'error', error: safeError(reason) }) })
+}
+
+// What "@bot /music" answers: every text command in one message.
+export const MUSIC_HELP = [
+  'Music commands (start the message by mentioning me):',
+  '/play <YouTube link>: queue one song',
+  '/playlist <YouTube link>: queue a whole playlist',
+  '/pause, /resume, /skip',
+  '/queue, /nowplaying',
+  '/shuffle, /remove <number>',
+  '/volume <1-10>',
+  '/clear: stop the music and clear the queue',
+].join('\n')
+
+// One text music command against the player; every answer goes through reply. inVoice: the bot is in a
+// voice channel of this server.
+export async function runMusicCommand({ music, volumes, serverId, command, inVoice, requester, reply, reportError }) {
   try {
     if (command.name === 'play' || command.name === 'playlist') {
       const whole = command.name === 'playlist'
       if (whole ? command.playlistId === null : command.videoId === null && command.playlistId === null)
         return await reply(whole ? 'Mention me with /playlist and a YouTube or YouTube Music playlist link.'
           : 'Mention me with /play and a YouTube or YouTube Music link.')
-      const connection = client?.voiceConnection()
-      if (!connection || normalizedCloakId(connection.serverId) !== serverId)
-        return await reply("I'm not in a voice channel in this server.")
+      if (!inVoice) return await reply("I'm not in a voice channel in this server.")
       const result = await queueMusic(music, { serverId, videoId: command.videoId, playlistId: command.playlistId,
         whole, requester, reply })
       if (result === null)
@@ -5960,6 +5998,8 @@ async function handleMusicCommand(msg, command) {
     } else if (command.name === 'stop') {
       // Not a command any more: an easy slip that would lose the whole queue.
       await reply('Use /pause to pause, or /clear to stop the music and clear the queue.')
+    } else if (command.name === 'music') {
+      await reply(MUSIC_HELP)
     } else if (command.name === 'pause') {
       const outcome = music.pause(serverId)
       await reply(outcome === 'paused' ? 'Paused.' : outcome === 'already' ? 'Already paused.' : 'Nothing is playing.')
@@ -5975,7 +6015,9 @@ async function handleMusicCommand(msg, command) {
       await reply(count < 2 ? 'There is nothing to shuffle.' : `Shuffled ${count} upcoming tracks.`)
     } else if (command.name === 'remove') {
       if (command.number === null) return await reply('Mention me with /remove and a number from /queue.')
-      if (command.number === 1) return await reply('#1 is playing now; use /skip for it.')
+      // #1 is the current track, which may be playing, paused or still getting ready, or there may be none.
+      if (command.number === 1)
+        return await reply(music.nowPlaying(serverId) === null ? 'The queue is empty.' : '#1 is the current track; use /skip for it.')
       const removed = music.remove(serverId, command.number)
       await reply(removed === null ? `There is no #${command.number} in the queue.`
         : `Removed #${command.number}: ${removed.title ?? removed.url}.`)
@@ -5986,7 +6028,7 @@ async function handleMusicCommand(msg, command) {
     } else {
       try { await volumes.set(serverId, command.level) }
       catch (reason) {
-        emit({ type: 'error', error: safeError(reason) })
+        reportError(reason)
         return await reply(`Volume set to ${command.level}/10, but it could not be saved; it resets when I restart.`)
       }
       await reply(`Volume set to ${command.level}/10.`)
@@ -6395,11 +6437,18 @@ async function start(raw) {
       && voiceRuntime?.contextTargetAllowed(connection) === true,
     emitEvent: emit,
   })
+  // The sender is answered once Core has authorized them (rejectionEnvelope); what cannot even be addressed is dropped.
+  const emitRejection = (msg, reason, dropReason) => {
+    try {
+      lane.pushNamed(rejectionEnvelope(msg, activeClient.messageLocation(msg.messageId)?.groupId, reason), msg.authorName)
+    } catch {
+      emit({ type: 'dropped', reason: dropReason, eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
+    }
+  }
   const emitCommand = (msg, command, argument = null) => {
     if (msg.authorId === activeClient.user?.id) return
     if (argument !== null && !validString(argument, commandArgumentLimit(command))) {
-      emit({ type: 'dropped', reason: 'control_argument_too_large',
-        eventKey: `message:${msg.messageId}` })
+      emitRejection(resolveThreadParent(msg, activeClient), `argument_too_long:${command.name}`, 'control_argument_too_large')
       return
     }
     msg = resolveThreadParent(msg, activeClient)
@@ -6799,7 +6848,9 @@ async function start(raw) {
       lane.pushNamed(envelope, msg.authorName)
       return true
     } catch (reason) {
-      emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
+      // More files than any message may carry: the sender is told the limit instead of nothing.
+      if (reason?.dropReason === 'too_many_attachments') emitRejection(msg, 'too_many_files', reason.dropReason)
+      else emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
       return false
     }

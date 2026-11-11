@@ -4,6 +4,52 @@ using System.Text.Json;
 internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory)
 {
     internal const string HttpClientName = "openai.speech";
+    internal static readonly TimeSpan HealthTimeout = TimeSpan.FromSeconds(3);
+
+    /// <summary>
+    /// One <c>GET v1/models</c> with the provider's credential. The OpenAI speech API has no health route and many
+    /// speech servers have no model list, so an HTTP answer counts as reachable (404 included) except 401 and 403, which
+    /// say the credential is wrong, and 5xx, which is a server responding with an error (what provider calls count as
+    /// down). The model and, for speech, the voice are checked only by the first real request.
+    /// <see cref="ProviderHealthStatus.Detail"/> is fixed wording and the HTTP status only.
+    /// </summary>
+    internal async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        var limit = provider.RequestTimeout < HealthTimeout ? provider.RequestTimeout : HealthTimeout;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(limit);
+            using var request = ProviderHttp.Request(provider, HttpMethod.Get, new Uri(provider.RequireBaseUrl(), "v1/models"));
+            using var client = httpClientFactory.CreateClient(HttpClientName);
+            using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+            return response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
+                ? new(ProviderHealthState.Unavailable,
+                    $"The server answered GET /v1/models with HTTP {(int)response.StatusCode}. It requires authentication: " +
+                    $"check the provider's credential in {GenerationProviderFailures.Settings}.")
+                : (int)response.StatusCode >= 500
+                    ? new(ProviderHealthState.Unavailable,
+                        $"The server answered GET /v1/models with HTTP {(int)response.StatusCode}: it is responding with an error. " +
+                        "It may be starting or overloaded; check the server.")
+                    : new(ProviderHealthState.Reachable);
+        }
+        catch (ProviderCredentialUnavailableException unusable)
+        {
+            return ProviderStatusProbe.CredentialUnreadable(unusable);
+        }
+        catch (HttpRequestException unreached)
+        {
+            return ProviderStatusProbe.Unreached(unreached);
+        }
+        catch (Exception exception) when (
+            exception is TimeoutException or IOException
+            || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
+        {
+            return new(ProviderHealthState.Unavailable,
+                $"The server did not answer GET /v1/models within {limit.TotalSeconds.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture)} s. " +
+                "It may be starting, overloaded or unreachable at this address.");
+        }
+    }
 
     internal async Task<ProviderSpeechToTextResult> TranscribeAsync(
         ProviderConfig provider,
@@ -35,7 +81,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
-                $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+                $"Speech-to-text provider returned HTTP {(int)response.StatusCode} ({response.StatusCode})."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
         if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxTranscriptionBytes)
             throw new ProviderProtocolException(
                 "Speech-to-text provider response exceeded the 64 KiB limit.");
@@ -87,7 +134,8 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
-                $"Text-to-speech provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+                $"Text-to-speech provider returned HTTP {(int)response.StatusCode} ({response.StatusCode})."
+                + GenerationProviderFailures.StatusHint(response.StatusCode));
         if (response.Content.Headers.ContentLength > ProviderSpeechContract.MaxAudioBytes)
             throw new ProviderProtocolException(
                 "Text-to-speech provider response exceeded the 25 MiB limit.");
@@ -172,7 +220,8 @@ internal static class OpenAiSpeechProviderConfiguration
     internal static readonly ProviderConfigurationFieldDescriptor BaseUrl = new(
         "baseUrl", "Base URL", ProviderConfigurationFieldType.HttpUrl,
         Required: true,
-        HelpText: "Absolute HTTP(S) OpenAI-compatible endpoint without credentials, query, or fragment.",
+        HelpText: "The OpenAI-compatible server's address without /v1 (Harness appends /v1/audio/transcriptions or " +
+                  "/v1/audio/speech), for example http://speech-host:8000/. No credentials, query or fragment.",
         MaximumLength: ProviderConfig.MaxBaseUrlLength,
         Projection: ProviderConfigurationProjection.BaseUrl);
 
@@ -188,12 +237,12 @@ internal static class OpenAiSpeechProviderConfiguration
 
 internal sealed class OpenAiSpeechToTextProviderAdapter(
     OpenAiSpeechTransport transport) : IProviderPlugin,
-    IProviderSpeechToTextCapability
+    IProviderSpeechToTextCapability, IProviderHealthCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.OpenAiSpeechToText,
         "OpenAI-compatible speech to text",
-        ProviderCapabilities.SpeechToText,
+        ProviderCapabilities.SpeechToText | ProviderCapabilities.Health,
         [OpenAiSpeechProviderConfiguration.BaseUrl]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
@@ -202,19 +251,25 @@ internal sealed class OpenAiSpeechToTextProviderAdapter(
         ProviderConfig provider,
         ProviderSpeechToTextRequest request,
         CancellationToken cancellationToken) =>
-        await OpenAiCompatibleFailureBoundary.InvokeAsync(
-            () => transport.TranscribeAsync(provider, request, cancellationToken),
-            "Speech-to-text provider is unavailable.", cancellationToken);
+        await GenerationProviderFailures.InvokeAsync(
+            () => transport.TranscribeAsync(provider, request, cancellationToken), provider, FailureWording, cancellationToken);
+
+    public Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        transport.GetHealthAsync(provider, cancellationToken);
+
+    private static readonly GenerationFailureWording FailureWording = new("Speech-to-text provider", "nothing was transcribed",
+        static provider => $"Speech-to-text provider did not answer within its {GenerationProviderFailures.Seconds(provider)} s request timeout; nothing was transcribed.",
+        "Speech-to-text provider is unavailable.");
 }
 
 internal sealed class OpenAiTextToSpeechProviderAdapter(
     OpenAiSpeechTransport transport) : IProviderPlugin,
-    IProviderTextToSpeechCapability
+    IProviderTextToSpeechCapability, IProviderHealthCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.OpenAiTextToSpeech,
         "OpenAI-compatible text to speech",
-        ProviderCapabilities.TextToSpeech,
+        ProviderCapabilities.TextToSpeech | ProviderCapabilities.Health,
         [
             OpenAiSpeechProviderConfiguration.BaseUrl,
             new(
@@ -235,9 +290,16 @@ internal sealed class OpenAiTextToSpeechProviderAdapter(
         ProviderTextToSpeechRequest request,
         Stream destination,
         CancellationToken cancellationToken) =>
-        await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        await GenerationProviderFailures.InvokeAsync(
             () => transport.SynthesizeAsync(
                 provider, request, OpenAiSpeechProviderConfiguration.DefaultVoice(provider),
                 destination, cancellationToken),
-            "Text-to-speech provider is unavailable.", cancellationToken);
+            provider, FailureWording, cancellationToken);
+
+    public Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        transport.GetHealthAsync(provider, cancellationToken);
+
+    private static readonly GenerationFailureWording FailureWording = new("Text-to-speech provider", "no speech was synthesized",
+        static provider => $"Text-to-speech provider did not answer within its {GenerationProviderFailures.Seconds(provider)} s request timeout; no speech was synthesized.",
+        "Text-to-speech provider is unavailable.");
 }

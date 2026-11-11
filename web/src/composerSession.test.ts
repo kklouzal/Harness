@@ -241,3 +241,14 @@ test('occurrence follow-up preserves its explicit run selection across recovery 
     content: 'Continue', requestId: 'follow-up', resumeRunId: 'occurrence-run',
   })
 })
+
+test('a turn whose send a reload interrupted is sent again: its id is the request ID, so nothing is admitted twice', () => {
+  const decoded = decodeComposerSession(JSON.stringify({ version: 2, drafts: {}, queues: { c1: [
+    { id: 'stable-one', content: 'possibly sent', phase: 'dispatching', attachmentIds: ['file-1'], retryAfterRunId: 'run-1' },
+    { id: 'stable-two', content: 'next', phase: 'pending' },
+  ] } }))
+  assert.deepEqual(decoded.queues.c1, [
+    { id: 'stable-one', content: 'possibly sent', attachmentIds: ['file-1'], phase: 'pending' },
+    { id: 'stable-two', content: 'next', phase: 'pending' },
+  ])
+})

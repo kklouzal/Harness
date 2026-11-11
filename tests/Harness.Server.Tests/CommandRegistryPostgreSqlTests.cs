@@ -22,6 +22,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
     // Managed exec (no sidecar) in an owned workspace root, the fixture policy and a
     // model catalog of test-model and alternate-model.
+    private static volatile ConversationCompactionOutcome CompactionOutcome = new("not_needed", "Nothing to do.");
+    private static volatile Func<Task<ConversationCompactionOutcome>> CompactionWork = () => Task.FromResult(CompactionOutcome);
+    private static readonly CompactionWaitClock CompactionClock = new();
+
+    /// <summary>The system clock, except that the channel /compact wait elapses at once while <see cref="Elapsed"/> is set.</summary>
+    private sealed class CompactionWaitClock : TimeProvider
+    {
+        internal volatile bool Elapsed;
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            base.CreateTimer(callback, state, Elapsed && dueTime == BuiltInCommands.ChannelCompactionWait ? TimeSpan.Zero : dueTime, period);
+    }
+
     private static DatabaseApplicationFactory CommandFactory(string connectionString, CurrentUser owner, string root) =>
         new(connectionString, owner, root, services =>
         {
@@ -29,6 +42,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 .ConfigurePrimaryHttpMessageHandler(() => new ModelCatalogHandler());
             services.RemoveAll<ICommandInterpolationPolicy>();
             services.AddSingleton<ICommandInterpolationPolicy, FixturePolicy>();
+            // A manual compaction that ends as the test says (not started, as in every other test, until a test starts it).
+            services.RemoveAll<ManualConversationCompactionService>();
+            services.AddSingleton(new ManualConversationCompactionService(
+                (_, _, _, _) => CompactionWork(), NullLogger.Instance));
+            // The test clock for /compact's wait: only that timer can be made to fire at once.
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(CompactionClock);
             services.RemoveAll<CommandInterpolationRunner>();
             services.AddSingleton(sp => new CommandInterpolationRunner(
                 new TestOwnerRuntimes(new InProcessExecRuntime(root => sp.GetRequiredService<WorkspaceSettings>().EnsureAgentWorkspace(root.OwnerUserId, root.AgentId))),
@@ -155,8 +175,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     $"/api/command-templates/{templateId}?expectedRevision=1"), HttpStatusCode.Conflict)).GetProperty("code").GetString());
                 Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(
                     $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
-                Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync(
-                    $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
+                // A template that is already gone says so and what to do, instead of a bare 404.
+                Assert.Contains("no longer exists", (await JsonAsync(await client.DeleteAsync(
+                    $"/api/command-templates/{templateId}?expectedRevision=2"), HttpStatusCode.NotFound)).GetProperty("error").GetString());
                 listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
                 Assert.Equal("workspace", listing.GetProperty("commands").EnumerateArray()
                     .Single(command => command.GetProperty("name").GetString() == "review").GetProperty("source").GetString());
@@ -498,10 +519,88 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     /stop or /cancel — stop the active response
                     /model [exact-model-id] — show or select the model
                     /think [level|default] — show or select the thinking level
-                    /status — show the current binding state
+                    /status — show this conversation's status
                     /help — show this message
                     """.ReplaceLineEndings("\n"), helpText, StringComparison.Ordinal);
                 Assert.Contains("\n/deploy — Template from .harness/commands/deploy.md", helpText, StringComparison.Ordinal);
+                // A subagent template runs in a separate conversation, which a binding refuses: channel help leaves it out.
+                Assert.DoesNotContain("/aside", helpText, StringComparison.Ordinal);
+
+                // What the adapter refused is answered after authorization, with nothing of the message stored.
+                var manyFiles = await ProcessAsync(Command("rejected-files", ChannelRejections.CommandName, "too_many_files"));
+                Assert.Equal("attachment_limit", await Disposition(manyFiles.Id));
+                Assert.Equal($"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.", await Response(manyFiles.Id));
+                var longArgument = await ProcessAsync(Command("rejected-argument", ChannelRejections.CommandName, "argument_too_long:btw"));
+                Assert.Equal("command_argument_too_long", await Disposition(longArgument.Id));
+                Assert.Equal("The text after /btw is too long for a channel command (at most 500 characters). Shorten it, or send it as an ordinary message.",
+                    await Response(longArgument.Id));
+                await inbox.ReceiveAsync(account, Envelope("rejected-stranger", "stranger", "too_many_files") with
+                { Kind = "command", CommandName = ChannelRejections.CommandName }, CancellationToken.None);
+                Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_outbox o JOIN channel_inbound_events e ON e.id=o.source_event_id WHERE e.owner_user_id=@id AND e.native_user_id='stranger'", owner.Id));
+
+                // A background command that outlives its run: /new waits for it, and both replies say what is going on.
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, provider_id, provider_name, provider_type, provider_model,
+                                provider_request_timeout_seconds, execution_scope_id, started_at, completed_at)
+                            SELECT @run, c.owner_user_id, c.id, 'succeeded', p.id, p.name, p.type, p.model, 60,
+                                (SELECT id FROM execution_scopes WHERE conversation_id=c.id AND kind='ordinary'), clock_timestamp(), clock_timestamp()
+                            FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation;
+                        INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id, status, started_at, command)
+                            VALUES (@tool, @owner, @agent, @conversation, @run, 1, 1, 'call', 'running', clock_timestamp(), 'sleep 100');
+                        INSERT INTO exec_jobs (id, owner_user_id, agent_id, conversation_id, originating_run_id, tool_execution_id, command, status, started_at)
+                            VALUES (gen_random_uuid(), @owner, @agent, @conversation, @run, @tool, 'sleep 100', 'running', clock_timestamp());
+                        """, seed);
+                    insert.Parameters.AddWithValue("run", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("tool", Guid.NewGuid());
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("agent", conversation.AgentId);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                Assert.EndsWith("\nRun: idle\nBackground commands: 1 running",
+                    await Response((await ProcessAsync(Command("status-background", "status"))).Id), StringComparison.Ordinal);
+                var busy = await ProcessAsync(Command("new-background", "new"));
+                Assert.Equal("conversation_busy", await Disposition(busy.Id));
+                Assert.Equal("The current Harness conversation is still working: a response is running or a background command has not finished. Try /new again when it is done.",
+                    await Response(busy.Id));
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var settle = new NpgsqlCommand("DELETE FROM exec_jobs WHERE conversation_id=@conversation", seed);
+                    settle.Parameters.AddWithValue("conversation", conversation.Id);
+                    await settle.ExecuteNonQueryAsync();
+                }
+
+                // A run paused for its provider: /status says since when, and that it continues by itself.
+                var paused = Guid.NewGuid();
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, provider_id, provider_name, provider_type, provider_model,
+                                provider_request_timeout_seconds, execution_scope_id, started_at, provider_wait_since, provider_wait_state)
+                            SELECT @run, c.owner_user_id, c.id, 'running', p.id, p.name, p.type, p.model, 60,
+                                (SELECT id FROM execution_scopes WHERE conversation_id=c.id AND kind='ordinary'), clock_timestamp(),
+                                '2026-11-08T14:03:00Z', '{}'::jsonb
+                            FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation;
+                        """, seed);
+                    insert.Parameters.AddWithValue("run", paused);
+                    insert.Parameters.AddWithValue("conversation", conversation.Id);
+                    await insert.ExecuteNonQueryAsync();
+                }
+                Assert.Matches(@"\nRun: running \(paused: .+ has not responded since 14:03 UTC; it continues by itself\)$",
+                    await Response((await ProcessAsync(Command("status-paused", "status"))).Id));
+                await using (var seed = new NpgsqlConnection(connectionString))
+                {
+                    await seed.OpenAsync();
+                    await using var remove = new NpgsqlCommand("DELETE FROM runs WHERE id=@run", seed);
+                    remove.Parameters.AddWithValue("run", paused);
+                    await remove.ExecuteNonQueryAsync();
+                }
                 // Arguments for a command without one, unknown names and turn commands sent as
                 // controls are answered with help, as native argument errors are.
                 foreach (var (id, name, argument) in new[] { ("status-args", "status", "extra"), ("unknown", "nonexistent", null),
@@ -513,6 +612,79 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 }
                 var compact = await ProcessAsync(Command("compact", "compact"));
                 Assert.Equal("command_compaction_unavailable", await Disposition(compact.Id));
+                // A channel has only the reply: /compact waits for the compaction it started and says how it ended.
+                var compaction = factory.Services.GetRequiredService<ManualConversationCompactionService>();
+                await compaction.StartAsync(CancellationToken.None);
+                try
+                {
+                    foreach (var (id, outcome, disposition, reply) in new[]
+                    {
+                        ("compact-done", new ConversationCompactionOutcome("compacted", "Committed.", UsageBefore: 9000, UsageAfter: 3000, UsageUnit: "tokens"),
+                            "command_compaction_finished", "Compacted older conversation history: context use went from 9,000 to 3,000 tokens."),
+                        ("compact-none", new ConversationCompactionOutcome("not_needed", "Usage is below the automatic maintenance threshold."),
+                            "command_compaction_not_needed", "Nothing was compacted. Usage is below the automatic maintenance threshold."),
+                        ("compact-failed", new ConversationCompactionOutcome("failed", "The summarizer did not answer."),
+                            "command_compaction_failed", "Compaction failed; the conversation is unchanged. The summarizer did not answer."),
+                    })
+                    {
+                        CompactionOutcome = outcome;
+                        var finished = await ProcessAsync(Command(id, "compact"));
+                        Assert.Equal(disposition, await Disposition(finished.Id));
+                        Assert.Equal(reply, await Response(finished.Id));
+                        // The supervisor frees the conversation's admission after observing the result.
+                        for (var attempt = 0; attempt < 500 && compaction.Operation(owner.Id, conversation.Id) is not null; attempt++)
+                            await Task.Delay(10);
+                    }
+
+                    // One that outlasts the wait (the clock says 90 seconds passed): the reply says it is still running.
+                    var unfinished = new TaskCompletionSource<ConversationCompactionOutcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    CompactionWork = () => unfinished.Task;
+                    CompactionClock.Elapsed = true;
+                    try
+                    {
+                        var slow = await ProcessAsync(Command("compact-slow", "compact"));
+                        Assert.Equal("command_compaction_started", await Disposition(slow.Id));
+                        Assert.Equal("Compacting older conversation history; it is taking a while. New messages wait until it is done, and /status shows when that is.",
+                            await Response(slow.Id));
+                    }
+                    finally
+                    {
+                        CompactionClock.Elapsed = false;
+                        unfinished.SetResult(new("not_needed", "Done late."));
+                        CompactionWork = () => Task.FromResult(CompactionOutcome);
+                    }
+                    for (var attempt = 0; attempt < 500 && compaction.Operation(owner.Id, conversation.Id) is not null; attempt++)
+                        await Task.Delay(10);
+
+                    // While a compaction is pending, /status says so (new messages wait for it).
+                    var pending = Guid.NewGuid();
+                    await using (var seed = new NpgsqlConnection(connectionString))
+                    {
+                        await seed.OpenAsync();
+                        await using var insert = new NpgsqlCommand("""
+                            INSERT INTO conversation_compactions (id, owner_user_id, conversation_id, status, cutoff_kind, cutoff_source_id,
+                                    cutoff_created_at, source_unit_count, source_rendered_tokens, source_digest, model,
+                                    provider_id, provider_name, provider_type, provider_model, provider_request_timeout_seconds)
+                                SELECT @id, c.owner_user_id, c.id, 'pending', 'ordinary_turn', gen_random_uuid(), clock_timestamp(), 1, 0,
+                                    repeat('a', 64), p.model, p.id, p.name, p.type, p.model, 60
+                                FROM conversations c JOIN providers p ON p.id=c.provider_id WHERE c.id=@conversation AND c.owner_user_id=@owner;
+                            """, seed);
+                        insert.Parameters.AddWithValue("id", pending);
+                        insert.Parameters.AddWithValue("owner", owner.Id);
+                        insert.Parameters.AddWithValue("conversation", conversation.Id);
+                        await insert.ExecuteNonQueryAsync();
+                    }
+                    Assert.EndsWith("\nRun: idle\nCompaction: summarizing older history; new messages wait until it is done",
+                        await Response((await ProcessAsync(Command("status-compacting", "status"))).Id), StringComparison.Ordinal);
+                    await using (var seed = new NpgsqlConnection(connectionString))
+                    {
+                        await seed.OpenAsync();
+                        await using var remove = new NpgsqlCommand("DELETE FROM conversation_compactions WHERE id=@id", seed);
+                        remove.Parameters.AddWithValue("id", pending);
+                        await remove.ExecuteNonQueryAsync();
+                    }
+                }
+                finally { await compaction.StopAsync(CancellationToken.None); }
                 await inbox.ReceiveAsync(account, Envelope("denied-stop", "stranger", null) with { Kind = "command", CommandName = "stop" }, CancellationToken.None);
                 await AssertRefusedAtIngressAsync(connectionString, accountId, "message:denied-stop");
                 Assert.Null(await inbox.ClaimAsync(CancellationToken.None));

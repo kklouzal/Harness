@@ -390,7 +390,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             var result = await redeem;
             Assert.False(result.Succeeded);
             Assert.Equal("capability_invalid", Assert.Single(result.Errors).Code);
-            Assert.Equal(AccountStates.Pending, (await store.GetAsync(issued.UserId, CancellationToken.None))!.State);
+            Assert.Equal(AccountStates.Pending, await ScalarAsync(fixture.ConnectionString, "SELECT state FROM users WHERE id=@id", issued.UserId));
         }
 
         // Reset tokens come only from self-service recovery. Without saved mail or a verified address that route is absent, so a token
@@ -456,6 +456,158 @@ public sealed partial class AccountSessionPostgreSqlTests
             }
             using var limited = await user.SendAsync(HttpMethod.Put, "/api/account/recovery-email", new { email = "one-more@example.test" });
             Assert.Equal(HttpStatusCode.TooManyRequests, limited.StatusCode);
+        }
+
+        // Recovery mail is sent after its response and a failure is only logged, so the test route is how an Administrator learns
+        // whether the saved settings deliver: it waits for the mail server and says at which stage it failed.
+        [PostgreSqlFact]
+        public async Task AMailTestReportsWhyDeliveryFailedAndIsAudited()
+        {
+            var (schema, fixture) = await StartWithMailAsync();
+            await using var schemaScope = schema;
+            await using var fixtureScope = fixture;
+            var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            using var admin = await fixture.LoggedInAsync(adminName);
+            // The fixture starts with mail settings saved; without any there is nothing to test.
+            using (var cleared = await admin.SendAsync(HttpMethod.Delete, "/api/admin/mail-settings"))
+                Assert.Equal(HttpStatusCode.NoContent, cleared.StatusCode);
+            using (var unconfigured = await admin.SendAsync(HttpMethod.Post, "/api/admin/mail-settings/test", new { to = "someone@example.test" }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, unconfigured.StatusCode);
+                Assert.Equal("email_recovery_unavailable", await CodeAsync(unconfigured));
+            }
+            // A port nothing listens on: bound, then released.
+            int closedPort;
+            using (var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0))
+            {
+                probe.Start();
+                closedPort = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+            }
+            using (var saved = await admin.SendAsync(HttpMethod.Put, "/api/admin/mail-settings", new { host = "127.0.0.1", port = closedPort, fromAddress = "from@example.test" }))
+                Assert.Equal(HttpStatusCode.NoContent, saved.StatusCode);
+            using (var invalid = await admin.SendAsync(HttpMethod.Post, "/api/admin/mail-settings/test", new { to = "not an address" }))
+                Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            using (var failed = await admin.SendAsync(HttpMethod.Post, "/api/admin/mail-settings/test", new { to = "someone@example.test" }))
+            {
+                Assert.Equal(HttpStatusCode.BadGateway, failed.StatusCode);
+                var body = await failed.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal("mail_delivery_failed", body.GetProperty("code").GetString());
+                Assert.StartsWith("The mail server could not be reached", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            Assert.Equal("failed", await ScalarAsync(fixture.ConnectionString,
+                "SELECT outcome FROM account_audit_events WHERE actor_user_id=@id AND action='mail.settings.test'", adminId));
+
+            var (_, userName) = await fixture.AccountAsync();
+            using var user = await fixture.LoggedInAsync(userName);
+            using var denied = await user.SendAsync(HttpMethod.Post, "/api/admin/mail-settings/test", new { to = "someone@example.test" });
+            Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
+        }
+
+        [Fact]
+        public void AMailFailureNamesItsStageAndBoundsTheServersText()
+        {
+            Assert.Equal("The mail server refused the username and password: 535 bad credentials.",
+                AccountMailService.DescribeFailure(new MailKit.Security.AuthenticationException("535 bad credentials.")));
+            Assert.StartsWith("The mail server could not be reached: ",
+                AccountMailService.DescribeFailure(new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused)), StringComparison.Ordinal);
+            var bounded = AccountMailService.DescribeFailure(new InvalidOperationException(new string('x', 5000) + "\r\nsecond line"));
+            Assert.StartsWith("The message could not be sent: xxx", bounded, StringComparison.Ordinal);
+            Assert.True(bounded.Length < 260);
+            Assert.DoesNotContain('\n', bounded);
+            Assert.Equal("The message could not be sent.", AccountMailService.DescribeFailure(new InvalidOperationException("")));
+        }
+
+        // The account's own routes say what the person needs: the confirmed recovery address is the account's to read (and no
+        // Administrator's), and a refused password confirmation names only the password it asked for.
+        [PostgreSqlFact]
+        public async Task TheOwnProfileShowsTheConfirmedRecoveryAddressAndAdministratorsNeverSeeIt()
+        {
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            var (_, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            using var owner = await fixture.LoggedInAsync(username);
+            using (var before = await owner.SendAsync(HttpMethod.Get, "/api/me"))
+            {
+                var body = await before.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.False(body.GetProperty("recoveryEmailConfirmed").GetBoolean());
+                Assert.Equal(JsonValueKind.Null, body.GetProperty("recoveryEmail").ValueKind);
+            }
+            await VerifyRecoveryAddressAsync(fixture.ConnectionString, id);
+            using (var after = await owner.SendAsync(HttpMethod.Get, "/api/me"))
+                Assert.Equal("owner@example.test", (await after.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("recoveryEmail").GetString());
+            using var admin = await fixture.LoggedInAsync(adminName);
+            using (var listed = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+                Assert.DoesNotContain("owner@example.test", await listed.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            using var wrong = await owner.SendAsync(HttpMethod.Post, "/api/auth/reauthenticate", new { password = "not the password at all" });
+            Assert.Equal(HttpStatusCode.Unauthorized, wrong.StatusCode);
+            var refusal = await wrong.Content.ReadFromJsonAsync<JsonElement>();
+            Assert.Equal("invalid_credentials", refusal.GetProperty("code").GetString());
+            Assert.Equal("That password did not work.", refusal.GetProperty("error").GetString());
+        }
+
+        // Settings → Accounts shows when each account last signed in, from the audit's sign-in events (session rows go with
+        // their deadline), and the audit list narrows to one area and one account.
+        [PostgreSqlFact]
+        public async Task AdministratorsSeeTheLastSignInAndCanFilterTheAudit()
+        {
+            await using var fixture = await StartAsync();
+            var (adminId, adminName) = await fixture.AccountAsync(AccountRoles.Administrator);
+            var (userId, userName) = await fixture.AccountAsync();
+            var (idleId, _) = await fixture.AccountAsync();
+            using var admin = await fixture.LoggedInAsync(adminName);
+            using (await fixture.LoggedInAsync(userName)) { }
+            using (var listed = await admin.SendAsync(HttpMethod.Get, "/api/admin/accounts"))
+            {
+                var accounts = (await listed.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().ToDictionary(row => row.GetProperty("id").GetGuid());
+                Assert.Equal(JsonValueKind.String, accounts[userId].GetProperty("lastSignInAt").ValueKind);
+                Assert.True(accounts[userId].GetProperty("lastSignInAt").GetDateTimeOffset() > DateTimeOffset.UtcNow.AddMinutes(-5));
+                Assert.Equal(JsonValueKind.Null, accounts[idleId].GetProperty("lastSignInAt").ValueKind);
+            }
+            using (var disabled = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{userId}/disable"))
+                Assert.Equal(HttpStatusCode.NoContent, disabled.StatusCode);
+
+            async Task<JsonElement[]> AuditAsync(string query)
+            {
+                using var response = await admin.SendAsync(HttpMethod.Get, $"/api/admin/audit?limit=500{query}");
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                return (await response.Content.ReadFromJsonAsync<JsonElement>()).EnumerateArray().ToArray();
+            }
+            bool Involves(JsonElement row, Guid id) =>
+                row.GetProperty("actorUserId").ValueKind == JsonValueKind.String && row.GetProperty("actorUserId").GetGuid() == id
+                || row.GetProperty("targetUserId").ValueKind == JsonValueKind.String && row.GetProperty("targetUserId").GetGuid() == id;
+            var signIns = await AuditAsync($"&area=session&account={userId}");
+            Assert.NotEmpty(signIns);
+            Assert.All(signIns, row => { Assert.StartsWith("session.", row.GetProperty("action").GetString(), StringComparison.Ordinal); Assert.True(Involves(row, userId)); });
+            var changes = await AuditAsync($"&area=account&account={userId}");
+            Assert.Contains(changes, row => row.GetProperty("action").GetString()!.StartsWith("account.", StringComparison.Ordinal) && Involves(row, adminId));
+            Assert.All(changes, row => { Assert.StartsWith("account.", row.GetProperty("action").GetString(), StringComparison.Ordinal); Assert.True(Involves(row, userId)); });
+            Assert.Empty(await AuditAsync($"&area=mail&account={userId}"));
+            // An area is a whole first part, never a prefix of one.
+            Assert.Empty(await AuditAsync("&area=sess"));
+            using var malformed = await admin.SendAsync(HttpMethod.Get, "/api/admin/audit?area=Account%27");
+            Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+        }
+
+        // An operator's recovery link also works for a disabled account. Its holder is told so, since the password is set
+        // and sign-in is still refused: the link came from the operator, so this tells no stranger anything.
+        [PostgreSqlFact]
+        public async Task AnOperatorRecoveryLinkForADisabledAccountSaysItIsDisabled()
+        {
+            await using var fixture = await StartAsync();
+            var (id, username) = await fixture.AccountAsync();
+            await ScalarAsync(fixture.ConnectionString, "UPDATE users SET state='disabled' WHERE id=@id", id);
+            var issued = await fixture.Factory.Services.GetRequiredService<AccountStore>().OperatorRecoverAsync(id, CancellationToken.None);
+            using var anonymous = fixture.Factory.NewBrowser();
+            await anonymous.StateAsync();
+            using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = NextPassword }))
+            {
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
+                var body = await activated.Content.ReadFromJsonAsync<JsonElement>();
+                Assert.Equal(username, body.GetProperty("username").GetString());
+                Assert.True(body.GetProperty("disabled").GetBoolean());
+            }
+            using var refused = await fixture.Factory.NewBrowser().LoginAsync(username, NextPassword);
+            Assert.Equal(HttpStatusCode.Unauthorized, refused.StatusCode);
         }
 
         // Without a credential key an SMTP password cannot be stored: the Administrator is told why, and nothing is saved. A password

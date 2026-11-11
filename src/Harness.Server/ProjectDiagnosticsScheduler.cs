@@ -11,8 +11,15 @@ internal enum ProjectAnalysisTrigger
     /// <summary>A turn ended after changing files: debounced, deferred while a run works in the worktree, supersedes a running analysis.</summary>
     Changed,
 
-    /// <summary>The agent (diagnostics, project scope) or the owner (Problems → Re-run): runs at once, retries an incomplete result.</summary>
-    Requested
+    /// <summary>The agent (diagnostics, project scope): runs at once, retries an incomplete result.</summary>
+    Requested,
+
+    /// <summary>
+    /// The owner (Problems → Re-run): as <see cref="Requested"/>, and it analyses the whole root again even when the
+    /// source identity was already analysed completely. What the identity leaves out can change the results
+    /// (installed dependencies and other ignored files, the toolchain), and a person asked for this run.
+    /// </summary>
+    Rerun
 }
 
 /// <summary>What a request did: queued behind other work, already running, or nothing to do.</summary>
@@ -23,9 +30,10 @@ internal interface IProjectAnalysisExecutor
 {
     /// <summary>
     /// Analyses the worktree unless its source identity was already attempted (automatic triggers) or
-    /// already analysed completely (<paramref name="requested"/>). Returns whether anything ran.
+    /// already analysed completely (<paramref name="requested"/>); with <paramref name="rerun"/> (the owner's Re-run,
+    /// which implies requested) it always analyses, over the whole root. Returns whether anything ran.
     /// </summary>
-    Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken);
+    Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, bool rerun, CancellationToken cancellationToken);
 }
 
 internal enum ProjectAnalysisOutcome { Analyzed, Skipped, NotApplicable }
@@ -83,6 +91,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         internal Guid OwnerUserId { get; } = ownerUserId;
         internal bool Pending;
         internal bool Requested;
+        internal bool Rerun;
         internal bool Urgent;
         internal DateTimeOffset DueAt;
         internal long Sequence;
@@ -136,7 +145,8 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
             entry.DueAt = !entry.Pending ? due : trigger == ProjectAnalysisTrigger.Changed ? Max(entry.DueAt, due) : Min(entry.DueAt, due);
             entry.Pending = true;
             entry.Sequence = ++_sequence;
-            entry.Requested |= trigger == ProjectAnalysisTrigger.Requested;
+            entry.Requested |= trigger is ProjectAnalysisTrigger.Requested or ProjectAnalysisTrigger.Rerun;
+            entry.Rerun |= trigger == ProjectAnalysisTrigger.Rerun;
             entry.Urgent |= trigger != ProjectAnalysisTrigger.Changed;
             if (trigger == ProjectAnalysisTrigger.Changed && entry.Running is { } running && !entry.Superseded)
             {
@@ -212,15 +222,16 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
                         (var worktree, var entry, wait) = Next(now);
                         if (entry is not null)
                         {
-                            var requested = entry.Requested;
+                            var (requested, rerun) = (entry.Requested, entry.Rerun);
                             entry.Pending = false;
                             entry.Requested = false;
+                            entry.Rerun = false;
                             entry.Urgent = false;
                             entry.Superseded = false;
                             entry.Running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                             entry.Running.CancelAfter(_options.AnalysisBudget);
                             _runningOwners.Add(entry.OwnerUserId);
-                            _running[worktree] = RunAsync(worktree, entry, requested, stoppingToken);
+                            _running[worktree] = RunAsync(worktree, entry, requested, rerun, stoppingToken);
                             started = true;
                         }
                     }
@@ -269,13 +280,13 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         return (bestKey, best, best is null && earliest is { } due ? due - now : null);
     }
 
-    private async Task RunAsync(Guid worktree, Entry entry, bool requested, CancellationToken stoppingToken)
+    private async Task RunAsync(Guid worktree, Entry entry, bool requested, bool rerun, CancellationToken stoppingToken)
     {
         var cancellation = entry.Running!;
         await Task.Yield(); // started under the scheduler's lock; the analysis itself runs outside it
         try
         {
-            await executor.AnalyzeAsync(entry.OwnerUserId, worktree, requested, cancellation.Token);
+            await executor.AnalyzeAsync(entry.OwnerUserId, worktree, requested, rerun, cancellation.Token);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
@@ -318,9 +329,10 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
     internal static readonly TimeSpan ListingBudget = TimeSpan.FromSeconds(10);
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
-    public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
+    public async Task<ProjectAnalysisOutcome> AnalyzeAsync(Guid ownerUserId, Guid conversationId, bool requested, bool rerun, CancellationToken cancellationToken)
     {
-        try { return await AnalyzeCoreAsync(ownerUserId, conversationId, requested, cancellationToken); }
+        requested |= rerun;
+        try { return await AnalyzeCoreAsync(ownerUserId, conversationId, requested, rerun, cancellationToken); }
         // An automatic analysis whose Pod stopped meanwhile waits for the next turn's, as one that found it stopped does.
         catch (OwnerRuntimeUnavailableException stopped) when (!requested && stopped.Code == OwnerRuntimeUnavailableException.Stopped)
         {
@@ -328,7 +340,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         }
     }
 
-    private async Task<ProjectAnalysisOutcome> AnalyzeCoreAsync(Guid ownerUserId, Guid conversationId, bool requested, CancellationToken cancellationToken)
+    private async Task<ProjectAnalysisOutcome> AnalyzeCoreAsync(Guid ownerUserId, Guid conversationId, bool requested, bool rerun, CancellationToken cancellationToken)
     {
         var branch = await coding.Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
         if (branch is not { ConversationExists: true, WorktreeState: "present" }) return ProjectAnalysisOutcome.NotApplicable;
@@ -353,9 +365,10 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         var tree = await coding.CaptureAsync(worktree, cancellationToken);
         var head = await coding.Engine.HeadAsync(worktree.Root, cancellationToken);
         var identity = new ProjectSourceIdentity(head, tree.TreeSha, await coding.Engine.TreeOfAsync(worktree.Root, head, cancellationToken) != tree.TreeSha);
-        if (state.Attempted == identity && state.PacksKey == packsKey && (!requested || state.Complete))
+        if (!rerun && state.Attempted == identity && state.PacksKey == packsKey && (!requested || state.Complete))
             return ProjectAnalysisOutcome.Skipped;
-        var changed = await ChangedPathsAsync(worktree, state, packsKey, identity, cancellationToken);
+        // The owner's Re-run is never scoped to changed paths: it is asked for exactly when the files did not change.
+        var changed = rerun ? null : await ChangedPathsAsync(worktree, state, packsKey, identity, cancellationToken);
         var outcomes = new List<CheckOutcome>();
         // Cheap source first: what the running language servers already hold for this root.
         var serverRoot = ExecRootDescriptor.Worktree(branch.OwnerUserId, branch.AgentId, branch.ProjectId, branch.ConversationId, branch.Mode);

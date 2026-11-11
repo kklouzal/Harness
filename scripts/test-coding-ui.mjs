@@ -84,6 +84,10 @@ function fixture() {
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
     // Branch details the list reports per row (GET /api/projects/{id}/conversations); merged branches are archived.
     counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
+    /** Conversation, and project -> the server's refusal (409) of its deletion. */
+    deleteRefusals: {}, projectRefusals: {},
+    /** Conversation -> what the list reports of its work: `running` (a queued or running turn), `needsInput` (a pending question). */
+    activity: {},
     rewinds: {},
     buildRequests: {},
     /** Project list reads fail (503) while set. */
@@ -189,6 +193,7 @@ const location = (state, value) => {
 
 const listRow = (state, item) => ({ ...item, ahead: state.counts[item.conversationId]?.ahead ?? null,
   behind: state.counts[item.conversationId]?.behind ?? null,
+  running: state.activity[item.conversationId]?.running ?? false, needsInput: state.activity[item.conversationId]?.needsInput ?? false,
   pullRequest: state.pullRequests[item.conversationId]?.number ? { number: state.pullRequests[item.conversationId].number,
     state: state.pullRequests[item.conversationId].state, url: state.pullRequests[item.conversationId].url } : null })
 
@@ -358,6 +363,13 @@ async function route(state, request) {
   if (p === '/api/health/live') return json({ status: 'live' })
   if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
   if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+  // Stop subagent (SubagentViews.tsx): cancels one run; state.cancelFailure refuses it once.
+  const cancelled = /^\/api\/runs\/([0-9a-f-]{36})\/cancel$/.exec(p)
+  if (cancelled && method === 'POST') {
+    state.cancelledRuns = [...state.cancelledRuns ?? [], cancelled[1]]
+    if (state.cancelFailure) { const failure = state.cancelFailure; state.cancelFailure = null; return json({ error: failure }, 503) }
+    return json({ id: cancelled[1], status: 'cancelled' })
+  }
   if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
     contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
   if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
@@ -400,6 +412,10 @@ async function route(state, request) {
     return json(value, 201)
   }
   if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
+  // An agent's scheduled jobs (CronJobsView); their conversations are never in the agent's conversation list.
+  const cronList = /^\/api\/agents\/([^/]+)\/cron-jobs$/.exec(p)
+  if (cronList && method === 'GET') return json(state.cronJobs?.[cronList[1]] ?? [])
+  if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(p)) return json({ question: null })
 
 
   // Coding projects.
@@ -452,7 +468,15 @@ async function route(state, request) {
         revision: current.revision + 1 })
       return json(current)
     }
-    if (!tail && method === 'DELETE') return json({ error: 'The project still has 3 conversations; delete them first.' }, 409)
+    // What keeps the project whatever happens to its conversations (asked before any conversation is deleted for it).
+    if (tail === 'deletion') return json({ blocker: state.projectRefusals[id] ?? null })
+    if (!tail && method === 'DELETE') {
+      if (state.projectRefusals[id]) return json({ error: state.projectRefusals[id] }, 409)
+      const left = state.projectConversations[id].length
+      if (left > 0) return json({ error: `The project still has ${left} conversation(s); delete them first (their deletion settles their commands and browsers).` }, 409)
+      state.projects = state.projects.filter(item => item.id !== id)
+      return { status: 204 }
+    }
     if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
@@ -482,7 +506,7 @@ async function route(state, request) {
     }
     if (tail === 'storage') return json({ location: location(state, current), measurement: { historyBytes: 1_200_000_000, worktreeBytes: 8_900_000_000, dependencyBytes: 6_100_000_000,
       cacheBytes: 1_100_000_000, worktrees: 3, truncated: false, measuredAt: stamp(4) }, measuredAt: stamp(4),
-    refreshRequested: url.searchParams.get('refresh') === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
+    refreshRequested: (url.searchParams.get('measure') ?? url.searchParams.get('refresh')) === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
     disk: current.storage ? null : { totalBytes: 238_000_000_000, freeBytes: 132_000_000_000 }, warnings: [] })
     // Every route that needs the tree of an offline project is refused with the storage code.
     if (['files', 'file'].includes(tail) && shareOffline(state, id)) return offlineRefusal(state, id)
@@ -509,6 +533,11 @@ async function route(state, request) {
       if (path === 'README.md') return json({ commit, path, size: readme.length, binary: false, content: readme, truncated: false })
       if (path === 'notes.txt' && worktree) return json({ commit, path, size: 18, binary: false, content: 'not committed yet\n', truncated: false })
       if (path === ' odd\\name.txt ' && worktree) return json({ commit, path, size: 4, binary: false, content: 'odd\n', truncated: false })
+      // Working-tree files that Problems and Changes open in Files.
+      if (path === 'src/app.py' && worktree) return json({ commit, path, size: 400, binary: false, truncated: false,
+        content: Array.from({ length: 40 }, (_, i) => i === 2 ? 'value = parse(text)' : `# app line ${i + 1}`).join('\n') + '\n' })
+      if (path === 'src/codingApi.ts' && worktree) return json({ commit, path, size: 60, binary: false, truncated: false,
+        content: "export const codingPaths = {}\nexport type Mode = 'plan' | 'build'\n" })
       return json({ error: 'The path is not a file at this ref.' }, 404)
     }
   }
@@ -519,6 +548,18 @@ async function route(state, request) {
       kind: 'control', aliases: [], path: null, mcp: null },
     { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
   ], diagnostics: [] })
+
+  // The conversation's own settled deletion (the rail's Delete, and a project deleted with its conversations).
+  const deletedConversation = method === 'DELETE' ? /^\/api\/conversations\/([^/]+)$/.exec(p) : null
+  if (deletedConversation) {
+    const id = deletedConversation[1]
+    if (state.deleteRefusals[id]) return json({ error: state.deleteRefusals[id] }, 409)
+    for (const key of Object.keys(state.projectConversations))
+      state.projectConversations[key] = state.projectConversations[key].filter(item => item.conversationId !== id)
+    for (const key of Object.keys(state.agentConversations))
+      state.agentConversations[key] = state.agentConversations[key].filter(item => item.id !== id)
+    return { status: 204 }
+  }
 
   // Coding conversations.
   const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
@@ -577,7 +618,7 @@ async function route(state, request) {
         patch: 'diff --git a/src/lexer.ts b/src/lexer.ts\nindex 1111111..2222222 100644\n--- a/src/lexer.ts\n+++ b/src/lexer.ts\n@@ -1 +1,3 @@\n export const lexer = 1\n+export const tokens = 2\n+export const done = true\n' })
       if (action === '/merge') {
         state.parkedMerges.push(member)
-        if (parked.handle === 'lexer-tests-2') return json({ error: 'Merging lexer-tests-2 conflicts with this conversation\u2019s branch in 1 file(s); nothing was changed. Ask the agent to merge it (git_sync start source: lexer-tests-2) and resolve the conflicts.',
+        if (parked.handle === 'lexer-tests-2') return json({ error: 'Merging lexer-tests-2 conflicts with this conversation\u2019s branch in 1 file; nothing was changed. Ask the agent to merge it (git_sync start source: lexer-tests-2) and resolve the conflicts.',
           code: 'merge_conflicts', conflicts: ['src/lexer.ts'] }, 409)
         state.parked[id] = state.parked[id].filter(item => item !== parked)
         return json({ status: 'merged', commit: sha('e'), filesChanged: 3, insertions: 40, deletions: 5 })
@@ -1019,6 +1060,154 @@ try {
     await context.close()
   })
 
+  // 1d. Rail rows say which conversations are working or wait for an answer; the selected row follows its live state.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+      // The list still says c1 is working (a stale read); c2's question waits; c3 is idle.
+      value.activity = { [c1]: { running: true, needsInput: false }, [c2]: { running: false, needsInput: true } }
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const row = (title) => rail.locator('.coding-row', { hasText: title })
+    const listReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/conversations` && r.method === 'GET').length
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await check('rail rows show Needs input and Working from the list; the selected row shows its live state instead', async () => {
+      await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
+      assert.equal(await row('Explore the parser').getByText('Working', { exact: true }).count(), 0)
+      assert.equal(await row('Old spike').locator('.tone-badge').count(), 1, 'an idle row has only its status')
+      // The selected conversation has no active run in its transcript, whatever the list read said.
+      assert.equal(await row('Add the coding UI').getByText('Working', { exact: true }).count(), 0)
+      await shot('desktop-rail-activity')
+    })
+    await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
+      const before = listReads()
+      state.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
+        content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
+      runs: [{ id: runA, ownerUserId: 'fixture-user', conversationId: c1, status: 'running', createdAt: stamp(10), startedAt: stamp(10),
+        completedAt: null, error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+        cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+        providerReasoningEffort: null }] }
+      await emitState(c1, agentA)
+      await row('Add the coding UI').getByText('Working', { exact: true }).waitFor()
+      for (let attempt = 0; attempt < 50 && listReads() === before; attempt++) await page.waitForTimeout(50)
+      await page.waitForTimeout(300)
+      assert.equal(listReads(), before + 1, 'the run start re-reads the project rows once, with no polling')
+    })
+    await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 1e. A project is deleted together with its conversations: one confirmation, the conversations in order, then the
+  // project; a refused conversation stops it, and the selected conversation is no longer shown once it is gone.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+      value.deleteRefusals[c2] = 'The conversation has a running turn. Stop it first.'
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const deletes = () => state.requests.filter(r => r.method === 'DELETE').map(r => r.path)
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await rail.getByRole('button', { name: 'Settings for Harness web' }).click()
+    const dialog = page.getByRole('dialog', { name: 'Project settings' })
+    await dialog.getByRole('tab', { name: 'Delete' }).click()
+    await check('the Delete tab names the conversations and what is lost and kept, behind one confirmation', async () => {
+      const panel = dialog.locator('.danger-panel')
+      await panel.getByText('This also deletes the project’s 3 conversations:').waitFor()
+      await panel.getByText(/their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints/).waitFor()
+      await panel.getByText(/Branches and pull requests already on GitHub stay there/).waitFor()
+      await panel.getByRole('button', { name: 'Delete project and its 3 conversations' }).click()
+      const confirm = panel.getByRole('button', { name: 'Confirm delete' })
+      assert.match(await confirm.getAttribute('title'), /^Delete “Harness web” and its 3 conversations, with their transcripts, branches, unmerged work and checkpoints/)
+      assert.deepEqual(deletes(), [], 'nothing is deleted before the confirmation')
+      await shot('desktop-delete-project-confirm')
+    })
+    await check('a channel binding that targets the project stops the deletion before any conversation is deleted', async () => {
+      state.projectRefusals[p1] = 'The project is the target of 1 channel binding(s) (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.getByRole('alert').getByText(/The project is the target of 1 channel binding\(s\) \(Cloak #dev\).* Nothing was deleted\./).waitFor()
+      assert.deepEqual(deletes(), [], 'no conversation and no project was deleted')
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Add the coding UI', 'Explore the parser', 'Old spike'])
+      delete state.projectRefusals[p1]
+      await dialog.getByRole('button', { name: 'Delete project and its 3 conversations' }).click()
+    })
+    await check('a refused conversation stops the deletion, is named with the server’s reason, and the project is kept', async () => {
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      const alert = dialog.getByRole('alert')
+      await alert.getByText(/“Explore the parser” was not deleted: The conversation has a running turn\. Stop it first\. 1 of 3 conversations were deleted and the project was kept\./).waitFor()
+      assert.deepEqual(deletes(), [`/api/conversations/${c1}`, `/api/conversations/${c2}`], 'in list order, stopping at the refusal')
+      // What was deleted stays deleted: the rail reads the two that are left, and the offer follows.
+      await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).waitFor()
+      assert.deepEqual(await rail.locator('.coding-row strong').allTextContents(), ['Explore the parser', 'Old spike'])
+      await shot('desktop-delete-project-refused')
+    })
+    await check('the selected conversation is no longer shown once it was deleted', async () => {
+      await page.waitForFunction(() => !document.querySelector('#messages-title')?.textContent?.includes('Add the coding UI'))
+      assert.equal(await page.locator('.coding-bar').count(), 0)
+      assert.equal(await rail.locator('.coding-row[aria-current="true"]').count(), 0)
+    })
+    await check('deleting again finishes: the remaining conversations in order, then the project', async () => {
+      delete state.deleteRefusals[c2]
+      await dialog.getByRole('button', { name: 'Delete project and its 2 conversations' }).click()
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(deletes().slice(2), [`/api/conversations/${c2}`, `/api/conversations/${c3}`, `/api/projects/${p1}`])
+      await rail.getByText('Project “Harness web” deleted.').waitFor()
+      assert.equal(await rail.locator('.project-toggle', { hasText: 'Harness web' }).count(), 0)
+      await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
+    })
+    await check('a project without conversations keeps the plain delete, and the server’s refusal of the project is shown', async () => {
+      state.projectRefusals[p2] = 'A channel binding targets this project (Cloak #dev); remove the project from those bindings or delete them first (Channel Bindings).'
+      await rail.getByRole('button', { name: 'Settings for Scratch' }).click()
+      const scratch = page.getByRole('dialog', { name: 'Project settings' })
+      await scratch.getByRole('tab', { name: 'Delete' }).click()
+      // The project was never expanded in the rail: the tab read its conversations itself before offering anything.
+      await scratch.getByRole('button', { name: 'Delete project', exact: true }).click()
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p2}/conversations`).length, 1)
+      assert.equal(await scratch.getByText(/This also deletes/).count(), 0)
+      await scratch.getByRole('button', { name: 'Confirm delete' }).click()
+      await scratch.getByRole('alert').getByText(state.projectRefusals[p2]).waitFor()
+      assert.deepEqual(deletes().slice(5), [`/api/projects/${p2}`])
+      await rail.locator('.project-toggle', { hasText: 'Scratch' }).waitFor()
+    })
+    await check('delete project: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // A scheduled job asked a question: its conversation is not a Chat conversation, so the entry opens Cron's run history.
+  sections.add(async () => {
+    const cronConversation = uuid(950), cronJob = uuid(951)
+    const { context, page, state, emitState, shot } = await open({ setup: (value) => {
+      value.cronJobs = { [agentA]: [{ id: cronJob, ownerUserId: 'fixture-user', agentId: agentA, prompt: 'Check the nightly build', intervalSeconds: 86_400,
+        maxRunDurationSeconds: 3_600, isolated: false, oneShot: false, nextRunAt: stamp(1_500), pending: false, revision: 1, createdAt: stamp(1), updatedAt: stamp(1),
+        providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, conversationId: cronConversation, held: null,
+        oneShotAdmitted: false, lastRun: { id: uuid(952), status: 'succeeded', createdAt: stamp(5), startedAt: stamp(5), completedAt: stamp(6), error: null,
+          scheduledFor: stamp(5), cancellationRequestedAt: null, timedOutAt: null } }] }
+      value.pendingQuestions = [{ conversationId: cronConversation, agentId: agentA, runId: uuid(952), executionId: uuid(953), conversationTitle: 'Scheduled job',
+        agentName: 'Coder', createdAt: stamp(6), reminderDueAt: stamp(21) }]
+    } })
+    await check('a Needs input entry for a scheduled job opens Cron on that job\'s run history', async () => {
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      await page.locator('#messages-title').filter({ hasText: 'Plain chat' }).waitFor()
+      await rail.locator('.conversation-needs-input', { hasText: 'Scheduled job' }).click()
+      const banner = page.getByRole('region', { name: 'Run history' })
+      await banner.waitFor()
+      assert.match(await banner.textContent(), /Run history:\s*Check the nightly build/)
+      assert.equal(await page.locator('[data-view="cron"] .cron-job-row[aria-current="true"] strong').textContent(), 'Check the nightly build')
+      await shot('cron-attention-history')
+      // Back shows that job's schedule; the request is spent, so returning to Cron later opens as usual.
+      await banner.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      assert.equal(await page.locator('#cron-prompt').inputValue(), 'Check the nightly build')
+      // The Chat entry's name carries the attention count, so the entries are found by their titles.
+      await page.locator('.primary-navigation button[title="Chat"]').click()
+      await page.locator('#messages-title').filter({ hasText: 'Plain chat' }).waitFor()
+      await page.locator('.primary-navigation button[title="Cron"]').click()
+      await page.getByText('No cron job selected', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('region', { name: 'Run history' }).count(), 0)
+    })
+    await check('cron attention: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
@@ -1056,6 +1245,20 @@ try {
       await bar.getByRole('button', { name: 'Build', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
     })
+    await check('a branch behind its base offers Sync with main, which writes the request for the agent into the message box', async () => {
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      await sync.waitFor()
+      const box = page.locator('.message-form textarea')
+      await box.fill('Also run the tests.')
+      await sync.click()
+      const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
+      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
+      assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
+      await sync.click()
+      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`, 'a second press writes nothing more')
+      assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
+      await box.fill('')
+    })
     await check('Changes lists files with stats and expands a unified diff; Uncommitted reads against head', async () => {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await inspector.getByText('3 files changed').waitFor()
@@ -1064,6 +1267,19 @@ try {
       assert.match(await files.nth(0).textContent(), /README\.md.*\+2.*−1/)
       await inspector.locator('.diff-file', { hasText: 'codingApi.ts' }).locator('summary').click()
       await inspector.locator('.file-diff-row.file-diff-add', { hasText: 'export const codingPaths' }).waitFor()
+      // The six tabs never squeeze into each other: each shows its whole content, in order, on one row with the
+      // collapse control, and every tab has a tooltip (the unselected ones show only their icon at this width).
+      const strip = await inspector.locator('.coding-inspector-tabs [role="tab"]').evaluateAll(tabs => tabs.map(tab => {
+        const box = tab.getBoundingClientRect()
+        return { left: box.left, right: box.right, top: box.top, clipped: tab.scrollWidth > tab.clientWidth + 1, title: tab.title }
+      }))
+      assert.deepEqual(strip.map(tab => tab.title), ['Changes', 'Checkpoints', 'Files', 'Problems', 'Terminal', 'Runtime'])
+      for (const [index, tab] of strip.entries()) {
+        assert.equal(tab.clipped, false, `the ${tab.title} tab's content overflows it`)
+        if (index > 0) assert.ok(tab.left >= strip[index - 1].right - 0.5, `the ${tab.title} tab overlaps the one before it`)
+      }
+      const toggleTop = await inspector.locator('.jobs-inspector-toggle').evaluate(element => element.getBoundingClientRect().top)
+      assert.ok(Math.abs(toggleTop - strip[0].top) < 8, 'the collapse control wrapped below the tabs')
       await shot('desktop-changes')
       await inspector.getByRole('button', { name: 'Uncommitted' }).click()
       await inspector.getByText('Nothing changed since the latest turn commit.').waitFor()
@@ -1225,7 +1441,7 @@ try {
       await dialog.waitFor({ state: 'detached' })
       delete state.upstreams[p2]
     })
-    await check('project settings: write-only token, storage quota and the server’s delete refusal', async () => {
+    await check('project settings: write-only token, storage quota and the Delete tab’s offer', async () => {
       await bar.getByRole('button', { name: 'Settings for Harness web' }).click()
       const dialog = page.getByRole('dialog', { name: 'Project settings' })
       await dialog.getByLabel('Name').waitFor()
@@ -1257,10 +1473,10 @@ try {
       await dialog.getByText('Snapshots kept').waitFor()
       await dialog.getByText(/Above the soft quota/).waitFor()
       await shot('desktop-settings-storage')
+      // The Delete tab offers the project together with its conversations (section 2d deletes them); nothing is deleted here.
       await dialog.getByRole('tab', { name: 'Delete' }).click()
-      await dialog.getByRole('button', { name: 'Delete project' }).click()
-      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
-      await dialog.getByRole('alert').getByText('The project still has 3 conversations; delete them first.').waitFor()
+      await dialog.getByRole('button', { name: 'Delete project and its 3 conversations' }).waitFor()
+      assert.deepEqual(state.requests.filter(r => r.method === 'DELETE').map(r => r.path), [])
       await dialog.getByRole('tab', { name: 'General' }).click()
       await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()
       await page.getByText('Showing the global rules and the rules of project').waitFor()
@@ -1639,7 +1855,7 @@ try {
       await inspector.getByRole('tab', { name: /^Problems/ }).click()
       const freshness = pane.locator('.problems-freshness')
       await freshness.getByText('Stale — 1 check is not current').waitFor()
-      assert.match(await freshness.textContent(), /^Analysed cccccccccc with uncommitted changes .+ ago \(10\/26\/2026, .+\)Stale — 1 check is not current$/)
+      assert.match(await freshness.textContent(), /^Analysed cccccccccc with uncommitted changes .+ ago \(Oct 26, 2026, .+\)Stale — 1 check is not current$/)
       assert.equal(await freshness.locator('time').getAttribute('datetime'), stamp(29))
       assert.equal(await pane.locator('.diff-summary').textContent(), '2 errors · 200 warnings · 1 hintin 3 files')
       assert.equal(reads()[0].search, '?severity=all&limit=200')
@@ -1752,6 +1968,49 @@ try {
       await shot('desktop-problems-clean')
     })
     await check('problems: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 4c. From a problem (or a changed file) to the file itself: Files opens the working-tree file at the problem's line.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: addProblems })
+    const inspector = page.locator('.coding-inspector')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    const fileReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/file`).map(r => r.search)
+    await check('a problem\'s position opens its file in Files at that line; All files and the tabs then behave as usual', async () => {
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('button', { name: '3:7, open src/app.py at line 3' }).click()
+      assert.equal(await inspector.getByRole('tab', { name: /^Files/ }).getAttribute('aria-selected'), 'true')
+      const target = inspector.locator('.file-line.target')
+      await target.waitFor()
+      assert.equal(await target.textContent(), 'value = parse(text)\n')
+      assert.equal(await target.getAttribute('aria-current'), 'location')
+      assert.equal(await inspector.locator('.file-line.target').count(), 1)
+      assert.match(await inspector.locator('.file-viewer-header small').textContent(), /40 lines\s+· at line 3$/)
+      assert.ok(fileReads().at(-1).includes(`ref=worktree&conversationId=${c1}`) && fileReads().at(-1).includes('path=src%2Fapp.py'), fileReads().at(-1))
+      assert.equal(await inspector.getByRole('group', { name: 'Files at' }).getByRole('button', { pressed: true }).textContent(), 'Working tree')
+      await shot('desktop-problem-file')
+      // The file's name alone opens it without a marked line; choosing Files by hand shows the tree, not the last request.
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('button', { name: 'Open src/app.py in Files' }).click()
+      await inspector.locator('.file-line', { hasText: 'value = parse(text)' }).waitFor()
+      assert.equal(await inspector.locator('.file-line.target').count(), 0)
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('tab', { name: /^Files/ }).click()
+      await inspector.locator('.file-tree-file', { hasText: 'README.md' }).waitFor()
+      assert.equal(await inspector.locator('.file-viewer').count(), 0)
+    })
+    await check('a changed file opens in Files from its diff; a deleted one offers nothing to open', async () => {
+      await inspector.getByRole('tab', { name: /^Changes/ }).click()
+      await inspector.locator('.diff-file', { hasText: 'codingApi.ts' }).locator('summary').click()
+      await inspector.locator('.diff-file', { hasText: 'old.txt' }).locator('summary').click()
+      assert.equal(await inspector.getByRole('button', { name: /in Files$/ }).count(), 1)
+      await inspector.getByRole('button', { name: 'Open codingApi.ts in Files' }).click()
+      await inspector.locator('.file-line', { hasText: 'export const codingPaths' }).waitFor()
+      assert.equal(await inspector.locator('.file-viewer-path').getAttribute('title'), 'src/codingApi.ts')
+    })
+    await check('problem files: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 
@@ -1881,9 +2140,13 @@ try {
         'no edit form for the location')
       assert.equal(await dialog.getByText('Workspace disk free').count(), 0, 'a share has no workspace disk figure')
       await share.getByRole('button', { name: 'Check now' }).click()
-      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'); attempt++)
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true&measure=false'); attempt++)
         await page.waitForTimeout(50)
-      assert.ok(state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true&measure=false'), 'Check now re-probes and schedules no measurement')
+      assert.equal(await dialog.getByText(/A new measurement is scheduled/).count(), 0, 'a share check does not announce a measurement')
+      await dialog.getByRole('button', { name: 'Measure now' }).click()
+      await dialog.getByText(/A new measurement is scheduled/).waitFor()
+      assert.equal(state.requests.at(-1).search, '?refresh=true', 'Measure now asks for the measurement')
       await shot('desktop-settings-storage-smb')
     })
     await check('settings → Storage: Replace credential is write-only and maps a refused field to its input', async () => {
@@ -1950,9 +2213,9 @@ try {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await shot('desktop-storage-offline')
       await bar.getByRole('button', { name: 'Check now' }).click()
-      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'); attempt++)
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true&measure=false'); attempt++)
         await page.waitForTimeout(50)
-      assert.ok(state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true&measure=false'), 'Check now re-probes and schedules no measurement')
     })
     await check('recovery: the bounded poll sees the share answer, the views read again, and polling stops', async () => {
       const before = plainReads().length
@@ -2083,6 +2346,31 @@ try {
       await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
       await shot('subagents-desktop-drilldown')
     })
+    await check('subagents: Stop subagent cancels only the shown child’s run, reports a failure, and goes when the run ends', async () => {
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      const stop = banner.getByRole('button', { name: 'Stop subagent', exact: true })
+      assert.match(await stop.getAttribute('title'), /Stops only this subagent’s current run/)
+      state.cancelFailure = 'The run could not be cancelled right now.'
+      await stop.click()
+      await banner.getByRole('alert').filter({ hasText: 'The run could not be cancelled right now.' }).waitFor()
+      assert.equal(await stop.isEnabled(), true)
+      await stop.click()
+      await banner.getByRole('button', { name: 'Stopping…', exact: true }).waitFor()
+      assert.equal(await banner.getByRole('alert').count(), 0)
+      // Both requests named the child's run, never the parent's.
+      assert.deepEqual(state.cancelledRuns, [subagentIds.running, subagentIds.running])
+      await shot('subagents-desktop-stopping')
+      // The fixture's child keeps running (later checks follow its live transcript); a child with no active run offers no Stop.
+      await entry(page, 'Lexer tests').click()
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Lexer tests').waitFor()
+      await subagentEvents(page, childConversations.finished)
+      await emitState(childConversations.finished, agentA)
+      assert.equal(await page.getByRole('region', { name: 'Subagent view' }).getByRole('button', { name: /Stop/ }).count(), 0)
+      await entry(page, 'Parser audit').click()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+    })
     await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
       const match = `/conversations/${childConversations.running}/events`
       const problem = page.locator('.subagent-view-problem')
@@ -2197,7 +2485,20 @@ try {
       const status = (handle) => list.locator('.subagent-entry', { has: page.locator('.subagent-handle', { hasText: handle }) }).locator('.subagent-status')
       assert.equal(await status('token-probe-5').getAttribute('title'), 'Asked grammar-check-4 a question and waits for its reply.')
       assert.equal(await status('grammar-check-4').getAttribute('title'), 'Waits for the reports of its own subagents.')
-      assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 3 active · \S+ \/ \S+ tok$/)
+      // With a team token budget set, the heading adds the turn's use against it, and says when it is used up.
+      state.subagents[plain].teamTokens = { used: 30_600, budget: 500_000 }
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget', { hasText: 'turn budget 30.6k / 500k tok' }).waitFor()
+      assert.equal(await list.locator('.subagent-list-budget.exhausted').count(), 0)
+      state.subagents[plain].teamTokens = { used: 512_000, budget: 500_000 }
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget.exhausted', { hasText: 'turn budget 512k / 500k tok (used up)' }).waitFor()
+      delete state.subagents[plain].teamTokens
+      await emitState(plain, agentA)
+      await list.locator('.subagent-list-budget').waitFor({ state: 'detached' })
+      // Waiting members are active (the server's states): they are counted and not dimmed as ended ones are.
+      assert.match(await list.getByRole('heading', { name: /Subagents/ }).textContent(), /^Subagents 5 active · \S+ \/ \S+ tok$/)
+      assert.deepEqual(await list.locator('.subagent-entry.finished .subagent-handle').allTextContents(), ['lexer-tests-2'])
       // Keyboard order is the tree's flat order.
       await entry(page, 'Main').focus()
       for (const expected of ['fuzz-run-6', 'docs-sweep-3', 'parser-audit-1', 'grammar-check-4']) {
@@ -2219,7 +2520,7 @@ try {
       assert.equal(await list.getByRole('toolbar').count(), 0, 'the members are replaced')
       const board = panel.getByRole('region', { name: /^Board/ }), direct = panel.getByRole('region', { name: /^Messages/ })
       await board.locator('.team-message').nth(2).waitFor()
-      const metas = (region) => region.locator('.team-message-meta').evaluateAll(items => items.map(item => item.textContent.replace(/\d\d:\d\d.*$/, '').trim()))
+      const metas = (region) => region.locator('.team-message-meta').evaluateAll(items => items.map(item => [...item.childNodes].filter(node => node.nodeName !== 'TIME').map(node => node.textContent).join('').trim()))
       assert.deepEqual(await metas(board), ['#1parser-audit-1', '#2lexer-tests-2 (retired)reply to #1', '#3Main'])
       assert.deepEqual(await metas(direct), ['grammar-check-4→ to Main, parser-audit-1'])
       assert.equal(await direct.locator('.team-message-body').textContent(), 'Rule 12 is ambiguous;\nsee the second alternative.')
@@ -2270,6 +2571,25 @@ try {
       await emitState(plain, agentA)
       await page.waitForTimeout(200)
       assert.equal(teamReads().length, 4, 'no reads while the view is closed')
+    })
+    await check('team: once every member has retired the list is gone, and a transcript link still opens the team messages', async () => {
+      // While the list (with its Team messages tab) is shown, the links do not repeat it.
+      assert.equal(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count(), 0)
+      delete state.subagents[plain]
+      await emitState(plain, agentA)
+      await list.waitFor({ state: 'detached' })
+      const link = page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).first()
+      await link.click()
+      const panel = page.getByRole('tabpanel')
+      await panel.locator('.team-message', { hasText: 'Rule 13 is clear.' }).waitFor()
+      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents none active')
+      await page.waitForFunction(() => document.activeElement?.getAttribute('role') === 'tab' && document.activeElement.textContent === 'Team messages')
+      assert.equal(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count(), 0)
+      // Members shows Main alone; closing the view (Members) removes the list again and the links offer it once more.
+      await list.getByRole('tab', { name: 'Members' }).click()
+      await list.waitFor({ state: 'detached' })
+      assert.ok(await page.locator('.subagent-link').getByRole('button', { name: 'Team messages', exact: true }).count() > 0)
+      await shot('team-desktop-retired-links')
     })
     await check('team: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -2489,6 +2809,13 @@ try {
         display: getComputedStyle(element).display, width: innerWidth }))
       assert.ok(box.right <= box.width + 0.5 && box.display === 'flex' && box.scroll, JSON.stringify(box))
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      // Inside a chip nothing overlaps: the status with its retirement time has its own row above the usage.
+      const chips = await strip.locator('.subagent-entry').evaluateAll(items => items.map(element => {
+        const box = (selector) => element.querySelector(selector).getBoundingClientRect()
+        const status = box('.subagent-status'), usage = box('.subagent-usage'), rate = box('.subagent-rate'), own = element.getBoundingClientRect()
+        return [status.bottom <= usage.top + 0.5, status.right <= own.right + 0.5, usage.right <= rate.left + 0.5, rate.right <= own.right + 0.5]
+      }))
+      assert.deepEqual(chips, chips.map(() => [true, true, true, true]), 'status above usage, usage left of the rate, all inside the chip')
       await shot(`subagents-phone-${width}-list`)
       await entry(page, 'Lexer tests').scrollIntoViewIfNeeded()
       await entry(page, 'Lexer tests').click()

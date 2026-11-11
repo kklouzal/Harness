@@ -21,6 +21,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}", GetProjectAsync);
         app.MapPut("/api/projects/{projectId:guid}", UpdateProjectAsync);
         app.MapDelete("/api/projects/{projectId:guid}", DeleteProjectAsync);
+        app.MapGet("/api/projects/{projectId:guid}/deletion", DeletionCheckAsync);
         app.MapPut("/api/projects/{projectId:guid}/default-branch", RenameDefaultBranchAsync);
         app.MapGet("/api/projects/{projectId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/projects/{projectId:guid}/conversations", CreateConversationAsync);
@@ -82,6 +83,11 @@ internal static class CodingEndpoints
     internal sealed record RewindRequest(Guid? CheckpointId, string? Scope);
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
+
+    // An absent or foreign row is 404 with the error envelope every non-2xx carries (docs/api.md "Scope and errors").
+    internal static IResult ProjectNotFound() => Results.NotFound(new { error = "The project was not found." });
+
+    internal static IResult ConversationNotFound() => Results.NotFound(new { error = "The coding conversation was not found." });
 
     /// <summary>The 409 for a conversation without a worktree: <c>{ error }</c>, plus <c>code</c> when it was removed.</summary>
     internal static IResult WorktreeUnavailable(CodingWorktreeUnavailableException exception) => exception.Code is { } code
@@ -235,7 +241,7 @@ internal static class CodingEndpoints
             return Invalid($"name must contain 1 to {CodingSchema.MaximumProjectNameLength} characters after trimming.");
         var branch = request.DefaultBranch?.Trim() is { Length: > 0 } value ? value : "main";
         if (!CodingSchema.IsValidDefaultBranch(branch))
-            return Invalid("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+            return Invalid($"defaultBranch must be {CodingSchema.DefaultBranchRule}.");
         if (!ValidModel(request.DefaultProviderId, request.DefaultModel, out var model, out var modelError)) return Invalid(modelError!);
         if (await ProviderCannotChatAsync(request.DefaultProviderId, service, providerPlugins, identity.User.Id, cancellationToken) is { } refusal)
             return refusal;
@@ -282,7 +288,7 @@ internal static class CodingEndpoints
         return providerPlugins.TryGet(reader.GetString(0), out var descriptor)
             && descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(1) ? null : reader.GetString(1)))
             ? null
-            : Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            : Results.Conflict(new { error = ProviderUsage.NotForConversations });
     }
 
     private static bool ValidModel(Guid? provider, string? model, out string? normalized, out string? error)
@@ -299,7 +305,7 @@ internal static class CodingEndpoints
     private static async Task<IResult> GetProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) =>
         await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is { } project
-            ? Results.Ok(ToResponse(project)) : Results.NotFound();
+            ? Results.Ok(ToResponse(project)) : ProjectNotFound();
 
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
         CurrentIdentity identity, LanguagePackManager packs, ProviderPluginDescriptorCatalog providerPlugins,
@@ -313,7 +319,7 @@ internal static class CodingEndpoints
         var quota = request.SoftQuotaBytes ?? 10L * 1024 * 1024 * 1024;
         if (quota is < 1024 * 1024 or > 1L << 50) return Invalid("softQuotaBytes must be between 1 MiB and 1 PiB.");
         var current = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (current is null) return Results.NotFound();
+        if (current is null) return ProjectNotFound();
         if (!ValidLanguage(request.Language, packs, out var language, out var languageError, current.Language?.Packs))
             return Invalid(languageError!);
         // A pin left unchanged is not judged again, as with the projects trigger: a provider changed since is refused at
@@ -340,7 +346,7 @@ internal static class CodingEndpoints
             await service.ValidateStorageCredentialUpdateAsync(current, credentialUpdate, cancellationToken);
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
             request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         if (request.StorageCredential is { Action: not "keep" } update)
             await service.UpdateStorageCredentialAsync(project, update, cancellationToken);
         return Results.Ok(ToResponse(project));
@@ -352,7 +358,7 @@ internal static class CodingEndpoints
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim() ?? "";
         if (!CodingSchema.IsValidDefaultBranch(name))
-            return Invalid("name must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+            return Invalid($"name must be {CodingSchema.DefaultBranchRule}.");
         return Results.Ok(ToResponse(await service.RenameDefaultBranchAsync(identity.User.Id, projectId, request.Revision.Value, name,
             cancellationToken)));
     });
@@ -364,20 +370,32 @@ internal static class CodingEndpoints
               && requested.Share == current.Share && requested.Subdirectory == current.Subdirectory
               && (requested.Options ?? []).SequenceEqual(current.Options ?? [], StringComparer.Ordinal);
 
+    /// <summary>
+    /// Before a client deletes a project's conversations in order to delete the project: whatever refuses the project's
+    /// deletion regardless of them (a channel binding that targets it), so the client deletes nothing for a project that stays.
+    /// </summary>
+    private static Task<IResult> DeletionCheckAsync(Guid projectId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+        await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is null ? ProjectNotFound()
+            : Results.Ok(new { blocker = await service.Store.ProjectDeletionBlockerAsync(identity.User.Id, projectId, cancellationToken) }));
+
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
-        await service.DeleteProjectAsync(identity.User.Id, projectId, cancellationToken) ? Results.NoContent() : Results.NotFound());
+        await service.DeleteProjectAsync(identity.User.Id, projectId, cancellationToken) ? Results.NoContent() : ProjectNotFound());
 
     /// <summary>
     /// The live conversations with each branch's ahead/behind against the default branch (null while
-    /// its branch does not exist: worktree pending, archived, or git unavailable) and its pull request.
+    /// its branch does not exist: worktree pending, archived, or git unavailable), its pull request, and
+    /// whether it is working (<c>running</c>) or waits for an answer (<c>needsInput</c>).
     /// </summary>
     private static async Task<IResult> ListConversationsAsync(Guid projectId, CodingService service, UpstreamService upstream,
         CurrentIdentity identity, ILogger<CodingService> logger, CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
-        var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: false, cancellationToken))
+        if (project is null) return ProjectNotFound();
+        // Retention retires a merged branch's refs after 30 days, not its conversation: the transcript is still the
+        // user's (and still counts for the project's deletion), so the row stays listed as long as the conversation exists.
+        var branches = (await service.Store.ListBranchesAsync(identity.User.Id, projectId, includeRetired: true, cancellationToken))
             .Where(branch => branch.ConversationExists && !branch.IsMember).ToArray();
         IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
         if (project.State == "ready" && branches.Length > 0)
@@ -396,9 +414,11 @@ internal static class CodingEndpoints
             }
         }
         var pulls = await upstream.ListPullRequestSummariesAsync(identity.User.Id, projectId, cancellationToken);
+        var activity = await service.Store.ListConversationActivityAsync(identity.User.Id, projectId, cancellationToken);
         return Results.Ok(branches.Select(branch =>
         {
             var known = counts.TryGetValue($"refs/heads/{branch.BranchName}", out var count);
+            activity.TryGetValue(branch.ConversationId, out var work);
             // ToResponse's fields plus the rail's branch details.
             return new
             {
@@ -419,7 +439,9 @@ internal static class CodingEndpoints
                 ahead = known ? count.Ahead : (int?)null,
                 behind = known ? count.Behind : (int?)null,
                 pullRequest = pulls.TryGetValue(branch.ConversationId, out var pull)
-                    ? new { number = pull.Number, state = pull.State, url = pull.Url } : null
+                    ? new { number = pull.Number, state = pull.State, url = pull.Url } : null,
+                running = work.Running,
+                needsInput = work.NeedsInput
             };
         }));
     }
@@ -431,7 +453,7 @@ internal static class CodingEndpoints
         if (title.Length > MaxTitleLength || !TextBounds.IsPersistable(title))
             return Invalid($"title must contain at most {MaxTitleLength} characters after trimming.");
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
         var created = await service.CreateConversationAsync(identity.User.Id, project, request.AgentId, title,
             request.ForkFromCheckpointId, cancellationToken);
         return Results.Created($"/api/conversations/{created.Branch.ConversationId}/coding",
@@ -444,7 +466,7 @@ internal static class CodingEndpoints
         CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-        if (branch is null || !branch.ConversationExists) return Results.NotFound();
+        if (branch is null || !branch.ConversationExists) return ConversationNotFound();
         var diagnostics = await service.Store.ListOpenDiagnosticsAsync(identity.User.Id, branch.ProjectId, branch.ConversationId, 20, cancellationToken);
         var latest = await service.Store.LatestCheckpointAsync(identity.User.Id, conversationId, cancellationToken);
         CodingPendingRewind? pendingRewind;
@@ -609,7 +631,7 @@ internal static class CodingEndpoints
         if (limit is < 1 or > 200) return Invalid("limit must be from 1 to 200.");
         if (before is < 1) return Invalid("before must be a positive checkpoint sequence.");
         var branch = await service.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
-        if (branch is null) return Results.NotFound();
+        if (branch is null) return ConversationNotFound();
         var size = limit ?? 50;
         var page = await service.Store.ListCheckpointsAsync(identity.User.Id, conversationId, size + 1, before, cancellationToken);
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
@@ -792,7 +814,12 @@ internal static class CodingEndpoints
                 error = "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead.",
                 code = CodingWorktreeUnavailableException.RemovedCode
             })
-            : Results.Conflict(new { error = "This conversation's worktree is not created yet; it is created before the next turn runs." }));
+            : Results.Conflict(new
+            {
+                error = branch.WorktreeState == "reclaiming"
+                    ? "Maintenance is cleaning this conversation's worktree right now; try again in a moment."
+                    : "This conversation's worktree is not created yet; it is created before the next turn runs."
+            }));
     }
 
     // The worktree's .git file is git's link to its administration, not project content.
@@ -806,7 +833,7 @@ internal static class CodingEndpoints
         if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
             return worktree.Refusal ?? ListWorktree(worktree.Path!, relative);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
-            return Results.NotFound();
+            return Results.NotFound(new { error = "The project was not found or is not ready." });
         var treeish = relative.Length == 0 ? resolved.Commit + "^{tree}" : $"{resolved.Commit}:{relative}";
         var result = await service.Engine.RunAsync(resolved.Root, ["ls-tree", "-z", "-l", treeish], token: cancellationToken);
         if (result.Status != "succeeded") return Results.NotFound(new { error = "The path is not a directory at this ref." });
@@ -922,7 +949,7 @@ internal static class CodingEndpoints
         if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
             return worktree.Refusal ?? await ReadWorktreeFileAsync(worktree.Path!, relative, cancellationToken);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
-            return Results.NotFound();
+            return Results.NotFound(new { error = "The project was not found or is not ready." });
         var spec = $"{resolved.Commit}:{relative}";
         var type = await service.Engine.RunAsync(resolved.Root, ["cat-file", "-t", spec], token: cancellationToken);
         if (type.Status != "succeeded" || Encoding.UTF8.GetString(type.Stdout).Trim() != "blob")
@@ -984,24 +1011,29 @@ internal static class CodingEndpoints
         return Results.Ok(new { commit, path = relative, size, binary, content, truncated = size > MaxFileBytes });
     }
 
-    private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, CodingService service, WorkspaceSettings workspaces,
-        ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
+    /// <summary>
+    /// <c>refresh</c> checks a remote share now; <c>measure</c> schedules a storage measurement now and defaults to
+    /// <c>refresh</c>, so <c>refresh=true&amp;measure=false</c> (the web's Check now) only checks the share.
+    /// </summary>
+    private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, bool? measure, CodingService service,
+        WorkspaceSettings workspaces, ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
         CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
-        if (project is null) return Results.NotFound();
+        if (project is null) return ProjectNotFound();
+        var measureNow = measure ?? refresh == true;
         var location = await LocationAsync(project, refresh == true, projectStorage, credentials, cancellationToken);
         await using var ownerDb = await service.Store.ScopeAsync(identity.User.Id, cancellationToken);
         var connection = ownerDb.Connection;
         await using var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET due_at = LEAST(due_at, clock_timestamp())
-            WHERE @refresh AND project_id = @project AND task = 'measure';
+            WHERE @measure AND project_id = @project AND task = 'measure';
             SELECT m.result::text, m.last_completed_at FROM coding_maintenance m WHERE m.project_id = @project AND m.task = 'measure';
             SELECT count(*) FROM coding_checkpoints k JOIN project_branches b ON b.conversation_id = k.conversation_id
             WHERE b.project_id = @project AND k.kind = 'snapshot' AND k.ref_deleted_at IS NULL;
             """, connection);
         command.Parameters.AddWithValue("project", projectId);
-        command.Parameters.AddWithValue("refresh", refresh == true);
+        command.Parameters.AddWithValue("measure", measureNow);
         string? measured = null;
         DateTime? measuredAt = null;
         long snapshots;
@@ -1027,7 +1059,8 @@ internal static class CodingEndpoints
             location,
             measurement,
             measuredAt,
-            refreshRequested = refresh == true,
+            // Whether a measurement was scheduled (the settings' "A new measurement is scheduled").
+            refreshRequested = measureNow,
             snapshotCount = snapshots,
             softQuotaBytes = project.SoftQuotaBytes,
             disk = disk is { } value ? new { totalBytes = value.Total, freeBytes = value.Free } : null,
@@ -1045,7 +1078,7 @@ internal static class CodingEndpoints
     {
         if (project.Storage is not { } storage)
             return new { kind = "local", state = ProjectStorageStatus.Online, reason = (string?)null, differences = Array.Empty<string>() };
-        if (refresh) await projectStorage.IsAvailableAsync(project.OwnerUserId, project.Id, cancellationToken);
+        if (refresh) await projectStorage.CheckNowAsync(project.OwnerUserId, project.Id, storage, cancellationToken);
         var status = projectStorage.GetStatus(project.Id);
         var credential = storage.Kind == "smb" ? await credentials.GetViewAsync(project.Id, cancellationToken) : null;
         return new
@@ -1102,7 +1135,8 @@ internal static class CodingStateSnapshot
         long? problemsRevision;
         int count, parked;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.id, p.name, b.branch_name, p.default_branch, cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
+            -- The base as GET .../coding reports it (CodingBranch.BaseBranch): an isolated subagent's is its source's branch.
+            SELECT p.id, p.name, b.branch_name, COALESCE(source.branch_name, p.default_branch), cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
                 (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit,
                 (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id),
                 -- Isolated subagents' parked branches (GET .../coding lists them): a change re-reads that view.
@@ -1111,6 +1145,7 @@ internal static class CodingStateSnapshot
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
+            LEFT JOIN project_branches source ON source.conversation_id = b.source_conversation_id
             WHERE cc.conversation_id = @conversation AND cc.owner_user_id = @owner;
             """, connection, transaction))
         {

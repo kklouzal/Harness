@@ -36,6 +36,42 @@ public sealed class ManualConversationCompactionServiceTests
         Assert.Equal(4, Volatile.Read(ref preparations));
     }
 
+    // An operation can end without a compaction row; what it came to is kept for the surface that started it.
+    [Fact]
+    public async Task StateReportsARunningOperationThenWhatItCameToUntilTheNextOneStarts()
+    {
+        var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var provider = Provider(owner);
+        var release = Signal();
+        var outcome = new ConversationCompactionOutcome("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: 12);
+        using var service = new ManualConversationCompactionService(async (_, _, _, token) =>
+        {
+            await release.Task.WaitAsync(token);
+            return outcome;
+        }, NullLogger.Instance);
+        await service.StartAsync(default);
+        try
+        {
+            Assert.Equal(new ManualCompactionState(false, null), service.State(owner, conversation));
+            Assert.Equal(ManualCompactionAdmission.Accepted, service.TrySchedule(owner, conversation, provider));
+            Assert.Equal(new ManualCompactionState(true, null), service.State(owner, conversation));
+            release.TrySetResult();
+            var deadline = DateTime.UtcNow + Deadline;
+            while (service.State(owner, conversation).Running && DateTime.UtcNow < deadline) await Task.Delay(10);
+            // Status, reason and the usage figures (a channel's /compact says them); the rest stays with the compaction rows.
+            Assert.Equal(new ManualCompactionState(false, new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: 12)),
+                service.State(owner, conversation));
+            // Another account, or another conversation, sees nothing.
+            Assert.Equal(new ManualCompactionState(false, null), service.State(Guid.NewGuid(), conversation));
+            Assert.Equal(new ManualCompactionState(false, null), service.State(owner, Guid.NewGuid()));
+            // The next admission replaces the report at once: a stale outcome is never shown for a running operation.
+            release = Signal();
+            Assert.Equal(ManualCompactionAdmission.Accepted, service.TrySchedule(owner, conversation, provider));
+            Assert.Equal(new ManualCompactionState(true, null), service.State(owner, conversation));
+            release.TrySetResult();
+        }
+        finally { await service.StopAsync(default).WaitAsync(Deadline); }
+    }
+
     [Fact]
     public async Task ShutdownCancelsPreparationButStillJoinsItsCleanupEvenAfterHostDeadline()
     {

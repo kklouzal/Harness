@@ -89,10 +89,10 @@ internal static class CommandEndpoints
         var definition = execution.Definition!;
         var result = execution.Result!;
         if (result.Status == CommandStatus.Denied) return Results.NotFound();
-        if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(contention)!;
+        if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(new(contention))!;
         if (result.Turn is { } turn)
             return await AdmitAsync(configuration, turnAdmission, staging, loggerFactory, owner, conversationId,
-                definition.Name, turn, request.RequestId, cancellationToken);
+                definition.Name, turn, request.RequestId, request.ResumeRunId, cancellationToken);
         if (definition.Kind == CommandKind.Turn && result.Status == CommandStatus.Failed)
             return Results.UnprocessableEntity(new { error = result.Message, code = result.Disposition });
         if (result.CreatedConversationId is { } created)
@@ -118,6 +118,7 @@ internal static class CommandEndpoints
         string name,
         CommandTurn turn,
         string? requestId,
+        Guid? resumeRunId,
         CancellationToken cancellationToken)
     {
         if (turn.SeparateAgentId is not { } agentId)
@@ -153,7 +154,7 @@ internal static class CommandEndpoints
                     staged.Add(result.Attachment!.Id);
                 }
                 outcome = await turnAdmission.AdmitAsync(owner, conversationId, turn.Content, requestId, staged,
-                    cancellationToken, modelSelection: turn.Model);
+                    cancellationToken, resumeRunId: resumeRunId, modelSelection: turn.Model);
             }
             catch (AttachmentPublicationUnconfirmedException failure)
             {
@@ -165,7 +166,7 @@ internal static class CommandEndpoints
                 await staging.RetireAfterFailureAsync(owner, conversationId, staged, failure);
                 throw;
             }
-            if (FeatureEndpoints.AdmissionFailure(outcome.Status) is { } refused)
+            if (FeatureEndpoints.AdmissionFailure(outcome) is { } refused)
             {
                 await staging.RetireAfterFailureAsync(owner, conversationId, staged, null);
                 return refused;
@@ -218,7 +219,7 @@ internal static class CommandEndpoints
             }
             admitted = await turnAdmission.AdmitInTransactionAsync(connection, transaction, owner, created,
                 turn.Content, requestId, [], cancellationToken);
-            if (FeatureEndpoints.AdmissionFailure(admitted.Status) is { } failure) return failure;
+            if (FeatureEndpoints.AdmissionFailure(admitted) is { } failure) return failure;
             await transaction.CommitAsync(cancellationToken);
         }
         turnAdmission.NotifyAdmitted(owner, created);
@@ -325,11 +326,15 @@ internal static class CommandEndpoints
         return status switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.Ok(Template(updated!)),
-            CommandTemplateStore.WriteStatus.NotFound => Results.NotFound(),
+            CommandTemplateStore.WriteStatus.NotFound => TemplateGone(),
             CommandTemplateStore.WriteStatus.Stale => StaleRevision(),
             _ => NameConflict(request.Name!)
         };
     }
+
+    // A bare 404 reaches the Settings page as "404 Not Found"; say what happened and what to do.
+    private static IResult TemplateGone() =>
+        Results.NotFound(new { error = "This template no longer exists: it was deleted elsewhere. Reload the templates." });
 
     private static async Task<IResult> DeleteTemplateAsync(
         Guid templateId,
@@ -343,7 +348,7 @@ internal static class CommandEndpoints
         return await store.DeleteAsync(templateId, expected, cancellationToken) switch
         {
             CommandTemplateStore.WriteStatus.Written => Results.NoContent(),
-            CommandTemplateStore.WriteStatus.NotFound => Results.NotFound(),
+            CommandTemplateStore.WriteStatus.NotFound => TemplateGone(),
             _ => StaleRevision()
         };
     }
@@ -384,7 +389,8 @@ internal static class CommandEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    internal sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId);
+    /// <param name="ResumeRunId">The context a turn command continues (the composer's "Context to continue"), as for POST /turns.</param>
+    internal sealed record ExecuteCommandRequest(string? Name, string? Arguments, string? RequestId, Guid? ResumeRunId = null);
     internal sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
     private sealed record CommandListResponse(
         IReadOnlyList<CommandResponse> Commands, IReadOnlyList<CommandDiagnosticResponse> Diagnostics);

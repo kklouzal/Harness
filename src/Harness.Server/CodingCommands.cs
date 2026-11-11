@@ -24,7 +24,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
     public IEnumerable<CommandDefinition> Commands =>
     [
         new("plan", "Switch this coding conversation to Plan mode", CommandKind.Control, PlanAsync,
-            new("cancel", "cancel: also cancel running background commands", "[cancel]"),
+            new("cancel", "cancel: also cancel running background commands and close open terminals", "[cancel]"),
             Availability: CodingConversation, HelpSummary: "plan without changing files", LongRunning: true),
         new("build", "Switch this coding conversation to Build mode", CommandKind.Control, BuildAsync,
             Availability: CodingConversation, HelpSummary: "allow changes again"),
@@ -62,11 +62,11 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         {
             var busy = string.Join(" and ", new[]
             {
-                exception.Jobs.Count > 0 ? $"{exception.Jobs.Count} background command(s)" : null,
-                exception.Terminals.Count > 0 ? $"{exception.Terminals.Count} terminal(s)" : null
+                exception.Jobs.Count > 0 ? $"{exception.Jobs.Count} background {(exception.Jobs.Count == 1 ? "command" : "commands")}" : null,
+                exception.Terminals.Count > 0 ? $"{exception.Terminals.Count} {(exception.Terminals.Count == 1 ? "terminal" : "terminals")}" : null
             }.Where(part => part is not null));
             return CommandResult.Failed("coding_mode_busy",
-                $"{busy} are running with write access. Use /plan cancel to stop them and switch.");
+                $"{busy} {(exception.Jobs.Count + exception.Terminals.Count == 1 ? "is" : "are")} running with write access. Use /plan cancel to stop them and switch.");
         }
         catch (CodingConflictException exception) { return CommandResult.Failed("coding_busy", exception.Message); }
         catch (Exception exception) when (exception is KeyNotFoundException or ArgumentException or GitOperationException
@@ -100,7 +100,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         {
             var outcome = await Service.UndoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
             return CommandResult.Completed("coding_rewound",
-                $"Restored {outcome.RestoredPaths} file(s) to checkpoint {outcome.Checkpoint.Sequence}." +
+                $"Restored {outcome.RestoredPaths} {(outcome.RestoredPaths == 1 ? "file" : "files")} to checkpoint {outcome.Checkpoint.Sequence}." +
                 (outcome.Rewind.Scope == "files_and_conversation"
                     ? " The later messages are hidden when you send the next message; /redo undoes this until then."
                     : " The conversation is unchanged; /redo undoes this until the next message."), conversationChanged: true);
@@ -110,7 +110,11 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         RunAsync(invocation, cancellationToken, async route =>
         {
             await Service.RedoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
-            return CommandResult.Completed("coding_redone", "The rewind was redone: files and branch are back as they were.",
+            // Rewinds redo newest first: an earlier one this redo uncovered is in effect again.
+            var earlier = await Service.Store.PendingRewindAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            return CommandResult.Completed("coding_redone", earlier is null
+                    ? "The rewind was redone: files and branch are back as they were."
+                    : $"The last rewind was redone. An earlier rewind to checkpoint {earlier.Sequence} is still in effect ({(earlier.Scope == "files_and_conversation" ? "files and conversation" : "files only")}); /redo again returns that too.",
                 conversationChanged: true);
         });
 
@@ -121,7 +125,7 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
             var text = new StringBuilder("Recent checkpoints (newest first):\n");
             foreach (var checkpoint in checkpoints)
                 text.Append($"{checkpoint.Sequence}. {CodingCheckpoint.KindName(checkpoint.Kind)} {checkpoint.CommitSha[..10]} ")
-                    .Append($"+{checkpoint.Insertions}/-{checkpoint.Deletions} in {checkpoint.FilesChanged} file(s)")
+                    .Append($"+{checkpoint.Insertions}/-{checkpoint.Deletions} in {checkpoint.FilesChanged} {(checkpoint.FilesChanged == 1 ? "file" : "files")}")
                     .Append(checkpoint.Label is null ? "" : $" — {checkpoint.Label}").Append('\n');
             return CommandResult.Completed("coding_checkpoints", checkpoints.Count == 0 ? "No checkpoints yet." : text.ToString().TrimEnd());
         });

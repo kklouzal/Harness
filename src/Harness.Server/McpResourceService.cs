@@ -97,7 +97,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
             if (!AttachmentLimits.FitsFileLimit(data))
                 throw new McpException("resource_unusable",
                     string.Create(System.Globalization.CultureInfo.InvariantCulture,
-                        $"{Bound(item.Uri ?? resolved)} is {data.LongLength:N0} bytes; an attachment may be at most 25 MiB."));
+                        $"{Bound(item.Uri ?? resolved)} is {data.LongLength:N0} bytes. {AttachmentLimits.FileLimitMessage}"));
             var mediaType = item.MimeType ?? (item.Data is null ? "text/plain" : null);
             files.Add((FileName(item.Uri ?? resolved, mediaType, item.Data is null, names), mediaType, data));
         }

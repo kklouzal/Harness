@@ -70,3 +70,11 @@ test('a read follows the pages and takes the input spans from the last one, keep
   assert.deepEqual(capped.inputSpans, [span])
   assert.equal(capped.cursor, 110)
 })
+
+test('Show Injections says when it is still reading and when nothing is recorded', async () => {
+  const { injectionsStatusText } = await import('./contextInjections.ts')
+  assert.equal(injectionsStatusText({ injections: [], inputSpans: [], error: null, loading: true }), 'Reading injections…')
+  assert.match(injectionsStatusText({ injections: [], inputSpans: [], error: null })!, /^No injections are recorded for this conversation\./)
+  assert.equal(injectionsStatusText({ injections: [], inputSpans: [], error: 'offline' }), null)
+  assert.equal(injectionsStatusText({ injections: [], inputSpans: [{ messageId: 'm', origin: 'wake', content: 'x' } as never], error: null }), null)
+})

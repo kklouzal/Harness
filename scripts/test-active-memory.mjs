@@ -67,7 +67,7 @@ const thresholds = (strictScore) => ({ strict: { minScore: strictScore, minMargi
 
 /** The server's active memory model for one agent: settings, a threshold history and its view. */
 function activeMemoryServer() {
-  const state = { enabled: false, summarize: true, pastConversations: false, failNext: null,
+  const state = { enabled: false, summarize: true, pastConversations: false, failNext: null, previews: [],
     history: [
       { version: 2, source: 'calibration', pinned: false, thresholds: thresholds(0.9), createdAt: '2026-11-08T03:00:00Z' },
       { version: 1, source: 'override', pinned: true, thresholds: thresholds(0.85), createdAt: '2026-11-01T03:00:00Z' },
@@ -75,6 +75,7 @@ function activeMemoryServer() {
   const view = () => {
     const current = state.history[0]
     return { enabled: state.enabled, summarize: state.summarize, pastConversations: state.pastConversations,
+      bindingsEnabled: 2, nextCalibrationAt: '2099-11-15T03:00:00Z',
       profile: { key: 'embedding:embeddinggemma2#0a1b2c3d4e5f|reranker:qwen3-reranker', calibrated: true, source: current.source,
         version: current.version, pinned: current.pinned, thresholds: current.thresholds, history: state.history },
       usage: { since: '2026-11-01T12:00:00Z', evaluated: 40, injected: 10, outcomes: { injected: 10, gated: 25, no_candidates: 5 } },
@@ -98,6 +99,17 @@ function activeMemoryServer() {
       for (const value of Object.values(body)) assert.equal(typeof value, 'boolean')
       Object.assign(state, body)
       return { json: view() }
+    }
+    if (tail === '/preview' && method === 'POST') {
+      assert.deepEqual(Object.keys(body), ['message'])
+      state.previews.push(body.message)
+      return { json: body.message.includes('Neo')
+        ? { outcome: 'injected', note: 'Pets › Neo: Neo the beagle was born on 2019-04-02.', mode: state.summarize ? 'summarize' : 'strict', reranked: true,
+          reason: 'passed', stage: null, topScore: 0.97, background: 0.1, margin: 0.87, thresholds: thresholds(0.9).strict, milliseconds: 212,
+          candidates: [{ source: 'Pets › Neo', wiki: true, score: 0.97, sharesWord: true, passed: true },
+            { source: 'Conversation "Vet visit" on 2026-10-02', wiki: false, score: 0.31, sharesWord: false, passed: false }] }
+        : { outcome: 'gated', note: null, mode: 'strict', reranked: true, reason: 'score', stage: null, topScore: 0.42, background: 0.3, margin: 0.12,
+          thresholds: thresholds(0.9).strict, milliseconds: 190, candidates: [{ source: 'Pets › Neo', wiki: true, score: 0.42, sharesWord: false, passed: false }] } }
     }
     if (tail === '/revert' && method === 'POST') {
       const target = state.history.find((entry) => entry.version === body.version)
@@ -191,7 +203,7 @@ try {
   const memory = activeMemoryServer()
   const agentWrites = []
   await scenario('Agent editor', 'agents', (request) => {
-    const match = /^\/api\/agents\/([^/]+)\/active-memory(\/revert|\/override)?$/.exec(request.path)
+    const match = /^\/api\/agents\/([^/]+)\/active-memory(\/revert|\/override|\/preview)?$/.exec(request.path)
     if (match) { assert.equal(match[1], agentId); return memory.handle(request.method, match[2] ?? '', request.body) }
     if (request.path === `/api/agents/${agentId}` && request.method === 'PUT') { agentWrites.push(request.body); return { json: { ...agents[0], ...request.body } } }
     return null
@@ -199,6 +211,7 @@ try {
     const section = page.locator('section.agent-active-memory')
     const box = (name) => section.getByRole('checkbox', { name, exact: true })
     const memoryWrites = () => requests.filter((request) => request.method !== 'GET' && request.path.includes('/active-memory'))
+    const settingWrites = () => memoryWrites().filter((request) => !request.path.endsWith('/preview'))
     const settled = () => page.waitForFunction(() => !document.querySelector('section.agent-active-memory input:disabled'))
     await check('the section loads the agent settings with their defaults and the help text', async () => {
       await section.getByRole('heading', { name: 'Active memory', exact: true }).waitFor()
@@ -206,11 +219,13 @@ try {
       assert.deepEqual([await box('Active memory').isChecked(), await box('Summarize with model').isChecked(), await box('Include past conversations').isChecked()],
         [false, true, false])
       const text = await section.innerText()
-      assert.match(text, /hidden memory hints/)
+      assert.match(text, /one short hidden note/)
       assert.match(text, /Show Injections/)
       assert.match(text, /Wiki/)
       assert.match(text, /past conversations only when included/)
-      assert.match(text, /Never in multi-user channels/)
+      // A multi-user binding can have it when it allows memory lookups (docs/memory.md): the text must not say "never".
+      assert.match(text, /In a multi-user channel, only when its binding allows memory lookups/)
+      assert.doesNotMatch(text, /Never in multi-user channels/)
       assert.equal(requests.filter((request) => request.path === `/api/agents/${agentId}/active-memory` && request.method === 'GET').length >= 1, true)
     })
     await check('the report shows usage, outcomes, thresholds, calibrations and the version history', async () => {
@@ -227,7 +242,11 @@ try {
       assert.match(calibrations[0], /100 messages sampled · 98 judged · 31 relevant/)
       assert.match(calibrations[0], /Estimated precision: without summary 93% · with summary 81%/)
       assert.match(calibrations[0], /Would fire: without summary 12% · with summary 30%/)
-      assert.match(calibrations[0], /strict minScore 0\.85 → 0\.90/)
+      // The change reads in the page's own words, not as the report's field names.
+      assert.match(calibrations[0], /Changes: Without summary: minimum score 0\.85 → 0\.90/)
+      assert.doesNotMatch(calibrations[0], /minScore/)
+      assert.match(text, /Next calibration: .+, when the compaction model is idle\./)
+      assert.match(text, /Also on in 2 channel bindings of this agent\./)
       assert.match(calibrations[1], /^Too few samples/)
       assert.match(calibrations[1], /12 messages sampled · 60 judged · 3 relevant/)
       assert.match(calibrations[1], /Too few recent messages or relevant matches to refit the thresholds\./)
@@ -239,6 +258,26 @@ try {
       assert.equal(await section.getByRole('button', { name: 'Revert to version 2' }).count(), 0)
       assert.equal(await section.getByRole('button', { name: 'Revert to version 1' }).isEnabled(), true)
       assert.equal(await section.getByRole('button', { name: 'Remove override', exact: true }).isDisabled(), true)
+    })
+    await check('Try a message shows the note and its matches, or why nothing would be added, and saves nothing', async () => {
+      const tryGroup = section.getByRole('group', { name: 'Try a message' })
+      const input = tryGroup.getByRole('textbox', { name: 'Message to try' })
+      assert.equal(await tryGroup.getByRole('button', { name: 'Try', exact: true }).isDisabled(), true)
+      await input.fill('When was Neo born?')
+      // Enter tries the message; it never submits the agent form around the section.
+      await input.press('Enter')
+      await tryGroup.getByText('A note would be added.', { exact: true }).waitFor()
+      await tryGroup.getByText('Pets › Neo: Neo the beagle was born on 2019-04-02.', { exact: true }).waitFor()
+      assert.deepEqual(await tryGroup.locator('table tbody tr').allInnerTexts(),
+        ['Pets › Neo\t0.97\tYes\tYes', 'Conversation "Vet visit" on 2026-10-02\t0.31\tNo\tNo'])
+      assert.match(await tryGroup.innerText(), /With summary · thresholds 0\.90 \/ 0\.30 \/ 0\.80 · other matches at 0\.10 · 212 ms/)
+      await input.fill('How do I configure the ingress?')
+      await tryGroup.getByRole('button', { name: 'Try', exact: true }).click()
+      await tryGroup.getByText('No note: the best match scores 0.42, below the minimum score of 0.90.', { exact: true }).waitFor()
+      assert.equal(await tryGroup.locator('pre').count(), 0)
+      assert.deepEqual(memory.state.previews, ['When was Neo born?', 'How do I configure the ingress?'])
+      assert.deepEqual(memoryWrites().map((request) => request.path.split('/').at(-1)), ['preview', 'preview'])
+      assert.deepEqual(agentWrites, [])
     })
     await check('each toggle saves all three settings through the active memory PUT, not the agent PUT', async () => {
       await box('Active memory').check()
@@ -252,7 +291,7 @@ try {
       assert.deepEqual(memoryWrites().at(-1).body, { enabled: true, summarize: false, pastConversations: true })
       assert.deepEqual([await box('Active memory').isChecked(), await box('Summarize with model').isChecked(), await box('Include past conversations').isChecked()],
         [true, false, true])
-      assert.equal(memoryWrites().length, 3)
+      assert.equal(settingWrites().length, 3)
       assert.deepEqual(agentWrites, [])
       // The agent form's own state is untouched.
       assert.equal(await page.getByText('Up to date', { exact: true }).count(), 1)

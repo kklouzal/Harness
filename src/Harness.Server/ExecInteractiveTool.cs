@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 internal static class ExecInteractiveTool
 {
@@ -275,20 +276,25 @@ internal static class ExecInteractiveTool
         }
     }
 
-    internal static object ToProviderPayload(InteractiveResult result) => new
+    // A session exchanges many short results. Each carries its own output and state; the terminal size and start time
+    // are the session's, so they are stated when it starts or is resized (describeTerminal), and nulls are left out.
+    internal static JsonObject ToProviderPayload(InteractiveResult result, bool describeTerminal = true)
     {
-        session_id = result.SessionId,
-        status = result.Status,
-        exit_code = result.ExitCode,
-        output = result.Output,
-        output_bytes = result.OutputBytes,
-        has_more = result.HasMore,
-        rows = result.Rows,
-        columns = result.Columns,
-        started_at = result.StartedAt,
-        completed_at = result.CompletedAt,
-        error = result.Error
-    };
+        var payload = new JsonObject { ["session_id"] = result.SessionId, ["status"] = result.Status };
+        if (result.ExitCode is { } exitCode) payload["exit_code"] = exitCode;
+        payload["output"] = result.Output;
+        payload["output_bytes"] = result.OutputBytes;
+        payload["has_more"] = result.HasMore;
+        if (describeTerminal)
+        {
+            payload["rows"] = result.Rows;
+            payload["columns"] = result.Columns;
+            if (result.StartedAt is { } started) payload["started_at"] = started;
+        }
+        if (result.CompletedAt is { } completed) payload["completed_at"] = completed;
+        if (result.Error is not null) payload["error"] = result.Error;
+        return payload;
+    }
 
     private static bool TryDimension(JsonElement value, out int dimension)
     {

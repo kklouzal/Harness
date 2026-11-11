@@ -350,7 +350,8 @@ public sealed class Automatic1111ProviderAdapterTests
         var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(
             Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(30) },
             new("A lighthouse", "fog"), CancellationToken.None));
-        Assert.Contains("may still be running", error.Message, StringComparison.Ordinal);
+        Assert.Equal("Image generation exceeded the provider's 0.03 s request timeout; the server may still finish it. Do not automatically retry.",
+            error.Message);
         Assert.Equal(1, calls);
     }
 
@@ -973,6 +974,29 @@ public sealed class Automatic1111ProviderAdapterTests
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         Assert.Throws<ProviderUnavailableException>(() =>
             Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+    }
+
+    [Fact]
+    public async Task ConfigurationFailuresSayWhatAnAdministratorCanCheck()
+    {
+        async Task<string> Fails(Func<HttpRequestMessage, Task<HttpResponseMessage>> response, bool serveCatalog) =>
+            (await Assert.ThrowsAsync<ProviderUnavailableException>(() => Adapter((request, _) => response(request), serveCatalog)
+                .GenerateAsync(Provider(), new("A lighthouse", "fog"), CancellationToken.None))).Message;
+
+        // A stock server (no customized endpoint) and a wrong base URL answer the snapshot route with 404, as a server with no generation yet does.
+        var missing = await Fails(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)), serveCatalog: false);
+        Assert.Contains("Complete a successful txt2img generation in A1111 first", missing, StringComparison.Ordinal);
+        Assert.Contains("lacks the customized /sdapi/v1/generation/last endpoint or the provider's base URL is wrong", missing, StringComparison.Ordinal);
+        Assert.Contains("No image was generated", missing, StringComparison.Ordinal);
+        Assert.Equal("Image provider returned HTTP 401. The request was not retried. An Administrator can check the provider's credential in Settings → Providers.",
+            await Fails(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized)), serveCatalog: false));
+        Assert.Equal("Image provider returned HTTP 500. The request was not retried.",
+            await Fails(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)), serveCatalog: true));
+        Assert.Equal("Image provider could not be reached (the connection failed); no image was generated. "
+            + "An Administrator can check that the server is running and the provider's base URL in Settings → Providers.",
+            await Fails(_ => throw new HttpRequestException(HttpRequestError.ConnectionError, "refused"), serveCatalog: false));
+        Assert.Contains("stock AUTOMATIC1111 is not enough",
+            Automatic1111ProviderAdapter.PluginDescriptor.ConfigurationFields.Single(field => field.Key == "baseUrl").HelpText, StringComparison.Ordinal);
     }
 
     private static ProviderConfig Provider(string configuration = "{}") => new(

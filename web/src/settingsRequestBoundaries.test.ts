@@ -64,6 +64,7 @@ function fixture(editing: string | null = idA) {
     settingsTokens: '4096', settingsValidation: null, settingsValidationTarget: null,
     settingsForegroundExecSeconds: '900', settingsBackgroundExecSeconds: '3600', settingsInteractiveSessionLimit: '3',
     settingsArchiveSummaryCharacters: '4096', settingsRecentSummaryCharacters: '8192', settingsGoalLedgerMaxTokens: '16384',
+    settingsDeviceCaptureRetentionDays: '',
     settingsGoalLedgerMode: null, settingsGoalLedgerEnableThinking: false, settingsCompactionEnableThinking: false,
     settingsGoalLedgerPromptCaching: false, settingsCompactionPromptCaching: false,
     settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
@@ -165,12 +166,17 @@ test('same provider closed and reopened during an update is a different editor g
   assert.equal(f.state.editingProviderId, idA)
 })
 
-test('a confirmed provider write closes its own form before the ancillary read completes', async () => {
+test('a confirmed provider creation stays open as that provider before the ancillary read completes', async () => {
   const f = fixture(null)
+  f.state.providerForm = { ...f.state.providerForm, credential: { ...f.state.providerForm.credential, kind: 'bearer', action: 'replace', token: 'typed-secret' } }
   const work = f.render().saveProvider(event)
   f.pending[0].resolve(provider('accepted-provider'))
   await flush()
-  assert.equal(f.state.providerFormMode, 'closed')
+  // The new provider is the one being edited, selected for its status, with no typed secret left in the draft.
+  assert.equal(f.state.providerFormMode, 'edit')
+  assert.equal(f.state.editingProviderId, 'accepted-provider')
+  assert.equal(f.state.providerForm.credential.token, '')
+  assert.equal(f.state.providerForm.credential.action, 'keep')
   assert.equal(f.state.providerNotice, 'Provider added.')
   assert.equal(f.state.contextControlRevision, 1)
   await f.finishReads(true)
@@ -539,6 +545,24 @@ test('an accepted settings write with an invalid body is reported as saved, neve
   assert.match(f.state.settingsError, /were saved, but the server returned invalid values/)
   assert.equal(f.pending.filter((call) => call.init?.method === 'PUT').length, 1)
   assert.equal(f.refs.settingsWritePendingRef.current, false)
+})
+
+test('a runtime save sends device capture retention only when the server reported the setting', async () => {
+  const without = fixture()
+  without.state.runtimeSettings = savedRuntime('shadow')
+  void without.render().saveRuntimeSettings(event)
+  assert.equal('deviceCaptureRetentionDays' in JSON.parse(without.pending[0].init!.body as string), false)
+  const reported = fixture()
+  reported.state.runtimeSettings = { ...savedRuntime('shadow'), deviceCaptureRetentionDays: 7 }
+  reported.state.settingsDeviceCaptureRetentionDays = '30'
+  const work = reported.render().saveRuntimeSettings(event)
+  assert.equal(JSON.parse(reported.pending[0].init!.body as string).deviceCaptureRetentionDays, 30)
+  reported.pending[0].resolve({ ...savedRuntime('shadow'), revision: 3, deviceCaptureRetentionDays: 30 })
+  await flush()
+  assert.equal(reported.state.settingsDeviceCaptureRetentionDays, '30')
+  assert.equal(reported.state.runtimeSettings.deviceCaptureRetentionDays, 30)
+  for (const call of reported.pending.filter((call) => !call.done)) call.resolve(call.path === '/api/goal-ledger/status' ? deployment() : {})
+  await work
 })
 
 test('a malformed goal-ledger status read is visible and never shown as a deployment', async () => {

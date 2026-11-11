@@ -73,5 +73,7 @@ public sealed class ExecJobSchedulingPolicyTests
         Assert.True(provider.TryGetProperty("service_ready", out var serviceReady));
         Assert.Equal(JsonValueKind.Null, serviceReady.ValueKind);
         Assert.Equal(status == "queued" ? "service_capacity" : null, scheduling.WaitingReason);
+        // The lane counts explain a wait; a dispatched or terminal job's copy for the model leaves them out.
+        Assert.Equal(status == "queued", provider.TryGetProperty("capacity", out _));
     }
 }

@@ -404,10 +404,120 @@ public sealed class ProviderStatusEndpointTests
             0);
         var started = DateTime.UtcNow;
 
-        Assert.Equal(ProviderHealthState.Unavailable,
-            await probe.GetStatusAsync(provider, CancellationToken.None));
+        var status = await probe.GetStatusAsync(provider, CancellationToken.None);
+        Assert.Equal(ProviderHealthState.Unavailable, status.State);
+        Assert.Equal("The server did not answer its health check within 0.1 s. It may be starting, overloaded or unreachable at this address.", status.Detail);
 
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(1));
+    }
+
+    public static TheoryData<int, string> RefusedHealthChecks => new()
+    {
+        { 401, "It requires authentication: check the provider's credential in Settings → Providers." },
+        { 404, "The address answers but has no health route: check the Base URL (the server address without /v1) and that the provider type matches the server." },
+        { 503, "The server is up but not ready; its model may still be loading." },
+        { 500, "Check the server's own log." },
+    };
+
+    [Theory]
+    [MemberData(nameof(RefusedHealthChecks))]
+    public async Task ProviderStatus_SaysWhyAnUnavailableProviderIsUnavailable_WithoutRepeatingTheServer(int code, string advice)
+    {
+        var handler = new StubHandler(_ => new HttpResponseMessage((HttpStatusCode)code) { Content = new StringContent("sensitive body") });
+        await using var factory = new ProviderFactory(handler);
+        using var client = factory.CreateClient();
+
+        var text = await client.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(text);
+
+        Assert.Equal("unavailable", body.RootElement.GetProperty("status").GetString());
+        Assert.Equal($"The server answered its health check (GET /health) with HTTP {code}. {advice}", body.RootElement.GetProperty("detail").GetString());
+        Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProviderStatus_NamesTheTransportFailure_AndHasNoDetailWhenReachable()
+    {
+        var failures = new (HttpRequestError Error, string Reason)[]
+        {
+            (HttpRequestError.NameResolutionError, "its host name did not resolve"),
+            (HttpRequestError.ConnectionError, "the connection was refused or timed out"),
+            (HttpRequestError.SecureConnectionError, "the TLS connection failed; check the https address and the server's certificate"),
+        };
+        foreach (var (error, reason) in failures)
+        {
+            var failing = new StubHandler(_ => throw new HttpRequestException(error, "sensitive provider.invalid text"));
+            await using var factory = new ProviderFactory(failing);
+            using var client = factory.CreateClient();
+            var text = await client.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken);
+            using var body = JsonDocument.Parse(text);
+            Assert.Equal("unavailable", body.RootElement.GetProperty("status").GetString());
+            Assert.Equal($"The server could not be reached: {reason}. Check that it is running and the Base URL in Settings → Providers.",
+                body.RootElement.GetProperty("detail").GetString());
+            Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+        }
+
+        var unusable = await new ProviderStatusProbe(new StubHttpClientFactory(new StubHandler(_ =>
+                throw new ProviderCredentialUnavailableException("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers."))))
+            .GetStatusAsync(new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"), "m", TimeSpan.FromSeconds(30), true, 0),
+                TestContext.Current.CancellationToken);
+        Assert.Equal("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server.", unusable.Detail);
+
+        // A key file that cannot be read: the status, which any account that may use the provider reads, names no server path.
+        var keyless = await new ProviderStatusProbe(new StubHttpClientFactory(new StubHandler(_ =>
+                throw new ProviderCredentialUnavailableException(
+                    "The provider's credential cannot be used. the key file (Credentials:KeyPath) could not be read: Access to the path '/etc/harness/key' is denied. See docs/configuration.md.",
+                    ProviderCredentialStore.CredentialKeyUnavailableStatus))))
+            .GetStatusAsync(new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"), "m", TimeSpan.FromSeconds(30), true, 0),
+                TestContext.Current.CancellationToken);
+        Assert.Equal($"{ProviderCredentialStore.CredentialKeyUnavailableStatus} Nothing was sent to the server.", keyless.Detail);
+
+        var healthy = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
+        await using var reachable = new ProviderFactory(healthy);
+        using var reachableClient = reachable.CreateClient();
+        using var ok = JsonDocument.Parse(await reachableClient.GetStringAsync("/api/providers/324691ef-c96e-4375-a08d-215189fb6964/status", TestContext.Current.CancellationToken));
+        Assert.Equal("reachable", ok.RootElement.GetProperty("status").GetString());
+        Assert.Equal(JsonValueKind.Null, ok.RootElement.GetProperty("detail").ValueKind);
+    }
+
+    // The speech types have a health check of their own (GET v1/models): no /health request, no prompt metadata.
+    [Theory]
+    [InlineData(ProviderTypes.OpenAiSpeechToText)]
+    [InlineData(ProviderTypes.OpenAiTextToSpeech)]
+    public async Task ProviderStatus_OfASpeechProviderAsksForItsModelListAndSaysWhyItIsUnavailable(string type)
+    {
+        var id = Guid.NewGuid();
+        var provider = new ProviderConfig(id, null, "Speech", type, new Uri("http://provider.invalid/prefix/"), "speech-model",
+            TimeSpan.FromSeconds(120), true, 0, ConfigurationJson: """{"baseUrl":"http://provider.invalid/prefix/","defaultVoice":"voice"}""");
+        var answer = HttpStatusCode.NotFound;
+        var handler = new StubHandler(_ => new HttpResponseMessage(answer) { Content = new StringContent("sensitive body") });
+        await using var factory = new ProviderFactory(handler, provider);
+        using var client = factory.CreateClient();
+
+        using (var reachable = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{id}/status", TestContext.Current.CancellationToken)))
+        {
+            Assert.Equal(["detail", "metadata", "providerId", "status"], reachable.RootElement.EnumerateObject().Select(x => x.Name).Order());
+            Assert.Equal("reachable", reachable.RootElement.GetProperty("status").GetString());
+            Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("detail").ValueKind);
+            Assert.Equal(JsonValueKind.Null, reachable.RootElement.GetProperty("metadata").ValueKind);
+        }
+        Assert.Equal([(HttpMethod.Get, new Uri("http://provider.invalid/prefix/v1/models"))], handler.Requests);
+
+        answer = HttpStatusCode.Unauthorized;
+        var text = await client.GetStringAsync($"/api/providers/{id}/status", TestContext.Current.CancellationToken);
+        using var refused = JsonDocument.Parse(text);
+        Assert.Equal("unavailable", refused.RootElement.GetProperty("status").GetString());
+        Assert.Equal("The server answered GET /v1/models with HTTP 401. It requires authentication: check the provider's credential in Settings → Providers.",
+            refused.RootElement.GetProperty("detail").GetString());
+        Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+
+        // The capability summary agrees.
+        answer = HttpStatusCode.OK;
+        using var capabilities = JsonDocument.Parse(await client.GetStringAsync($"/api/providers/{id}/capabilities", TestContext.Current.CancellationToken));
+        Assert.Contains("health", capabilities.RootElement.GetProperty("declaredCapabilityNames").EnumerateArray().Select(name => name.GetString()));
+        Assert.Contains("health", capabilities.RootElement.GetProperty("verifiedCapabilityNames").EnumerateArray().Select(name => name.GetString()));
     }
 
     [Fact]
@@ -504,6 +614,8 @@ public sealed class ProviderStatusEndpointTests
                 // The static registry above has no credential columns behind it.
                 if (connectionString is null) services.AddSingleton<IProviderCredentialSource>(NoProviderCredentials.Instance);
                 services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                    .ConfigurePrimaryHttpMessageHandler(() => handler);
+                services.AddHttpClient(OpenAiSpeechTransport.HttpClientName)
                     .ConfigurePrimaryHttpMessageHandler(() => handler);
             });
         }

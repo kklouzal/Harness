@@ -170,7 +170,7 @@ pub fn decide_setup(options: &SetupOptions, existing: &crate::state::Config, reg
         return Err(Failure::new(codes::WRONG_INSTANCE, "This computer is registered with another Harness. Nothing was changed. To replace that registration, run this file with --replace."));
     }
     if existing.state == RegistrationState::Removed && repair {
-        return Err(Failure::new(codes::REGISTRATION_REMOVED, "This computer's registration was removed from Harness. A removed identity stays removed: nothing was changed. Enroll it as a new device with --replace."));
+        return Err(Failure::new(codes::REGISTRATION_REMOVED, "This computer's registration was removed from Harness. A removed identity stays removed: nothing was changed. To add it as a new device, run this file with --replace."));
     }
     if !repair && registration.expired(now) {
         return Err(Failure::new(codes::SETUP_EXPIRED, "This setup file has expired. Download a new one from the Add device page."));

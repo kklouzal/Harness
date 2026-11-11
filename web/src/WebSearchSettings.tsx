@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
+import { readWebSearchSettings, webSearchCodeLabel, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
+import { formatDateTime } from './dateTime.ts'
 
 /** Instance-wide tool service; independent of model selection and runtime form saves. */
 export function WebSearchSettings({ request = api }: { request?: typeof api }) {
@@ -104,11 +105,11 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
           </select></label>
         <label>Default result country
           <select id="web-search-country" value={country} onChange={event => setCountry(event.target.value)}>
-            {data.settings.countries.map(code => <option key={code} value={code}>{code}</option>)}
+            {data.settings.countries.map(code => <option key={code} value={code}>{webSearchCodeLabel(code, 'region')}</option>)}
           </select></label>
         <label>Default search language
           <select id="web-search-language" value={language} onChange={event => setLanguage(event.target.value)}>
-            {data.settings.languages.map(code => <option key={code} value={code}>{code}</option>)}
+            {data.settings.languages.map(code => <option key={code} value={code}>{webSearchCodeLabel(code, 'language')}</option>)}
           </select></label>
         <div className="settings-actions">
           <button type="submit" disabled={!dirty}>Save Web Search settings</button>
@@ -121,9 +122,9 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
         <small>Testing makes one fixed search and may consume quota. It uses saved settings and also works while agent search is disabled. Unsaved changes must be saved first.</small>
       </fieldset>
       <p className="muted">Last observed request status: <strong>{data.availability.state.replaceAll('_', ' ')}</strong>
-        {data.availability.checkedAt && <> · {new Date(data.availability.checkedAt).toLocaleString()}</>}.</p>
+        {data.availability.checkedAt && <> · {formatDateTime(data.availability.checkedAt)}</>}.</p>
       {data.availability.detail && <p className="muted">{data.availability.detail}</p>}
-      {data.availability.retryAt && <p className="muted">Reported retry time: {new Date(data.availability.retryAt).toLocaleString()}</p>}
+      {data.availability.retryAt && <p className="muted">Reported retry time: {formatDateTime(data.availability.retryAt)}</p>}
       <p className="muted">A configured key is not proof of live access. Status applies only to the saved configuration and is reset after changes or a server restart. Previously admitted requests cannot be unsent when you disable or replace a key.</p>
     </form>}
   </section>

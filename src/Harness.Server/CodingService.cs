@@ -247,9 +247,7 @@ internal sealed partial class CodingService(
             if (cloneUrl is not null)
             {
                 var cloned = await upstream!.CloneProjectAsync(ownerUserId, project.Id, cloneUrl, cloneToken, cancellationToken);
-                if (!CodingSchema.IsValidDefaultBranch(cloned.DefaultBranch))
-                    throw new ArgumentException(
-                        $"The repository's default branch '{TextBounds.BoundDiagnostic(cloned.DefaultBranch, 100)}' is not a simple branch name Harness supports as a project's default branch.");
+                // CloneProjectAsync refused a default branch outside the project rules before it fetched anything.
                 var head = await engine.RunAsync(root, ["symbolic-ref", "HEAD", $"refs/heads/{cloned.DefaultBranch}"], token: cancellationToken);
                 if (head.Status != "succeeded") throw new GitOperationException("The cloned repository's HEAD could not be set.");
                 await Store.SetDefaultBranchAsync(ownerUserId, project.Id, cloned.DefaultBranch, cancellationToken);
@@ -611,7 +609,7 @@ internal sealed partial class CodingService(
         string newName, CancellationToken cancellationToken)
     {
         if (!CodingSchema.IsValidDefaultBranch(newName))
-            throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+            throw new ArgumentException($"defaultBranch must be {CodingSchema.DefaultBranchRule}.");
         await engine.RequireProjectTreeAsync(ownerUserId, projectId, cancellationToken);
         using var lane = await gates.EnterAsync(projectId, cancellationToken);
         string current;
@@ -747,7 +745,7 @@ internal sealed partial class CodingService(
     {
         if (project.State != "ready") throw new CodingConflictException("The project is still being created.");
         var agent = agentId ?? project.DefaultAgentId
-            ?? throw new ArgumentException("agent_id is required: the project has no default agent.");
+            ?? throw new ArgumentException("agentId is required: the project has no default agent.");
         string start;
         if (forkFromCheckpointId is { } fork)
         {
@@ -1389,20 +1387,23 @@ internal sealed partial class CodingService(
 
 
     /// <summary>
-    /// /undo: undoes the newest committed turn, rewinding files and conversation to the turn
-    /// commit before it (files only when only the branch creation precedes it).
+    /// /undo: undoes the newest committed turn that is still part of the conversation, rewinding files and
+    /// conversation to the state before it (files only when only the branch creation precedes it). Repeated, it
+    /// steps back one turn each time; turns an earlier rewind hid are never a target.
     /// </summary>
     internal async Task<CodingRestoreOutcome> UndoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var recent = await Store.ListCheckpointsAsync(ownerUserId, conversationId, 500, null, cancellationToken);
-        var turns = recent.Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn).ToArray();
-        if (turns.Length == 0) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
-        var target = turns.Length > 1 ? turns[1]
-            : recent.LastOrDefault(checkpoint => checkpoint.Kind == CodingCheckpointKind.Base)
-              ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
-        return await RewindAsync(ownerUserId, conversationId, target.Id,
-            target.Kind == CodingCheckpointKind.Base ? "files" : "files_and_conversation", cancellationToken);
+        var (target, any, rewound) = await Store.FindUndoTargetAsync(ownerUserId, conversationId, cancellationToken);
+        if (!any) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
+        if (target is { } checkpoint) return await RewindAsync(ownerUserId, conversationId, checkpoint, "files_and_conversation", cancellationToken);
+        // A files-only restore would replace the open rewind and so lose the transcript part of it.
+        if (rewound)
+            throw new CodingConflictException(
+                "Nothing earlier to undo: the conversation is already rewound to its first committed turn. /redo returns what was undone; the files of the branch start can be restored from Checkpoints.");
+        var start = await Store.GetBaseCheckpointAsync(ownerUserId, conversationId, cancellationToken)
+            ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
+        return await RewindAsync(ownerUserId, conversationId, start.Id, "files", cancellationToken);
     }
 
     // Mode -----------------------------------------------------------------------------------------
@@ -1750,7 +1751,7 @@ internal sealed partial class CodingService(
         }
         if (tree.OmittedFiles.Count > 0)
             await DiagnoseAsync(branch, runId, "large_files_omitted", "untracked_over_limit",
-                $"{tree.OmittedFiles.Count} untracked file(s) above 5 MiB are left out of checkpoints and commits: " +
+                $"{tree.OmittedFiles.Count} untracked {(tree.OmittedFiles.Count == 1 ? "file above 5 MiB is" : "files above 5 MiB are")} left out of checkpoints and commits: " +
                 string.Join(", ", tree.OmittedFiles.Take(10)) + (tree.OmittedFiles.Count > 10 ? ", ..." : "") +
                 ". Add them to .gitignore, or commit them deliberately with git.");
         if (tree.ListingTruncated)

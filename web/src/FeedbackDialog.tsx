@@ -12,6 +12,7 @@ import {
 } from './feedback.ts'
 import { Icon } from './icons.tsx'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { rememberFocus } from './focusRestore.ts'
 
 type FeedbackShell = Readonly<{
   open: () => void
@@ -19,6 +20,8 @@ type FeedbackShell = Readonly<{
   /** Feedback awaiting an Administrator's review (the badge); null for a User or before the first read. */
   newCount: number | null
   refreshNewCount: () => void
+  /** How many submissions this page sent: a list of the account's own feedback rereads when it changes. */
+  sent: number
 }>
 
 const FeedbackShellContext = createContext<FeedbackShell | null>(null)
@@ -54,10 +57,12 @@ export function FeedbackProvider({ administrator, children }: { administrator: b
     devicePixelRatio: window.devicePixelRatio, colorScheme: getComputedStyle(document.documentElement).colorScheme, now: new Date(),
   })), [])
   const hasDraft = feedbackDraftHasContent(draft)
-  const shell = useMemo(() => ({ open, hasDraft, newCount, refreshNewCount }), [open, hasDraft, newCount, refreshNewCount])
+  const [sent, setSent] = useState(0)
+  const onSent = useCallback(() => { setSent((count) => count + 1); refreshNewCount() }, [refreshNewCount])
+  const shell = useMemo(() => ({ open, hasDraft, newCount, refreshNewCount, sent }), [open, hasDraft, newCount, refreshNewCount, sent])
   return <FeedbackShellContext.Provider value={shell}>
     {children}
-    {context && <FeedbackDialog context={context} draft={draft} onClose={() => setContext(null)} onSent={refreshNewCount} setDraft={setDraft} />}
+    {context && <FeedbackDialog context={context} draft={draft} onClose={() => setContext(null)} onSent={onSent} setDraft={setDraft} />}
   </FeedbackShellContext.Provider>
 }
 
@@ -130,6 +135,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
   const [sent, setSent] = useState(false)
   const anchor = useRef<HTMLDivElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
+  const addFilesButton = useRef<HTMLButtonElement>(null)
   const update = (change: Partial<FeedbackDraft>) => setDraft((current) => ({ ...current, ...change }))
   const screenshots = useRef<readonly FeedbackScreenshot[]>(draft.screenshots)
   useEffect(() => { screenshots.current = draft.screenshots }, [draft.screenshots])
@@ -162,6 +168,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
   async function takeScreenshot() {
     const dialog = anchor.current?.closest('dialog')
     if (!dialog) return
+    const restoreFocus = rememberFocus()
     setBusy('capturing')
     setFailure(null)
     try {
@@ -174,6 +181,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
       setFailure(failureText(error, 'The screenshot could not be taken.'))
     } finally {
       setBusy(null)
+      restoreFocus()
     }
   }
 
@@ -182,9 +190,12 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
     setErrors(found)
     setFailure(null)
     if (Object.keys(found).length > 0) {
-      anchor.current?.closest('dialog')?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus()
+      // Once the errors are rendered: the first control that carries one (the fieldset itself takes no focus).
+      const dialog = anchor.current?.closest('dialog')
+      requestAnimationFrame(() => setTimeout(() => dialog?.querySelector<HTMLElement>('input[aria-invalid="true"], textarea[aria-invalid="true"]')?.focus(), 0))
       return
     }
+    const restoreFocus = rememberFocus()
     setBusy('sending')
     try {
       decodeFeedbackDetail(await api<unknown>(feedbackPaths.submit, { method: 'POST', body: feedbackForm(draft, context) }))
@@ -200,10 +211,11 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
       setFailure(failureText(error, 'Your feedback could not be sent. Your draft is kept; try again.'))
     } finally {
       setBusy(null)
+      restoreFocus()
     }
   }
 
-  if (sent) return <Dialog className="feedback-dialog" onClose={onClose} size="small" title="Thank you"
+  if (sent) return <Dialog className="feedback-dialog" key="sent" onClose={onClose} size="small" title="Thank you"
     footer={<button className="primary-button" data-autofocus onClick={onClose} type="button">Close</button>}>
     <p role="status">Your feedback was sent. Follow its status in Account → Feedback.</p>
   </Dialog>
@@ -250,7 +262,7 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
           <button className="secondary-button" disabled={busy !== null || draft.screenshots.length >= MAX_SCREENSHOTS} onClick={() => void takeScreenshot()} type="button">
             <Icon name="camera" /> {busy === 'capturing' ? 'Taking screenshot…' : 'Take screenshot'}
           </button>
-          <button className="secondary-button" disabled={busy !== null || draft.screenshots.length >= MAX_SCREENSHOTS} onClick={() => fileInput.current?.click()} type="button">
+          <button className="secondary-button" disabled={busy !== null || draft.screenshots.length >= MAX_SCREENSHOTS} onClick={() => fileInput.current?.click()} ref={addFilesButton} type="button">
             <Icon name="paperclip" /> Add PNG files
           </button>
           <input accept="image/png,.png" aria-label="PNG screenshots" className="visually-hidden" id={ids.file} multiple onChange={(event) => {
@@ -266,7 +278,13 @@ function FeedbackDialog({ draft, setDraft, context, onClose, onSent }: {
             <PngThumbnail blob={shot.blob} label={`Screenshot ${index + 1}: ${shot.name}`} />
             <span><strong>{shot.name}</strong><small>{shot.width} × {shot.height} · {formatMegabytes(shot.blob.size)}</small></span>
             <button aria-label={`Remove screenshot ${index + 1}`} className="icon-button" disabled={busy !== null}
-              onClick={() => { setDraft((current) => ({ ...current, screenshots: current.screenshots.filter((item) => item.id !== shot.id) })); setAnnouncement(`Screenshot ${index + 1} removed.`) }}
+              onClick={() => {
+                // The removed row takes its button along: focus goes to the control that adds the next one.
+                const restoreFocus = rememberFocus(() => addFilesButton.current)
+                setDraft((current) => ({ ...current, screenshots: current.screenshots.filter((item) => item.id !== shot.id) }))
+                setAnnouncement(`Screenshot ${index + 1} removed.`)
+                restoreFocus()
+              }}
               type="button"><Icon name="close" /></button>
           </li>)}
         </ol>}

@@ -8,6 +8,7 @@ import {
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
   validateGoalLedgerMaxTokens,
+  validateDeviceCaptureRetentionDays,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 
@@ -64,4 +65,15 @@ test('runtime settings decode the resolved wire mode and values within the serve
     { reservedCompletionTokens: 0 }, { archiveSummaryTargetCharacters: 511 }, { revision: -1 }, { revision: 2 ** 53 },
     { memoryPromptCaching: 'true' }, { backgroundExecTimeoutSeconds: 604_801 }, { goalLedgerMaxTokens: 131_073 }])
     assert.throws(() => decodeRuntimeSettings({ ...storedSettings, ...invalid }), /Runtime settings returned an invalid response/, JSON.stringify(invalid))
+})
+
+test('device capture retention is read when the server reports it and validated as 1 to 365 whole days', () => {
+  assert.equal(decodeRuntimeSettings({ ...storedSettings, deviceCaptureRetentionDays: 30 }).deviceCaptureRetentionDays, 30)
+  // A server from before the setting sends none; the form then shows no field and a save omits it.
+  assert.equal('deviceCaptureRetentionDays' in decodeRuntimeSettings(storedSettings), false)
+  for (const invalid of [0, 366, 1.5, '7', null])
+    assert.throws(() => decodeRuntimeSettings({ ...storedSettings, deviceCaptureRetentionDays: invalid }), /invalid response/, String(invalid))
+  assert.equal(validateDeviceCaptureRetentionDays(1), null)
+  assert.equal(validateDeviceCaptureRetentionDays(365), null)
+  for (const invalid of [0, 366, 2.5, Number.NaN]) assert.match(validateDeviceCaptureRetentionDays(invalid)!, /1 to 365/)
 })

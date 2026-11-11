@@ -7,6 +7,7 @@ import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
 import { FeedbackButton, useFeedbackShell } from './FeedbackDialog.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 /** An unsent-work entry; orphaned ones carry their inline removal warning. */
 type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removalWarning: string | null }
@@ -28,12 +29,16 @@ type ShellHeaderProps = {
   refreshProviderStatus: () => void
   /** Opening the status menu reads the current provider outages. */
   refreshProviderOutages: () => void
+  /** Opens the "Go to" palette. */
+  openPalette: () => void
+  /** The palette's key, for the button's tooltip ("Ctrl+K"). */
+  paletteShortcut: string
 }
 
 /** One outage in the status menu: its failure, start, next probe and the user's conversations waiting for it. */
 function providerOutageSummary(outage: ProviderOutage): string {
   const paused = outage.pausedConversationIds.length
-  return `${outage.failure ? `${outage.failure} · ` : ''}down since ${new Date(outage.since).toLocaleString()} · next attempt ${
+  return `${outage.failure ? `${outage.failure} · ` : ''}down since ${formatDateTime(outage.since)} · next attempt ${
     new Date(outage.nextAttemptAt).toLocaleTimeString()} · ${paused} of your conversations paused`
 }
 
@@ -51,7 +56,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
  * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
   activeView, views, attention, apiStatus, databaseStatus, providerStatus, providerOutages, currentUser, selectView,
-  refreshProviderStatus, refreshProviderOutages,
+  refreshProviderStatus, refreshProviderOutages, openPalette, paletteShortcut,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   // An Administrator's untriaged feedback, on the Settings entry that leads to it.
@@ -123,6 +128,10 @@ export const ShellHeader = memo(function ShellHeader({
           </button>
         ))}
       </nav>
+      <button aria-haspopup="dialog" aria-keyshortcuts={paletteShortcut === '⌘K' ? 'Meta+K' : 'Control+K'} aria-label="Go to" className="icon-button palette-button"
+        onClick={openPalette} title={`Go to a view, conversation, agent or setting (${paletteShortcut})`} type="button">
+        <Icon name="search" />
+      </button>
       <details className="system-status" onKeyDown={closeStatusOnEscape}
         onToggle={(event) => {
           if (!event.currentTarget.open) return
@@ -199,7 +208,13 @@ export const ShellErrors = memo(function ShellErrors({
 }) {
   return (
     <div className="error-list">
-      {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
+      {/* The agents never loaded, so nothing below can work: say so and offer the way out. */}
+      {bootstrapError && (
+        <div className="error" role="alert">
+          <span>Harness could not load your agents: {bootstrapError}</span>
+          <button onClick={() => window.location.reload()} type="button">Reload Harness</button>
+        </div>
+      )}
       {conversationError && (
         <div className="error" role="alert">
           <span>{conversationError}</span>
@@ -236,7 +251,7 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
           const removable = item.routeStatus !== 'routable'
           return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
             <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
-              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued
+              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued{item.queuedCount > 0 && item.headStatus === 'ready' ? ' (sent when you open it)' : ''}
               {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
               {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
             </button>

@@ -205,6 +205,9 @@ async function runScenario(index, name, view, body, configure = () => {}) {
     if (p === '/api/health/live') return json({ status: 'live' })
     if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
     if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+    // Runtime reads the instance Chat default's context window when the shell's status names another provider.
+    if (/^\/api\/providers\/[^/]+\/status$/.test(p)) return json({ providerId: p.split('/')[3], status: 'reachable', detail: null,
+      metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'compatible', detail: null } } })
     if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable',
       contextMaximum: 131072, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible',
       reservedCompletionTokens: state.settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' })
@@ -890,7 +893,7 @@ try {
     await pendingPane(page).getByRole('alert').waitFor()
     await page.getByRole('button', { name: 'Agents', exact: true }).click()
     await page.getByRole('button', { name: 'Delete Fixture agent', exact: true }).click()
-    await page.getByRole('status').filter({ hasText: /1 selected file is awaiting upload or verification/ }).waitFor()
+    await page.getByRole('status').filter({ hasText: /1 selected file \([\d.,]+ (B|KiB|MiB)\) is still uploading or being checked/ }).waitFor()
     await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
     await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
     await page.waitForFunction(() => !document.querySelector('[aria-label="Pending file uploads"]'))
@@ -971,7 +974,7 @@ try {
     await page.getByText('Manage selected', { exact: true }).click()
     await page.getByRole('button', { name: 'Delete conversation Original conversation', exact: true }).click()
     const confirmed = page.getByRole('button', { name: 'Confirm delete', exact: true })
-    assert.match(await confirmed.getAttribute('title'), /Original conversation.*1 selected file is awaiting upload or verification/)
+    assert.match(await confirmed.getAttribute('title'), /Original conversation.*1 selected file \([\d.,]+ (B|KiB|MiB)\) is still uploading or being checked/)
     await confirmed.click()
     await page.waitForFunction(() => !document.querySelector('[aria-label="Pending file uploads"]'))
     assert.equal(state.conversationMissing, true)

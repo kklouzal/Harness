@@ -54,6 +54,10 @@ export type ActiveMemoryView = ActiveMemorySettingsValues & {
   profile: ActiveMemoryProfile | null
   usage: { since: string; evaluated: number; injected: number; outcomes: Record<string, number> }
   calibrations: CalibrationRun[]
+  /** Channel bindings of this agent with active memory on. Absent from older servers, like nextCalibrationAt. */
+  bindingsEnabled?: number
+  /** When the weekly calibration is next due; null while it runs or while active memory is on nowhere for the agent. */
+  nextCalibrationAt?: string | null
 }
 
 const invalid = () => new Error('The active memory response is invalid.')
@@ -131,8 +135,99 @@ export function decodeActiveMemoryView(value: unknown): ActiveMemoryView {
     return { id: run.id, status: run.status, startedAt: run.startedAt, completedAt: run.completedAt as string | null,
       report: decodeCalibrationReport(run.report) }
   })
+  if (!(value.bindingsEnabled === undefined || count(value.bindingsEnabled))
+    || !(value.nextCalibrationAt === undefined || value.nextCalibrationAt === null || timestamp(value.nextCalibrationAt))) throw invalid()
   return { enabled: value.enabled, summarize: value.summarize, pastConversations: value.pastConversations, profile,
-    usage: { since: usage.since, evaluated: usage.evaluated, injected: usage.injected, outcomes }, calibrations }
+    usage: { since: usage.since, evaluated: usage.evaluated, injected: usage.injected, outcomes }, calibrations,
+    ...(value.bindingsEnabled === undefined ? {} : { bindingsEnabled: value.bindingsEnabled }),
+    ...(value.nextCalibrationAt === undefined ? {} : { nextCalibrationAt: value.nextCalibrationAt as string | null }) }
+}
+
+/** One threshold change of a calibration in the page's own words ("Without summary: minimum score 0.85 → 0.90"). */
+export function calibrationChangeText(change: { mode: string; field: string; from: number | null; to: number | null }): string {
+  const mode = THRESHOLD_MODES.find((item) => item.mode === change.mode)?.label ?? change.mode
+  const field = THRESHOLD_FIELDS.find((item) => item.field === change.field)?.label.toLowerCase() ?? change.field
+  return `${mode}: ${field} ${formatThreshold(change.from)} → ${formatThreshold(change.to)}`
+}
+
+/** When the weekly calibration runs next, in words; null when the server does not say. */
+export function nextCalibrationText(view: Pick<ActiveMemoryView, 'enabled' | 'bindingsEnabled' | 'nextCalibrationAt' | 'calibrations'>, now: number): string | null {
+  if (view.nextCalibrationAt === undefined) return null
+  if (view.calibrations[0]?.status === 'running') return 'A calibration is running now.'
+  if (view.nextCalibrationAt === null)
+    return 'Calibration runs weekly while active memory is on for this agent or one of its channel bindings. It is off everywhere, so none is scheduled.'
+  const due = Date.parse(view.nextCalibrationAt)
+  return due <= now + 3_600_000
+    ? 'The next calibration is due: it starts within the hour, once the compaction model is idle.'
+    : `Next calibration: ${new Date(due).toLocaleDateString(undefined, { dateStyle: 'medium' })}, when the compaction model is idle.`
+}
+
+// ---- Try a message (POST …/active-memory/preview): a dry run with the saved settings; nothing is recorded.
+
+export type ActiveMemoryPreview = {
+  outcome: string
+  note: string | null
+  mode: 'summarize' | 'strict'
+  reranked: boolean
+  /** Why the gate decided as it did: passed, score, margin, anchor, no_candidates. */
+  reason: string | null
+  /** The stage that was unavailable, or the summary fallback taken. */
+  stage: string | null
+  topScore: number | null
+  background: number | null
+  margin: number | null
+  thresholds: GateThresholds | null
+  candidates: { source: string; wiki: boolean; score: number | null; sharesWord: boolean; passed: boolean }[]
+  milliseconds: number
+}
+
+export function decodeActiveMemoryPreview(value: unknown): ActiveMemoryPreview {
+  const text = (item: unknown): item is string | null => item === null || typeof item === 'string'
+  const number = (item: unknown): item is number | null => item === null || typeof item === 'number' && Number.isFinite(item)
+  if (!isRecord(value) || typeof value.outcome !== 'string' || !text(value.note) || !(value.mode === 'summarize' || value.mode === 'strict')
+    || typeof value.reranked !== 'boolean' || !text(value.reason) || !text(value.stage) || !number(value.topScore)
+    || !number(value.background) || !number(value.margin) || !Array.isArray(value.candidates) || value.candidates.length > 32
+    || !count(value.milliseconds)) throw invalid()
+  const candidates = value.candidates.map((candidate) => {
+    if (!isRecord(candidate) || typeof candidate.source !== 'string' || typeof candidate.wiki !== 'boolean' || !number(candidate.score)
+      || typeof candidate.sharesWord !== 'boolean' || typeof candidate.passed !== 'boolean') throw invalid()
+    return { source: candidate.source, wiki: candidate.wiki, score: candidate.score, sharesWord: candidate.sharesWord, passed: candidate.passed }
+  })
+  return { outcome: value.outcome, note: value.note, mode: value.mode, reranked: value.reranked, reason: value.reason, stage: value.stage,
+    topScore: value.topScore, background: value.background, margin: value.margin,
+    thresholds: value.thresholds === null ? null : decodeGate(value.thresholds), candidates, milliseconds: value.milliseconds }
+}
+
+const unavailableStages: Record<string, string> = {
+  embedding: 'The embedding provider did not answer in time, so nothing could be searched.',
+  error: 'Something failed while looking in memory. A live message would get no note either; the server log names the failure.',
+  search: 'The memory search did not finish in time.',
+  rerank: 'The reranker failed and the embedding-only models have no thresholds.',
+  summary_unavailable: 'The compaction model did not write a note in time, and the best match alone does not pass the stricter no-summary thresholds.',
+}
+
+/** Why a dry run added a note or did not, as one sentence. */
+export function previewExplanation(preview: ActiveMemoryPreview): string {
+  const two = (value: number | null) => formatThreshold(value)
+  switch (preview.outcome) {
+    case 'injected': return preview.stage === 'summary_rejected' || preview.stage === 'summary_unavailable'
+      ? 'A note would be added: the compaction model’s summary was not usable, so the single best match is used as it is.'
+      : 'A note would be added.'
+    case 'trivial': return 'No note: the message is too short or only an acknowledgement, so memory is not searched.'
+    case 'uncalibrated': return 'No note: these models have no thresholds yet.'
+    case 'no_candidates': return 'No note: nothing in memory matched.'
+    case 'model_none': return 'No note: matches passed the thresholds, but the compaction model judged none of them relevant to the message.'
+    case 'rejected': return 'No note: the compaction model’s note was rejected (not drawn from the matches), and the best match alone does not pass the stricter no-summary thresholds.'
+    case 'unavailable': return `No note: ${unavailableStages[preview.stage ?? ''] ?? 'a provider was unavailable.'}`
+    case 'gated': {
+      const t = preview.thresholds
+      if (preview.reason === 'score') return `No note: the best match scores ${two(preview.topScore)}, below the minimum score${t ? ` of ${two(t.minScore)}` : ''}.`
+      if (preview.reason === 'margin') return `No note: the best match (${two(preview.topScore)}) does not stand out from the rest (${two(preview.background)}); the margin is ${two(preview.margin)}${t ? `, below the minimum of ${two(t.minMargin)}` : ''}.`
+      if (preview.reason === 'anchor') return `No note: the best match shares no word with the message and is not close enough in meaning to pass without one${t ? ` (semantic bypass ${two(t.semanticBypass)})` : ''}.`
+      return 'No note: no match passed the thresholds.'
+    }
+    default: return `No note (${preview.outcome.replaceAll('_', ' ')}).`
+  }
 }
 
 export const profileSourceLabels: Record<ProfileSource, string> = {

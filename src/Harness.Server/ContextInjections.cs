@@ -233,7 +233,7 @@ internal static partial class ContextInjectionExtractor
         {
             "notice" => "Notice",
             "runtime" => "Runtime instruction",
-            "skill" => "Skill guidance",
+            "skill" => SkillTitle().Match(content) is { Success: true } title ? "Skill guidance: " + title.Groups[1].Value.TrimEnd() : "Skill guidance",
             "goal" => "Goal guidance",
             "prefix" => "Added before this message",
             "suffix" => "Added after this message",
@@ -253,6 +253,10 @@ internal static partial class ContextInjectionExtractor
 
     [GeneratedRegex(@"^\[([A-Za-z][^\]\n]{0,80})\]", RegexOptions.CultureInvariant)]
     private static partial Regex Bracketed();
+
+    // The title line of a rendered skill body (SkillContract.Render), below the guidance header.
+    [GeneratedRegex(@"(?<=\n)# ([^\n]{1,200})", RegexOptions.CultureInvariant)]
+    private static partial Regex SkillTitle();
 }
 
 internal static class ContextInjectionStore

@@ -1,17 +1,20 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import { inputSpanLabel, injectionCarrierText, type ContextInjection, type ContextInputSpan } from './contextInjections.ts'
+import { formatDateTime } from './dateTime.ts'
 
 /** One recorded injection: what was added, where it went, and the request that first carried it. */
 export const ContextInjectionCard = memo(function ContextInjectionCard({ injection }: { injection: ContextInjection }) {
+  // The text (up to 262,144 characters a card) enters the page when the card is opened, as reasoning and tool output do.
+  const [open, setOpen] = useState(false)
   return (
-    <details className="context-injection" data-carrier={injection.carrier}>
+    <details className="context-injection" data-carrier={injection.carrier} onToggle={(event) => setOpen(event.currentTarget.open)}>
       <summary>
         <span className="context-injection-tag">Injected</span>
         <strong>{injection.label}</strong>
         <small>{injectionCarrierText(injection.carrier)} · {injection.contentChars.toLocaleString()} chars
-          {injection.providerRequest > 0 ? ` · request ${injection.providerRequest}` : ''} · <time dateTime={injection.createdAt}>{new Date(injection.createdAt).toLocaleString()}</time></small>
+          {injection.providerRequest > 0 ? ` · request ${injection.providerRequest}` : ''} · <time dateTime={injection.createdAt}>{formatDateTime(injection.createdAt)}</time></small>
       </summary>
-      <pre>{injection.content}</pre>
+      {open && <pre>{injection.content}</pre>}
     </details>
   )
 })

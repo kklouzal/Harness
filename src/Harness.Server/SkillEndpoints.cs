@@ -15,8 +15,8 @@ internal static class SkillEndpoints
             await store.SetModeAsync(identity.User.Id, SkillStore.ParseMode(request.Mode), ct);
             return Results.Ok(new { mode = request.Mode });
         });
-        app.MapGet("/api/skills", (Guid? after, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
-            ListAsync(null, after, configuration, identity, ct));
+        app.MapGet("/api/skills", (Guid? after, string? status, string? query, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
+            ListAsync(null, after, status, query, configuration, identity, ct));
         app.MapGet("/api/skills/{skillId:guid}", (Guid skillId, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             DetailAsync(null, skillId, configuration, identity, ct));
         app.MapPost("/api/skills/{skillId:guid}/activate", (Guid skillId, SkillActivationRequest request,
@@ -27,8 +27,8 @@ internal static class SkillEndpoints
         app.MapDelete("/api/skills/{skillId:guid}", (Guid skillId, IConfiguration config, CurrentIdentity identity,
             RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct) =>
             ChangeAsync(null, skillId, true, config, identity, cancellations, broadcaster, ct));
-        app.MapGet("/api/skills/mining", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
-            MiningAsync(null, store, identity, ct));
+        app.MapGet("/api/skills/mining", (SkillLearningStore store, IProviderRegistryReader providers, ProviderAdapterCatalog adapters,
+            CurrentIdentity identity, CancellationToken ct) => MiningAsync(null, store, providers, adapters, identity, ct));
         app.MapPost("/api/skills/mining/retry", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
             RetryAsync(null, store, identity, ct));
         app.MapPost("/api/skills/mine", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
@@ -46,9 +46,10 @@ internal static class SkillEndpoints
             (Guid agentId, Guid skillId, IConfiguration config, CurrentIdentity identity, RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct) =>
                 ChangeAsync(agentId, skillId, true, config, identity, cancellations, broadcaster, ct));
         app.MapGet("/api/agents/{agentId:guid}/skills/mining", async (Guid agentId,
-            SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
+            SkillLearningStore store, IProviderRegistryReader providers, ProviderAdapterCatalog adapters,
+            IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? await MiningAsync(agentId, store, identity, ct) : Results.NotFound());
+                ? await MiningAsync(agentId, store, providers, adapters, identity, ct) : Results.NotFound());
         app.MapPost("/api/agents/{agentId:guid}/skills/mining/retry", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
@@ -70,8 +71,16 @@ internal static class SkillEndpoints
             _ => Results.Conflict(new { error = "Activation requires active skills mode and the current unexpired shadow revision." })
         };
     }
-    private static async Task<IResult> MiningAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
-        Results.Ok(await store.GetStatusAsync(identity.User.Id, sourceAgent, ct));
+    // The readiness answer is the worker's own test, so "ready" here means a queued job would not fail for want of a provider.
+    private static async Task<IResult> MiningAsync(Guid? sourceAgent, SkillLearningStore store, IProviderRegistryReader providers,
+        ProviderAdapterCatalog adapters, CurrentIdentity identity, CancellationToken ct)
+    {
+        var provider = await providers.GetDefaultSkillLearningAsync(identity.User.Id, ct);
+        return Results.Ok(await store.GetStatusAsync(identity.User.Id, sourceAgent, ct) with
+        {
+            LearningProviderReady = provider is not null && SkillLearningWorker.CanLearnWith(provider, adapters)
+        });
+    }
     private static async Task<IResult> RetryAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
         Results.Ok(await store.RetryAsync(identity.User.Id, sourceAgent, ct));
     private static async Task<IResult> MineAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
@@ -87,31 +96,67 @@ internal static class SkillEndpoints
         return await command.ExecuteScalarAsync(ct) is not null;
     }
 
-    private static async Task<IResult> ListAsync(Guid? agentId, Guid? after, IConfiguration configuration,
+    internal const int MaximumListQueryCharacters = 160;
+
+    // One page of the owner's library in title order (then id, so equal titles keep one order). `after` names the
+    // last skill of the previous page; its current title is read here, so a cursor needs no other state. A cursor
+    // skill deleted since then yields an empty final page. The counts cover the whole library, not the filter.
+    private static async Task<IResult> ListAsync(Guid? agentId, Guid? after, string? status, string? query, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct)
     {
+        if (status is not (null or "active" or "shadow" or "retired"))
+            return Results.BadRequest(new { error = "Status must be active, shadow, or retired." });
+        query = string.IsNullOrWhiteSpace(query) ? null : query.Trim();
+        if (query is not null && (query.Length > MaximumListQueryCharacters || query.Contains('\0')))
+            return Results.BadRequest(new { error = $"Search text may have at most {MaximumListQueryCharacters} characters." });
         await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, ct);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT @agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
-            SELECT s.id,r.document->>'title',s.status,r.revision,s.retirement_reason,s.agent_id,origin.name
-            FROM skills s JOIN LATERAL (SELECT document,revision FROM skill_revisions
-                WHERE skill_id=s.id AND body IS NOT NULL ORDER BY revision DESC LIMIT 1) r ON true
-            LEFT JOIN agents origin ON origin.id=s.agent_id AND origin.owner_user_id=s.owner_user_id
-            WHERE s.owner_user_id=@owner AND (@after::uuid IS NULL OR s.id>@after)
-            ORDER BY s.id LIMIT 51;
+            SELECT s.status,count(*) FROM skills s WHERE s.owner_user_id=@owner
+              AND EXISTS(SELECT 1 FROM skill_revisions r WHERE r.skill_id=s.id AND r.body IS NOT NULL) GROUP BY s.status;
+            WITH library AS (
+                SELECT s.id,r.document->>'title' AS title,COALESCE(r.document->>'summary','') AS summary,s.status,r.revision,
+                    s.retirement_reason,s.agent_id,origin.name AS origin_name,s.last_used_at,r.created_at AS revised_at,
+                    GREATEST(s.last_used_at,s.activated_at)+make_interval(days => {StorageGovernanceStore.MinimumAgeDays}) AS expires_at
+                FROM skills s JOIN LATERAL (SELECT document,revision,created_at FROM skill_revisions
+                    WHERE skill_id=s.id AND body IS NOT NULL ORDER BY revision DESC LIMIT 1) r ON true
+                LEFT JOIN agents origin ON origin.id=s.agent_id AND origin.owner_user_id=s.owner_user_id
+                WHERE s.owner_user_id=@owner)
+            SELECT l.id,l.title,l.status,l.revision,l.retirement_reason,l.agent_id,l.origin_name,l.summary,l.last_used_at,l.revised_at,l.expires_at
+            FROM library l
+            WHERE (@status::text IS NULL OR l.status=@status)
+              AND (@query::text IS NULL OR strpos(lower(l.title || ' ' || l.summary),lower(@query))>0)
+              AND (@after::uuid IS NULL OR (lower(l.title),l.id)>(SELECT lower(c.title),c.id FROM library c WHERE c.id=@after))
+            ORDER BY lower(l.title),l.id LIMIT 51;
             """, connection);
         command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agentId ?? DBNull.Value);
         command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)after ?? DBNull.Value);
+        command.Parameters.AddWithValue("status", NpgsqlDbType.Text, (object?)status ?? DBNull.Value);
+        command.Parameters.AddWithValue("query", NpgsqlDbType.Text, (object?)query ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(ct);
+        long active = 0, shadow = 0, retired = 0;
+        while (await reader.ReadAsync(ct))
+        {
+            var count = reader.GetInt64(1);
+            switch (reader.GetString(0))
+            {
+                case "active": active = count; break;
+                case "shadow": shadow = count; break;
+                default: retired = count; break;
+            }
+        }
+        await reader.NextResultAsync(ct);
         var skills = new List<SkillSummary>();
-        while (await reader.ReadAsync(ct)) skills.Add(new SkillSummary(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
+        while (await reader.ReadAsync(ct)) skills.Add(new SkillSummary(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3),
+            reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetDateTime(8), reader.GetDateTime(9), reader.GetDateTime(10)));
         var hasMore = skills.Count > 50;
         if (hasMore) skills.RemoveAt(50);
-        return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null });
+        return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null, counts = new { active, shadow, retired } });
     }
 
     private static async Task<IResult> DetailAsync(Guid? agentId, Guid skillId, IConfiguration configuration,
@@ -217,5 +262,7 @@ internal static class SkillEndpoints
     }
     internal sealed record SkillModeRequest(string Mode);
     internal sealed record SkillActivationRequest(int ExpectedRevision);
-    private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName);
+    // ExpiresAt is when the inactivity sweep may remove the skill unless a qualifying use renews it first.
+    private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName,
+        string Summary, DateTime? LastUsedAt, DateTime RevisedAt, DateTime ExpiresAt);
 }

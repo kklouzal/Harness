@@ -183,7 +183,7 @@ internal sealed class ActiveMemoryCalibrationWorker(
             SELECT a.id FROM agents a
             WHERE a.owner_user_id=@owner
               AND (a.active_memory OR EXISTS (SELECT 1 FROM channel_bindings b WHERE b.owner_user_id=a.owner_user_id
-                  AND b.agent_id=a.id AND b.active_memory))
+                  AND b.agent_id=a.id AND b.active_memory AND b.enabled))
               AND NOT EXISTS (SELECT 1 FROM active_memory_calibrations c WHERE c.owner_user_id=a.owner_user_id AND c.agent_id=a.id
                   AND (c.status='running' OR c.started_at > clock_timestamp() - CASE WHEN c.status='failed' THEN @failed ELSE @interval END))
             ORDER BY a.id;

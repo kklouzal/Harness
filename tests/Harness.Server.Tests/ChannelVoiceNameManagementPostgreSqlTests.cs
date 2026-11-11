@@ -289,25 +289,27 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.True(binding.GetProperty("requireAgentName").GetBoolean());
 
+                // The requirement is one setting of a server channel: it stays when the binding becomes a text channel
+                // (there it means "mentioned or named"), and a text binding can set and clear it.
                 body["channelMode"] = "text";
                 body.Remove("requireAgentName");
                 binding = await fixture.SaveAsync(binding, body);
-                Assert.False(binding.GetProperty("requireAgentName").GetBoolean());
-                Assert.False(await fixture.StoredAsync(bindingId));
+                Assert.True(binding.GetProperty("requireAgentName").GetBoolean());
+                Assert.True(await fixture.StoredAsync(bindingId));
                 Assert.False(fixture.Plugin.IsVoiceConnected(fixture.AccountId));
                 Assert.Equal(conversation, binding.GetProperty("conversationId").GetGuid());
                 Assert.Equal(accountBefore, await AccountJsonAsync(fixture.Client, fixture.AccountId));
+                body["requireAgentName"] = false;
+                binding = await fixture.SaveAsync(binding, body);
+                Assert.False(await fixture.StoredAsync(bindingId));
 
-                body["requireAgentName"] = true;
-                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
-                using var textEnable = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body);
-                Assert.Equal(HttpStatusCode.BadRequest, textEnable.StatusCode);
-                Assert.Contains("only for voice", await textEnable.Content.ReadAsStringAsync(), StringComparison.Ordinal);
                 var text = fixture.Binding("text-create");
                 text["channelMode"] = "text";
                 text["requireAgentName"] = true;
                 using var textCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", text);
-                Assert.Equal(HttpStatusCode.BadRequest, textCreate.StatusCode);
+                Assert.Equal(HttpStatusCode.Created, textCreate.StatusCode);
+                Assert.True((await Json(textCreate)).GetProperty("requireAgentName").GetBoolean());
+                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
                 body["requireAgentName"] = "true";
                 using var malformed = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{bindingId}", body);
                 Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
@@ -340,12 +342,16 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 var before = await fixture.Client.GetStringAsync("/api/channel-bindings");
                 using var update = await fixture.Client.PutAsJsonAsync(
                     $"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body);
-                Assert.Equal(HttpStatusCode.BadRequest, update.StatusCode);
-                Assert.Contains("only for voice", await update.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                // A channel discovered to be text keeps the requirement: on a server channel it is one setting of either format.
+                Assert.Equal(HttpStatusCode.OK, update.StatusCode);
+                var asText = await Json(update);
+                Assert.Equal("text", asText.GetProperty("channelMode").GetString());
+                Assert.True(asText.GetProperty("requireAgentName").GetBoolean());
                 body["nativeConversationId"] = "discovered-text";
                 using var textCreate = await fixture.Client.PostAsJsonAsync("/api/channel-bindings", body);
-                Assert.Equal(HttpStatusCode.BadRequest, textCreate.StatusCode);
-                Assert.Equal(before, await fixture.Client.GetStringAsync("/api/channel-bindings"));
+                Assert.Equal(HttpStatusCode.Created, textCreate.StatusCode);
+                Assert.True((await Json(textCreate)).GetProperty("requireAgentName").GetBoolean());
+                Assert.NotEqual(before, await fixture.Client.GetStringAsync("/api/channel-bindings"));
                 Assert.Equal(4, discovery.Calls);
             }, discovery);
         }
@@ -416,13 +422,20 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await TestDatabase.InitializeAsync(configuration);
                 await TestDatabase.InitializeAsync(configuration);
                 Assert.True(await ReadStoredVoiceNameAsync(connection, voiceId));
-                await using (var invalid = new NpgsqlCommand(
+                // Schema 17: a group text binding may have it; a direct one may not.
+                await using (var text = new NpgsqlCommand(
                     "UPDATE channel_bindings SET require_agent_name=TRUE WHERE id=@id", connection))
+                {
+                    text.Parameters.AddWithValue("id", textId);
+                    Assert.Equal(1, await text.ExecuteNonQueryAsync());
+                }
+                await using (var invalid = new NpgsqlCommand(
+                    "UPDATE channel_bindings SET conversation_kind='direct', native_scope_id=NULL WHERE id=@id", connection))
                 {
                     invalid.Parameters.AddWithValue("id", textId);
                     var error = await Assert.ThrowsAsync<PostgresException>(() => invalid.ExecuteNonQueryAsync());
                     Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
-                    Assert.Equal("channel_bindings_require_agent_name_voice_check", error.ConstraintName);
+                    Assert.Equal("channel_bindings_require_agent_name_group_check", error.ConstraintName);
                 }
                 await using (var invalid = new NpgsqlCommand(
                     "UPDATE channel_bindings SET require_agent_name=NULL WHERE id=@id", connection))

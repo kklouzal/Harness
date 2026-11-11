@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -15,6 +16,8 @@ internal sealed class ExecJobStore(
     IOwnerRuntimes? ownerRuntimes = null)
 {
     internal const int TailBytes = 32_768;
+    internal const string JobNotFoundError =
+        "Background exec job was not found in this conversation. exec_history lists its job IDs; do not guess one.";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
@@ -254,7 +257,7 @@ internal sealed class ExecJobStore(
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token))
-            return new(new { error = "Background exec job was not found in this conversation." }, null);
+            return new(new { error = JobNotFoundError }, null);
         var stdoutPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
         var stderrPath = VisibleOutputPath(
@@ -269,7 +272,7 @@ internal sealed class ExecJobStore(
         var stdoutBytes = Math.Max(reader.GetInt64(8), stdoutTail.Bytes);
         var stderrBytes = Math.Max(reader.GetInt64(9), stderrTail.Bytes);
         var status = reader.GetString(2);
-        return new(new
+        return new(ForModel(new
         {
             job_id = reader.GetGuid(0),
             command = reader.GetString(1),
@@ -294,7 +297,7 @@ internal sealed class ExecJobStore(
             steer_on_complete = reader.GetBoolean(13),
             scheduling = ExecJobSchedulingPolicy.Describe(status, !reader.IsDBNull(4), reader.GetInt32(15), capacity, !reader.IsDBNull(16)).ProviderPayload(),
             completion_notice_at_read = ReadCompletionNotice(reader, 14)
-        }, status);
+        }), status);
     }
 
     private static bool IsActive(string? status) => status is "queued" or "running";
@@ -328,7 +331,7 @@ internal sealed class ExecJobStore(
         }
         // Asks only a runtime already running. A stopped generation's rows settle when its end is proved, never by starting a Pod.
         if (fence is null || ownerRuntimes?.TryRunning(ownerId) is not { } execRuntime)
-            return new(true, false, "No matching authenticated execution fence is available; controlled isolated-runtime/server startup recovery is required. No command was replayed.");
+            return new(true, false, "Harness cannot confirm yet that this command's processes stopped: the execution environment that ran it is not running, or no longer holds its record. They are confirmed when that environment starts again or its end is proven. No command was replayed.");
         ExecFileControlResult proof;
         try { proof = await execRuntime.CancelFileExecutionAsync(fence, jobId, token); }
         catch (JsonException)
@@ -431,7 +434,7 @@ internal sealed class ExecJobStore(
         while (await reader.ReadAsync(token))
         {
             var id = reader.GetGuid(0);
-            jobs.Add(new
+            jobs.Add(ForModel(new
             {
                 job_id = id,
                 status = reader.GetString(1),
@@ -449,9 +452,38 @@ internal sealed class ExecJobStore(
                 error = reader.IsDBNull(11) ? null : reader.GetString(11),
                 scheduling = ExecJobSchedulingPolicy.Describe(reader.GetString(1), !reader.IsDBNull(3), reader.GetInt32(14), capacity, !reader.IsDBNull(15)).ProviderPayload(),
                 completion_notice_at_read = ReadCompletionNotice(reader, 12)
-            });
+            }));
         }
         return new { jobs };
+    }
+
+    /// <summary>
+    /// The model's copy of a job: every fact about this job, without the fields that only restate a default. Null
+    /// properties go (scheduling.service_ready stays: null there is the documented "readiness unknown"); a tail's
+    /// availability flag and the steering flag appear only when they are the exception (unavailable, steering on),
+    /// and a stream's truncated flag only when true. Identity, times, counts, tails, log paths, scheduling and the
+    /// completion notice stay: they are what the model reads the job's state and output from.
+    /// </summary>
+    internal static JsonObject ForModel(object job)
+    {
+        var payload = JsonSerializer.SerializeToNode(job, ModelInputJson.Options)!.AsObject();
+        foreach (var stream in new[] { "stdout", "stderr" })
+        {
+            var truncated = payload[stream + "_truncated"]?.GetValue<bool>() == true;
+            var available = payload[stream + "_tail_available"]?.GetValue<bool>() != false;
+            if (!truncated) payload.Remove(stream + "_truncated");
+            if (available) payload.Remove(stream + "_tail_available");
+        }
+        if (payload["steer_on_complete"]?.GetValue<bool>() != true) payload.Remove("steer_on_complete");
+        if (payload["completion_notice_at_read"] is JsonObject notice) RemoveNulls(notice);
+        RemoveNulls(payload);
+        return payload;
+
+        static void RemoveNulls(JsonObject value)
+        {
+            foreach (var name in value.Where(property => property.Value is null).Select(property => property.Key).ToArray())
+                value.Remove(name);
+        }
     }
 
     private static JsonElement ReadCompletionNotice(NpgsqlDataReader reader, int ordinal) =>

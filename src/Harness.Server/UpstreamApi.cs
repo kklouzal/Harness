@@ -30,7 +30,8 @@ internal static class UpstreamApi
                 {
                     true => Results.NoContent(),
                     false => Results.Conflict(new { error = "The upstream settings changed. Reload before removing them.", code = "settings_conflict" }),
-                    null => NotFound()
+                    // The store answers the same for a project without an upstream and for one that is not the caller's.
+                    null => Results.NotFound(new { error = "This project has no GitHub upstream to remove, or the project was not found.", code = "upstream_not_configured" })
                 };
             }));
         app.MapPost("/api/projects/{projectId:guid}/upstream/sync", async (Guid projectId, HttpContext context, CurrentIdentity identity,

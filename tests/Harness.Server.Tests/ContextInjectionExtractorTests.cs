@@ -92,6 +92,20 @@ public sealed class ContextInjectionExtractorTests
         Assert.Equal(["Harness goal update", "Harness procedural guidance: a"], items.Select(item => item.Label));
     }
 
+    // The real header is longer than a block label, so a delivered skill is named by its title instead.
+    [Fact]
+    public void DeliveredSkillIsLabelledWithItsTitle()
+    {
+        var document = new SkillDocument("Archive procedure", "Checks an archive.", "An archive arrives.", [], ["List it first."], [], ["Compare the listing."], []);
+        var body = SkillContract.Render(document);
+        var skill = new StoredSkill(Guid.NewGuid(), 2, SkillContract.HashContent(body), document, body, "evidence_reviewed");
+        var items = Extract([
+            HarnessMessage.User("Hello").WithSource(Input),
+            HarnessMessage.SkillGuidance(SkillContextSession.Render(skill)),
+        ], "Hello");
+        Assert.Equal("Skill guidance: Archive procedure", Assert.Single(items).Label);
+    }
+
     [Theory]
     [InlineData("project_instructions")]
     [InlineData("harness_note")]

@@ -56,7 +56,7 @@ import {
   forumStarterMessage,
   groupSendOptions,
   inboundAttachments,
-  inboundEnvelope,
+  inboundEnvelope, INBOUND_CONTENT_CUT_NOTE, REJECTED_COMMAND, rejectionEnvelope,
   inboundMentions,
   inspectBindingScope,
   interactionInboundEnvelope,
@@ -4061,20 +4061,40 @@ test('native Cloak forum posts map to the provider-neutral child address', () =>
   }, null), /complete native message address/)
 })
 
+test('a refused message becomes a content-free rejection the server can answer', () => {
+  const msg = {
+    authorId: 'user', authorName: 'User', messageId: 'message', serverId: 'server', channelId: 'channel', isDM: false,
+    threadId: null, threadParentId: null, createdAt: null, content: 'secret text',
+    attachments: Array.from({ length: 9 }, (_, index) => ({ fileId: `file-${index}`, name: `${index}.txt` })),
+  }
+  assert.throws(() => inboundEnvelope(msg, null), reason => reason.dropReason === 'too_many_attachments')
+  const rejection = rejectionEnvelope(msg, 'group', 'too_many_files')
+  assert.equal(rejection.kind, 'command')
+  assert.equal(rejection.commandName, REJECTED_COMMAND)
+  assert.equal(rejection.content, 'too_many_files')
+  assert.equal(rejection.eventKey, 'message:message')
+  assert.equal(rejection.userId, 'user')
+  assert.deepEqual(rejection.attachments, [])
+  assert.equal(JSON.stringify(rejection).includes('secret'), false)
+})
+
 test('inbound content is bounded after native attachment references are removed', () => {
   const base = {
     authorId: 'user', authorName: 'User', messageId: 'message', serverId: 'server',
     channelId: 'channel', isDM: false, threadId: null, threadParentId: null,
     createdAt: null,
   }
-  assert.throws(() => inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null),
-    /ingress limit/)
-  try {
-    inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null)
-    assert.fail('expected oversized content')
-  } catch (reason) {
-    assert.equal(reason.dropReason, 'content_too_large')
-  }
+  // A longer message is not dropped: it arrives cut, ending with the note that says so.
+  const long = inboundEnvelope({ ...base, content: 'x'.repeat(20_001) }, null).content
+  assert.equal(long.length, 20_000)
+  assert.ok(long.endsWith(INBOUND_CONTENT_CUT_NOTE))
+  assert.equal(long.slice(0, -INBOUND_CONTENT_CUT_NOTE.length), 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length))
+  // The cut never splits a surrogate pair.
+  const emoji = inboundEnvelope({ ...base, content: 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length - 1) + '😀'.repeat(200) }, null).content
+  assert.equal(emoji, 'x'.repeat(20_000 - INBOUND_CONTENT_CUT_NOTE.length - 1) + INBOUND_CONTENT_CUT_NOTE)
+  // An edit to a long text is cut the same way.
+  assert.ok(messageMutationEnvelope({ messageId: 'message', serverId: 'server', channelId: 'channel', content: 'y'.repeat(30_000) },
+    'edit', 'observation').content.endsWith(INBOUND_CONTENT_CUT_NOTE))
   assert.equal(inboundEnvelope({ ...base, content: 'x'.repeat(20_000) }, null).content.length,
     20_000)
   const attachment = { fileId: '123e4567-e89b-12d3-a456-426614174000', name: 'report.pdf' }

@@ -11,7 +11,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionSixteenPostgreSqlTests
 {
-    internal const string RestoreSchemaFifteenSql = """
+    internal const string RestoreSchemaFifteenSql = SchemaVersionSeventeenPostgreSqlTests.RestoreSchemaSixteenSql + """
         UPDATE harness_schema_version SET version = 15;
         ALTER TABLE channel_bindings DROP COLUMN voice_stop_phrases;
         """;

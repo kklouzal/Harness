@@ -451,6 +451,18 @@ export async function disablePush(storage: ScopedStorage): Promise<void> {
   await removeSavedSubscription(subscription, storage)
 }
 
+/**
+ * Asks the server for one test push to this browser's saved subscription. Resolves once the browser's push service
+ * accepted it; whether the OS then shows it is for the person to see. Without a saved subscription there is nothing to test.
+ */
+export async function sendTestPush(storage: ScopedStorage, request: (path: string, init: RequestInit) => Promise<unknown>): Promise<void> {
+  let id: string | null = null
+  try { id = storage.getItem(subscriptionIdKey) } catch { /* Read as none saved. */ }
+  const path = id ? pushSubscriptionPath(id) : null
+  if (!path) throw new Error('This browser has no saved notification subscription. Disable and enable desktop notifications again.')
+  await request(`${path}/test`, { method: 'POST' })
+}
+
 /** At logout: this account stops receiving delivery in this browser. */
 export async function retirePushDelivery(storage: ScopedStorage): Promise<void> {
   if (!('serviceWorker' in navigator)) return
@@ -475,4 +487,21 @@ export function decodePushConfiguration(value: unknown): PushConfiguration {
     throw new Error('Desktop notification configuration is invalid.')
   return { available: value.available, publicKey: value.publicKey, reminderSeconds: value.reminderSeconds,
     secureContextRequired: value.secureContextRequired }
+}
+
+/**
+ * Whether an in-page toast would only repeat what the user is looking at: a turn that ended in the conversation shown
+ * in Chat while the page is visible (its transcript and status line already say so, and a cancellation there is the
+ * user's own Stop). A question or approval still toasts: it may sit above the scrolled position.
+ */
+export function toastRepeatsVisibleChat(notification: Pick<HarnessNotification, 'kind' | 'conversationId'>,
+  view: { chatActive: boolean; selectedConversationId: string | null; pageVisible: boolean }): boolean {
+  return notification.kind.startsWith('turn_') && view.chatActive && view.pageVisible
+    && notification.conversationId === view.selectedConversationId
+}
+
+/** The reminder delay the server reports, in the largest unit that states it exactly. */
+export const reminderDelayText = (seconds: number): string => {
+  const [count, unit] = seconds % 3600 === 0 ? [seconds / 3600, 'hour'] : seconds % 60 === 0 ? [seconds / 60, 'minute'] : [seconds, 'second']
+  return `${count} ${unit}${count === 1 ? '' : 's'}`
 }

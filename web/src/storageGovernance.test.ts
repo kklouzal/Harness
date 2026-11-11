@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readStorageGovernanceStatus } from './storageGovernance.ts'
+import { describeHousekeeping, readStorageGovernanceStatus } from './storageGovernance.ts'
 import { latestRequestGuard } from './appState.ts'
 
 const fixture = () => ({ minimumAgeDays: 120, eligibleBefore: '2026-06-01T00:00:00Z',
@@ -46,4 +46,39 @@ test('superseded storage read cannot publish success, failure or loading state e
   assert.equal(second(), true)
   firstController.abort()
   assert.equal(second(), true)
+})
+
+const pass = { intervalHours: 6, lastCompletedAt: '2026-11-10T12:00:00Z', lastRemoved: 14, lastFailedSteps: [] as string[], nextRunAt: '2026-11-10T18:00:00Z' }
+const clock = (time: number) => new Date(time).toISOString().slice(11, 16)
+
+test('housekeeping times are optional, and before the first pass they are unknown rather than zero', () => {
+  assert.equal(readStorageGovernanceStatus(fixture()).housekeeping, undefined)
+  assert.deepEqual(readStorageGovernanceStatus({ ...fixture(), housekeeping: pass }).housekeeping, pass)
+  const starting = { intervalHours: 6, lastCompletedAt: null, lastRemoved: null, lastFailedSteps: [], nextRunAt: null }
+  assert.deepEqual(readStorageGovernanceStatus({ ...fixture(), housekeeping: starting }).housekeeping, starting)
+  for (const patch of [{ intervalHours: 0 }, { lastCompletedAt: 'soon' }, { lastRemoved: -1 }, { lastRemoved: null }, { nextRunAt: null },
+    { lastFailedSteps: 'staged-file' }, { lastFailedSteps: [3] }, { lastCompletedAt: null }])
+    assert.throws(() => readStorageGovernanceStatus({ ...fixture(), housekeeping: { ...pass, ...patch } }), JSON.stringify(patch))
+  // null is the server withholding it from a User, not a malformed pass.
+  assert.equal(readStorageGovernanceStatus({ ...fixture(), housekeeping: null }).housekeeping, null)
+})
+
+test('housekeeping is described by its schedule, its last run and what failed', () => {
+  assert.deepEqual(describeHousekeeping(pass, clock), { schedule: 'Housekeeping runs every 6 hours.',
+    last: 'Last run 12:00: removed 14 items across all accounts. Next run 18:00.', failure: null })
+  assert.equal(describeHousekeeping({ ...pass, lastRemoved: 0 }, clock).last, 'Last run 12:00: nothing was due for removal. Next run 18:00.')
+  assert.equal(describeHousekeeping({ ...pass, lastRemoved: 1, intervalHours: 1 }, clock).schedule, 'Housekeeping runs every hour.')
+  assert.deepEqual(describeHousekeeping({ intervalHours: 6, lastCompletedAt: null, lastRemoved: null, lastFailedSteps: [], nextRunAt: null }, clock),
+    { schedule: 'Housekeeping runs every 6 hours.', last: 'The first run since the server started has not finished yet.', failure: null })
+  const failed = describeHousekeeping({ ...pass, lastRemoved: 1, lastFailedSteps: ['staged-file', 'skills', 'new-step'], nextRunAt: '2026-11-10T12:05:00Z' }, clock)
+  assert.equal(failed.last, 'Last run 12:00: removed 1 item across all accounts.')
+  assert.equal(failed.failure, 'The last run could not clean up unsent files, unused skills, and new step. It tries again 12:05; the server log has the cause.')
+})
+
+test('instance-wide figures may be withheld from a User: null, never a guess', () => {
+  const own = { ...fixture(), databaseBytes: null, housekeeping: null }
+  assert.equal(readStorageGovernanceStatus(own), own)
+  const { databaseBytes: _size, ...missing } = fixture()
+  assert.throws(() => readStorageGovernanceStatus(missing), /invalid or unsupported retention metadata/)
+  assert.throws(() => readStorageGovernanceStatus({ ...fixture(), databaseBytes: -1 }), /invalid or unsupported retention metadata/)
 })

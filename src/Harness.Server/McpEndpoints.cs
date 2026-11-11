@@ -1,4 +1,7 @@
+using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Authorization.Policy;
 using Microsoft.AspNetCore.Http.Features;
 
 /// <summary>
@@ -61,23 +64,26 @@ internal static class McpEndpoints
                 await AuditAsync(accounts, identity, "mcp.server.remove", id, token);
                 return Results.NoContent();
             })).RequireAdministrator();
-        // Test and refresh answer with the server's resulting status, also when the connection fails. Both run
-        // on the discovery session: the only way a listing reaches the registry (spec 9.3).
+        // Test and refresh answer with the server's resulting status, also when the connection fails (`error` then
+        // says why: a listing can fail on a session that stays connected). Both run on the discovery session: the
+        // only way a listing reaches the registry (spec 9.3).
         app.MapPost("/api/mcp/servers/{id:guid}/test", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await RevisionAsync(context, store, id, token);
+                string? error = null;
                 try { await connections.TestAsync(config, token); }
-                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
-                return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { error = failure.Message; }
+                return await ConnectionResultAsync(store, views, identity.User.Id, id, error, token);
             })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/refresh", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await RevisionAsync(context, store, id, token);
+                string? error = null;
                 try { await connections.RefreshAsync(config, token); }
-                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
-                return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { error = failure.Message; }
+                return await ConnectionResultAsync(store, views, identity.User.Id, id, error, token);
             })).RequireAdministrator();
         MapOAuth(app);
         app.MapGet("/api/mcp/servers/{id:guid}/tools", async (Guid id, HttpContext context, McpStore store,
@@ -258,14 +264,13 @@ internal static class McpEndpoints
             })).RequireAdministrator();
         // The authorization server sends the Administrator's browser here: a plain page, never a script. A top-level
         // navigation has no session-context header, so the session is proved by the cookie and the flow's own binding.
+        // A browser that is not an Administrator's is refused by authorization as everywhere, with a page instead of
+        // the API's JSON refusal (McpOAuthCallbackRefusal).
         app.MapGet(McpOAuthSettings.CallbackPath, async (HttpContext context, CurrentIdentity identity, McpStore store, AccountStore accounts,
             McpOAuthService oauth, CancellationToken token) =>
         {
             var query = context.Request.Query;
             string Single(string name) => query[name].Count == 1 ? query[name][0] ?? "" : "";
-            context.Response.Headers.CacheControl = "no-store";
-            context.Response.Headers["Referrer-Policy"] = "no-referrer";
-            context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
             try
             {
                 var serverId = await oauth.CompleteAsync(InitiatorOf(context, identity), null, Single("state"), Single("code"),
@@ -273,14 +278,14 @@ internal static class McpEndpoints
                     Single("error_description"), token);
                 await AuditAsync(accounts, identity, "mcp.oauth.sign_in", serverId, token);
                 var name = (await store.GetConfigAsync(serverId, token))?.Name ?? "the MCP server";
-                return CallbackPage(StatusCodes.Status200OK, "Signed in", $"Harness is signed in to {name}. You can close this tab.");
+                return CallbackPage(context, StatusCodes.Status200OK, "Signed in", $"Harness is signed in to {name}. You can close this tab.");
             }
             catch (McpException failure)
             {
-                return CallbackPage(failure.HttpStatus is 404 or 409 or 400 ? failure.HttpStatus : StatusCodes.Status502BadGateway,
+                return CallbackPage(context, failure.HttpStatus is 404 or 409 or 400 ? failure.HttpStatus : StatusCodes.Status502BadGateway,
                     "Sign-in failed", failure.Message);
             }
-        }).RequireAdministrator().WithMetadata(new NoSessionContextAttribute());
+        }).RequireAdministrator().WithMetadata(new NoSessionContextAttribute(), new McpOAuthCallbackPageAttribute());
         app.MapGet(McpOAuthSettings.ClientMetadataPath, async (HttpContext context, McpOAuthSettings settings, CancellationToken token) =>
         {
             if (settings.ClientMetadataUrl is not { } clientId) return Results.NotFound();
@@ -312,17 +317,37 @@ internal static class McpEndpoints
             }));
     }
 
-    private static IResult CallbackPage(int status, string title, string message)
+    /// <summary>
+    /// The callback's page for a browser authorization refused (no Harness session, or a User's): what happened and
+    /// the two ways on, the paste fallback in the session that started the sign-in or a new sign-in from this browser.
+    /// Nothing ran: the flow is neither read nor used up, and the page repeats nothing from the address.
+    /// </summary>
+    internal static IResult CallbackRefusedPage(HttpContext context, bool signedIn) => CallbackPage(context,
+        signedIn ? StatusCodes.Status403Forbidden : StatusCodes.Status401Unauthorized,
+        signedIn ? "An Administrator must finish this sign-in" : "Not signed in to Harness",
+        "The MCP sign-in was not completed: this browser is " + (signedIn ? "signed in to Harness with an account that is not an Administrator."
+            : "not signed in to Harness.") + " Nothing was stored.",
+        "If you started the sign-in in another browser or window: copy this page’s whole address from the address bar, go back there, and under "
+            + "Settings → MCP servers → Sign-in choose “Paste the address instead”. That works until the sign-in expires, ten minutes after it was started.",
+        $"Otherwise sign in to Harness {(signedIn ? "as an Administrator " : "")}in this browser and start the sign-in again from Settings → MCP servers.");
+
+    // Every callback page: no scripts, never cached, and no referrer (the address carries the authorization response).
+    private static IResult CallbackPage(HttpContext context, int status, string title, string message, params ReadOnlySpan<string> steps)
     {
+        context.Response.Headers.CacheControl = "no-store";
+        context.Response.Headers["Referrer-Policy"] = "no-referrer";
+        context.Response.Headers.ContentSecurityPolicy = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
         var encoder = System.Text.Encodings.Web.HtmlEncoder.Default;
+        var list = new StringBuilder();
+        foreach (var step in steps) list.Append("<li>").Append(encoder.Encode(step)).Append("</li>");
         var html = $$$"""
             <!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
             <title>{{{encoder.Encode(title)}}} · Harness</title>
             <style>body{font:16px/1.5 system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1rem;color:#1d2330;background:#fff}
-            @media (prefers-color-scheme:dark){body{color:#e6e9ef;background:#14171d}a{color:#8ab4ff}}</style></head>
-            <body><h1>{{{encoder.Encode(title)}}}</h1><p>{{{encoder.Encode(message)}}}</p><p><a href="/">Back to Harness</a></p></body></html>
+            li{margin:.5rem 0}@media (prefers-color-scheme:dark){body{color:#e6e9ef;background:#14171d}a{color:#8ab4ff}}</style></head>
+            <body><h1>{{{encoder.Encode(title)}}}</h1><p>{{{encoder.Encode(message)}}}</p>{{{(list.Length > 0 ? $"<ul>{list}</ul>" : "")}}}<p><a href="/">{{{(status == StatusCodes.Status401Unauthorized ? "Sign in to Harness" : "Back to Harness")}}}</a></p></body></html>
             """;
-        return Results.Content(html, "text/html; charset=utf-8", System.Text.Encoding.UTF8, status);
+        return Results.Content(html, "text/html; charset=utf-8", Encoding.UTF8, status);
     }
 
     private static async Task<McpServerConfig> RevisionAsync(HttpContext context, McpStore store, Guid id, CancellationToken token)
@@ -338,13 +363,15 @@ internal static class McpEndpoints
     }
 
     private static async Task<IResult> ConnectionResultAsync(McpStore store, McpServerViews views, Guid viewer, Guid id,
-        CancellationToken token)
+        string? error, CancellationToken token)
     {
         var server = await store.GetServerAsync(id, token) ?? throw NotFound();
         return Results.Ok(new
         {
             server = (await views.ForRequestAsync(viewer, token)).Server(server),
-            tools = (await store.ListToolsAsync(id, token) ?? []).Select(ToolJson)
+            tools = (await store.ListToolsAsync(id, token) ?? []).Select(ToolJson),
+            // Why the attempt failed, or null when it listed the server.
+            error = error is null ? null : TextBounds.Ellipsize(error, 4_000)
         });
     }
 
@@ -613,10 +640,10 @@ internal static class McpEndpoints
         try { return await operation(); }
         catch (McpException failure)
         {
-            // 400 names the field at fault (a dotted path, or null for the request as a whole).
+            // 400 names the field at fault (a dotted path, or null for the request as a whole); `code` is the stable reason.
             return failure.HttpStatus == StatusCodes.Status400BadRequest
-                ? Results.Json(new { error = failure.Message, field = failure.Field }, statusCode: StatusCodes.Status400BadRequest)
-                : Results.Json(new { error = failure.Message }, statusCode: failure.HttpStatus);
+                ? Results.Json(new { error = failure.Message, code = failure.Code, field = failure.Field }, statusCode: StatusCodes.Status400BadRequest)
+                : Results.Json(new { error = failure.Message, code = failure.Code }, statusCode: failure.HttpStatus);
         }
     }
 
@@ -687,4 +714,23 @@ internal sealed class McpServerViews(McpConnectionManager connections, McpOAuthS
 
     internal async Task<Request> ForRequestAsync(Guid viewer, CancellationToken token) => new(viewer, connections, oauth,
         store.CredentialStorageUnavailable() is { } storage ? (null, storage) : await settings.RedirectAsync(token));
+}
+
+/// <summary>Marks the OAuth callback: the one route whose authorization refusal is a page for a person, not the API's JSON.</summary>
+internal sealed class McpOAuthCallbackPageAttribute : Attribute;
+
+/// <summary>
+/// How an authorization refusal is written. Every route keeps the framework's behaviour (the session scheme's JSON
+/// refusals); the OAuth callback, which an authorization server sends a person's browser to, gets
+/// <see cref="McpEndpoints.CallbackRefusedPage"/> with the same status. The decision itself is the policy's: nothing
+/// is allowed here that it refused.
+/// </summary>
+internal sealed class McpOAuthCallbackRefusal : IAuthorizationMiddlewareResultHandler
+{
+    private readonly AuthorizationMiddlewareResultHandler framework = new();
+
+    public Task HandleAsync(RequestDelegate next, HttpContext context, AuthorizationPolicy policy, PolicyAuthorizationResult authorizeResult) =>
+        authorizeResult.Succeeded || context.GetEndpoint()?.Metadata.GetMetadata<McpOAuthCallbackPageAttribute>() is null
+            ? framework.HandleAsync(next, context, policy, authorizeResult)
+            : McpEndpoints.CallbackRefusedPage(context, signedIn: authorizeResult.Forbidden).ExecuteAsync(context);
 }

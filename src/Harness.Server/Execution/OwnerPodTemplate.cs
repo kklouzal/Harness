@@ -91,7 +91,23 @@ internal static class OwnerPodTemplate
         }
     };
 
-    internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation)
+    // Commands run in the instance's time zone (InstanceTimeZone). The execution image carries its default zone
+    // (ExecTool.DefaultTimeZone, the Dockerfile's HARNESS_EXEC_TIME_ZONE); the Pod names the zone only when the instance's
+    // differs, so a Pod of an instance in the default zone is exactly the Pod it always was. A zone without a name
+    // cannot be given, and commands then keep the image's.
+    internal static object[] ExecutionEnvironment(object[] identityEnvironment, string? instanceTimeZoneId) =>
+    [
+        .. identityEnvironment,
+        new { name = "TMPDIR", value = $"{OwnerRuntimeSettings.ExecutionControlInPod}/tmp" },
+        // Only a zone name the admission policy admits (InstanceTimeZone.IsZoneName: no path, no "." or ".." segment).
+        .. instanceTimeZoneId is null or ExecTool.DefaultTimeZone || !InstanceTimeZone.IsZoneName(instanceTimeZoneId) ? (object[])[]
+            : [new { name = ExecTool.TimeZoneEnvironmentVariable, value = instanceTimeZoneId }]
+    ];
+
+    internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation) =>
+        Build(settings, owner, generation, InstanceTimeZone.Current.Id);
+
+    internal static object Build(OwnerRuntimeSettings settings, Guid owner, Guid generation, string? instanceTimeZoneId)
     {
         var identityEnv = IdentityEnvironment(owner, generation);
         return new Dictionary<string, object?>
@@ -138,7 +154,7 @@ internal static class OwnerPodTemplate
                         name = "exec",
                         image = settings.ExecutionImage,
                         // Inside this generation's control leaf, where the server created it.
-                        env = (object[])[.. identityEnv, new { name = "TMPDIR", value = $"{OwnerRuntimeSettings.ExecutionControlInPod}/tmp" }],
+                        env = ExecutionEnvironment(identityEnv, instanceTimeZoneId),
                         securityContext = Hardened,
                         resources = new
                         {

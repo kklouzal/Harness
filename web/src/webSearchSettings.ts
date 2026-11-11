@@ -45,3 +45,17 @@ export function webSearchSaveBody(data: WebSearchSettingsData, draft: {
     country: draft.country, language: draft.language, keyAction: draft.apiKey ? 'replace' : 'keep',
     ...(draft.apiKey ? { apiKey: draft.apiKey } : {}) }
 }
+
+/**
+ * A country or language code with its English name, for the defaults' pickers: "United States (US)", "German (de)".
+ * `ALL` is Brave's worldwide results; a code the browser cannot name stays as it is.
+ */
+export function webSearchCodeLabel(code: string, kind: 'region' | 'language'): string {
+  if (kind === 'region' && code === 'ALL') return 'All countries (ALL)'
+  try {
+    const name = new Intl.DisplayNames(['en'], { type: kind }).of(code)
+    return name && name.toLowerCase() !== code.toLowerCase() ? `${name} (${code})` : code
+  } catch {
+    return code
+  }
+}

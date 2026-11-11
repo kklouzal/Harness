@@ -28,6 +28,7 @@ internal static partial class ChannelManagementEndpoints
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync).RequireAdministrator();
         endpoints.MapGet("/api/channel-bindings", ListBindingsAsync).RequireAdministrator();
+        ChannelInsightEndpoints.Map(endpoints);
         endpoints.MapGet("/api/channel-bindings/tools", () => Results.Ok(new
         {
             tools = ChannelToolSwitches.Catalog.Select(entry => new { name = entry.Name, group = entry.Group, label = entry.Label })
@@ -72,16 +73,16 @@ internal static partial class ChannelManagementEndpoints
                       AND i.status IN ('received','processing')),
                    (SELECT count(*)::integer FROM channel_inbound_events i
                     WHERE i.owner_user_id=@owner_user_id AND i.account_id=a.id
-                      AND i.status='failed'),
+                      AND i.status='failed' AND (i.failure_dismissed_at IS NULL OR i.failure_dismissed_at < i.updated_at)),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
                       AND o.status IN ('queued','sending')),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status IN ('rejected','failed')),
+                      AND o.status IN ('rejected','failed') AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=@owner_user_id
-                      AND o.status='indeterminate'),
+                      AND o.status='indeterminate' AND (o.failure_dismissed_at IS NULL OR o.failure_dismissed_at < o.updated_at)),
                    (SELECT count(*)::integer FROM channel_topology_events t
                     WHERE t.account_id=a.id
                       AND t.status IN ('received','processing')),
@@ -735,7 +736,7 @@ internal static partial class ChannelManagementEndpoints
             if (!inserted)
                 return providerValidation.Selection is not null ? ProviderSelectionConflict()
                     : project?.DefaultProviderId is not null ? ProjectProviderUnavailable()
-                    : ProviderUnavailable();
+                    : DefaultProviderUnavailable();
             await MakeCanonicalCodingConversationAsync(connection, transaction, identity.User.Id,
                 request.AgentId, input, conversationId, cancellationToken);
             await InsertBindingAsync(
@@ -1049,6 +1050,31 @@ internal static partial class ChannelManagementEndpoints
             return null;
         }
 
+        // Asking for active memory on a binding that cannot have it is refused with the reason, as on creation: the
+        // request's own fields decide where it sends them, the stored ones where it omits them. (The UPDATE below
+        // still forces it off when another field of a later request removes the eligibility.)
+        if (input.ActiveMemory is true)
+        {
+            await using var eligibility = new NpgsqlCommand(
+                "SELECT multi_user, allow_memory_lookups, disabled_tools FROM channel_bindings WHERE id=@id AND owner_user_id=@owner",
+                connection, transaction);
+            eligibility.Parameters.AddWithValue("id", bindingId);
+            eligibility.Parameters.AddWithValue("owner", identity.User.Id);
+            bool storedMultiUser, storedLookups;
+            string[] storedDisabledTools;
+            await using (var reader = await eligibility.ExecuteReaderAsync(cancellationToken))
+            {
+                if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+                (storedMultiUser, storedLookups, storedDisabledTools) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetFieldValue<string[]>(2));
+            }
+            var multiUser = input.ConversationKind == "group" && (input.MultiUser ?? storedMultiUser);
+            var lookups = multiUser && (input.AllowMemoryLookups ?? storedLookups);
+            if (!ActiveMemorySettings.Available(multiUser, lookups, input.DisabledTools ?? storedDisabledTools))
+                return Invalid(multiUser && !lookups
+                    ? "Active memory is unavailable on a multi-user binding unless it allows memory lookups."
+                    : "Active memory is unavailable while the binding's memory_search tool is switched off.");
+        }
+
         const string updateSql = """
             UPDATE channel_bindings
             SET agent_id = @agent_id,
@@ -1060,7 +1086,7 @@ internal static partial class ChannelManagementEndpoints
                 native_thread_id = @native_thread_id,
                 routing_mode = @routing_mode,
                 channel_mode = @channel_mode,
-                require_agent_name = CASE WHEN @channel_mode = 'voice'
+                require_agent_name = CASE WHEN @conversation_kind = 'group'
                     THEN COALESCE(@require_agent_name, require_agent_name)
                     ELSE FALSE END,
                 multi_user = CASE WHEN @conversation_kind = 'group'
@@ -1659,8 +1685,8 @@ internal static partial class ChannelManagementEndpoints
 
     private static (NormalizedBinding Input, IResult? Error) ValidateResolvedBindingOptions(
         NormalizedBinding input) =>
-        (input, input.RequireAgentName is true && input.ChannelMode != "voice"
-            ? Invalid("Require agent name is available only for voice channels.")
+        (input, input.RequireAgentName is true && input.ConversationKind != "group"
+            ? Invalid("Responding only when the agent is addressed is available only for server channels.")
             : input.VoiceCoalescing is true && input.ChannelMode != "voice"
             ? Invalid("Combining rapid voice messages is available only for voice channels.")
             : input.VoiceStopPhrases is not null && input.ChannelMode != "voice"
@@ -1805,7 +1831,7 @@ internal static partial class ChannelManagementEndpoints
         if (!providerPlugins.TryGet(provider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, provider.UseFor))
             return SelectionInvalid(
-                "This provider does not support Harness chat orchestration.",
+                ProviderUsage.NotForConversations,
                 conflict: true);
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
@@ -2484,8 +2510,14 @@ internal static partial class ChannelManagementEndpoints
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult Conflict(string error) =>
         Results.Conflict(new { error });
+    // A new binding without a provider of its own takes the owner's default (their Chat preference, else the instance
+    // default), which is returned even when disabled.
+    private static IResult DefaultProviderUnavailable() => Results.Json(
+        new { error = "Your default chat provider is disabled or not set. Choose a provider for this binding, or another default under Account → Providers." },
+        statusCode: StatusCodes.Status503ServiceUnavailable);
+    // A fresh conversation for an existing binding keeps the current conversation's provider.
     private static IResult ProviderUnavailable() => Results.Json(
-        new { error = "The default chat provider is unavailable." },
+        new { error = "This binding's chat provider is disabled. Choose another provider for the binding." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
     private static IResult ProjectProviderUnavailable() => Conflict(
         "The project's pinned chat provider is disabled. Choose a provider for the binding or change the project's default.");

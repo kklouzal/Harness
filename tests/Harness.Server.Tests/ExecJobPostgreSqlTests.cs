@@ -713,8 +713,8 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                     Assert.Equal(kind, notice.GetProperty("kind").GetString());
                     if (kind is "not_queued" or "pending")
                     {
-                        Assert.Equal(JsonValueKind.Null, notice.GetProperty("at").ValueKind);
-                        Assert.Equal(JsonValueKind.Null, notice.GetProperty("run_id").ValueKind);
+                        Assert.False(notice.TryGetProperty("at", out _));
+                        Assert.False(notice.TryGetProperty("run_id", out _));
                     }
                     else
                     {
@@ -982,7 +982,8 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             Assert.Equal(7, historyJob.GetProperty("exit_code").GetInt32());
             Assert.Equal(job.StdoutPath, historyJob.GetProperty("stdout_path").GetString());
             Assert.True(historyJob.GetProperty("steer_on_complete").GetBoolean());
-            Assert.True(historyJob.TryGetProperty("error", out _));
+            // The job failed by exit code, so it has no error text, and a null one is not written.
+            Assert.False(historyJob.TryGetProperty("error", out _));
             Assert.False(historyJob.TryGetProperty("command", out _));
         }
         finally

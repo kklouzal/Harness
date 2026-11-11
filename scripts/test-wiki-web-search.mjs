@@ -26,19 +26,42 @@ try {
   const agentId='11111111-1111-4111-8111-111111111111', pageA='22222222-2222-4222-8222-222222222222', pageB='33333333-3333-4333-8333-333333333333'
   const wikiBase='/api/agents/'+agentId+'/memory-wiki', stamp='2026-09-14T00:00:00Z'
   const wikiPages=[{id:pageA,path:'systems/database',title:'Database',createdAt:stamp,updatedAt:stamp},{id:pageB,path:'systems/operations',title:'Operations',createdAt:stamp,updatedAt:stamp}]
-  const wikiRequests=[], searchWrites=[]
-  let repeatCursor=false, failSearchTest=false, searchRevision=1
+  const wikiRequests=[], searchWrites=[], editWrites=[]
+  // Memory status: unavailable until a check supplies one (the first checks cover the Wiki without it).
+  let maintenanceStatus=null
+  const conversationId='44444444-4444-4444-8444-444444444444', editId='55555555-5555-4555-8555-555555555555'
+  const hours=(count)=>new Date(Date.now()+count*3600000).toISOString()
+  const routine=(extra)=>({status:'succeeded',cutoffAt:hours(-10),conversationId:null,providerCalls:7,callLimit:null,processedCount:12,skippedCount:0,targetRevision:null,targetPageCount:0,databasePages:0,databasePageLimit:null,candidateCount:0,ambiguousCount:0,chunkCount:0,consolidationComplete:true,embeddingUnavailable:false,attempts:0,lastError:null,completedAt:hours(-9),lastSucceededAt:hours(-9),nextDueAt:hours(14),...extra})
+  const transcript=(title,extra)=>({conversationId:conversationId.replace(/4$/,String(title.length%10)),title,backlogMessages:12,openPages:0,stageOnePages:0,stageTwoPages:0,stageThreePages:0,nextEligibleAt:null,lastDreamedAt:null,activeStatus:null,newMessages:0,newMessagesEligibleAt:null,lastRunStatus:null,lastRunError:null,lastRunAt:null,nextRunState:'none',nextRunAt:null,...extra})
+  const richMaintenance=()=>({
+    curation:{readyExplicit:1,readyDream:3,delayed:0,processing:0,failed:0,oldestReadyAt:null,nextRetryAt:null,state:'ready',completed:5,applied:4,alreadyRepresented:1,notRetained:0,headLastError:null,failedErrors:[]},
+    pageCount:2,dreamBacklog:112,pendingDreamPages:1,delayedDreamPages:1,stageOnePages:0,stageTwoPages:1,stageThreePages:0,activeDreamTranscripts:0,unprocessableDreamMessages:0,messageAgeHours:24,maintenanceTimeZone:'America/Chicago',
+    nextCycleAt:hours(14),dreamHeldForCuration:false,dreamCandidateHoldLimit:100,quarantinedIndexSources:0,transcriptsTruncated:false,
+    consolidationAssuranceDays:30,consolidationTargetCatchUpDays:7,consolidationHardCallLimit:24,consolidationProgress:null,
+    transcripts:[
+      transcript('Fresh talk',{newMessages:12,newMessagesEligibleAt:hours(20),nextRunState:'message_age',nextRunAt:hours(38)}),
+      transcript('Long project',{backlogMessages:100,openPages:1,stageTwoPages:1,nextEligibleAt:hours(14),lastDreamedAt:hours(-9),lastRunStatus:'succeeded',lastRunAt:hours(-9),nextRunState:'next_stage',nextRunAt:hours(14)}),
+      transcript('Broken',{lastRunStatus:'failed',lastRunError:'provider_timeout',lastRunAt:hours(-9),nextRunState:'after_failure',nextRunAt:hours(14)})],
+    dream:routine({conversationId}),consolidation:routine({callLimit:6,providerCalls:2,databasePageLimit:2048})})
+  let edits=[]
+  let repeatCursor=false, failSearchTest=false, searchRevision=1, noAgents=false
   let search={settings:{revision:'10000000-0000-0000-0000-000000000001',enabled:false,keyConfigured:false,safeSearch:'moderate',country:'US',language:'en',countries:['US','GB'],languages:['en','de']},availability:{state:'disabled',checkedAt:null,detail:null,retryAt:null}}
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (url.origin !== origin) { errors.push('Unexpected external request: ' + url.origin); return route.abort() }
     if (!pathname.startsWith('/api/')) return route.continue()
-    if (pathname==='/api/agents') return route.fulfill({json:[{id:agentId,ownerUserId:'fixture-user',name:'Fixture agent',systemPrompt:''}]})
+    if (pathname==='/api/agents') return route.fulfill({json:noAgents?[]:[{id:agentId,ownerUserId:'fixture-user',name:'Fixture agent',systemPrompt:''}]})
     if (pathname==='/api/agents/'+agentId+'/conversations') return route.fulfill({json:[]})
     if (pathname==='/api/agents/'+agentId+'/memory-index') return route.fulfill({json:{pending:0,running:0,retrying:0,quarantined:0,maxAttempts:8,failures:[]}})
     if (pathname.startsWith(wikiBase)) {
       wikiRequests.push(url)
-      if(pathname.endsWith('/maintenance'))return route.fulfill({status:503,json:{error:'Maintenance unavailable in fixture'}})
+      if(pathname.endsWith('/maintenance'))return maintenanceStatus?route.fulfill({json:maintenanceStatus}):route.fulfill({status:503,json:{error:'Maintenance unavailable in fixture'}})
+      if(pathname.endsWith('/edits')){
+        if(request.method()==='GET')return route.fulfill({json:{edits}})
+        const body=request.postDataJSON();editWrites.push(body)
+        edits=[{id:editId,action:body.action,snippet:body.content.slice(0,240),truncated:body.content.length>240,status:'pending',outcome:null,pagePaths:[],error:null,createdAt:hours(0),updatedAt:hours(0)},...edits]
+        return route.fulfill({status:202,json:{id:editId,action:body.action,curationStatus:'pending',searchableNow:body.action==='remember'}})
+      }
       if(pathname.endsWith('/directory'))return route.fulfill({json:{pages:[wikiPages[url.searchParams.has('after')?1:0]],hasMore:!url.searchParams.has('after')||repeatCursor,nextCursor:!url.searchParams.has('after')||repeatCursor?'next':null}})
       if(pathname.endsWith('/links'))return route.fulfill({json:{backlinks:[],missingTargets:[],lint:[],incomplete:false,updatedAt:stamp}})
       const selected=pathname.endsWith('/'+pageA)?wikiPages[0]:wikiPages[1]
@@ -100,6 +123,61 @@ try {
   await page.getByRole('button',{name:'Refresh pages',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
   checks.push('Nonadvancing Wiki response is a recoverable error and Refresh restarts the bounded request')
+  // Search can be left again without retyping.
+  await page.getByRole('button',{name:'Show all pages',exact:true}).click()
+  await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
+  assert.equal(await page.getByLabel('Search pages').inputValue(),'')
+  assert.equal(await page.getByRole('button',{name:'Show all pages',exact:true}).count(),0)
+  checks.push('Show all pages leaves a search and returns to the first directory page')
+
+  // Memory status: unavailable is said as such; then the page explains each conversation's wait.
+  const statusRow=page.getByRole('button',{name:/^Memory status/})
+  assert.match(await statusRow.textContent(),/Unavailable/)
+  maintenanceStatus=richMaintenance()
+  await statusRow.click()
+  const status=page.getByRole('region',{name:'Memory status'})
+  await status.getByRole('heading',{name:'Memory status is unavailable'}).waitFor()
+  await status.getByRole('button',{name:'Refresh',exact:true}).first().click()
+  const dreaming=status.getByRole('region',{name:'Dreaming'})
+  await dreaming.waitFor()
+  assert.match(await dreaming.innerText(),/NEXT RUN\s+.+\(in 14 hours\), midnight America\/Chicago time/i)
+  const rows=await dreaming.getByRole('table',{name:'Conversations waiting for Dreaming'}).locator('tbody tr').allInnerTexts()
+  assert.equal(rows.length,3)
+  // Listed by what happens first: the failed one, then the soonest review.
+  assert.match(rows[2],/^Fresh talk\nNever reviewed\s+12 messages · none reviewed yet\t.+\(in 2 days\)\tIts new messages are less than 24 hours old; the first is old enough at .+ and is reviewed at the midnight after\.$/)
+  assert.match(rows[1],/^Long project\nLast reviewed 9 hours ago\s+100 messages\t.+\(in 14 hours\)\tReview 2 of 3 runs one night after the previous review\.$/)
+  assert.match(rows[0],/^Broken\n[\s\S]+\tThe last review failed \(provider timed out\); it is tried again at the next midnight\.$/)
+  assert.doesNotMatch(await status.innerText(),/provider_timeout|message_age|next_stage|ordered_head/)
+  assert.match(await statusRow.textContent(),/2 pages · Dreaming in 14 hours/)
+  checks.push('Memory status says when Dreaming runs next and, per conversation, when it is reviewed and why not sooner')
+
+  // A request from the status page enters the queue once and appears under Recent requests.
+  const requests=status.getByRole('region',{name:'Memory requests'})
+  await requests.getByText('No requests yet.',{exact:false}).waitFor()
+  await requests.getByRole('radio',{name:'Forget'}).check()
+  await requests.getByRole('textbox',{name:'Forget'}).fill('  the old VPN hint  ')
+  await requests.getByRole('button',{name:'Forget this',exact:true}).click()
+  await requests.getByRole('status').filter({hasText:'Queued.'}).waitFor()
+  assert.deepEqual(editWrites,[{action:'forget',content:'the old VPN hint'}])
+  assert.match((await requests.getByRole('list',{name:'Recent requests'}).getByRole('listitem').allInnerTexts())[0],/^Waiting for the curator\s*Forget\s*now\s*the old VPN hint$/)
+  assert.equal(await requests.getByRole('textbox',{name:'Forget'}).inputValue(),'')
+  checks.push('A memory request from Memory status is queued once, trimmed, and listed with its state')
+
+  // A request about one page names the page; choosing a page leaves the status page.
+  await page.getByRole('navigation',{name:'Wiki topics'}).getByRole('button',{name:/Database/}).click()
+  await page.locator('#wiki-page-title').filter({hasText:'Database'}).waitFor()
+  assert.equal(await statusRow.getAttribute('aria-current'),null)
+  const pageRequest=page.locator('details.wiki-page-request')
+  await pageRequest.locator('summary').click()
+  assert.equal(await pageRequest.getByRole('radio',{name:'Correct'}).isChecked(),true)
+  assert.equal(await pageRequest.getByRole('button',{name:'Send correction',exact:true}).isDisabled(),true)
+  await pageRequest.getByRole('textbox',{name:'Correct'}).fill('The primary moved to host B.')
+  await pageRequest.getByRole('button',{name:'Send correction',exact:true}).click()
+  await pageRequest.getByRole('status').filter({hasText:'Queued.'}).waitFor()
+  assert.deepEqual(editWrites.at(-1),{action:'revise',content:'On the Wiki page "Database" (systems/database): The primary moved to host B.'})
+  assert.equal(editWrites.length,2)
+  checks.push('A correction sent from a Wiki page names that page for the curator')
+
   await page.getByRole('button',{name:'Settings',exact:true}).click()
   await page.getByRole('button',{name:'Web Search Brave API key and search defaults',exact:true}).click()
   await page.getByRole('heading',{name:'Brave Web Search',exact:true}).waitFor()
@@ -133,6 +211,17 @@ try {
   assert.equal(await page.getByLabel('Default result country').inputValue(),'US')
   assert.equal(await key.inputValue(),'')
   checks.push('Confirmed key removal disables search using saved defaults, excluding unrelated unsaved changes')
+  // Without any agent the Wiki says one thing: there are no agents (not "select an agent", not "choose a page").
+  noAgents=true
+  await page.reload({waitUntil:'domcontentloaded'})
+  await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
+  await page.getByRole('heading',{name:'No agents yet',exact:true}).waitFor()
+  await page.getByText('Each agent has its own Wiki. Create an agent in Agents first.',{exact:true}).waitFor()
+  await page.getByRole('navigation',{name:'Wiki topics'}).getByText('No agents yet.',{exact:true}).waitFor()
+  const emptyText=await page.locator('[data-view="memory-wiki"]').innerText()
+  assert.doesNotMatch(emptyText,/Select an agent|Choose a page|No wiki page selected/)
+  assert.equal(await page.getByRole('button',{name:/^Memory status/}).count(),0)
+  checks.push('With no agents the Wiki rail and content agree: there are no agents yet')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({environment:{node:process.version,chromium:browser.version(),productionBuild:true,mockedHttp:true},checks},null,2))
 } catch (error) { failures.push(error) }

@@ -89,7 +89,7 @@ try {
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
     archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
     compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
-  const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [
+  const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health', 'modelCatalog'], supportedPurposes: ['chat'], configurationFields: [
     { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
   ] }
   const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
@@ -286,7 +286,7 @@ try {
   await page.locator('#conversation-provider').selectOption(codexProviderId)
   await page.waitForFunction(id => document.querySelector('#conversation-provider')?.value === id && !document.querySelector('#conversation-provider')?.disabled, codexProviderId)
   currentRunId = 'run-b'; runStatus = 'running'; await emit()
-  await page.getByRole('button', { name: 'Cancel run', exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Stop', exact: true }).waitFor()
   await page.locator('#message').fill('one ambiguous steering request')
   await page.getByRole('button', { name: 'Queue', exact: true }).click()
   await page.getByRole('button', { name: 'Steer active run with first queued turn' }).click()
@@ -296,23 +296,28 @@ try {
   assert.equal(turnCount, 0)
   assert.equal(steering.length, 1)
   checks.push('Malformed steering 2xx retains failed original request rather than automatically sending a normal turn')
+  // The Storage section measures when it is shown and again on Refresh; a held first read must not replace the newer one.
   holdStorage = true
   await page.getByRole('button', { name: 'Settings', exact: true }).click()
-  await assertEventually(() => Boolean(heldStorage))
-  await page.getByRole('button', { name: 'Settings', exact: true }).click()
   await page.getByRole('button', { name: /^Storage/ }).click()
+  await assertEventually(() => Boolean(heldStorage))
   const storageView = page.locator('.storage-governance')
-  await storageView.getByText('4 messages', { exact: false }).waitFor()
+  await storageView.getByRole('button', { name: 'Refreshing…', exact: true }).waitFor()
+  assert.equal(await storageView.getByRole('button', { name: 'Refreshing…', exact: true }).isDisabled(), true)
+  await page.getByRole('button', { name: /^Connections/ }).click()
+  await page.getByRole('button', { name: /^Storage/ }).click()
+  await storageView.getByText('4 · 20 B', { exact: false }).waitFor()
   await heldStorage.fulfill({ json: { ...storage, messageCount: 999 } })
   await page.waitForTimeout(100)
-  assert.match(await storageView.innerText(), /4 messages/)
-  assert.doesNotMatch(await storageView.innerText(), /999 messages/)
-  assert.match(await storageView.innerText(), /2 pending cleanup · 1 blocked/)
+  assert.match(await storageView.innerText(), /4 · 20 B/)
+  assert.doesNotMatch(await storageView.innerText(), /999/)
+  assert.match(await storageView.innerText(), /File copies awaiting deletion\s+2\s+Removed unsent files whose copy on disk is still to be deleted\.\s+1 could not be deleted automatically/i)
+  assert.doesNotMatch(await storageView.innerText(), /Housekeeping runs/)
   invalidStorage = true
-  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await storageView.getByRole('button', { name: 'Refresh', exact: true }).click()
   await storageView.getByRole('alert').filter({ hasText: 'invalid or unsupported retention metadata' }).waitFor()
   assert.equal(await storageView.locator('.storage-metrics').count(), 0)
-  checks.push('Actual storage view fences an abort-ignoring stale response, reports committed retirement separately, and rejects an unsupported retention policy without old/zero metrics')
+  checks.push('Actual storage view measures when shown, fences an abort-ignoring stale response, reports copies awaiting deletion separately, refreshes on request and rejects an unsupported retention policy without old/zero metrics')
   await page.evaluate(() => {
     const native = window.requestAnimationFrame.bind(window), held = []
     window.requestAnimationFrame = callback => { held.push(callback); return -held.length }
@@ -335,7 +340,7 @@ try {
   assert.deepEqual(await page.locator('form[aria-labelledby="provider-form-title"]').evaluate(form => ({
     name: form.querySelector('#provider-name').value, baseUrl: form.querySelector('#provider-configuration-baseUrl').value,
     model: form.querySelector('#provider-model').value, timeout: form.querySelector('#provider-timeout').value,
-  })), { name: 'Discovery fixture', baseUrl: 'http://old-fixture/v1', model: 'manual-model', timeout: '120' }, 'Discovery is exercised with the intended valid draft')
+  })), { name: 'Discovery fixture', baseUrl: 'http://old-fixture/v1', model: 'manual-model', timeout: '900' }, 'Discovery is exercised with the intended valid draft')
   holdCatalog = true
   await page.getByRole('button', { name: 'Discover models', exact: true }).click()
   await assertEventually(() => Boolean(heldCatalog)).catch(async failure => {

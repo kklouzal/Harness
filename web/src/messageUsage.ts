@@ -8,6 +8,7 @@ type UsageRun = {
   id: string
   promptTokens: number | null
   completionTokens: number | null
+  cachedPromptTokens?: number | null
 }
 
 // Equivalent to toLocaleString('en-US'), without constructing a formatter per row and render.
@@ -22,9 +23,13 @@ export function messageUsageLabel(
 ): string | null {
   if (!message.runId) return null
   const runId = message.runId
-  const tokens = message.role === 'assistant'
-    ? message.completionTokens
-    : ('get' in runs ? runs.get(runId) : runs.find((candidate) => candidate.id === runId))?.promptTokens
-  if (tokens == null) return null
-  return `${tokenCountFormat.format(tokens)} TOKENS ${message.role === 'user' ? 'IN' : 'OUT'}`
+  if (message.role === 'assistant')
+    return message.completionTokens == null ? null : `${tokenCountFormat.format(message.completionTokens)} TOKENS OUT`
+  // A turn's input is the sum over its provider calls, each of which sends the context again: most of a long tool
+  // turn's count was read from the prompt cache, so the cached share is shown with it.
+  const run = 'get' in runs ? runs.get(runId) : runs.find((candidate) => candidate.id === runId)
+  if (run?.promptTokens == null) return null
+  const cached = run.cachedPromptTokens != null && run.cachedPromptTokens > 0
+    ? ` · ${tokenCountFormat.format(run.cachedPromptTokens)} CACHED` : ''
+  return `${tokenCountFormat.format(run.promptTokens)} TOKENS IN${cached}`
 }

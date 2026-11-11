@@ -1,9 +1,9 @@
 import { memo } from 'react'
 import type { ConversationCompaction, ConversationGoalLedger, MaintenanceFailure, Run } from './appTypes.ts'
 import type { LiveToolCallStart } from './appState.ts'
-import { goalDeliveryLabel } from './goalGuidance.ts'
+import { goalDeliveryLabel, goalDeliveryUsage } from './goalGuidance.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
-import { goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
+import { goalLedgerCounts, goalLedgerFailureConsequence, goalLedgerNotices, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
@@ -11,6 +11,7 @@ import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInit
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 import { DeviceUnhostedConfirmations } from './DeviceConfirmations.tsx'
 import { ProviderWaitNotice } from './ProviderWaitNotice.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -101,27 +102,25 @@ const PartialAssistant = memo(function PartialAssistant({ content, assistantName
 export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedger, conversationId }: {
   goalLedger: ConversationGoalLedger; conversationId: string
 }) {
+  const counts = goalLedger.ledger ? goalLedgerCounts(goalLedger.ledger.goals) : null
   return (
     <details className={`goal-ledger-inspector ${goalLedger.status}`}>
       <summary>
-        <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No successful ledger yet'}</small></span>
+        <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No goals recorded yet'}</small></span>
         <span>{goalLedgerStatusLabel(goalLedger)}</span>
       </summary>
       <div className="goal-ledger-inspector-body">
         <div className="goal-ledger-meta">
-          <span>{goalLedger.isolated ? 'Occurrence-local' : 'Conversation ledger'}</span>
+          <span>{goalLedger.isolated ? 'This scheduled occurrence only' : 'Whole conversation'}</span>
           {goalLedger.revision !== null && <span>Saved revision {goalLedger.revision}</span>}
-          {goalLedger.processedThroughCreatedAt && <span>Source message through {new Date(goalLedger.processedThroughCreatedAt).toLocaleString()}</span>}
-          {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
+          {counts && <span>{counts}</span>}
+          {goalLedger.processedThroughCreatedAt && <span>Covers messages through {formatDateTime(goalLedger.processedThroughCreatedAt)}</span>}
+          {goalLedger.providerName && <span>Observed by {goalLedger.providerName}{goalLedger.providerModel ? ` · ${goalLedger.providerModel}` : ''}</span>}
         </div>
         {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
-        {goalLedger.catchUpPending && !goalLedger.failureHeld && <p role="status">Accepted goal state is available while remaining evidence is processed at safe boundaries and during idle catch-up.</p>}
-        {goalLedger.failureHeld && <p role="status">Pending evidence is preserved. A relevant provider, runtime, prompt, or schema change will release it for another observation.</p>}
-        {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh before it can guide a new response.</p>}
+        {goalLedgerNotices(goalLedger).map((notice) => <p key={notice} role="status">{notice}</p>)}
         {goalLedger.delivery && <p className="goal-ledger-meta" role="status">
-          {goalDeliveryLabel(goalLedger.delivery)}{' '}
-          Retained guidance: {goalLedger.delivery.retainedBytes.toLocaleString()} bytes.{' '}
-          Routine allowance used: {goalLedger.delivery.routineUsed.toLocaleString()} {goalLedger.delivery.unit === 'tokens' ? 'measured marginal tokens' : 'UTF-8 safety bytes (not exact tokens)'}.
+          {goalDeliveryLabel(goalLedger.delivery)} {goalDeliveryUsage(goalLedger.delivery)}
         </p>}
         {goalLedger.ledger && <GoalLedgerTree ledger={goalLedger.ledger} />}
         {goalLedger.ledger?.scopeId && <GoalHistory key={goalLedger.ledger.scopeId}

@@ -972,7 +972,7 @@ Use explicit states:
 
 - Unconfigured.
 - Trust/setup authorization pending.
-- Enrollment pending.
+- Registering with Harness (enrollment pending).
 - Registered and connecting.
 - Connected.
 - Reconnecting.

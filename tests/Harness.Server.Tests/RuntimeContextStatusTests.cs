@@ -411,7 +411,7 @@ public sealed class RuntimeContextStatusTests
         var runtime = Assert.Single(first.Messages, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction);
         Assert.Contains("100 / 1,000 tokens (10.0%)", runtime.Content, StringComparison.Ordinal);
-        Assert.Contains("Exec cgroup: unknown / unknown / unknown", runtime.Content, StringComparison.Ordinal);
+        Assert.DoesNotContain("Exec cgroup", runtime.Content, StringComparison.Ordinal);
     }
 
     [Fact]

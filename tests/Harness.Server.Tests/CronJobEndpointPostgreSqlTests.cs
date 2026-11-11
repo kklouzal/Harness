@@ -233,6 +233,99 @@ public sealed class CronJobEndpointPostgreSqlTests
         }
     }
 
+    // The Cron view's additions: a chosen next run, a run on request, and the job's conversation for its run history.
+    [PostgreSqlFact]
+    public async Task AJobTakesAChosenNextRunRunsOnRequestAndNamesItsConversation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-run-api-{Guid.NewGuid():N}", "Cron Run API User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var otherConfiguration = PostgresTestSupport.Configuration(connectionString, $"cron-run-api-other-{Guid.NewGuid():N}", "Other Cron Run API User");
+        var other = await TestDatabase.InitializeAsync(otherConfiguration);
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var handler = new ModelCatalogHandler();
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => handler));
+            using var client = factory.CreateClient();
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Scheduled agent", systemPrompt = "Work carefully." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            Dictionary<string, object?> Body(object? nextRunAt, long? revision = null)
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["prompt"] = "Report the nightly build.",
+                    ["intervalSeconds"] = 86_400,
+                    ["maxRunDurationSeconds"] = 600,
+                    ["isolated"] = false,
+                    ["oneShot"] = false,
+                    ["providerId"] = provider.Id,
+                    ["model"] = provider.Model,
+                    ["reasoningEffort"] = null
+                };
+                if (nextRunAt is not null) body["nextRunAt"] = nextRunAt;
+                if (revision is { } value) body["expectedRevision"] = value;
+                return body;
+            }
+            // A next run names one future instant within the longest cadence; nothing is created otherwise.
+            foreach (var (refused, message) in new (object, string)[]
+            {
+                (DateTime.UtcNow.AddMinutes(-1), "Next run must be in the future."),
+                (DateTime.UtcNow.AddDays(366), "Next run must be within 365 days."),
+                ("2099-01-01T09:00:00", "Next run must name its time zone offset, for example 2026-01-31T14:30:00Z.")
+            })
+            {
+                using var invalid = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs", Body(refused), token);
+                Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+                Assert.Equal(message, (await invalid.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("error").GetString());
+            }
+            Assert.Empty((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/cron-jobs", token))!);
+
+            // An offset names the same instant as its UTC form.
+            var chosen = DateTimeOffset.UtcNow.AddHours(6);
+            chosen = chosen.AddTicks(-(chosen.Ticks % TimeSpan.TicksPerSecond));
+            using var create = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs",
+                Body(chosen.ToOffset(TimeSpan.FromHours(-7)).ToString("yyyy-MM-dd'T'HH:mm:sszzz", System.Globalization.CultureInfo.InvariantCulture)), token);
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var job = await create.Content.ReadFromJsonAsync<JsonElement>(token);
+            var jobId = job.GetProperty("id").GetGuid();
+            Assert.Equal(chosen, job.GetProperty("nextRunAt").GetDateTimeOffset());
+            var conversationId = job.GetProperty("conversationId").GetGuid();
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("held").ValueKind);
+            Assert.False(job.GetProperty("oneShotAdmitted").GetBoolean());
+            // The run history reads that conversation through the ordinary conversation routes, which the Chat list leaves out.
+            using var transcript = await client.GetAsync($"/api/conversations/{conversationId}/messages", token);
+            Assert.Equal(HttpStatusCode.OK, transcript.StatusCode);
+            Assert.DoesNotContain((await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/conversations", token))!,
+                item => item.GetProperty("id").GetGuid() == conversationId);
+
+            using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(null, 0), token);
+            Assert.Equal(chosen, (await keep.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("nextRunAt").GetDateTimeOffset());
+            using var past = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(DateTime.UtcNow.AddMinutes(-1), 1), token);
+            Assert.Equal(HttpStatusCode.BadRequest, past.StatusCode);
+
+            await using (var otherFactory = new DatabaseApplicationFactory(connectionString, other))
+            using (var otherClient = otherFactory.CreateClient())
+            {
+                using var hidden = await otherClient.PostAsync($"/api/cron-jobs/{jobId}/run", null, token);
+                Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            }
+            using var run = await client.PostAsync($"/api/cron-jobs/{jobId}/run", null, token);
+            Assert.Equal(HttpStatusCode.NoContent, run.StatusCode);
+            var listed = (await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/cron-jobs", token))!.Single();
+            Assert.True(listed.GetProperty("pending").GetBoolean());
+            Assert.Equal(chosen, listed.GetProperty("nextRunAt").GetDateTimeOffset());
+            using var missing = await client.PostAsync($"/api/cron-jobs/{Guid.NewGuid()}/run", null, token);
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     private sealed class ModelCatalogHandler : HttpMessageHandler
     {
         internal List<string> Paths { get; } = [];

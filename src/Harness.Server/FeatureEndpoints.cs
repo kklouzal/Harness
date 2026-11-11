@@ -22,6 +22,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/agents/{agentId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/agents/{agentId:guid}/conversations", CreateConversationAsync);
         app.MapPut("/api/conversations/{conversationId:guid}", UpdateConversationAsync);
+        app.MapGet("/api/conversations/search", SearchConversationsAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
@@ -29,6 +30,10 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapConversationMaintenanceFailures();
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
+        // Keyed by the caller's own id: another account's conversation reads as "nothing running, no outcome".
+        app.MapGet("/api/conversations/{conversationId:guid}/compactions/manual",
+            (Guid conversationId, CurrentIdentity currentIdentity, ManualConversationCompactionService manualCompaction) =>
+                Results.Ok(manualCompaction.State(currentIdentity.User.Id, conversationId)));
         app.MapPost("/api/conversations/{conversationId:guid}/context-reset", ResetConversationContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
@@ -383,8 +388,24 @@ internal static class FeatureEndpoints
             || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
             || isDefaultImageGeneration || isDefaultSkillLearning
             || isDefaultMusicGeneration || isDefaultSoundEffectGeneration || isDefaultReranking || isDefaultFeedbackCuration;
+        // The roles this provider holds, in words, for a refusal that says what to change first.
+        string[] heldRoles =
+        [
+            .. new (bool Held, string Name)[]
+            {
+                (isDefaultChat, "new conversations"), (isDefaultCompaction, "compaction"), (isDefaultMemoryCurator, "memory curation"),
+                (isDefaultGoalLedger, "goal observation"), (isDefaultSkillLearning, "skill learning"),
+                (isDefaultFeedbackCuration, "feedback curation"), (isDefaultEmbedding, "embeddings"), (isDefaultReranking, "reranking"),
+                (isDefaultSpeechToText, "speech to text"), (isDefaultTextToSpeech, "text to speech"),
+                (isDefaultImageGeneration, "image generation"), (isDefaultMusicGeneration, "music generation"),
+                (isDefaultSoundEffectGeneration, "sound effects")
+            }.Where(role => role.Held).Select(role => role.Name)
+        ];
+        var chooseAnother = $"This provider is the default for {string.Join(", ", heldRoles)}. Choose another provider for "
+            + (heldRoles.Length == 1 ? "that role" : "those roles")
+            + (owner is null ? " in Settings → Connections → Default providers" : " in Account → Providers");
         if (!input!.Enabled && isDefault)
-            return Results.Conflict(new { error = "A current default provider cannot be disabled." });
+            return Results.Conflict(new { error = $"{chooseAnother} before disabling it." });
         var descriptor = providerPlugins.Get(input.Type);
         ProviderCredentialChange? credential;
         try
@@ -429,10 +450,7 @@ internal static class FeatureEndpoints
             || (isDefaultFeedbackCuration && !descriptor.Supports(ProviderPurpose.FeedbackCuration, useFor))
             || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger, useFor))
             || (isDefaultSkillLearning && !descriptor.Supports(ProviderPurpose.SkillLearning, useFor)))
-            return Results.Conflict(new
-            {
-                error = "The updated provider would no longer support one of its current default purposes."
-            });
+            return Results.Conflict(new { error = $"{chooseAnother} before changing what it is used for." });
 
         var newOrder = await NormalizeProviderOrderAsync(scope, input.DisplayOrder, true, cancellationToken);
         const string moveSql = """
@@ -513,7 +531,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected as a default." });
             if (!providerPlugins.TryGet(reader.GetString(1), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(2) ? null : reader.GetString(2))))
-                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
+                return Results.Conflict(new { error = PurposeNotServed });
         }
         await using var command = new NpgsqlCommand("""
             INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @id)
@@ -590,7 +608,7 @@ internal static class FeatureEndpoints
             }
             if (!providerPlugins.TryGet(provider.Type, out var descriptor)
                 || !descriptor.Supports(purpose, provider.UseFor))
-                return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
+                return Results.Conflict(new { error = PurposeNotServed });
         }
         await using var command = new NpgsqlCommand(
             $"UPDATE provider_defaults SET {column}=@id, unavailable_default_roles=array_remove(unavailable_default_roles, @role) WHERE owner_user_id IS NULL",
@@ -602,6 +620,9 @@ internal static class FeatureEndpoints
         afterCommit?.Invoke();
         return Results.NoContent();
     }
+
+    private const string PurposeNotServed =
+        "This provider cannot hold that default: its type, or its Use for setting, does not include the purpose. Change Use for on the provider, or choose another provider.";
 
     private static (string Column, string Role) DefaultColumn(ProviderPurpose purpose) => purpose switch
     {
@@ -659,6 +680,7 @@ internal static class FeatureEndpoints
         ProviderAdapterCatalog providerAdapters,
         INativeProviderMetadata nativeStatuses,
         CurrentIdentity currentIdentity,
+        HttpContext httpContext,
         CancellationToken cancellationToken)
     {
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
@@ -690,10 +712,16 @@ internal static class FeatureEndpoints
                            exception, cancellationToken))
                 { }
             }
+            // A provider that just answered here need not wait for its outage's next scheduled attempt (up to 90 s):
+            // the prober checks now, so runs paused for it resume and the outage list agrees with this answer.
+            if (health.State == ProviderHealthState.Reachable)
+                httpContext.RequestServices.GetService<ProviderOutageTracker>()?.ProviderChanged(providerId);
             return Results.Ok(new
             {
                 providerId,
                 status = health.Status,
+                // Why it is not reachable, for Settings (ProviderHealthStatus.Detail); null otherwise.
+                detail = health.Detail,
                 metadata
             });
         }
@@ -986,7 +1014,7 @@ internal static class FeatureEndpoints
             if (!reader.GetBoolean(0)) return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
             if (!providerPlugins.TryGet(reader.GetString(2), out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat, ProviderUsage.FromStored(reader.IsDBNull(3) ? null : reader.GetString(3))))
-                return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+                return Results.Conflict(new { error = ProviderUsage.NotForConversations });
             providerModel = reader.GetString(1);
         }
         await using (var command = new NpgsqlCommand("""
@@ -1043,7 +1071,7 @@ internal static class FeatureEndpoints
             return Results.Conflict(new { error = "A disabled provider cannot be selected for a conversation." });
         if (!providerPlugins.TryGet(discoveredProvider.Type, out var descriptor)
             || !descriptor.Supports(ProviderPurpose.Chat, discoveredProvider.UseFor))
-            return Results.Conflict(new { error = "This provider does not support Harness chat orchestration." });
+            return Results.Conflict(new { error = ProviderUsage.NotForConversations });
         if (request.ReasoningEffort is not null
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
@@ -1333,7 +1361,8 @@ internal static class FeatureEndpoints
             );
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
-                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id
+                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id,
+                   (SELECT max(r.created_at) FROM runs r WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id)
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND (p.owner_user_id IS NULL OR p.owner_user_id=c.owner_user_id)
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             LEFT JOIN team_members t ON t.conversation_id = c.id
@@ -1359,10 +1388,58 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            conversations.Add(ReadConversationResponse(reader));
+            // The list alone carries the newest turn's time: the rail orders by it.
+            conversations.Add(ReadConversationResponse(reader) with { LastActivityAt = reader.IsDBNull(10) ? null : reader.GetDateTime(10) });
         }
 
         return Results.Ok(conversations);
+    }
+
+    internal const int MaxConversationSearchLength = 100;
+    internal const int MaxConversationSearchResults = 50;
+
+    internal sealed record ConversationSearchResult(
+        Guid Id, Guid AgentId, string AgentName, string Title, Guid? ProjectId, DateTime? LastActivityAt);
+
+    // GET /api/conversations/search?q=&limit=: the caller's conversations of every agent whose title contains the text
+    // (case-insensitive, the text taken literally), most recently active first. The same conversations the rails list:
+    // no cron-job conversations and no subagent children. Titles only: an account has at most a few thousand
+    // conversations, which the owner index reads directly; searching message text needs a text index of its own.
+    private static async Task<IResult> SearchConversationsAsync(
+        string? q, int? limit, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var text = q?.Trim() ?? string.Empty;
+        if (text.Length is 0 or > MaxConversationSearchLength || !TextBounds.IsPersistable(text))
+            return Results.BadRequest(new { error = $"q must contain 1 to {MaxConversationSearchLength} characters." });
+        if (limit is < 1 or > MaxConversationSearchResults)
+            return Results.BadRequest(new { error = $"limit must be between 1 and {MaxConversationSearchResults}." });
+        const string sql = """
+            SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, activity.last_activity_at
+            FROM conversations c
+            INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
+            LEFT JOIN LATERAL (
+                SELECT max(r.created_at) AS last_activity_at FROM runs r
+                WHERE r.conversation_id=c.id AND r.owner_user_id=c.owner_user_id) activity ON true
+            WHERE c.owner_user_id=@owner
+              AND c.title ILIKE '%' || @pattern || '%' ESCAPE '\'
+              AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
+              AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=c.id)
+            ORDER BY activity.last_activity_at DESC NULLS LAST, c.title, c.id
+            LIMIT @limit;
+            """;
+        var results = new List<ConversationSearchResult>();
+        await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, currentIdentity.User.Id, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        // LIKE wildcards in the text are matched as themselves.
+        command.Parameters.AddWithValue("pattern", text.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_"));
+        command.Parameters.AddWithValue("limit", limit ?? 20);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5)));
+        return Results.Ok(results);
     }
 
     private static async Task<IResult> DeleteAgentAsync(
@@ -2641,7 +2718,7 @@ internal static class FeatureEndpoints
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
             cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
-        if (AdmissionFailure(outcome.Status) is { } failure) return failure;
+        if (AdmissionFailure(outcome) is { } failure) return failure;
         return Results.Json(
             await ReadAdmittedTurnAsync(configuration, currentIdentity.User.Id, outcome, cancellationToken),
             statusCode: StatusCodes.Status202Accepted);
@@ -2661,22 +2738,27 @@ internal static class FeatureEndpoints
     }
 
     // The HTTP form of a refused turn admission, shared by turns, command turns and edited turns.
-    internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
+    internal static IResult? AdmissionFailure(ConversationTurnAdmissionOutcome outcome) => outcome.Status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
-        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
+        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(new
+        {
+            error = "This conversation no longer exists. It may have been deleted from another tab or device.",
+            code = "conversation_not_found"
+        }),
         ConversationTurnAdmissionStatus.ContentConflict => Results.Conflict(new
         {
-            error = "This request ID was already used with different turn content."
+            error = "An earlier attempt to send this message was already accepted with different text. Reload the conversation to see what was sent; delete this copy, or send the new text as a separate message.",
+            code = "request_content_conflict"
         }),
         ConversationTurnAdmissionStatus.AttachmentConflict => Results.Conflict(new
         {
             error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
         }),
-        ConversationTurnAdmissionStatus.ProviderDisabled => Results.Conflict(new { error = "The selected provider is disabled." }),
-        ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
+        // Names the provider, the cause and the fix (a disabled personal default keeps applying to new conversations).
+        ConversationTurnAdmissionStatus.ProviderDisabled or ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
         {
-            error = "The selected provider does not support Harness chat orchestration."
+            error = outcome.RefusedProvider!.OwnerMessage(outcome.Status)
         }),
         ConversationTurnAdmissionStatus.Busy => Results.Conflict(new
         {
@@ -2700,12 +2782,13 @@ internal static class FeatureEndpoints
         }),
         ConversationTurnAdmissionStatus.StaleQuestion => Results.Conflict(new
         {
-            error = "This question is no longer pending. Review the queued answer before sending a new turn.",
+            error = "This question is no longer pending: it was already answered or dismissed.",
             code = "stale_question"
         }),
         ConversationTurnAdmissionStatus.RequestConflict => Results.Conflict(new
         {
-            error = "This request ID was already used for this conversation."
+            error = "This message was already sent to this conversation in another form. Reload the conversation to see it before sending it again.",
+            code = "request_conflict"
         }),
         ConversationTurnAdmissionStatus.SelectionChanged => Results.Conflict(new
         {
@@ -3034,9 +3117,10 @@ internal static class FeatureEndpoints
             existing.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            return Results.Conflict(new { error = "This run is already terminal and cannot be cancelled." });
+            return Results.Conflict(new { error = "This run has already finished, so there is nothing to stop.", code = "run_terminal" });
         }
 
+        await SubagentStore.MarkUserStoppedAsync(connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
         RunResponse response;
         await using (var existing = new NpgsqlCommand(existingSql, connection, transaction))
         {
@@ -3429,7 +3513,10 @@ internal static class FeatureEndpoints
     internal sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId,
-        Guid? ParentConversationId);
+        Guid? ParentConversationId,
+        // When the conversation's newest turn started; only GET /api/agents/{id}/conversations sets it (null there: no turn yet).
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        DateTime? LastActivityAt = null);
 
     /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(

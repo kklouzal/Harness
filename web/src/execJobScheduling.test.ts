@@ -80,7 +80,7 @@ test('acknowledged cancellation retains its valid receipt before malformed sched
   assert.equal(writes, 1)
   assert.equal(jobs[0].status, 'cancelled')
   assert.equal(jobs[0].scheduling, undefined)
-  assert.match(error ?? '', /Cancellation was acknowledged/)
+  assert.match(error ?? '', /cancellation was accepted.*do not cancel it again/)
 })
 
 test('actual settlement handler keeps its confirmed acknowledgment when canonical refresh fails and never replays the write', async () => {
@@ -100,7 +100,7 @@ test('actual settlement handler keeps its confirmed acknowledgment when canonica
   assert.equal(writes, 1)
   assert.equal(reads, 1)
   assert.match(notice, /Process settlement confirmed/)
-  assert.match(error, /confirmed.*Controlled refresh failure/)
+  assert.match(error, /confirmed stopped.*Controlled refresh failure/)
 })
 
 test('cancellation conflict reports canonical refresh failures and rejects a different job without repeating the write', async () => {
@@ -123,8 +123,8 @@ test('cancellation conflict reports canonical refresh failures and rejects a dif
     assert.equal(reads, 1)
     assert.equal(applied, false)
     assert.equal(busy, null)
-    assert.match(error, /already terminal.*canonical state refresh failed/)
-    assert.match(error, /cancellation was not repeated/)
+    assert.match(error, /had already ended.*final state could not be read/)
+    assert.match(error, /not cancelled a second time/)
     if (!wrongIdentity) assert.match(error, /Controlled refresh failure/)
   }
 })
@@ -146,7 +146,7 @@ test('successful canonical cancellation-conflict refresh clears the pending erro
   assert.equal(reads, 1)
   assert.equal(error, null)
   assert.equal(jobs[0], durable)
-  assert.match(notice, /durable state was refreshed/)
+  assert.match(notice, /already ended; its final state is shown/)
 })
 
 test('cancellation acknowledgment for a different job is not applied', async () => {
@@ -162,7 +162,7 @@ test('cancellation acknowledgment for a different job is not applied', async () 
   await cancelExecJob(queued)
   assert.equal(writes, 1)
   assert.equal(applied, false)
-  assert.match(error, /Cancellation was acknowledged.*metadata was invalid/)
+  assert.match(error, /cancellation was accepted.*reply about this job could not be read/)
 })
 
 test('late cancellation-conflict refresh failures do not modify the next conversation', async () => {

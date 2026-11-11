@@ -250,3 +250,20 @@ test('the catalog keeps only the most recently requested successful listing', as
   pending[4]!.resolve({ commands: 'none' })
   await assert.rejects(malformed, /invalid/)
 })
+
+test('Enter runs a command whose name or alias is typed in full; Tab still completes it', async () => {
+  const { slashCommandIsTyped, commandExecutionRequest } = await import('./slashCommands.ts')
+  const stop = { name: 'stop', description: 'Stop', argumentHint: null, source: 'builtin' as const, kind: 'control' as const, aliases: ['cancel'], path: null, mcp: null }
+  assert.equal(slashCommandIsTyped(stop, 'stop'), true)
+  assert.equal(slashCommandIsTyped(stop, 'cancel'), true)
+  assert.equal(slashCommandIsTyped(stop, 'sto'), false)
+  assert.equal(slashCommandIsTyped(undefined, 'stop'), false)
+  const view = slashMenuView(focused, '/stop', true, 2)
+  assert.deepEqual(slashMenuKey(view, 2, '/stop', key('Enter'), true), { handled: false })
+  assert.deepEqual(slashMenuKey(view, 2, '/stop', key('Tab'), true), { handled: true, action: null, complete: 0 })
+  // A prefix, or another option made active with the arrows, is completed first.
+  assert.deepEqual(slashMenuKey(view, 2, '/stop', key('Enter'), false), { handled: true, action: null, complete: 0 })
+  // A turn command continues the context chosen in the composer.
+  assert.deepEqual(commandExecutionRequest({ name: 'init', arguments: null }, 'r1'), { name: 'init', arguments: null, requestId: 'r1' })
+  assert.deepEqual(commandExecutionRequest({ name: 'init', arguments: null }, 'r1', 'run-9'), { name: 'init', arguments: null, requestId: 'r1', resumeRunId: 'run-9' })
+})

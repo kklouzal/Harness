@@ -323,7 +323,8 @@ internal sealed class WebFetchService : IDisposable
             document.ContentTruncated ? $"The converted text exceeded {MaximumContentChars} characters and was cut there." : null,
             document.LittleText ? "The page has little readable text without JavaScript; use playwright_page to read the rendered page." : null,
             content.Length == 0 ? "The page has no readable text." : null);
-        return ModelInputJson.Serialize(new
+        // No next_start means the last page; a null title or note is left out the same way.
+        return ModelInputJson.SerializeWithoutNulls(new
         {
             status = "succeeded",
             url = document.RequestedUrl,

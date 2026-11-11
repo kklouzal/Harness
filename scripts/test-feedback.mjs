@@ -291,6 +291,8 @@ try {
     assert.ok(await page.evaluate((ids) => ids.some((id) => document.getElementById(id)?.textContent === 'Describe your feedback.'), describedBy))
     assert.equal(await body.getAttribute('aria-invalid'), 'true')
     await dialog(page).getByText('Choose a category.').waitFor()
+    // Focus goes to the first control that needs an answer: the first category.
+    await page.waitForFunction(() => document.activeElement?.getAttribute('type') === 'radio' && document.activeElement.getAttribute('aria-invalid') === 'true')
     assert.equal(admin.server.requests.filter((request) => request.startsWith('POST')).length, 0)
   })
 
@@ -363,6 +365,7 @@ try {
   await check('sending posts the draft with its context and screenshots, then clears the draft', async () => {
     await dialog(page).getByRole('button', { name: 'Send feedback' }).click()
     await page.getByRole('dialog', { name: 'Thank you' }).waitFor()
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Close' && document.activeElement.closest('dialog') !== null)
     const sent = admin.server.items[0]
     assert.equal(sent.category, 'bug')
     assert.equal(sent.body, 'The send button hides behind the keyboard on phones.')
@@ -422,6 +425,28 @@ try {
     assert.equal(await images.count(), 3)
     await images.first().evaluate((image) => image.decode())
     assert.equal(await images.first().evaluate((image) => image.naturalWidth), 64)
+    // A small image's size is given in kB, never as "0.00 MB".
+    const sizes = await page.locator('.feedback-gallery small').allTextContents()
+    assert.match(sizes[0], /^64 × 32 · \d+ kB$/)
+    assert.ok(sizes.every((text) => !text.includes('0.00 MB')), sizes.join(' | '))
+    // The diagnostic details read as the dialog named them when they were sent, not as stored field names.
+    await page.locator('.feedback-context-view summary').click()
+    assert.deepEqual(await page.locator('.feedback-context-view dt').allTextContents(), ['Page', 'Browser', 'Window', 'Time', 'Theme'])
+    assert.equal(await page.locator('.feedback-context-view dd').nth(2).textContent(), '1400 × 900 at 1× pixel ratio')
+  })
+
+  await check('feedback sent while Account → Feedback is open appears in its list without a refresh', async () => {
+    const rows = page.locator('.feedback-list > li')
+    const before = await rows.count()
+    await page.getByRole('region', { name: 'Your feedback' }).getByRole('button', { name: 'Send feedback' }).click()
+    await dialog(page).getByRole('radio', { name: /Other/ }).check()
+    await dialog(page).getByLabel('Your feedback').fill('A second note, sent from the Account page.')
+    await dialog(page).getByRole('button', { name: 'Send feedback' }).click()
+    await page.getByRole('dialog', { name: 'Thank you' }).getByRole('button', { name: 'Close', exact: true }).click()
+    await page.getByRole('button', { name: /Other · .*Received A second note, sent from the Account page\./ }).waitFor()
+    assert.equal(await rows.count(), before + 1)
+    // Later checks count what awaits review from the first submission on.
+    admin.server.items.splice(admin.server.items.findIndex((item) => item.body.startsWith('A second note')), 1)
   })
 
   await check('Settings → Feedback has a tab per review state with the awaiting-review badge, and opens the curator’s triage', async () => {
@@ -455,6 +480,10 @@ try {
     await page.waitForFunction(() => document.querySelectorAll('.feedback-table tbody tr').length === 1)
     await table.getByRole('button', { name: /The send button hides/ }).click()
     const review = page.getByRole('region', { name: /^Bug from Fixture user/ })
+    // The review opens below the list: it takes focus and comes into view, so opening a submission visibly does something.
+    await review.waitFor()
+    await page.waitForFunction(() => document.activeElement?.classList.contains('feedback-review'))
+    await page.waitForFunction(() => { const box = document.querySelector('.feedback-review').getBoundingClientRect(); return box.top >= 0 && box.top < window.innerHeight - 200 })
     const thread = review.getByRole('list', { name: 'Review thread' })
     await thread.getByText('Curator triage').waitFor()
     await thread.getByText('Actionable', { exact: true }).waitFor()

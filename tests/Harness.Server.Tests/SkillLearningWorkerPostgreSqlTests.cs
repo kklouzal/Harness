@@ -643,6 +643,114 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         }
     }
 
+    // Without a usable learning provider nothing is frozen and nothing fails: evidence and queued history wait,
+    // the status says how much history is queued, and learning starts by itself once a provider is selected.
+    [PostgreSqlFact]
+    public async Task LearningWaitsForAUsableProviderInsteadOfFailing()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-no-provider-{Guid.NewGuid():N}", "Skill no provider test");
+        var owner = await TestDatabase.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill waiting','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill waiting');
+                INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'user','Inspect the archive before unpacking it');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct));
+            var plugin = new ScriptedPlugin(provider.Type, (_, _) => Discovery());
+            ProviderConfig? selected = null;
+            var activity = new SkillProviderActivity();
+            // Removed after selection chose the job, before the job's own read of the provider.
+            var removedAfterSelection = false;
+            var reads = 0;
+            using var worker = new SkillLearningWorker(store, catalog,
+                new SwitchableRegistry(() => removedAfterSelection && reads++ > 0 ? null : selected), new ProviderAdapterCatalog([plugin]),
+                new DatabaseInitializationReadiness(), new ServerRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+            async Task<long> JobsAsync()
+            {
+                await using var count = new NpgsqlCommand("SELECT count(*) FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
+                count.Parameters.AddWithValue("conversation", conversation);
+                return (long)(await count.ExecuteScalarAsync(ct))!;
+            }
+
+            Assert.False(await worker.ProcessOneAsync(ct));
+            Assert.Equal(0, await JobsAsync());
+            var waiting = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal((0L, 0L, 1L), (waiting.Pending, waiting.Failed, waiting.Waiting));
+            Assert.Null(waiting.LastFailure);
+
+            // A disabled provider is as unusable as none.
+            selected = provider with { Enabled = false };
+            Assert.False(await worker.ProcessOneAsync(ct));
+            Assert.Equal(0, await JobsAsync());
+
+            // Selected: the queued history is frozen (foreground pressure defers its generation here).
+            selected = provider;
+            using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
+            Assert.Equal(1, await JobsAsync());
+            // In progress and waiting are disjoint.
+            var frozen = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal((1L, 0L), (frozen.Pending, frozen.Waiting));
+
+            // Removed again while that job waits: it stays pending, uncharged, and runs when a provider returns.
+            selected = null;
+            await using (var ready = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()", connection)) await ready.ExecuteNonQueryAsync(ct);
+            Assert.False(await worker.ProcessOneAsync(ct));
+            var held = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal((1L, 0L, 0L), (held.Pending, held.Failed, held.Calls));
+            selected = provider; removedAfterSelection = true;
+            Assert.True(await worker.ProcessOneAsync(ct));
+            var raced = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal((1L, 0L, 0L), (raced.Pending, raced.Failed, raced.Calls));
+            Assert.Null(raced.LastFailure);
+            removedAfterSelection = false;
+            await using (var ready = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()", connection)) await ready.ExecuteNonQueryAsync(ct);
+            Assert.True(await worker.ProcessOneAsync(ct));
+            Assert.Equal(1, plugin.Calls);
+            var done = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal((0L, 1L, 0L), (done.Pending, done.Completed, done.Failed));
+
+            // Read to its end: nothing waits until the conversation gains new evidence.
+            Assert.Equal(0, done.Waiting);
+            await using (var later = new NpgsqlCommand("INSERT INTO messages(id,owner_user_id,conversation_id,role,content) VALUES(gen_random_uuid(),@owner,@conversation,'user','Now compare the checksums')", connection))
+            {
+                later.Parameters.AddWithValue("owner", owner.Id); later.Parameters.AddWithValue("conversation", conversation);
+                await later.ExecuteNonQueryAsync(ct);
+            }
+            Assert.Equal(1, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
+            // Disabled, the worker visits nothing, so nothing is waiting to be read; Shadow again, it waits again.
+            await catalog.SetModeAsync(owner.Id, SkillMode.Disabled, ct);
+            Assert.Equal(0, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            Assert.Equal(1, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private sealed class SwitchableRegistry(Func<ProviderConfig?> learning) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult(learning());
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult(learning());
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult(learning());
+        public Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+        public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+        public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult(learning());
+    }
+
     // While TensorFold reports load, learning defers like foreground pressure does:
     // no call receipt, no consumed attempt, rechecked after the gate's delay.
     [PostgreSqlFact]

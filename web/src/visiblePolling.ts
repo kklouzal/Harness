@@ -24,7 +24,7 @@ export function pollWhileVisible(
   nextDelay: () => number,
   signal: AbortSignal,
   environment: PollingEnvironment = browserEnvironment(),
-): void {
+): { reschedule(): void } {
   let timer: number | null = null
   let running = false
   const schedule = () => {
@@ -52,7 +52,15 @@ export function pollWhileVisible(
     if (timer !== null) environment.clearTimeout(timer)
     timer = null
   }
-  if (signal.aborted) return
+  // Rearms the waiting timer with a fresh nextDelay(): for a caller whose own action (not a poll) changed how soon the
+  // next read is wanted. A read in flight reschedules itself when it ends; a hidden or stopped poll stays as it is.
+  const reschedule = () => {
+    if (signal.aborted || running || timer === null) return
+    environment.clearTimeout(timer)
+    timer = null
+    schedule()
+  }
+  if (signal.aborted) return { reschedule }
   environment.document.addEventListener('visibilitychange', visibilityChanged)
   signal.addEventListener('abort', () => {
     environment.document.removeEventListener('visibilitychange', visibilityChanged)
@@ -60,6 +68,7 @@ export function pollWhileVisible(
     timer = null
   }, { once: true })
   if (!environment.document.hidden) void run()
+  return { reschedule }
 }
 
 /**

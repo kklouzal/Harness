@@ -94,9 +94,18 @@ internal enum ProviderHealthState
     Unverified
 }
 
+/// <param name="Detail">
+/// Why the provider is not reachable, for an Administrator reading Settings: one line of at most
+/// <see cref="MaxDetailLength"/> characters built from fixed wording, the provider's kind and an HTTP status, never from
+/// request text, a response body or a credential. Null when reachable or when there is no reason to give. It is
+/// volatile operator state: never part of a snapshot, fingerprint or anything a model reads.
+/// </param>
 internal sealed record ProviderHealthStatus(
-    [property: JsonIgnore] ProviderHealthState State)
+    [property: JsonIgnore] ProviderHealthState State,
+    [property: JsonIgnore] string? Detail = null)
 {
+    internal const int MaxDetailLength = 500;
+
     public string Status => State switch
     {
         ProviderHealthState.Reachable => "reachable",
@@ -157,7 +166,9 @@ internal static class ProviderResultContract
 
     internal static ProviderHealthStatus Validate(ProviderHealthStatus? status)
     {
-        if (status is null || !Enum.IsDefined(status.State))
+        if (status is null || !Enum.IsDefined(status.State)
+            || status.Detail is { } detail && (detail.Length is 0 or > ProviderHealthStatus.MaxDetailLength
+                || detail.AsSpan().IndexOfAny('\r', '\n') >= 0 || !TextBounds.IsPersistable(detail)))
             throw new ProviderProtocolException("Provider returned invalid health metadata.");
         return status;
     }

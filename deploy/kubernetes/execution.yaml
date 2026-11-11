@@ -170,9 +170,11 @@ spec:
     - expression: >-
         object.spec.containers.all(c, !has(c.command) && !has(c.args) && !has(c.envFrom) && !has(c.volumeDevices)
           && !has(c.ports) && !has(c.lifecycle) && !has(c.restartPolicy)
-          && has(c.env) && c.env.all(e, (e.name in variables.identityEnv || (variables.signIn && e.name == 'HARNESS_RUNTIME_ROLE' && e.value == 'native-sign-in'))
+          && has(c.env) && c.env.all(e, (e.name in variables.identityEnv || (variables.signIn && e.name == 'HARNESS_RUNTIME_ROLE' && e.value == 'native-sign-in')
+              || (c.name == 'exec' && e.name == 'HARNESS_EXEC_TIME_ZONE' && has(e.value) && e.value.matches('^[A-Za-z0-9_+.-]+(/[A-Za-z0-9_+.-]+)*$') && size(e.value) <= 128
+                && !e.value.split('/').exists(s, s == '.' || s == '..')))
             && (!has(e.valueFrom) || (has(e.valueFrom.fieldRef) && e.valueFrom.fieldRef.fieldPath == 'metadata.uid'))))
-      message: Each container runs its image's own entry mode, with only its identity in its environment and no host port.
+      message: Each container runs its image's own entry mode, with only its identity (and, for commands, the instance's time zone name) in its environment and no host port.
     # What lets a worker run Claude sign-in. An owner Pod's cannot have it, by the rule above, and a sign-in Pod's cannot lack it.
     - expression: "!variables.signIn || variables.nativeContainer[0].env.exists(e, e.name == 'HARNESS_RUNTIME_ROLE')"
       message: A sign-in Pod's worker runs in the sign-in role.

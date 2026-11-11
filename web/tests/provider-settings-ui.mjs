@@ -1,0 +1,397 @@
+// Settings → providers and runtime, and Account → Providers, in the production App against a localhost fixture of the
+// routes they call. It contacts no provider and no real server: every check is about what the page shows and sends.
+import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { attentionPage } from '../../scripts/attention-test-fixture.mjs'
+import { authState, installSessionRoutes } from '../../scripts/session-test-fixture.mjs'
+import { webAppBuild } from '../../scripts/web-build-fixture.mjs'
+
+const root = fileURLToPath(new URL('../../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+
+const field = (key, label, kind, extra = {}) => ({ key, label, kind, required: false, helpText: null, minimum: null, maximum: null,
+  maximumLength: null, projectionName: null, options: null, ...extra })
+const baseUrl = field('baseUrl', 'Base URL', 'httpUrl', { required: true, helpText: 'The server address.', maximumLength: 2000, projectionName: 'baseUrl' })
+const useFor = field('useFor', 'Use for', 'choice', { projectionName: 'useFor', options: [
+  { value: 'conversations', label: 'Conversations' }, { value: 'embeddings', label: 'Embeddings' }, { value: 'both', label: 'Both' }] })
+const chatPurposes = ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'feedbackCuration']
+const plugins = [
+  { type: 'vllm', displayName: 'vLLM', capabilities: 1, capabilityNames: ['chat', 'health', 'modelCatalog'], supportedPurposes: [...chatPurposes, 'embedding'], configurationFields: [
+    baseUrl,
+    field('embeddingDimensions', 'Embedding dimensions', 'integer', { minimum: 1, maximum: 4096, projectionName: 'embeddingDimensions' }),
+    useFor,
+    field('thinkingKeyword', 'Thinking control override', 'string', { helpText: 'Optional override.', maximumLength: 64 }),
+    field('thinkingTopLevel', 'Send thinking override at request top level', 'boolean', { helpText: 'Otherwise sent in chat_template_kwargs.' }),
+    field('mediaLimitBytes', 'Media size limit (bytes)', 'integer', { minimum: 1, maximum: 1000 }),
+  ] },
+  { type: 'openai-speech-to-text', displayName: 'OpenAI-compatible speech to text', capabilities: 1, capabilityNames: ['health', 'speechToText'], supportedPurposes: ['speechToText'], configurationFields: [baseUrl] },
+  { type: 'openai-text-to-speech', displayName: 'OpenAI-compatible text to speech', capabilities: 1, capabilityNames: ['health', 'textToSpeech'], supportedPurposes: ['textToSpeech'], configurationFields: [baseUrl,
+    field('defaultVoice', 'Default voice', 'string', { required: true, maximumLength: 100 })] },
+  { type: 'codex', displayName: 'Codex', capabilities: 1, capabilityNames: ['chat', 'authentication', 'interactiveAuthentication', 'modelCatalog'], supportedPurposes: ['chat'], configurationFields: [] },
+]
+const id = (n) => `11111111-0000-4000-8000-${String(n).padStart(12, '0')}`
+const provider = (n, name, type, model, extra = {}) => ({ id: id(n), name, type, scope: 'instance', baseUrl: `http://192.168.1.50:${8000 + n}`, model,
+  requestTimeoutSeconds: 900, enabled: true, displayOrder: n, embeddingDimensions: null, configuration: { baseUrl: `http://192.168.1.50:${8000 + n}` }, useFor: null,
+  isDefaultChat: false, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
+  isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultMusicGeneration: false, isDefaultSoundEffectGeneration: false,
+  isDefaultReranking: false, isDefaultFeedbackCuration: false, leavesNetwork: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false,
+  credential: { configured: false, kind: 'none', username: null }, ...extra })
+const vllm = (n, name, extra = {}) => provider(n, name, 'vllm', 'qwen', { useFor: 'conversations', ...extra,
+  configuration: { baseUrl: `http://192.168.1.50:${8000 + n}`, useFor: 'conversations', thinkingTopLevel: false, ...extra.configuration } })
+
+const app = await webAppBuild('harness-provider-settings-')
+let server, browser
+const checks = [], failures = []
+try {
+  await app.build()
+  server = await preview({ configFile: false, root: root + '/web', build: { outDir: app.output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+
+  /** One isolated page with its own fixture state. */
+  async function open({ viewport = { width: 1440, height: 900 } } = {}) {
+    const context = await browser.newContext({ viewport })
+    const page = await context.newPage()
+    page.setDefaultTimeout(15000)
+    const state = {
+      errors: [], writes: [],
+      providers: [
+        vllm(1, 'Main chat', { isDefaultChat: true }),
+        vllm(2, 'Tuned chat', { configuration: { thinkingKeyword: 'enable_thinking' } }),
+        provider(3, 'Parakeet', 'openai-speech-to-text', 'parakeet', { isDefaultSpeechToText: true }),
+        provider(4, 'Whisper', 'openai-speech-to-text', 'whisper'),
+        provider(5, 'Kokoro', 'openai-text-to-speech', 'kokoro', { configuration: { baseUrl: 'http://192.168.1.50:8005', defaultVoice: 'af_heart' }, isDefaultTextToSpeech: true }),
+      ],
+      unavailableDefaultRoles: ['goal_ledger'],
+      status: { status: 'reachable', metadata: { capability: { status: 'available', contextMaximum: 131072 }, compatibility: { status: 'incompatible', detail: 'The chat template has no tool role.' } } },
+      settings: { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
+        archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false,
+        compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true,
+        deviceCaptureRetentionDays: 7, revision: 7 },
+      outages: [], windows: { [id(1)]: 131072, [id(2)]: 32768 },
+      configurations: [{ id: id(21), name: 'Codex main', model: 'gpt-codex', requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isPersonalDefaultChat: false }],
+    }
+    page.on('pageerror', (error) => state.errors.push(error.message))
+    const flags = { 'speech-to-text': 'isDefaultSpeechToText', 'text-to-speech': 'isDefaultTextToSpeech', 'goal-ledger': 'isDefaultGoalLedger', chat: 'isDefaultChat' }
+    await page.route('**/*', async (route) => {
+      const request = route.request(), url = new URL(request.url()), path = url.pathname, method = request.method()
+      if (url.origin !== origin) { state.errors.push('External request: ' + url.origin); return route.abort() }
+      if (!path.startsWith('/api/')) return route.continue()
+      const json = (value, status = 200) => route.fulfill({ status, json: value })
+      if (method !== 'GET') state.writes.push({ method, path, body: request.postData() ? request.postDataJSON() : null })
+      const role = /^\/api\/(?:admin\/)?providers\/default-([a-z-]+?)(?:\/([0-9a-f-]{36}))?$/.exec(path)
+      if (role && flags[role[1]] && method !== 'GET') {
+        for (const item of state.providers) item[flags[role[1]]] = method === 'PUT' && item.id === role[2]
+        state.unavailableDefaultRoles = state.unavailableDefaultRoles.filter((name) => name !== role[1].replaceAll('-', '_'))
+        return route.fulfill({ status: 204 })
+      }
+      if (path === '/api/providers' && method === 'POST') {
+        const body = request.postDataJSON()
+        if (body.type === 'codex') {
+          state.configurations.push({ id: id(22), name: body.name, model: body.model, requestTimeoutSeconds: body.requestTimeoutSeconds, enabled: true, displayOrder: 1, isPersonalDefaultChat: false })
+          return json({ id: id(22) }, 201)
+        }
+        const created = provider(9, body.name, body.type, body.model, { baseUrl: body.configuration.baseUrl, configuration: body.configuration, useFor: body.configuration.useFor ?? null })
+        state.providers.push(created)
+        return json(created, 201)
+      }
+      const single = /^\/api\/providers\/([0-9a-f-]{36})$/.exec(path)
+      if (single && method === 'PUT') {
+        const body = request.postDataJSON()
+        const configuration = state.configurations.find((item) => item.id === single[1])
+        if (configuration) Object.assign(configuration, { name: body.name, model: body.model, requestTimeoutSeconds: body.requestTimeoutSeconds, enabled: body.enabled })
+        return route.fulfill({ status: 204 })
+      }
+      if (path === '/api/admin/providers') return json({ providers: state.providers, unavailableDefaultRoles: state.unavailableDefaultRoles })
+      if (path === '/api/providers') return json(state.providers.map((item) => ({ ...item, baseUrl: null, configuration: {}, credential: undefined, isDefaultFeedbackCuration: undefined, leavesNetwork: undefined })))
+      if (path === '/api/provider-plugins') return json(plugins)
+      if (/^\/api\/providers\/[^/]+\/status$/.test(path)) {
+        const providerId = path.split('/')[3], window = state.windows[providerId]
+        return json({ providerId, ...state.status, ...(window ? { metadata: { ...state.status.metadata, capability: { status: 'available', contextMaximum: window } } } : {}) })
+      }
+      if (path === '/api/provider-outages') return json(state.outages)
+      if (path === '/api/settings') {
+        if (method === 'PUT') { const { expectedRevision, ...values } = request.postDataJSON(); state.settings = { ...state.settings, ...values, revision: expectedRevision + 1 } }
+        return json(state.settings)
+      }
+      if (path === '/api/settings/subagents') return json({ activeChildrenPerAgent: 4, creationsPerRun: 32, activationMinutes: 60, retirementMinutes: 60, waitTimeoutMinutes: 60,
+        maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 })
+      if (path === '/api/goal-ledger/status') return json({ mode: state.settings.goalLedgerMode, observes: true, activeForAll: false, canaryConversationCount: 0, canaryOwnerCount: 0,
+        providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null })
+      if (path === '/api/provider/status') return json({ provider: 'Main chat', model: 'qwen', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available',
+        compatibilityStatus: 'compatible', reservedCompletionTokens: state.settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' })
+      if (path === '/api/account/providers') return json({ kinds: [{ kind: 'codex', displayName: 'Codex',
+        status: { state: 'signed_in', accountType: 'chatgpt', displayIdentifier: 'owner@example.net', planType: 'pro', refreshFailed: false, verifiedAt: '2026-11-01T00:00:00Z' },
+        models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }], configurations: state.configurations }],
+        defaultChat: { personalProviderId: null, instanceDefault: { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' }, options: [] } })
+      if (path === '/api/rules') return json({ rules: [{ id: id(31), scope: 'project', projectId: id(41), agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'web_fetch', note: '',
+        enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], parser: { available: true, error: null }, knownTools: ['web_fetch'] })
+      if (path === '/api/projects') return json([{ id: id(41), name: 'Harness repo', state: 'ready' }])
+      if (path === '/api/health/live') return json({ status: 'live' })
+      if (path === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
+      if (path === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+      if (['/api/agents', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/conversations'].includes(path)) return json([])
+      if (path === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
+      if (path === '/api/notifications/state/v2') return json(attentionPage(url))
+      if (path === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
+      if (path === '/api/https') return json({ error: 'HTTPS is outside this fixture.' }, 503)
+      if (path === '/api/storage') return json({ error: 'Storage is outside this fixture.' }, 503)
+      if (path === '/api/skills/settings') return json({ mode: 'shadow' })
+      state.errors.push('Unexpected API request: ' + method + ' ' + path)
+      return json({ error: 'Unexpected fixture route' }, 404)
+    })
+    await installSessionRoutes(page, { auth: () => authState() })
+    await page.goto(origin)
+    currentPage = page
+    return { context, page, state }
+  }
+  let currentPage = null
+  const check = async (name, run) => {
+    try { await run(); checks.push(name) } catch (error) {
+      failures.push(`${name}: ${error.message}`)
+      // HARNESS_PROVIDER_SETTINGS_SCREENSHOTS=<dir> keeps the page a failed check left.
+      if (process.env.HARNESS_PROVIDER_SETTINGS_SCREENSHOTS && currentPage)
+        await currentPage.screenshot({ path: `${process.env.HARNESS_PROVIDER_SETTINGS_SCREENSHOTS}/failed-${failures.length}.png`, fullPage: true }).catch(() => {})
+    }
+  }
+  const openSettings = async (page) => {
+    await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+    await page.getByRole('heading', { name: 'Default providers' }).waitFor()
+  }
+  const railCard = (page, name) => page.locator('.provider-rail-card', { hasText: name })
+
+  {
+    const { context, page, state } = await open()
+    await openSettings(page)
+    await check('the provider rail names each type and every default role, speech included', async () => {
+      assert.deepEqual(await railCard(page, 'Parakeet').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible speech to text', 'Speech-to-text default'])
+      assert.deepEqual(await railCard(page, 'Kokoro').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible text to speech', 'Text-to-speech default'])
+      assert.deepEqual(await railCard(page, 'Main chat').locator('.provider-badges span').allTextContents(), ['vLLM', 'Chat default'])
+    })
+    await check('Default providers lists every role, offers only providers that can do it and changes a role in place', async () => {
+      const card = page.getByRole('region', { name: 'Default providers' })
+      assert.equal(await card.locator('.provider-roles-list li').count(), 13)
+      const speech = card.getByLabel('Speech to text', { exact: true })
+      assert.deepEqual(await speech.locator('option').allTextContents(), ['None', 'Parakeet · parakeet', 'Whisper · whisper'])
+      assert.equal(await speech.inputValue(), id(3))
+      await speech.selectOption(id(4))
+      await page.getByRole('status').filter({ hasText: 'Speech to text: Whisper.' }).waitFor()
+      assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/default-speech-to-text/${id(4)}`, body: null })
+      assert.deepEqual(await railCard(page, 'Whisper').locator('.provider-badges span').allTextContents(), ['OpenAI-compatible speech to text', 'Speech-to-text default'])
+      await card.getByLabel('Speech to text', { exact: true }).selectOption('')
+      await page.getByRole('status').filter({ hasText: 'Speech to text: no provider.' }).waitFor()
+      assert.deepEqual(state.writes.at(-1), { method: 'DELETE', path: '/api/providers/default-speech-to-text', body: null })
+      // The embedding default cannot be cleared, and no provider here can hold it: nothing to choose.
+      assert.equal(await card.getByLabel('Embeddings (memory search)', { exact: true }).isDisabled(), true)
+      // The instance Chat default goes through its administrative route.
+      await card.getByLabel('New conversations', { exact: true }).selectOption(id(2))
+      await page.getByRole('status').filter({ hasText: 'New conversations: Tuned chat.' }).waitFor()
+      assert.equal(state.writes.at(-1).path, `/api/admin/providers/default-chat/${id(2)}`)
+    })
+    await check('a role whose former provider is gone says so until one is chosen', async () => {
+      const card = page.getByRole('region', { name: 'Default providers' })
+      const warning = card.locator('#provider-role-goal-ledger-note')
+      assert.match(await warning.textContent(), /former provider is no longer available/)
+      await card.getByLabel('Goal observation', { exact: true }).selectOption(id(1))
+      await page.getByRole('status').filter({ hasText: 'Goal observation: Main chat.' }).waitFor()
+      assert.equal(await card.locator('#provider-role-goal-ledger-note').count(), 0)
+    })
+    await check('optional fields stay under Advanced settings until one is set, and an invalid one opens them', async () => {
+      await railCard(page, 'Main chat').locator('.provider-card-select').click()
+      const form = page.getByRole('form', { name: 'Edit provider' })
+      const advanced = form.locator('details.provider-advanced')
+      assert.equal(await advanced.evaluate((element) => element.open), false)
+      assert.match(await advanced.locator('summary').textContent(), /3 optional, none set/)
+      assert.equal(await form.getByLabel('Base URL').isVisible(), true)
+      assert.equal(await form.getByLabel('Use for').isVisible(), true)
+      assert.equal(await form.getByLabel('Thinking control override').isVisible(), false)
+      await advanced.locator('summary').click()
+      await form.getByLabel('Media size limit (bytes)').fill('5000')
+      await advanced.locator('summary').click()
+      assert.equal(await advanced.evaluate((element) => element.open), false)
+      await form.getByRole('button', { name: 'Save provider' }).click()
+      await form.locator('#provider-configuration-mediaLimitBytes-error').waitFor()
+      assert.equal(await advanced.evaluate((element) => element.open), true)
+      assert.equal(state.writes.some((write) => write.path === `/api/providers/${id(1)}`), false)
+      await form.getByRole('button', { name: 'Cancel', exact: true }).click()
+      // A provider that already uses an optional field opens with them shown.
+      await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
+      assert.equal(await page.locator('details.provider-advanced').evaluate((element) => element.open), true)
+      assert.match(await page.locator('details.provider-advanced summary').textContent(), /1 of 3 set/)
+      // The switch has its label beside it and its help beneath, not squeezed into one row.
+      const toggle = page.locator('.provider-boolean-field', { hasText: 'Send thinking override at request top level' })
+      assert.equal(await toggle.locator('label.provider-checkbox small').count(), 0)
+      assert.equal(await toggle.locator(':scope > small').textContent(), 'Otherwise sent in chat_template_kwargs.')
+    })
+    await check('live status is said in words with the reason a template is incompatible', async () => {
+      const status = page.locator('.provider-live-status')
+      await status.getByText('Reachable · context window 32,768 tokens · prompt template incompatible', { exact: true }).waitFor()
+      await status.getByText('The chat template has no tool role.', { exact: true }).waitFor()
+    })
+    await check('model discovery is offered only for a type that lists models', async () => {
+      assert.equal(await page.getByRole('button', { name: 'Discover models' }).count(), 1)
+      await railCard(page, 'Parakeet').locator('.provider-card-select').click()
+      await page.getByRole('form', { name: 'Edit provider' }).getByLabel('Model').waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Discover models' }).count(), 0)
+      await page.getByText('This type cannot list its models.', { exact: false }).waitFor()
+      // Removing a provider that serves no conversations does not promise to move conversations.
+      assert.equal(await page.getByText('Its conversations move to the chat default', { exact: false }).count(), 0)
+    })
+    await check('a provider just added stays open with its status and role buttons', async () => {
+      await page.getByRole('button', { name: /^Add provider/ }).click()
+      const form = page.getByRole('form', { name: 'Add provider' })
+      await form.getByLabel('Name', { exact: true }).fill('New speech')
+      // A conversation type starts at the 900 s timeout; a speech type at 120 s, unless a value was typed.
+      assert.equal(await form.locator('#provider-timeout').inputValue(), '900')
+      await form.getByLabel('Type').selectOption('openai-speech-to-text')
+      assert.equal(await form.locator('#provider-timeout').inputValue(), '120')
+      await form.getByLabel('Base URL').fill('http://192.168.1.50:9100')
+      await form.getByLabel('Model', { exact: true }).fill('parakeet-v3')
+      await form.getByRole('button', { name: 'Save provider' }).click()
+      await page.getByRole('status').filter({ hasText: 'Provider added.' }).waitFor()
+      await page.getByRole('heading', { name: 'New speech', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Set STT default', exact: true }).waitFor()
+      assert.equal(await page.getByRole('form', { name: 'Edit provider' }).getByLabel('Name', { exact: true }).inputValue(), 'New speech')
+      assert.equal(await railCard(page, 'New speech').getAttribute('class'), 'provider-rail-card selected')
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open()
+    await openSettings(page)
+    await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+    const save = page.getByRole('button', { name: 'Save runtime settings', exact: true })
+    // The subagent limits form on the same page has its own Discard changes.
+    const discard = save.locator('xpath=..').getByRole('button', { name: 'Discard changes', exact: true })
+    const days = page.locator('#settings-device-capture-retention-days')
+    await check('runtime settings save only a change, and Discard changes restores the saved values', async () => {
+      await days.waitFor()
+      assert.equal(await save.isDisabled(), true)
+      assert.equal(await discard.isDisabled(), true)
+      await page.locator('#settings-foreground-exec-seconds').fill('30')
+      assert.equal(await save.isDisabled(), false)
+      await discard.click()
+      await page.locator('#settings-foreground-exec-seconds').waitFor()
+      assert.equal(await page.locator('#settings-foreground-exec-seconds').inputValue(), '900')
+      assert.equal(await save.isDisabled(), true)
+      assert.equal(state.writes.length, 0)
+    })
+    await check('device capture retention is a runtime setting with its range', async () => {
+      assert.equal(await days.inputValue(), '7')
+      await days.fill('400')
+      await save.click()
+      await page.getByRole('alert').filter({ hasText: 'from 1 to 365' }).waitFor()
+      assert.equal(state.writes.length, 0)
+      await days.fill('30')
+      await save.click()
+      await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+      assert.equal(state.writes.at(-1).body.deviceCaptureRetentionDays, 30)
+      assert.equal(state.settings.deviceCaptureRetentionDays, 30)
+    })
+    await check('rules name a project scope instead of showing its ID', async () => {
+      await page.getByRole('button', { name: 'Rules Tool, shell and path deny rules', exact: true }).click()
+      await page.getByRole('heading', { name: /^Project: Harness repo/ }).waitFor()
+      await page.getByText('A Global rule applies to every account on this Harness.', { exact: false }).waitFor()
+      await page.getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('combobox', { name: 'Scope', exact: true }).selectOption('project')
+      assert.deepEqual(await page.getByRole('combobox', { name: 'Project', exact: true }).locator('option').allTextContents(), ['Choose a project', 'Harness repo'])
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open()
+    // The instance Chat default is "Tuned chat" (32,768 tokens); the shell's own status reports 131,072.
+    for (const item of state.providers) item.isDefaultChat = item.id === id(2)
+    state.outages = [{ providerId: id(4), providerName: 'Whisper', since: '2026-11-10T10:00:00Z', nextAttemptAt: '2026-11-10T10:01:30Z', failedAttempts: 3,
+      failure: 'Connection refused', pausedConversationIds: ['c1'] }]
+    await page.reload()
+    await openSettings(page)
+    await check('a provider that is down says so on its card and on its page', async () => {
+      await railCard(page, 'Whisper').locator('.status-chip', { hasText: 'not responding' }).waitFor()
+      assert.equal(await railCard(page, 'Parakeet').locator('.status-chip').textContent(), 'enabled')
+      await railCard(page, 'Whisper').locator('.provider-card-select').click()
+      const notice = page.locator('.provider-detail-card').getByRole('status').filter({ hasText: 'Not responding since' })
+      await notice.waitFor()
+      assert.match(await notice.textContent(), /Connection refused\. Work that needs\s+this provider is paused.*1 of your conversations is waiting/s)
+    })
+    await check('context headroom is checked against the instance Chat default, as the server does', async () => {
+      await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+      await page.getByText('of 32,768', { exact: false }).waitFor()
+      assert.equal(await page.locator('#settings-reserve-percentage').inputValue(), '12.5')
+      await page.locator('#settings-reserve-tokens').fill('40000')
+      await page.getByText('Context headroom must be less than the live context maximum of 32,768 tokens.', { exact: true }).waitFor()
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open()
+    await page.getByRole('banner').getByRole('button', { name: 'Account', exact: true }).click()
+    await page.getByRole('button', { name: /^Providers/ }).click()
+    const card = page.locator('.provider-auth-card')
+    await check('a native configuration can be edited: name, model, timeout and whether it is enabled', async () => {
+      const row = card.locator('.provider-list li', { hasText: 'Codex main' })
+      await row.getByText('GPT Codex · timeout 120 s', { exact: false }).waitFor()
+      await row.getByRole('button', { name: 'Edit Codex main', exact: true }).click()
+      const editor = card.getByRole('form', { name: 'Edit Codex main' })
+      await editor.getByLabel('Name', { exact: true }).fill('Codex deep')
+      await editor.locator('select').selectOption('gpt-mini')
+      await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('901')
+      assert.equal(await editor.getByRole('button', { name: 'Save configuration' }).isDisabled(), true)
+      await editor.getByLabel('Timeout (seconds)', { exact: true }).fill('600')
+      await editor.getByLabel('Enabled', { exact: true }).uncheck()
+      await editor.getByRole('button', { name: 'Save configuration' }).click()
+      await card.locator('.provider-list li', { hasText: 'Codex deep' }).getByText('gpt-mini · timeout 600 s · disabled', { exact: false }).waitFor()
+      assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/${id(21)}`, body: { name: 'Codex deep', type: 'codex', model: 'gpt-mini',
+        requestTimeoutSeconds: 600, enabled: false, displayOrder: 0, configuration: {} } })
+    })
+    await check('signing in comes before erasing the account on the card', async () => {
+      const order = await card.evaluate((element) => {
+        const position = (label) => [...element.querySelectorAll('button')].findIndex((button) => button.textContent.trim() === label)
+        return [position('Reconnect Codex'), position('Add configuration'), position('Erase account')]
+      })
+      assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], JSON.stringify(order))
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await check('the provider views fit a phone-width viewport without horizontal scrolling', async () => {
+      await page.locator('header button', { hasText: 'Chat' }).first().click()
+      await page.getByRole('menuitem', { name: 'Settings' }).or(page.getByRole('button', { name: 'Settings', exact: true })).last().click()
+      await page.getByRole('heading', { name: 'Default providers' }).waitFor()
+      const fits = () => page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)
+      assert.equal(await fits(), true)
+      // One picker per row, so a provider's name and model are readable.
+      const columns = await page.locator('.provider-roles-list li').evaluateAll((items) => new Set(items.map((item) => Math.round(item.getBoundingClientRect().left))).size)
+      assert.equal(columns, 1)
+      await page.getByRole('button', { name: 'Settings', exact: true }).last().click()
+      await railCard(page, 'Tuned chat').waitFor()
+      await railCard(page, 'Tuned chat').locator('.provider-card-select').click()
+      await page.getByRole('form', { name: 'Edit provider' }).waitFor()
+      assert.equal(await fits(), true)
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+} catch (error) {
+  failures.push(error.stack ?? String(error))
+} finally {
+  await browser?.close()
+  await server?.close()
+  await app.dispose()
+}
+for (const name of checks) console.log('ok - ' + name)
+for (const failure of failures) console.error('not ok - ' + failure)
+console.log(`${checks.length} passed, ${failures.length} failed`)
+if (failures.length > 0) process.exitCode = 1

@@ -5,12 +5,13 @@ import {
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
+  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 export type ProjectSettingsTab = 'general' | 'github' | 'storage' | 'project'
 
@@ -38,6 +39,8 @@ type CodingBarProps = {
   storage: ProjectStorageView | null
   /** Check now: re-probes the share. */
   checkStorage: () => void
+  /** Puts a request to the agent into the message box (kept after any text already there) and focuses it. */
+  prepareMessage: (text: string) => void
 }
 
 /**
@@ -47,7 +50,7 @@ type CodingBarProps = {
  */
 export const CodingBar = memo(function CodingBar({
   snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, stateError, retryState, project, upstream, pullRequest, pullRequestError, pullRequestAction,
-  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage,
+  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage, prepareMessage,
 }: CodingBarProps) {
   const offline = storage?.state === 'offline'
   const [issuesOpen, setIssuesOpen] = useState(false)
@@ -81,6 +84,13 @@ export const CodingBar = memo(function CodingBar({
           ]}
           value={mode.mode}
         />
+        {/* Bringing the base branch in is the agent's work (git_sync: it resolves conflicts in a turn); the bar only writes the request. */}
+        {git && git.behind > 0 && snapshot.worktreeState !== 'removed' && <button className="ghost-button sync-request" disabled={mode.mode === 'plan'}
+          onClick={() => prepareMessage(syncRequestText(snapshot.base))} type="button"
+          title={mode.mode === 'plan' ? `Plan mode changes no files: switch to Build to bring in ${snapshot.base}.`
+            : `Writes a request in the message box: the agent brings the latest ${snapshot.base} into this branch and resolves conflicts. Nothing is sent until you send it.`}>
+          <Icon name="refresh" /><span>Sync with {snapshot.base}</span>
+        </button>}
         <button className="ghost-button" disabled={offline} onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog"
           title={offline ? 'The plan file is on the share, which is offline.' : undefined}>
           <Icon name="file" /><span>Plan file</span>
@@ -204,7 +214,7 @@ export function CodingIssues({ violations, diagnostics, gitError, readError = nu
       key={diagnostic.id}>
       <strong>{diagnosticLabels[diagnostic.kind]}{diagnostic.occurrences > 1 ? ` · ${diagnostic.occurrences}×` : ''}</strong>
       <p>{diagnostic.message}</p>
-      <small>Last seen <time dateTime={diagnostic.lastSeenAt}>{new Date(diagnostic.lastSeenAt).toLocaleString()}</time></small>
+      <small>Last seen <time dateTime={diagnostic.lastSeenAt}>{formatDateTime(diagnostic.lastSeenAt)}</time></small>
     </li>)}
   </ul>
 }
@@ -272,14 +282,14 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
       <dl className="pr-facts">
         <div><dt>Branch on GitHub</dt><dd><code>{known.remoteBranch}</code></dd></div>
         {checks && <div><dt>Checks</dt><dd>{checks.detail}</dd></div>}
-        {known.pushedAt && <div><dt>Last push</dt><dd><time dateTime={known.pushedAt}>{new Date(known.pushedAt).toLocaleString()}</time>
+        {known.pushedAt && <div><dt>Last push</dt><dd><time dateTime={known.pushedAt}>{formatDateTime(known.pushedAt)}</time>
           {known.pushedCommit && <> · <code>{known.pushedCommit.slice(0, 10)}</code></>}</dd></div>}
       </dl>
       {known.state === 'open' && <p className="pr-note">{view.autoUpdatePullRequests
         ? 'Updated after each turn: every new turn commit is pushed and the summary refreshed.'
         : 'Automatic updates are off for this project; push new turns from here.'}</p>}
       {known.forcedAt && <p className="pr-note warning"><Icon name="warning" /> Force-updated <time dateTime={known.forcedAt}>
-        {new Date(known.forcedAt).toLocaleString()}</time>: this branch was rewritten (a rewind or sync), so Harness replaced it on GitHub
+        {formatDateTime(known.forcedAt)}</time>: this branch was rewritten (a rewind or sync), so Harness replaced it on GitHub
         with a lease. Reviewers see the new history.</p>}
       {known.pendingCommit && <p className="pr-note">A push of <code>{known.pendingCommit.slice(0, 10)}</code> is queued.</p>}
       {known.pushError && <p className="pr-note danger">Push failed: {known.pushError.message ?? known.pushError.code}</p>}

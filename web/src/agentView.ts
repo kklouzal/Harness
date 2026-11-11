@@ -43,3 +43,9 @@ export function agentDraftIsDirty(
   return saved.name !== draft.name || saved.systemPrompt !== draft.systemPrompt
     || saved.stepLimit !== draft.stepLimit
 }
+
+/** Whether another agent already has this name; names compare as the server stores them (trimmed), ignoring case. */
+export function agentNameTaken(agents: readonly { id: string; name: string }[], name: string, ownId: string | null): boolean {
+  const wanted = name.trim().toLowerCase()
+  return wanted !== '' && agents.some((agent) => agent.id !== ownId && agent.name.trim().toLowerCase() === wanted)
+}

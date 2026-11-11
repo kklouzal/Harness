@@ -1,13 +1,15 @@
 // Standalone view components in Chromium (development React, StrictMode) with
 // isolated HTTP fixtures. Never contacts a live service. Each check reports
 // separately so a regression run names every failed contract.
+// HARNESS_VIEWS_ONLY=<regex> runs only the scenarios whose name matches (while developing; not a gate), and
+// HARNESS_VIEWS_SCREENSHOTS=<dir> saves the states a scenario names with shot().
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
-import { fixtureRoutes } from './session-test-fixture.mjs'
+import { fixtureRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -68,7 +70,18 @@ function Injections() {
   const state = useContextInjections(fixture.conversationId, true, 'transcript', true)
   return h('p', null, state.error ?? state.injections.length + ' injections')
 }
+// Cron as the App hosts it: the view unmounts when the user goes to another workspace, and its agent can change.
+function CronHost() {
+  const [shown, setShown] = useState(true)
+  const [agent, setAgent] = useState(fixture.agent)
+  return h('div', null,
+    h('nav', { 'aria-label': 'Fixture shell' },
+      h('button', { type: 'button', onClick: () => setShown((value) => !value) }, shown ? 'Leave Cron' : 'Return to Cron'),
+      h('button', { type: 'button', onClick: () => setAgent((value) => value.id === fixture.agent.id ? fixture.otherAgent : fixture.agent) }, 'Switch agent')),
+    shown && h(CronJobsView, { administrator: true, agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }))
+}
 const views = {
+  'cron-host': () => h(CronHost),
   wiki: () => h(Wiki),
   channels: () => h(Channels),
   cron: () => h(CronJobsView, { administrator: fixture.administrator ?? true, agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
@@ -77,7 +90,7 @@ const views = {
   'skill-mode': () => h(SkillModeSettings),
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
-  'language-packs': () => h(LanguagePackSettings),
+  'language-packs': () => h(LanguagePackSettings, { agents: fixture.agents ?? [] }),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   'command-templates': () => h(CommandTemplateSettings),
   'mcp-resource-picker': () => h(ResourcePicker),
@@ -114,10 +127,32 @@ function hold() {
   return { promise, release: () => { held.delete(release); release() } }
 }
 
-async function scenario(name, view, fixture, routes, body, { fakeClock = false } = {}) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
+const only = process.env.HARNESS_VIEWS_ONLY ? new RegExp(process.env.HARNESS_VIEWS_ONLY) : null
+const screenshots = process.env.HARNESS_VIEWS_SCREENSHOTS || null
+// Event streams as fake sources the scenario drives (window.__streams.emit), as test-history-windows does.
+function fakeEventSources() {
+  const sources = []
+  window.EventSource = class extends EventTarget {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+    constructor(url) { super(); this.url = url; this.readyState = 1; sources.push(this); queueMicrotask(() => this.onopen?.(new Event('open'))) }
+    close() { this.readyState = 2 }
+  }
+  window.__streams = { emit(type, value) {
+    let delivered = 0
+    for (const source of sources) if (source.readyState === 1 && source.url.includes(`/conversations/${value.conversationId}/`)) {
+      source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) })); delivered++
+    }
+    return delivered
+  } }
+}
+
+async function scenario(name, view, fixture, routes, body, { fakeClock = false, viewport = { width: 1280, height: 900 }, eventStreams = false } = {}) {
+  if (only && !only.test(name)) return
+  const page = await browser.newPage({ viewport })
   page.setDefaultTimeout(10_000)
   if (fakeClock) await page.clock.install()
+  if (eventStreams) { await page.addInitScript(installFetchEventStreams); await page.addInitScript(fakeEventSources) }
+  const shot = async (label) => { if (screenshots) await page.screenshot({ path: `${screenshots}/${label}.png` }) }
   const problems = []
   page.on('pageerror', (error) => problems.push('page error: ' + error.message))
   page.on('console', (message) => {
@@ -153,7 +188,7 @@ async function scenario(name, view, fixture, routes, body, { fakeClock = false }
     try { await fn(); results.push({ check: `${name}: ${label}`, passed: true }) }
     catch (error) { results.push({ check: `${name}: ${label}`, passed: false, error: error.message.split('\n').slice(0, 8).join(' | ') }) }
   }
-  try { await body({ page, requests, check }) }
+  try { await body({ page, requests, check, shot }) }
   finally {
     await check('no page errors, React errors, or unexpected requests', () => assert.deepEqual(problems, []))
     for (const release of [...held]) release()
@@ -392,6 +427,19 @@ try {
       assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path.endsWith('/authentication')).length, 0)
     })
+    await check('a voice binding says what would leave the room silent, and can be started fresh', async () => {
+      // The fixture's provider is default for neither speech role.
+      await page.getByRole('status').filter({ hasText: 'No default speech-to-text or text-to-speech provider is set, so the agent cannot hear or answer in this voice channel. Choose them in Settings → Providers.' }).waitFor()
+      // Nobody can say /new in a call: the web offers it for a voice binding too.
+      await page.getByRole('button', { name: 'Start fresh conversation for Voice room', exact: true }).waitFor()
+      // The saved binding's details carry no heading card with the form's how-to, and no raw conversation ID.
+      assert.equal(await page.getByText('Fixture routing.', { exact: true }).count(), 0)
+      assert.equal(await page.getByText('conversation-1', { exact: true }).count(), 0)
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+      await page.getByText('Fixture routing.', { exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Edit binding', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
     await check('saved enabled status and edit state use the configured agent name', async () => {
       await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
       await edit()
@@ -423,15 +471,24 @@ try {
       await surface.getByRole('button', { name: 'Channel bindings', exact: true }).click()
       await page.getByLabel('Display name', { exact: true }).fill('Voice room')
     })
-    await check('switching to text clears the gate and omits its voice-only control and status', async () => {
+    await check('the requirement is one setting of a server channel: text shows it as mentioned-or-named and keeps it', async () => {
+      const addressed = page.getByRole('checkbox', { name: 'Only respond when mentioned or named', exact: true })
       await option.check()
       await page.getByLabel('Channel format', { exact: true }).selectOption('text')
       assert.equal(await option.count(), 0)
+      assert.equal(await addressed.isChecked(), true)
+      assert.match(await page.locator('#channel-binding-addressed-help').textContent(), /mentions the bot, replies to one of its messages, or contains the agent’s name \(“Fixture agent”\).*context with the next message/)
       await save()
       assert.equal(nameTriggerSaves.at(-1).channelMode, 'text')
-      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, true)
       assert.equal(nameTriggerSaves.at(-1).expectedRevision, 2)
       assert.equal(await page.getByText('Voice trigger', { exact: true }).count(), 0)
+      await page.getByText('Only messages that mention the bot or name Fixture agent', { exact: true }).waitFor()
+      await edit()
+      await addressed.uncheck()
+      await save()
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      await page.getByText('Every message from allowed users', { exact: true }).waitFor()
       await edit()
       assert.equal(await option.count(), 0)
       await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
@@ -848,7 +905,8 @@ try {
       const retyped = rapidSaves.at(-1)
       assert.equal(retyped.nativeConversationId, 'typed-text')
       assert.equal(Object.hasOwn(retyped, 'voiceCoalescing'), false)
-      assert.equal(Object.hasOwn(retyped, 'requireAgentName'), false)
+      // The name requirement is a server channel's setting in either format, so it is sent as the form showed it.
+      assert.equal(typeof retyped.requireAgentName, 'boolean')
       assert.equal(Object.hasOwn(retyped, 'channelMode'), false)
       assert.equal(retyped.projectId, null)
     })
@@ -1142,19 +1200,303 @@ try {
     })
   })
 
+  // A saved job's runs: when it runs next (in the viewer's time zone, named), a run on request, its transcript, and
+  // the states in which nothing will run (provider on hold, a one-shot already admitted).
+  const cronJob = (n, overrides = {}) => ({ id: `33333333-3333-4333-8333-33333333330${n}`, ownerUserId: 'fixture-user-id', agentId, prompt: `Scheduled prompt ${n}`,
+    intervalSeconds: 86_400, maxRunDurationSeconds: 3_600, isolated: false, oneShot: false, nextRunAt: '2026-10-02T16:00:00Z', pending: false, revision: 3,
+    createdAt: stamp, updatedAt: stamp, providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, lastRun: null,
+    conversationId: `44444444-4444-4444-8444-44444444440${n}`, held: null, oneShotAdmitted: false, ...overrides })
+  const cronRun = (status, overrides = {}) => ({ id: '55555555-5555-4555-8555-555555555501', status, createdAt: '2026-10-01T16:00:00Z', startedAt: '2026-10-01T16:00:02Z',
+    completedAt: status === 'succeeded' || status === 'failed' ? '2026-10-01T16:03:00Z' : null, error: status === 'failed' ? 'Provider call failed.' : null,
+    scheduledFor: '2026-10-01T16:00:00Z', cancellationRequestedAt: null, timedOutAt: null, ...overrides })
+  const cronRuns = { jobs: [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2), cronJob(3, { held: 'provider', lastRun: cronRun('failed') }),
+    cronJob(4, { oneShot: true, oneShotAdmitted: true, lastRun: cronRun('succeeded') })], posts: [] }
+  const cronConversation = cronRuns.jobs[0].conversationId
+  const cronRunId = cronRuns.jobs[0].lastRun.id
+  const cronSnapshot = { conversationId: cronConversation, agentId, messages: [
+    { id: '66666666-6666-4666-8666-666666666601', conversationId: cronConversation, runId: cronRunId, runSequence: 0, role: 'user', content: 'Scheduled prompt 1', createdAt: '2026-10-01T16:00:00Z' },
+    { id: '66666666-6666-4666-8666-666666666602', conversationId: cronConversation, runId: cronRunId, runSequence: 1, role: 'assistant', content: 'The nightly build is green.', createdAt: '2026-10-01T16:03:00Z' }],
+  runs: [{ id: cronRunId, ownerUserId: 'fixture-user', conversationId: cronConversation, status: 'succeeded', createdAt: '2026-10-01T16:00:00Z',
+    startedAt: '2026-10-01T16:00:02Z', completedAt: '2026-10-01T16:03:00Z', error: null, promptTokens: null, completionTokens: null, totalTokens: null,
+    cachedPromptTokens: null, cacheWritePromptTokens: null, providerId, providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }],
+  reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [] }
+  // A run that ended by asking the user (ask_user): the job conversation's pending question, which only Run history shows.
+  const cronQuestionTool = { id: '77777777-7777-4777-8777-777777777701', ownerUserId: 'fixture-user', agentId, conversationId: cronConversation, runId: cronRunId,
+    sequence: 1, runSequence: 1, providerCallId: 'call-ask', providerTurnId: null, providerToolName: 'ask_user', command: 'ask_user', status: 'succeeded',
+    stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: '2026-10-01T16:02:00Z', startedAt: '2026-10-01T16:02:00Z', completedAt: '2026-10-01T16:02:01Z',
+    question: { id: 'question-cron', prompt: 'The build is red. Open an issue?', allowMultiple: false, allowCustomResponse: false,
+      choices: [{ id: 'yes', label: 'Open an issue', description: null }, { id: 'no', label: 'Leave it', description: null }] } }
+  const cronQuestionSnapshot = { ...cronSnapshot, toolExecutions: [cronQuestionTool],
+    messages: [cronSnapshot.messages[0], { ...cronSnapshot.messages[1], runSequence: 2, content: 'The build is red. Open an issue?' }] }
+  const cronRunsRoutes = async (request, raw) => {
+    if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: cronRuns.jobs }
+    if (request.path === `/api/conversations/${cronConversation}/pending-question`) {
+      return { json: { question: cronRuns.question ?? null } }
+    }
+    if (request.method === 'DELETE' && request.path === `/api/conversations/${cronConversation}/pending-question/${cronQuestionTool.id}`) {
+      cronRuns.posts.push('dismissed'); cronRuns.question = null
+      return { status: 204, body: '' }
+    }
+    if (request.method === 'POST' && request.path === `/api/conversations/${cronConversation}/turns`) {
+      const body = raw.postDataJSON()
+      cronRuns.posts.push(body)
+      if (cronRuns.refuseAnswer) { cronRuns.refuseAnswer = false; return { status: 409, json: { error: 'The job is busy; try again.' } } }
+      cronRuns.question = null
+      return { status: 202, json: {} }
+    }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.method === 'POST' && request.path.endsWith('/run')) {
+      cronRuns.posts.push(request.path)
+      const job = cronRuns.jobs.find((item) => request.path.includes(item.id))
+      job.pending = true
+      return { status: 204, body: '' }
+    }
+    if (request.method === 'PUT' && request.path.startsWith('/api/cron-jobs/')) {
+      const body = raw.postDataJSON(), job = cronRuns.jobs.find((item) => request.path.endsWith(item.id))
+      cronRuns.posts.push(body)
+      Object.assign(job, { revision: job.revision + 1, ...(body.nextRunAt ? { nextRunAt: body.nextRunAt } : {}) })
+      return { json: job }
+    }
+    return null
+  }
+  await scenario('Cron job runs', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
+    async ({ page, check, shot }) => {
+      const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+      const row = (n) => rail.getByRole('button', { name: new RegExp(`Scheduled prompt ${n}`) })
+      const localTime = (value) => page.evaluate((instant) => new Date(instant).toLocaleString(undefined,
+        { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' }), value)
+      await check('each job says when it runs next, or why nothing will run', async () => {
+        await row(1).waitFor()
+        const lines = (n) => row(n).locator('small').allTextContents()
+        const next = await page.evaluate(() => new Date('2026-10-02T16:00:00Z').toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))
+        assert.deepEqual(await lines(1), ['Last run succeeded', `Every 1d · next ${next} · continuous`])
+        assert.deepEqual(await lines(2), ['Awaiting first run', `Every 1d · next ${next} · continuous`])
+        assert.deepEqual(await lines(3), ['On hold: provider unavailable', 'Every 1d · continuous'])
+        assert.deepEqual(await lines(4), ['Last run succeeded', 'One-shot · no further runs · continuous'])
+        // Nothing a row says is cut off.
+        assert.deepEqual(await rail.locator('.cron-job-row small').evaluateAll((items) => items.filter((item) => item.scrollWidth > item.clientWidth).map((item) => item.textContent)), [])
+        await shot('cron-desktop-list')
+      })
+      await check('the next run is shown in the browser\'s time zone with the zone named', async () => {
+        await row(1).click()
+        const meta = `Next run ${await localTime('2026-10-02T16:00:00Z')}`
+        await page.getByText(meta, { exact: true }).waitFor()
+        assert.match(meta, /\d{1,2}:\d{2}.* \S+$/)
+        await page.getByText(`Scheduled ${await localTime('2026-10-01T16:00:00Z')}`, { exact: true }).waitFor()
+        await shot('cron-desktop-editor')
+      })
+      await check('Run history shows the job\'s transcript read-only and returns to the schedule', async () => {
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        const banner = page.getByRole('region', { name: 'Run history' })
+        await banner.waitFor()
+        await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
+          .catch(async () => { throw new Error('no stream for the job conversation') })
+        const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
+        await transcript.getByText('The nightly build is green.').waitFor()
+        assert.match(await banner.textContent(), /Run history:\s*Scheduled prompt 1Finished/)
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        assert.equal(await page.locator('textarea').count(), 0)
+        await shot('cron-desktop-history')
+        // Keyboard: the banner takes the focus the opening button lost, and Back returns it to that button.
+        assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Run history')
+        await page.keyboard.press('Tab')
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Back to schedule')
+        await page.keyboard.press('Enter')
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Scheduled prompt 1')
+        await page.waitForFunction(() => document.activeElement?.id === 'cron-run-history')
+      })
+      await check('Run now requests one run, says so, and waits for it instead of offering another', async () => {
+        await page.getByRole('button', { name: 'Run now', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Run requested. It starts within a few seconds; the schedule is unchanged.' }).waitFor()
+        assert.deepEqual(cronRuns.posts, [`/api/cron-jobs/${cronRuns.jobs[0].id}/run`])
+        await page.getByText(/· one occurrence waiting$/).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        assert.match(await row(1).textContent(), /One run waiting/)
+      })
+      await check('a job that has not run offers Run now and no history; a changed next run is saved as an instant', async () => {
+        await row(2).click()
+        await page.getByText('This job has not run yet.', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run history', exact: true }).count(), 0)
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isEnabled(), true)
+        const field = page.getByLabel('Next run')
+        const shown = await page.evaluate(() => { const d = new Date('2026-10-02T16:00:00Z'); const p = (n) => String(n).padStart(2, '0')
+          return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}` })
+        assert.equal(await field.inputValue(), shown)
+        await field.fill('2020-01-01T09:00')
+        await page.getByText('Next run must be in the future.', { exact: true }).waitFor()
+        const next = await page.evaluate(() => { const d = new Date(Date.now() + 3 * 86_400_000); d.setHours(9, 0, 0, 0); const p = (n) => String(n).padStart(2, '0')
+          return { local: `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T09:00`, instant: d.toISOString() } })
+        await field.fill(next.local)
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.equal(cronRuns.posts[0].nextRunAt, next.instant)
+        await page.getByText(`Next run ${await localTime(next.instant)}`, { exact: true }).waitFor()
+      })
+      await check('an unchanged next run is not sent, so an edit keeps the schedule', async () => {
+        cronRuns.posts.length = 0
+        await page.locator('#cron-prompt').fill('Scheduled prompt 2, revised')
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.equal('nextRunAt' in cronRuns.posts[0], false)
+      })
+      await check('a question the job asked is answered from its run history, and a refused answer can be sent again', async () => {
+        cronRuns.question = cronQuestionTool
+        cronRuns.posts.length = 0
+        await row(1).click()
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        await page.getByRole('region', { name: 'Run history' }).waitFor()
+        await page.waitForFunction((snapshot) => window.__streams.emit('conversation-state', snapshot) === 1, cronQuestionSnapshot)
+        const transcript = page.getByRole('region', { name: 'Scheduled job transcript' })
+        const card = transcript.getByRole('article', { name: 'Assistant question' })
+        const choice = card.getByRole('radio', { name: /Open an issue/ })
+        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
+        await shot('cron-desktop-question')
+        cronRuns.refuseAnswer = true
+        await choice.check()
+        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
+        await page.getByRole('alert').filter({ hasText: 'The job is busy; try again.' }).waitFor()
+        await card.getByRole('status').filter({ hasText: 'Awaiting your response' }).waitFor()
+        await choice.check()
+        await card.getByRole('button', { name: 'Submit response', exact: true }).click()
+        await card.getByRole('status').filter({ hasText: 'Response queued' }).waitFor()
+        assert.equal(cronRuns.posts.length, 2)
+        assert.deepEqual([cronRuns.posts[1].answerToQuestionId, typeof cronRuns.posts[1].requestId, cronRuns.posts[1].content.includes('Open an issue')],
+          [cronQuestionTool.id, 'string', true])
+        assert.notEqual(cronRuns.posts[0].requestId, cronRuns.posts[1].requestId)
+        assert.equal(await page.getByRole('alert').count(), 0)
+        await page.getByRole('button', { name: 'Back to schedule', exact: true }).click()
+      })
+      await check('a job on hold says why and cannot be run; an admitted one-shot has no next run', async () => {
+        await row(3).click()
+        await page.getByText(/^On hold until its provider is available · scheduled /).waitFor()
+        assert.deepEqual(await rail.locator('.cron-job-row[aria-current="true"] strong').allTextContents(), ['Scheduled prompt 3'])
+        const run = page.getByRole('button', { name: 'Run now', exact: true })
+        assert.equal(await run.isDisabled(), true)
+        assert.match(await run.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /provider is disabled or no longer used for chat/)
+        await shot('cron-desktop-held')
+        await row(4).click()
+        await page.getByText('No further runs: this one-shot job is removed once its work settles', { exact: true }).waitFor()
+        assert.equal(await page.getByRole('button', { name: 'Run now', exact: true }).isDisabled(), true)
+        assert.equal(await page.getByLabel('Next run').isDisabled(), true)
+      })
+    }, { eventStreams: true })
+  // Unsaved edits: a switch inside the view asks first; leaving the view or the agent keeps the draft for the return.
+  const otherAgentId = '11111111-1111-4111-8111-111111111112'
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(2)]
+  await scenario('Cron unsaved edits', 'cron-host', { agent: { id: agentId, name: 'Fixture agent' }, otherAgent: { id: otherAgentId, name: 'Other agent' },
+    providers: [provider], providerPlugins: [providerPlugin] }, async (request, raw) => request.path === `/api/agents/${otherAgentId}/cron-jobs` ? { json: [] } : cronRunsRoutes(request, raw),
+    async ({ page, check }) => {
+      const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+      const row = (n) => rail.getByRole('button', { name: new RegExp(`Scheduled prompt ${n}`) })
+      const dialog = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      const kept = page.getByRole('status').filter({ hasText: 'Your unsaved changes were kept while you were away.' })
+      await check('choosing another job or Add cron job with unsaved edits asks first; Keep editing changes nothing', async () => {
+        await row(1).click()
+        await row(2).click()
+        assert.equal(await dialog.count(), 0, 'a clean editor switches at once')
+        await page.locator('#cron-prompt').fill('Half-written change')
+        await row(1).click()
+        await dialog.waitFor()
+        await dialog.getByRole('button', { name: 'Keep editing', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Half-written change')
+        assert.equal(await row(2).getAttribute('aria-current'), 'true')
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        await dialog.waitFor()
+        await page.keyboard.press('Escape')
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Half-written change')
+        await row(1).click()
+        await dialog.getByRole('button', { name: 'Discard', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Scheduled prompt 1')
+      })
+      await check('an unsaved edit survives leaving the Cron view and returns with a notice', async () => {
+        await page.locator('#cron-prompt').fill('Edited before leaving')
+        await page.getByLabel('Days').first().fill('2')
+        await page.getByRole('button', { name: 'Leave Cron', exact: true }).click()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        await page.getByRole('button', { name: 'Return to Cron', exact: true }).click()
+        await kept.waitFor()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'Edited before leaving')
+        assert.equal(await page.getByLabel('Days').first().inputValue(), '2')
+        assert.equal(await row(1).getAttribute('aria-current'), 'true')
+        // It is still an unsaved draft: switching away asks, and saving sends it against the revision it was based on.
+        await row(2).click()
+        await dialog.getByRole('button', { name: 'Keep editing', exact: true }).click()
+        await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+        cronRuns.posts.length = 0
+        await page.getByRole('button', { name: 'Save job', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Scheduled job updated.' }).waitFor()
+        assert.deepEqual([cronRuns.posts[0].prompt, cronRuns.posts[0].intervalSeconds, cronRuns.posts[0].expectedRevision], ['Edited before leaving', 172_800, 3])
+        await row(2).click()
+        assert.equal(await dialog.count(), 0, 'a saved editor is clean again')
+      })
+      await check('a new job\'s draft survives a change of agent and is not offered to the other agent', async () => {
+        await page.getByRole('button', { name: /Add cron job/ }).click()
+        await page.locator('#cron-prompt').fill('A new job, not saved yet')
+        await page.getByRole('button', { name: 'Switch agent', exact: true }).click()
+        await page.getByText('No cron jobs yet.', { exact: true }).waitFor()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+        await page.getByRole('button', { name: 'Switch agent', exact: true }).click()
+        await kept.waitFor()
+        assert.equal(await page.locator('#cron-prompt').inputValue(), 'A new job, not saved yet')
+        assert.match(await page.getByRole('heading', { name: 'Add cron job' }).textContent(), /Add cron job/)
+      })
+      await check('an edit whose job changed meanwhile is not restored over the newer job, and says so', async () => {
+        await row(1).click()
+        await page.getByRole('dialog', { name: 'Discard unsaved changes?' }).getByRole('button', { name: 'Discard', exact: true }).click()
+        await page.locator('#cron-prompt').fill('Based on an old revision')
+        await page.getByRole('button', { name: 'Leave Cron', exact: true }).click()
+        cronRuns.jobs[0].revision += 1
+        await page.getByRole('button', { name: 'Return to Cron', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'This job changed while you were away, so your unsaved edits to it were not restored.' }).waitFor()
+        assert.equal(await page.locator('#cron-prompt').count(), 0)
+      })
+    })
+  cronRuns.jobs = [cronJob(1, { lastRun: cronRun('succeeded') }), cronJob(3, { held: 'provider', lastRun: cronRun('failed') })]
+  await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
+    async ({ page, check, shot }) => {
+      await check('the editor, its run controls and the run history fit a phone without sideways scrolling', async () => {
+        // A phone shows one pane: with no job chosen it is the job list, and choosing a job shows the editor.
+        const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+        await rail.getByRole('button', { name: /Scheduled prompt 1/ }).waitFor()
+        await shot('cron-phone-list')
+        await rail.getByRole('button', { name: /Scheduled prompt 1/ }).click()
+        await page.getByRole('button', { name: 'Run now', exact: true }).scrollIntoViewIfNeeded()
+        await shot('cron-phone-editor')
+        const overflow = () => page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
+        assert.equal(await overflow(), 0)
+        await page.getByRole('button', { name: 'Run history', exact: true }).click()
+        await page.getByRole('region', { name: 'Run history' }).waitFor()
+        await page.waitForFunction((conversationId) => window.__streams.emit('conversation-state', conversationId) === 1, cronSnapshot)
+        await page.getByText('The nightly build is green.').waitFor()
+        await shot('cron-phone-history')
+        assert.equal(await overflow(), 0)
+      })
+    }, { eventStreams: true, viewport: { width: 390, height: 844 } })
+
   const sourceId = '77777777-7777-4777-8777-777777777777'
   await scenario('Memory index panel', 'memory-index', { agentId }, (request) => request.path === `/api/agents/${agentId}/memory-index`
     ? { json: { pending: 0, running: 0, retrying: 0, quarantined: 1, maxAttempts: 8, failures: [{ sourceMessageId: sourceId, attempts: 1,
       historicalAttempts: 1, failureKind: 'permanent', errorCode: 'invalid_input', error: 'Fixture extraction failed', updatedAt: stamp }] } } : null,
   async ({ page, check }) => {
-    await page.locator('summary').click()
     await check('the refresh button name is its visible text', async () => {
       const button = page.getByRole('button', { name: /Refresh/ })
       assert.equal(await accessibleName(button), (await button.textContent()).trim())
     })
-    await check('single attempts are singular', async () => {
+    await check('a failure is worded, a single attempt is singular, and an unnamed source falls back to its id', async () => {
       await page.getByText(/Fixture extraction failed/).waitFor()
-      assert.match(await page.getByText(/Fixture extraction failed/).textContent(), /1 classified attempt; 1 historical attempt\)/)
+      assert.equal((await page.getByText(/Fixture extraction failed/).textContent()).trim(),
+        'the message could not be prepared for embedding: Fixture extraction failed 1 failed attempt.')
+      await page.getByRole('list', { name: 'Messages that need attention' }).getByText(sourceId).waitFor()
+    })
+    await check('Select all selects every listed message and enables the retry', async () => {
+      const retry = page.getByRole('button', { name: /^Retry selected/ })
+      assert.equal(await retry.isDisabled(), true)
+      await page.getByRole('checkbox', { name: 'Select all 1 shown' }).check()
+      assert.equal(await page.getByRole('list', { name: 'Messages that need attention' }).getByRole('checkbox').isChecked(), true)
+      assert.equal((await retry.textContent()).trim(), 'Retry selected (1)')
+      assert.equal(await retry.isEnabled(), true)
     })
   })
 
@@ -1185,7 +1527,7 @@ try {
     page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })
     await page.getByText('Fixture procedure', { exact: true }).waitFor()
     await check('a mining failure code is described in words with the code kept available', async () => {
-      await page.getByText('Last mining failure: The learning provider returned a response that did not match the required format. Stage: review.', { exact: true }).waitFor()
+      await page.getByText('Last failure: The learning provider returned a response that did not match the required format. It happened while reviewing the procedure.', { exact: true }).waitFor()
       await page.getByText('Diagnostic code', { exact: true }).click()
       await page.getByText('invalid_response:invalid_schema; stage=review; path=$; reason=missing_field', { exact: true }).waitFor()
     })
@@ -1209,8 +1551,8 @@ try {
       skillState.mineResponse = 1
       await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm mining', exact: true }).click()
-      await page.getByText('1 conversation scope queued for mining. Refresh to check progress.', { exact: true }).waitFor()
-      await page.getByText(/Usage unavailable for 1 call\./).waitFor()
+      await page.getByText('1 past conversation queued for mining. Progress shows below.', { exact: true }).waitFor()
+      await page.getByText('1 provider call · usage not reported for 1 call', { exact: true }).waitFor()
     })
     await check('deletion confirms inline: focus stays, the warning is announced, and double-click, Escape and Cancel never delete', async () => {
       const remove = page.getByRole('button', { name: 'Delete Fixture procedure', exact: true })
@@ -1230,22 +1572,22 @@ try {
       assert.deepEqual(dialogs, [])
     })
     await check('skill actions are named for their skill and keep the visible text first', async () => {
-      for (const name of ['Delete Fixture procedure', 'Retire Fixture procedure']) {
+      for (const name of ['Read Fixture procedure', 'Delete Fixture procedure', 'Retire Fixture procedure']) {
         const button = page.getByRole('button', { name, exact: true })
         assert.equal(await button.count(), 1)
         assert.ok(name.startsWith((await button.textContent()).trim()))
       }
     })
     await check('an open skill can be hidden without another read', async () => {
-      await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+      await page.getByRole('button', { name: 'Read Fixture procedure', exact: true }).click()
       await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).waitFor()
-      await page.getByText(/validation: evidence reviewed\./).waitFor()
+      await page.getByText(/Checked against the conversations it was learned from/).waitFor()
       const reads = requests.filter((request) => request.path === `/api/skills/${skillId}`).length
-      const hide = page.getByRole('button', { name: 'Hide skill', exact: true })
+      const hide = page.getByRole('button', { name: 'Hide Fixture procedure', exact: true })
       assert.equal(await hide.getAttribute('aria-expanded'), 'true')
       await hide.click()
       assert.equal(await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).count(), 0)
-      assert.equal(await page.getByRole('button', { name: 'Read skill', exact: true }).getAttribute('aria-expanded'), 'false')
+      assert.equal(await page.getByRole('button', { name: 'Read Fixture procedure', exact: true }).getAttribute('aria-expanded'), 'false')
       assert.equal(requests.filter((request) => request.path === `/api/skills/${skillId}`).length, reads)
     })
     await check('a mutation on a later page re-reads that page instead of returning to the first', async () => {
@@ -1255,7 +1597,8 @@ try {
       assert.equal(requests.some((request) => request.path.endsWith('/retire')), false)
       await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
       await page.getByText('Skill retired from future selection across all your agents.', { exact: true }).waitFor()
-      await page.getByText('Revision 1 · retired · Learned by a removed agent', { exact: true }).waitFor()
+      await page.getByText('Learned by a removed agent · revision 1', { exact: true }).waitFor()
+      assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Retired')
       await page.getByText('Retired by you.', { exact: true }).waitFor()
       assert.equal(await page.getByText('Fixture procedure', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path === '/api/skills').at(-1).search, '?after=' + skillId)
@@ -1328,14 +1671,14 @@ try {
     requires: [{ name: 'node', path: '/usr/local/bin/node' }], downloadBytes: 14_600_000, components: [packComponent(`${id}-server`, 4_226_827)],
     defaultIgnores: ['.venv/'], notes: 'Create a virtual environment first.', idleSeconds: null, installed: null, operation: null, lastError: null,
     ...overrides })
-  await scenario('Language packs settings', 'language-packs', {}, (request) => {
+  await scenario('Language packs settings', 'language-packs', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request) => {
     if (request.path === '/api/language-packs') return { json: { toolsVolume: { available: true, error: null }, packs: [
       pack('python', 'Python', { installed: { version: '2026.10.01', installedAt: stamp, current: false } }),
       pack('typescript', 'TypeScript and JavaScript', { fileTypes: ['*.ts', '*.tsx'], idleSeconds: 5_400, operation: { kind: 'install', version: '2026.10.26',
         startedAt: stamp, phase: 'downloading', component: 'typescript', bytesDone: 7_300_000, bytesTotal: 14_600_000 } })] } }
     if (request.path === '/api/language-packs/runtime') return { json: { status: 'available', error: null,
       limits: { maxSessions: 3, memoryBudgetBytes: 1_610_612_736, idleSeconds: 600 },
-      sessions: [{ packId: 'python', packVersion: '2026.10.01', agentId, state: 'ready', rssBytes: 180_000_000, startedAt: stamp,
+      sessions: [{ packId: 'python', packVersion: '2026.10.01', root: 'worktree', agentId, state: 'ready', rssBytes: 180_000_000, startedAt: stamp,
         lastUsedAt: stamp, restarts: 0, openDocuments: 2, error: null }] } }
     return null
   }, async ({ page, check }) => {
@@ -1345,6 +1688,8 @@ try {
       const progress = page.getByRole('progressbar', { name: 'TypeScript and JavaScript installation progress' })
       assert.equal(await progress.evaluate((element) => element.value), 0.5)
       await page.getByText('Language server sessions', { exact: true }).waitFor()
+      // A session names its agent and what it serves (never the agent's ID).
+      await page.getByRole('cell', { name: 'Fixture agent · coding worktree', exact: true }).waitFor()
     })
     await check('each pack shows its own idle grace, or the runtime default', async () => {
       await page.getByText(/an idle session stops after its pack’s idle grace \(default 10 min\)/).waitFor()
@@ -1373,6 +1718,8 @@ try {
   const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
   let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
+    // Project names for rule scopes (RulesSettings); this fixture has none.
+    if (request.path === '/api/projects') return { json: [] }
     if (request.path === '/api/rules' && request.method === 'GET') {
       if (!holdRules) return { json: ruleList() }
       holdRules = false
@@ -1768,7 +2115,7 @@ try {
       assert.deepEqual(links, sections.map((id) => '#' + id))
     })
     await check('the scrolling Help article is a named keyboard stop; launch blocks are while they overflow', async () => {
-      const article = page.getByRole('article', { name: 'Run providers with full Harness support' })
+      const article = page.getByRole('article', { name: 'Using Harness' })
       assert.equal(await article.getAttribute('tabindex'), '0')
       const blocks = () => page.locator('.help-content pre').evaluateAll((elements) => elements.map((element) => ({
         overflows: element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight,

@@ -120,3 +120,26 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
   }
   return createElement('div', { className: 'chat-history', 'data-transcript-history': true, role: 'log' }, history)
 }
+
+type RewindableRow =
+  | { kind: 'message'; message: { rewound?: boolean; runId: string | null; runSequence: number | null } }
+  | { kind: 'tool-group'; tools: readonly { rewound?: boolean }[] }
+  | { kind: 'reasoning'; reasoning: { rewound?: boolean } }
+  | { kind: 'failure'; run: { id: string } }
+  | { kind: 'compaction' }
+
+/** The runs a rewind hid whole: their turn-opening user message is hidden. Runs carry no flag of their own. */
+export function rewoundRunIds(rows: readonly RewindableRow[]): ReadonlySet<string> {
+  const ids = new Set<string>()
+  for (const row of rows)
+    if (row.kind === 'message' && row.message.rewound === true && row.message.runId !== null && row.message.runSequence === 0)
+      ids.add(row.message.runId)
+  return ids
+}
+
+/** Rows a rewind (or an edit and resend) hid stay in the transcript, collapsed; a hidden run's failure card goes with
+ * them, so the turns before and after it collapse into one group. */
+export const isRewoundRow = (row: RewindableRow, rewoundRuns: ReadonlySet<string>): boolean => row.kind === 'message' ? row.message.rewound === true
+  : row.kind === 'tool-group' ? row.tools.every((tool) => tool.rewound === true)
+    : row.kind === 'reasoning' ? row.reasoning.rewound === true
+      : row.kind === 'failure' && rewoundRuns.has(row.run.id)

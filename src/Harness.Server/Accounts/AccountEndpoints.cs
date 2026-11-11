@@ -25,6 +25,7 @@ internal static class AccountEndpoints
     internal sealed record RoleRequest(string? Role);
     internal sealed record AllowlistRequest(string[]? Ranges);
     internal sealed record MailSettingsRequest(string? Host, int? Port, string? Username, string? Password, string? FromAddress);
+    internal sealed record MailTestRequest(string? To);
 
     internal static IEndpointRouteBuilder MapAccounts(this IEndpointRouteBuilder app)
     {
@@ -59,6 +60,7 @@ internal static class AccountEndpoints
         app.MapGet("/api/admin/audit", ListAuditAsync).RequireAdministrator();
         app.MapGet("/api/admin/mail-settings", GetMailSettingsAsync).RequireAdministrator();
         app.MapPut("/api/admin/mail-settings", PutMailSettingsAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
+        app.MapPost("/api/admin/mail-settings/test", TestMailSettingsAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         app.MapDelete("/api/admin/mail-settings", DeleteMailSettingsAsync).RequireAdministrator().WithMetadata(new RequireFreshAuthenticationAttribute());
         return app;
     }
@@ -177,7 +179,9 @@ internal static class AccountEndpoints
         if (!limits.TryAcquire(context, "activate", null)) return RateLimited();
         if (request.Capability is null || request.Password is null) return Results.BadRequest(new { error = "A link and a password are required." });
         var result = await store.RedeemAsync(request.Capability, request.Password, users, cancellationToken);
-        return result.Succeeded ? Results.NoContent() : IdentityErrors(result.Errors);
+        // The holder of the link proved it is theirs, so the page can say which name to sign in with.
+        // `disabled`: the link was the operator's, so saying so tells no stranger anything, and the person learns why sign-in fails.
+        return result.Succeeded ? Results.Ok(new { username = result.Username, disabled = result.Disabled }) : IdentityErrors(result.Errors);
     }
 
     private static IResult IdentityErrors(IEnumerable<IdentityError> errors)
@@ -259,17 +263,28 @@ internal static class AccountEndpoints
         var account = await users.FindByIdAsync(authority.UserId.ToString("D"));
         if (account is null) return Results.Unauthorized();
         var check = await signIn.CheckPasswordSignInAsync(account, request.Password ?? "", lockoutOnFailure: true);
-        if (!check.Succeeded) return LoginFailed();
+        // Only a password was asked for here, so the refusal names only that.
+        if (!check.Succeeded)
+            return Results.Json(new { error = "That password did not work.", code = "invalid_credentials" }, statusCode: StatusCodes.Status401Unauthorized);
         await store.MarkAuthenticatedAsync(authority.SessionId, cancellationToken);
         return Results.NoContent();
     }
 
-    private static async Task<IResult> MeAsync(CurrentIdentity identity, AccountStore store, CancellationToken cancellationToken)
+    // The recovery address is the account's own: only this route returns it, never the Administrators' list.
+    private static async Task<IResult> MeAsync(CurrentIdentity identity, UserManager<HarnessAccount> users)
     {
-        var summary = await store.GetAsync(identity.User.Id, cancellationToken);
-        return summary is null
+        var account = await users.FindByIdAsync(identity.User.Id.ToString("D"));
+        return account is null
             ? Results.Unauthorized()
-            : Results.Ok(new { id = summary.Id, username = summary.Username, displayName = summary.DisplayName, role = summary.Role, recoveryEmailConfirmed = summary.RecoveryEmailConfirmed });
+            : Results.Ok(new
+            {
+                id = account.Id,
+                username = account.Username,
+                displayName = account.DisplayName,
+                role = account.Role,
+                recoveryEmailConfirmed = account.RecoveryEmailConfirmed,
+                recoveryEmail = account.RecoveryEmailConfirmed ? account.RecoveryEmail : null
+            });
     }
 
     private static async Task<IResult> UpdateProfileAsync(ProfileRequest request, CurrentIdentity identity, UserManager<HarnessAccount> users)
@@ -429,8 +444,12 @@ internal static class AccountEndpoints
         _ => throw new ArgumentOutOfRangeException(nameof(change))
     };
 
-    private static async Task<IResult> ListAuditAsync(long? before, int? limit, AccountStore store, CancellationToken cancellationToken) =>
-        Results.Ok(await store.ListAuditAsync(before, Math.Clamp(limit ?? 100, 1, 500), cancellationToken));
+    private static async Task<IResult> ListAuditAsync(long? before, int? limit, string? area, Guid? account, AccountStore store, CancellationToken cancellationToken)
+    {
+        if (area is not null && (area.Length is 0 or > 64 || !area.All(character => char.IsAsciiLetterLower(character) || character is '.' or '_')))
+            return Results.BadRequest(new { error = "area is an action's first part, such as account, session or mail." });
+        return Results.Ok(await store.ListAuditAsync(before, Math.Clamp(limit ?? 100, 1, 500), area, account, cancellationToken));
+    }
 
     private static async Task<IResult> GetMailSettingsAsync(AccountMailService mail, CancellationToken cancellationToken) =>
         Results.Ok(await mail.GetSettingsAsync(cancellationToken));
@@ -454,6 +473,24 @@ internal static class AccountEndpoints
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
         return Results.NoContent();
+    }
+
+    // Recovery mail is sent after its response and a failure is only logged, so this is how an Administrator checks the settings.
+    private static async Task<IResult> TestMailSettingsAsync(
+        MailTestRequest request, HttpContext context, CurrentIdentity identity, AccountRateLimits limits, AccountMailService mail,
+        AccountStore store, CancellationToken cancellationToken)
+    {
+        if (!limits.TryAcquire(context, "mail-test", identity.User.Id.ToString("N"))) return RateLimited();
+        var to = request.To?.Trim();
+        if (string.IsNullOrEmpty(to) || to.Length > 254 || !System.Net.Mail.MailAddress.TryCreate(to, out _))
+            return Results.BadRequest(new { error = "Enter a valid email address." });
+        if (!await mail.IsConfiguredAsync(cancellationToken))
+            return Results.Conflict(new { error = "Save the mail settings first.", code = "email_recovery_unavailable" });
+        var failure = await mail.SendTestAsync(to, cancellationToken);
+        await store.AuditAsync(identity.User.Id, "mail.settings.test", null, "mail", failure is null ? "applied" : "failed", null, cancellationToken);
+        return failure is null
+            ? Results.NoContent()
+            : Results.Json(new { error = failure, code = "mail_delivery_failed" }, statusCode: StatusCodes.Status502BadGateway);
     }
 
     private static async Task<IResult> DeleteMailSettingsAsync(CurrentIdentity identity, AccountMailService mail, CancellationToken cancellationToken)

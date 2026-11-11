@@ -36,6 +36,7 @@ function Fixture() {
   const agentMutationsRef = useRef(new Set())
   const [active, setActive] = useState(true)
   const [acknowledgements, setAcknowledgements] = useState(0)
+  const [navigation, setNavigation] = useState([])
   const controls = useMemo(() => ({
     selectedAgentIdRef: { current: window.initialAgents[0].id },
     conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } },
@@ -43,6 +44,7 @@ function Fixture() {
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setComposerConversations() {}, resetConversationState() {},
     setPendingAttachmentWork() {},
+    selectAgent(id) { setNavigation(value => [...value, 'agent:' + id]) }, selectView(view) { setNavigation(value => [...value, 'view:' + view]) },
     acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },
     tryAcquireAgentMutation(id) {
       if (agentMutationsRef.current.has(id)) return false
@@ -59,6 +61,7 @@ function Fixture() {
     h('button', { type: 'button', onClick: () => setActive(value => !value) }, 'Toggle Agents visibility'),
     h('pre', { id: 'fixture-agents', hidden: true }, JSON.stringify(agents)),
     h('output', { id: 'fixture-acknowledgements', hidden: true }, acknowledgements),
+    h('output', { id: 'fixture-navigation', hidden: true }, navigation.join(' ')),
     h('main', { id: 'workspace' }, h(AgentsWorkspace, { active, controls, agents, loadingAgents: false, agentMutations,
       conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null })))
 }
@@ -88,7 +91,7 @@ async function runScenario(index, name, body) {
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
   page.setDefaultTimeout(10_000)
   const errors = [], writes = [], owned = new Set()
-  let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, createdCount = 0
+  let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, gone = false, createdCount = 0
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`
   page.on('pageerror', error => errors.push(error.message))
   page.on('console', message => {
@@ -108,6 +111,8 @@ async function runScenario(index, name, body) {
     if (pending) { held = null; await pending.promise }
     if (failed) { failed = false; return route.fulfill({ status: 503, json: { error: 'Controlled agent save failure.' } }) }
     if (invalid) { invalid = false; return route.fulfill({ status: 200, contentType: 'application/json', body: '{' }) }
+    // As the server answers for an agent that no longer exists: 404 with no body.
+    if (gone) { gone = false; return route.fulfill({ status: 404, body: '' }) }
     if (write.path === '/api/agents' && write.method === 'POST') {
       const created = { id: `30000000-0000-4000-8000-${String(++createdCount).padStart(12, '0')}`, ownerUserId: 'fixture-user', ...write.body }
       agents.push(created)
@@ -117,6 +122,10 @@ async function runScenario(index, name, body) {
     if (match && write.method === 'PUT') {
       agents = agents.map(agent => agent.id === match[1] ? { ...agent, ...write.body } : agent)
       return route.fulfill({ json: agents.find(agent => agent.id === match[1]) })
+    }
+    if (match && write.method === 'DELETE') {
+      agents = agents.filter(agent => agent.id !== match[1])
+      return route.fulfill({ status: 204, body: '' })
     }
     errors.push(`Unexpected API: ${write.method} ${write.path}`)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
@@ -140,7 +149,7 @@ async function runScenario(index, name, body) {
     await page.goto(`${origin}/${htmlName}`)
     await page.locator('#edit-agent-name').waitFor()
     await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache,
-      invalidateNext: () => { invalid = true }, failNext: () => { failed = true } })
+      invalidateNext: () => { invalid = true }, failNext: () => { failed = true }, goneNext: () => { gone = true } })
     assert.deepEqual(errors, [])
     results[index] = { check: name, passed: true }
   } catch (error) {
@@ -352,6 +361,68 @@ try {
     assert.equal(await page.getByRole('button', { name: 'Save changes', exact: true }).isDisabled(), true)
     await page.locator('#agent-create-toggle').click()
     assert.match(await page.locator('#new-agent-prompt-size').textContent(), /49,152 UTF-8 bytes \(48 KiB\)/)
+  })
+
+  await scenario('saving an agent that was deleted elsewhere says so and keeps the edits', async ({ page, goneNext, writes }) => {
+    await page.locator('#edit-agent-prompt').fill('Edits worth keeping.')
+    goneNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    const alert = page.getByRole('alert').filter({ hasText: 'This agent no longer exists' })
+    await alert.waitFor()
+    assert.equal(await alert.textContent(), 'This agent no longer exists; it was deleted in another tab or session. Copy any edits you want to keep, then reload Harness.')
+    assert.equal(await page.getByText('404', { exact: false }).count(), 0)
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Edits worth keeping.')
+    assert.equal(writes.length, 1)
+  })
+
+  await scenario('deleting an agent, also one already deleted elsewhere, removes it here; the warning names what goes with it', async ({ page, goneNext, writes, cache }) => {
+    const zone = page.getByRole('region', { name: 'Delete Alpha agent' })
+    assert.match(await zone.textContent(), /Removes its conversations and history, its memory \(wiki pages and saved memories\), its Cron jobs and its channel bindings\. Shared skills stay in the Skill Library\./)
+    await zone.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
+    assert.match(await zone.getByRole('status').textContent(), /Permanently delete agent “Alpha agent” with all of its conversations and history, its memory, its Cron jobs and its channel bindings\? This cannot be undone\./)
+    goneNext()
+    await zone.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+    await page.locator('#edit-agent-name').and(page.locator('[value="Beta agent"]')).waitFor()
+    assert.deepEqual((await cache()).map(agent => agent.name), ['Beta agent'])
+    assert.equal(await page.getByRole('alert').count(), 0)
+    const beta = page.getByRole('region', { name: 'Delete Beta agent' })
+    await beta.getByRole('button', { name: 'Delete Beta agent', exact: true }).click()
+    await beta.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+    await page.getByText('No agents yet.', { exact: false }).waitFor()
+    assert.deepEqual(writes.map(write => write.method + ' ' + write.path), [`DELETE /api/agents/${agentA}`, `DELETE /api/agents/${agentB}`])
+  })
+
+  await scenario('Open chat selects the edited agent in Chat without a write and keeps the draft', async ({ page, select, writes }) => {
+    await select('Beta agent')
+    await page.locator('#edit-agent-name').fill('Beta draft')
+    await page.getByRole('button', { name: 'Open chat', exact: true }).click()
+    assert.equal(await page.locator('#fixture-navigation').textContent(), `agent:${agentB} view:chat`)
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta draft')
+    assert.equal(writes.length, 0)
+  })
+
+  await scenario('a name another agent has is flagged in both forms and still saves', async ({ page, writes }) => {
+    const hint = 'Another agent already has this name. Agent lists show names only, so the two would look the same.'
+    assert.equal(await page.locator('#edit-agent-name-taken').count(), 0)
+    await page.locator('#edit-agent-name').fill('  beta AGENT ')
+    assert.equal(await page.locator('#edit-agent-name-taken').textContent(), hint)
+    assert.equal(await page.locator('#edit-agent-name').getAttribute('aria-describedby'), 'edit-agent-name-taken')
+    await page.locator('#edit-agent-name').fill('Alpha agent')
+    assert.equal(await page.locator('#edit-agent-name-taken').count(), 0)
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Alpha agent')
+    assert.equal(await page.locator('#new-agent-name-taken').textContent(), hint)
+    await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.locator('#new-agent-name-taken').waitFor({ state: 'detached' })
+    assert.deepEqual(writes.map(write => write.body.name), ['Alpha agent'])
+  })
+
+  await scenario('at phone width the system prompt stays inside its section', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 })
+    const box = async selector => page.locator(selector).evaluate(element => { const r = element.getBoundingClientRect(); return { top: r.top, bottom: r.bottom } })
+    const surface = await box('.agent-prompt-surface'), prompt = await box('#edit-agent-prompt'), next = await box('.agent-limits-surface')
+    assert.ok(prompt.bottom <= surface.bottom, JSON.stringify({ surface, prompt }))
+    assert.ok(surface.bottom <= next.top, JSON.stringify({ surface, next }))
   })
   await scenarios.settle()
 } finally {

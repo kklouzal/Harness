@@ -346,7 +346,11 @@ try {
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
         if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
           candidateMessageTokens: 0, availableTokens: 262044 })
-        if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
+        if (tail === 'goals') return json({ goals: url.searchParams.get('state') === 'paused' ? [] : [{ id: uuid(401), goalRef: 'g1', outcome: 'Ship the release', state: 'satisfied', details: [] }], nextCursor: null, scopeId: uuid(400) })
+        if (tail === `goals/${uuid(401)}/history`) return json({ scopeId: uuid(400), goalId: uuid(401), nextCursor: null, revisions: [
+          { revision: '1', changedAt: stamp(1), observationId: null, goal: { outcome: 'Ship the release', state: 'active', details: [] } },
+          { revision: '2', changedAt: stamp(2), observationId: null, goal: { outcome: 'Ship the release', state: 'satisfied',
+            details: [{ id: uuid(402), kind: 'progress', text: 'Deployed', retracted: false }] } }] })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         if (tail === 'context-reset') return json({ status: 'reset' })
         if (tail === 'context-injections') {
@@ -393,6 +397,7 @@ try {
       if (/\/memory-wiki\/pages\/[^/]+\/links$/.test(p)) return json({ error: 'Link inspection unavailable' }, 503)
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
+      if (/\/memory-wiki\/edits$/.test(p)) return json({ edits: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
       if (p === '/api/providers/provider-a/deletion-preview') return json({ providerId: 'provider-a', providerName: 'Fixture provider',
         conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',
@@ -745,21 +750,29 @@ try {
       await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
       await page.getByRole('heading', { name: 'Memory Wiki' }).waitFor()
       assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
+      await page.getByRole('heading', { name: 'This agent has no Wiki pages yet' }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
       const directoryReads = requested(/memory-wiki\/directory/).length
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       assert.equal(requested(/memory-wiki\/directory/).length, directoryReads + 1)
-      await page.getByRole('group', { name: 'Memory maintenance status' }).locator('summary').click()
-      await page.getByText('Dreaming · provider could not measure or admit the context').waitFor()
-      assert.equal(await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('context_unavailable', { exact: false }).count(), 0)
+      // The rail row counts what needs the owner (2 failed requests and the failed Dream run) and opens the status page.
+      const statusRow = page.getByRole('button', { name: /^Memory status/ })
+      assert.match(await statusRow.textContent(), /3 items need attention/)
+      await statusRow.click()
+      const status = page.getByRole('region', { name: 'Memory status' })
+      await status.getByRole('heading', { name: 'Memory status' }).waitFor()
+      await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
+      assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
+      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
       await page.getByRole('button', { name: 'Requeue failed curation requests (2)' }).click()
       await page.getByText(/Requeue acknowledged for 2 requests/).waitFor()
-      await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('Unavailable', { exact: true }).waitFor() // the refresh after settling failed
+      await page.getByRole('heading', { name: 'Memory status is unavailable' }).waitFor() // the refresh after settling failed
+      assert.match(await page.getByRole('button', { name: /^Memory status/ }).textContent(), /Unavailable/)
       assert.equal(state.requeued, 1)
       assert.equal(await page.getByText(/Requeue acknowledged for 2 requests/).count(), 1)
     })
@@ -921,6 +934,22 @@ try {
       const goals = requested(/\/goals\?/)
       assert.equal(goals.length, 1)
       assert.equal(new URLSearchParams(goals[0].search).has('runId'), false)
+    })
+
+    await check('goal history filters by state from its first page and reads a goal\'s changes when opened', async () => {
+      const history = page.locator('.goal-history')
+      await history.getByText('g1: Ship the release', { exact: true }).waitFor()
+      assert.equal(await history.getByRole('button', { name: /Previous goals|Next goals/ }).count(), 0)
+      assert.equal(requested(/\/history\?/).length, 0)
+      await history.locator('.goal-changes > summary').click()
+      await history.getByText('State: active → satisfied', { exact: true }).waitFor()
+      assert.deepEqual(await history.locator('.goal-changes > ol > li li').allTextContents(),
+        ['active: Ship the release', 'State: active → satisfied', 'Added progress: Deployed'])
+      assert.equal(requested(/\/history\?/).length, 1)
+      await history.getByRole('combobox', { name: 'Show' }).selectOption('paused')
+      await history.getByText('No paused goals.', { exact: true }).waitFor()
+      const filtered = new URLSearchParams(requested(/\/goals\?/).at(-1).search)
+      assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
     })
 
     await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
@@ -2475,7 +2504,7 @@ try {
         assert.equal((await rejected).status(), 409)
         await page.locator('.workspace-feedback.error').filter({ hasText: 'Binding revision conflict.' }).waitFor()
         await page.locator('.binding-access-panel').getByRole('alert').filter({ hasText: 'Access update was not confirmed.' }).waitFor()
-        assert.equal(await search.getByRole('status').filter({ hasText: 'Selected member native-bob.' }).count(), 0)
+        assert.equal(await search.getByRole('status').filter({ hasText: 'Added Bob.' }).count(), 0)
         await page.waitForTimeout(150)
         assert.equal(channels.accessWrites.length, writes + 1)
         assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).allowedUsers.some(user => user.nativeUserId === 'native-bob'), false)
@@ -2873,7 +2902,7 @@ try {
       const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length
       await viewButton('Memory Wiki').click()
       await page.waitForFunction((id) => document.querySelector('#wiki-agent')?.value === id, agentC)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
       await page.locator('.workspace-content').getByText('Loading wiki page').waitFor({ state: 'detached' })
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length, betaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/pages/`)).length, 0, 'no page of another agent is read under this agent')
@@ -2882,7 +2911,8 @@ try {
     })
     await check('the Wiki selector spans the phone rail', async () => {
       await page.setViewportSize({ width: 360, height: 800 })
-      const switcher = page.locator('.workspace-pane-switch').getByRole('button', { name: /Wiki pages/ })
+      // With no page selected the phone already shows the rail; otherwise its back control reveals it.
+      const switcher = page.locator('.workspace-pane-switch').getByRole('button', { name: 'Wiki pages', exact: true })
       if (await switcher.count()) await switcher.click()
       await page.locator('#wiki-agent').waitFor()
       const fit = await page.locator('#wiki-agent').evaluate((element) => {
@@ -3006,6 +3036,107 @@ try {
       assert.deepEqual(await page.evaluate(() => ['.workspace-pane-switch', '.nav-menu-toggle', '.workspace-rail', '.primary-navigation']
         .map((selector) => getComputedStyle(document.querySelector(selector)).display !== 'none')), [false, false, true, true],
         'wider layouts show both panes and inline navigation')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open()
+    await page.goto(origin)
+    const palette = page.getByRole('dialog', { name: 'Go to' })
+    const search = palette.getByRole('combobox')
+    const selected = () => palette.locator('[role="option"][aria-selected="true"]').textContent()
+    await check('Go to opens from the keyboard and the header, searches, and goes to a view with Enter', async () => {
+      await page.getByRole('heading', { name: conversationTitle('Alpha conversation') }).waitFor()
+      await page.keyboard.press('Control+k')
+      await search.waitFor()
+      assert.equal(await search.evaluate((input) => input === document.activeElement), true, 'the search field takes focus')
+      // Every view this role has is offered before anything is typed.
+      assert.deepEqual(await palette.getByRole('group', { name: 'Views' }).getByRole('option').allTextContents(),
+        ['Chat', 'Cron', 'Agents', 'Devices', 'Memory Wiki', 'Skill Library', 'Channel Bindings', 'Settings', 'Account', 'Help'])
+      await search.fill('cron')
+      assert.equal(await selected(), 'Cron')
+      assert.equal(await search.getAttribute('aria-activedescendant'), await palette.locator('[aria-selected="true"]').getAttribute('id'))
+      await page.keyboard.press('Enter')
+      await page.locator('[data-view="cron"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/cron')
+      // The tab and the history entry name the view.
+      await page.waitForFunction(() => document.title === 'Cron · Harness')
+      assert.equal(await palette.count(), 0)
+      await page.waitForFunction(() => document.activeElement?.id === 'workspace', null, { timeout: 5000 })
+    })
+    await check('Go to finds a conversation and an agent, and the arrow keys move the choice', async () => {
+      const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
+      await button.click()
+      await search.fill('conversation')
+      assert.equal(await selected(), 'Alpha conversationAlpha agent')
+      await page.keyboard.press('ArrowDown')
+      assert.equal(await selected(), 'Empty conversationAlpha agent')
+      await page.keyboard.press('ArrowUp')
+      await page.keyboard.press('ArrowUp')
+      assert.equal(await selected(), 'Empty conversationAlpha agent', 'the choice wraps')
+      await page.keyboard.press('Enter')
+      await page.getByRole('heading', { name: conversationTitle('Empty conversation') }).waitFor()
+      assert.equal(new URL(page.url()).hash, '#/chat')
+      await page.keyboard.press('Control+k')
+      await search.fill('beta')
+      assert.equal(await selected(), 'Beta agentSwitch Chat to this agent')
+      await page.keyboard.press('Enter')
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentB)
+    })
+    await check('Go to opens a Settings section, reports no match, and Escape returns focus to its opener', async () => {
+      const button = page.getByRole('banner').getByRole('button', { name: 'Go to', exact: true })
+      await button.click()
+      await search.fill('runtime')
+      assert.equal(await selected(), 'RuntimeSettings')
+      await page.keyboard.press('Enter')
+      await page.locator('[data-view="settings"]').getByRole('heading', { name: 'Runtime', exact: true }).first().waitFor()
+      assert.equal(new URL(page.url()).hash, '#/settings')
+      await button.focus()
+      await page.keyboard.press('Enter')
+      await search.fill('zzz-nothing')
+      await palette.getByRole('status').filter({ hasText: 'Nothing matches' }).waitFor()
+      assert.equal(await palette.getByRole('option').count(), 0)
+      await page.keyboard.press('Enter')
+      assert.equal(await palette.count(), 1, 'Enter with no match keeps the palette open')
+      await page.keyboard.press('Escape')
+      await palette.waitFor({ state: 'detached' })
+      assert.equal(await button.evaluate((element) => element === document.activeElement), true)
+      // The key toggles: a second press closes it.
+      await page.keyboard.press('Control+k')
+      await search.waitFor()
+      await page.keyboard.press('Control+k')
+      await palette.waitFor({ state: 'detached' })
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await page.goto(origin + '/#/cron')
+    await check('a phone view with nothing selected opens on its list, and on the content once something is chosen', async () => {
+      const frame = page.locator('.workspace-frame[data-view="cron"]')
+      await frame.waitFor()
+      // No job is open: the list (and Add cron job) is what the phone shows, not "No cron job selected".
+      await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="cron"]')?.getAttribute('data-pane') === 'rail')
+      const add = page.getByRole('button', { name: /^Add cron job/ })
+      assert.equal(await add.isVisible(), true)
+      assert.equal(await page.getByRole('heading', { name: 'No cron job selected' }).isVisible(), false)
+      await page.getByRole('button', { name: 'Hide Cron jobs', exact: true }).click()
+      await page.getByRole('heading', { name: 'No cron job selected' }).waitFor()
+      assert.equal(await frame.getAttribute('data-pane'), 'content')
+      // Cron has its own agent choice; changing it leaves Chat's agent alone.
+      await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+      const cronAgent = page.locator('#cron-agent')
+      assert.equal(await cronAgent.inputValue(), agentA)
+      await cronAgent.selectOption(agentB)
+      await page.waitForFunction((id) => document.querySelector('#cron-agent')?.value === id, agentB)
+      await page.getByRole('button', { name: /^Navigation: Cron/ }).click()
+      await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
       assert.deepEqual(state.errors, [])
     })
     await context.close()

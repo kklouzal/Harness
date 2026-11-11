@@ -25,6 +25,7 @@ import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
 import { TerminalPane } from './CodingTerminals.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
 
@@ -84,6 +85,12 @@ type CodingInspectorProps = {
 /** Every pane's read reports a storage refusal here, so the inspector shows the offline state instead of the error. */
 const StorageReport = createContext<(failure: unknown) => boolean>(() => false)
 
+/** A file of the working tree to show in Files, asked for from another pane (a problem's position, a changed file). */
+type FileRequest = { path: string; line: number | null }
+
+/** Shows a working-tree file in the Files pane; null where there is no working tree to show (an archived conversation). */
+const OpenFile = createContext<((path: string, line?: number | null) => void) | null>(null)
+
 /** A pane read's failure: reported to the project's storage state, then shown as the pane's error. */
 function useReadFailure() {
   const report = useContext(StorageReport)
@@ -124,6 +131,14 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
   const { open, toggle, tab, setTab, checkpointCount, runtimeCount, conversationId } = props
   const tabRefs = useRef(new Map<CodingInspectorTab, HTMLButtonElement>())
   const baseId = useId()
+  // A file asked for from Problems or Changes opens in Files; choosing a tab by hand shows that pane as usual.
+  const [fileRequest, setFileRequest] = useState<{ conversationId: string; request: FileRequest } | null>(null)
+  const selectTab = (next: CodingInspectorTab) => { setFileRequest(null); setTab(next) }
+  const openFile = useMemo(() => props.archived ? null : (path: string, line: number | null = null) => {
+    setFileRequest({ conversationId, request: { path, line } })
+    setTab('files')
+  }, [conversationId, props.archived, setTab])
+  const requestedFile = fileRequest?.conversationId === conversationId ? fileRequest.request : null
   const counts: Partial<Record<CodingInspectorTab, number>> = { checkpoints: checkpointCount, terminal: props.terminals.length,
     runtime: runtimeCount }
   const issues = props.violations.length + historyDiagnostics(props.diagnostics).length
@@ -136,9 +151,11 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
       : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : null
     if (next === null) return
     event.preventDefault()
-    setTab(tabs[next]!.id)
+    selectTab(tabs[next]!.id)
     tabRefs.current.get(tabs[next]!.id)?.focus()
   }
+  // The strip scrolls when the inspector is too narrow for it: the shown tab is never left outside it.
+  useEffect(() => { if (open) tabRefs.current.get(tab)?.scrollIntoView({ block: 'nearest', inline: 'nearest' }) }, [open, tab])
   return (
     <aside aria-label="Coding inspector" className={`jobs-inspector coding-inspector${open ? ' open' : ' collapsed'}`}>
       <header className="jobs-inspector-header coding-inspector-header">
@@ -150,11 +167,12 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
             aria-selected={tab === item.id}
             id={`${baseId}-tab-${item.id}`}
             key={item.id}
-            onClick={() => setTab(item.id)}
+            onClick={() => selectTab(item.id)}
             onKeyDown={onTabKey}
             ref={element => { if (element) tabRefs.current.set(item.id, element); else tabRefs.current.delete(item.id) }}
             role="tab"
             tabIndex={tab === item.id ? 0 : -1}
+            title={item.label}
             type="button"
           >
             <Icon name={item.icon} /><span className="coding-tab-label">{item.label}</span>
@@ -174,7 +192,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
       </header>
       {open && <div aria-labelledby={`${baseId}-tab-${tab}`} className="jobs-inspector-body coding-pane" id={`${baseId}-${tab}`}
         key={`${conversationId}:${tab}`} role="tabpanel">
-        <StorageReport.Provider value={props.reportStorageFailure}>
+        <StorageReport.Provider value={props.reportStorageFailure}><OpenFile.Provider value={openFile}>
           {offline && tab !== 'runtime' && <div className="coding-pane-content storage-offline-pane">
             <StorageOfflineNotice check={props.checkStorage} compact storage={offline} />
             {treePane && <p className="muted pane-status">
@@ -187,12 +205,12 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
           {tab === 'changes' && props.archived && <ArchivedWorktree view="changes" />}
           {tab === 'changes' && !props.archived && props.treeWait === null && <ChangesPane {...props} />}
           {tab === 'checkpoints' && <CheckpointsPane {...props} />}
-          {tab === 'files' && props.treeWait === null && <FilesPane {...props} />}
+          {tab === 'files' && props.treeWait === null && <FilesPane {...props} request={requestedFile} />}
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
           {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
           {tab === 'runtime' && props.runtime}
-        </StorageReport.Provider>
+        </OpenFile.Provider></StorageReport.Provider>
       </div>}
     </aside>
   )
@@ -255,7 +273,7 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState }: Coding
           <code title="Branch">{branch.branch}</code>
           <small>{branch.unmerged ? `${branch.unmerged.commits} ${branch.unmerged.commits === 1 ? 'commit' : 'commits'}, `
             + `${branch.unmerged.files} ${branch.unmerged.files === 1 ? 'file' : 'files'} +${branch.unmerged.insertions} −${branch.unmerged.deletions}`
-            : 'Unmerged work'} · parked {new Date(branch.parkedAt).toLocaleString()}</small>
+            : 'Unmerged work'} · parked {formatDateTime(branch.parkedAt)}</small>
         </div>
         <div className="parked-branch-actions">
           <button aria-expanded={inspected === branch.conversationId} className="secondary-button" type="button"
@@ -360,7 +378,7 @@ function PatchFileList({ patch, truncated, conversationId, against }: {
   const missing = truncated ? patch.statPaths.filter(entry => entry.path === null || !shown.has(entry.path)) : []
   return <>
     {patch.files.length > 0 && <ul className="diff-file-list">
-      {patch.files.map(file => <li key={file.path}><PatchFileRow file={file} /></li>)}
+      {patch.files.map(file => <li key={file.path}><PatchFileRow file={file} openable={conversationId !== undefined} /></li>)}
     </ul>}
     {truncated && <p className="coding-notice warning compact">The patch is larger than {MAX_DIFF_BYTES / 1024} KiB; it was cut
       {missing.length > 0 ? `, and ${missing.length} more ${missing.length === 1 ? 'file is' : 'files are'} listed without their diff.` : '.'}</p>}
@@ -377,8 +395,9 @@ const statusLetters: Record<PatchFile['status'], { letter: string; label: string
   renamed: { letter: 'R', label: 'Renamed' }, copied: { letter: 'C', label: 'Copied' }, mode: { letter: 'T', label: 'Mode changed' },
 }
 
-function PatchFileRow({ file }: { file: PatchFile }) {
+function PatchFileRow({ file, openable = false }: { file: PatchFile; /** The patch is of the working tree: its files can be shown in Files. */ openable?: boolean }) {
   const [open, setOpen] = useState(false)
+  const openFile = useContext(OpenFile)
   const { directory, name } = splitPath(file.path)
   const status = statusLetters[file.status]
   return <details className="diff-file" onToggle={event => setOpen(event.currentTarget.open)} open={open}>
@@ -396,6 +415,8 @@ function PatchFileRow({ file }: { file: PatchFile }) {
           <i className={block} key={index} />)}</span>
       </span>}
     </summary>
+    {open && openable && openFile && file.status !== 'deleted' && <p className="diff-file-open">
+      <button className="link-button" onClick={() => openFile(file.path)} type="button">Open {name} in Files</button></p>}
     {open && (file.binary ? <p className="muted diff-file-note">Binary file changed; no text diff.</p>
       : file.diff.lines.length === 0 ? <p className="muted diff-file-note">{file.status === 'renamed' ? 'Renamed without content changes.' : 'No content changes.'}</p>
         : <FileDiffView diff={file.diff} />)}
@@ -414,7 +435,7 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [against, conversationId, path, state?.status])
-  if (state?.status === 'loaded' && state.value) return <PatchFileRow file={state.value} />
+  if (state?.status === 'loaded' && state.value) return <PatchFileRow file={state.value} openable />
   return <div className="diff-file-static">
     <code>{path}</code>
     {state === null && <button className="secondary-button" onClick={() => setState({ status: 'loading' })} type="button">Load diff</button>}
@@ -543,7 +564,7 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, bl
       <span aria-hidden="true" className={`checkpoint-dot ${kindTone[group.turn?.kind ?? group.items[0]!.kind]}`} />
       <div>
         <strong>{title}</strong>
-        <small><time dateTime={time}>{new Date(time).toLocaleString()}</time>
+        <small><time dateTime={time}>{formatDateTime(time)}</time>
           {summary ? <> · {changeSummary(summary)}</> : <> · {group.items.length} {group.items.length === 1 ? 'step' : 'steps'}</>}</small>
       </div>
     </div>
@@ -629,7 +650,7 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
       onChange={() => setScope(value)} type="radio" />
     <span><strong>{title}</strong><small>{text}</small></span>
   </label>
-  return <Dialog busy={busy} description={`${checkpointKindName(checkpoint)} #${checkpoint.sequence} · ${new Date(checkpoint.createdAt).toLocaleString()}`}
+  return <Dialog busy={busy} description={`${checkpointKindName(checkpoint)} #${checkpoint.sequence} · ${formatDateTime(checkpoint.createdAt)}`}
     onClose={close} size="small" title="Rewind to this checkpoint"
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
@@ -659,13 +680,15 @@ type FilesAt = 'worktree' | 'branch' | 'base'
 
 const sourceKey = (source: FileSource) => 'worktree' in source ? `worktree:${source.worktree}` : `ref:${source.ref}`
 
-function FilesPane({ projectId, conversationId, branch, base, archived }: CodingInspectorProps) {
+function FilesPane({ projectId, conversationId, branch, base, archived, request }: CodingInspectorProps & { request: FileRequest | null }) {
   // An archived conversation has neither a working tree nor its branch; the base stays browsable.
   const [at, setAt] = useState<FilesAt>(archived ? 'base' : 'worktree')
+  // A file asked for from another pane is shown at once (the pane mounts with the request), at its line.
+  const asked = archived ? null : request
   const source: FileSource = at === 'worktree' ? { worktree: conversationId } : { ref: at === 'branch' ? branch : base }
   const key = sourceKey(source)
   const [generation, setGeneration] = useState(0)
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useState<string | null>(asked?.path ?? null)
   /** The file last viewed: All files puts focus back on it (or on its top folder) in the re-read tree. */
   const [returnTo, setReturnTo] = useState<string | null>(null)
   return <div className="coding-pane-content files-pane">
@@ -683,8 +706,8 @@ function FilesPane({ projectId, conversationId, branch, base, archived }: Coding
     {archived && <p className="muted pane-status">{ARCHIVED_WORKTREE_TITLE}. {archivedWorktreeDetail('files')}</p>}
     {selected === null
       ? <FileTree branch={branch} focusPath={returnTo} key={`${key}:${generation}`} open={setSelected} projectId={projectId} source={source} />
-      : <FileViewer back={() => { setReturnTo(selected); setSelected(null) }} key={`${key}:${generation}:${selected}`} path={selected}
-        projectId={projectId} source={source} />}
+      : <FileViewer back={() => { setReturnTo(selected); setSelected(null) }} key={`${key}:${generation}:${selected}`}
+        line={at === 'worktree' && asked?.path === selected ? asked.line : null} path={selected} projectId={projectId} source={source} />}
   </div>
 }
 
@@ -754,7 +777,12 @@ function FileTreeDirectory({ entry, path, projectId, source, open }: {
   </details>
 }
 
-function FileViewer({ projectId, source, path, back }: { projectId: string; source: FileSource; path: string; back: () => void }) {
+function FileViewer({ projectId, source, path, line, back }: {
+  projectId: string; source: FileSource; path: string
+  /** A 1-based line to bring into view and mark (a problem's position), or null. */
+  line: number | null
+  back: () => void
+}) {
   const { state, retry } = usePaneRead(codingPaths.file(projectId, path, source), value => decodeFileContent(value, path, source),
     'The file could not be read.')
   const backButton = useRef<HTMLButtonElement>(null)
@@ -765,12 +793,16 @@ function FileViewer({ projectId, source, path, back }: { projectId: string; sour
     if (rows.at(-1) === '') rows.pop()
     return rows
   }, [state])
+  const target = useRef<HTMLSpanElement>(null)
+  const shownLines = lines?.length ?? 0
+  useEffect(() => { if (shownLines > 0) target.current?.scrollIntoView({ block: 'center', inline: 'nearest' }) }, [shownLines])
   const { directory, name } = splitPath(path)
   return <div className="file-viewer">
     <div className="file-viewer-header">
       <button className="ghost-button" onClick={back} ref={backButton} type="button"><Icon name="back" /><span>All files</span></button>
       <p className="file-viewer-path" title={path}><span className="diff-file-directory">{directory}</span><strong>{name}</strong></p>
-      {state.status === 'loaded' && <small>{compactByteCount(state.value.size)}{lines ? ` · ${lines.length} lines` : ''}</small>}
+      {state.status === 'loaded' && <small>{compactByteCount(state.value.size)}{lines ? ` · ${lines.length} lines` : ''}
+        {lines && line !== null && line >= 1 ? line <= lines.length ? ` · at line ${line}` : ` · line ${line} is not in what is shown` : ''}</small>}
     </div>
     {state.status === 'loading' && <p className="muted pane-status" role="status">Reading the file…</p>}
     {state.status === 'failed' && <PaneError message={state.error} retry={retry} />}
@@ -778,7 +810,9 @@ function FileViewer({ projectId, source, path, back }: { projectId: string; sour
       ? <p className="muted pane-status">This is a binary file; it is not shown.</p>
       : <>
         <KeyboardScrollable as="pre" className="file-viewer-content" contentKey={lines.length} label={`Contents of ${name}`}>
-          <code>{lines.map((line, index) => <span className="file-line" key={index}>{line}{'\n'}</span>)}</code>
+          <code>{lines.map((text, index) => index + 1 === line
+            ? <span aria-current="location" className="file-line target" key={index} ref={target}>{text}{'\n'}</span>
+            : <span className="file-line" key={index}>{text}{'\n'}</span>)}</code>
         </KeyboardScrollable>
         {state.value.truncated && <p className="muted pane-status">Only the first 256 KiB of this file are shown.</p>}
       </>)}
@@ -938,8 +972,8 @@ function ProblemsSummary({ analysis, checks }: { analysis: NonNullable<ProjectPr
     <p className="problems-freshness">
       <span>Analysed <code title={analysis.commit}>{analysis.commit.slice(0, 10)}</code>
         {analysis.uncommittedChanges && ' with uncommitted changes'}{' '}
-        <time dateTime={analysis.analyzedAt} title={new Date(analysis.analyzedAt).toLocaleString()}>{relativeAge(analysis.analyzedAt, Date.now())}</time>
-        <small> ({new Date(analysis.analyzedAt).toLocaleString()})</small></span>
+        <time dateTime={analysis.analyzedAt} title={formatDateTime(analysis.analyzedAt)}>{relativeAge(analysis.analyzedAt, Date.now())}</time>
+        <small> ({formatDateTime(analysis.analyzedAt)})</small></span>
       <span className={`tone-badge tone-${freshness.tone}`}>{freshness.text}</span>
     </p>
     <p className="diff-summary">{totals === '' ? <strong>No problems</strong>
@@ -969,13 +1003,17 @@ function ProblemChecks({ checks }: { checks: readonly ProblemCheck[] }) {
 }
 
 function ProblemFiles({ files }: { files: readonly ProblemFile[] }) {
+  const openFile = useContext(OpenFile)
   return <ul aria-label="Problems by file" className="problem-files">
     {files.map(file => {
       const { directory, name } = splitPath(file.path)
       return <li key={file.path}>
         <p className="problem-file-path" title={file.path}>
-          <Icon name="file" /><span className="diff-file-path">{directory && <span className="diff-file-directory">{directory}</span>}
-            <span className="diff-file-name">{name}</span></span>
+          <Icon name="file" />{openFile
+            ? <button aria-label={`Open ${file.path} in Files`} className="diff-file-path problem-open" onClick={() => openFile(file.path)} type="button">
+              {directory && <span className="diff-file-directory">{directory}</span>}<span className="diff-file-name">{name}</span></button>
+            : <span className="diff-file-path">{directory && <span className="diff-file-directory">{directory}</span>}
+              <span className="diff-file-name">{name}</span></span>}
           <span className="coding-tab-count">{file.problems.length}</span>
         </p>
         <ul aria-label={`Problems in ${file.path}`} className="problem-list">
@@ -985,7 +1023,9 @@ function ProblemFiles({ files }: { files: readonly ProblemFile[] }) {
             const label = [problem.source, problem.code].filter(Boolean).join(' ')
             return <li className="problem-row" data-severity={problem.severity} key={problem.id}>
               <span className={`tone-badge tone-${severity.tone} problem-severity`}>{severity.badge}</span>
-              <span className="problem-position">{position ?? <><span aria-hidden="true">—</span><span className="visually-hidden">No position</span></>}</span>
+              <span className="problem-position">{position === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">No position</span></>
+                : openFile ? <button aria-label={`${position}, open ${file.path} at line ${problem.line}`} className="problem-open"
+                  onClick={() => openFile(file.path, problem.line)} title="Open in Files at this line" type="button">{position}</button> : position}</span>
               <span className="problem-message">{problem.message}</span>
               <small className="problem-meta">{label && <>{label} · </>}{problemCheckName(problem)}</small>
             </li>

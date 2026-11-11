@@ -4,13 +4,22 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { accountProviderPaths, decodeAccountProviders, type AccountProviders, type NativeProviderKind } from './accountApi.ts'
 import { api, failureText, jsonRequest } from './appApi.ts'
-import { ConfirmButton, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength } from './providerAuth.ts'
-import { decodeProviderPlugins, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { useProviderSignIn } from './useProviderSignIn.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const DEFAULT_NATIVE_TIMEOUT_SECONDS = 120
+
+/** An owner's edit of one native configuration; the type never changes. */
+type ConfigurationDraft = { id: string; name: string; model: string; timeout: string; enabled: boolean; displayOrder: number }
+
+const validTimeout = (text: string): boolean => {
+  const seconds = Number(text)
+  return text.trim() !== '' && Number.isInteger(seconds) && seconds >= 1 && seconds <= MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS
+}
 
 const stateLabel = (kind: NativeProviderKind): string => kind.status.state === 'signed_in'
   ? 'Signed in when last checked'
@@ -53,7 +62,7 @@ export function ProvidersPanel({ active }: { active: boolean }) {
 }
 
 function DefaultChatCard({ providers, reload }: { providers: AccountProviders; reload: (signal?: AbortSignal) => Promise<void> }) {
-  const { personalProviderId, instanceDefault, options } = providers.defaultChat
+  const { personalProviderId, instanceDefault, options, personalUnavailable } = providers.defaultChat
   const [status, setStatus] = useState<string | null>(null)
   async function choose(providerId: string) {
     setStatus(null)
@@ -67,8 +76,10 @@ function DefaultChatCard({ providers, reload }: { providers: AccountProviders; r
   return <section aria-labelledby="account-default-chat-title" className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader description="Used for new conversations. It changes nothing for anyone else, and existing conversations keep their provider." title="Default for new chats" titleId="account-default-chat-title" />
     {!instanceDefault && <p className="muted">This Harness has no shared chat service available right now. Sign in below to chat with your own Codex or Claude Code.</p>}
-    <label>Default provider<select onChange={(event) => void choose(event.target.value)} value={personalProviderId ?? ''}>
+    {personalUnavailable && <p className="warning-notice" role="alert">Your default, {personalUnavailable.name}, can no longer be used for conversations, so new conversations fail to start. Choose another provider here.</p>}
+    <label>Default provider<select onChange={(event) => void choose(event.target.value)} value={personalUnavailable?.id ?? personalProviderId ?? ''}>
       <option value="">{instanceDefault ? `This Harness's default (${instanceDefault.name})` : 'None'}</option>
+      {personalUnavailable && <option disabled value={personalUnavailable.id}>{personalUnavailable.name} · {personalUnavailable.model} (unavailable)</option>}
       {options.map((option) => <option key={option.id} value={option.id}>{option.name} · {option.model}</option>)}
     </select></label>
     {status && <p className="field-error" role="alert">{status}</p>}
@@ -85,6 +96,7 @@ function NativeKindCard({ active, kind, plugin, reload }: {
   const [status, setStatus] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [model, setModel] = useState('')
+  const [editing, setEditing] = useState<ConfigurationDraft | null>(null)
   const signIn = useProviderSignIn({
     active,
     authenticationPlugin: plugin,
@@ -119,6 +131,18 @@ function NativeKindCard({ active, kind, plugin, reload }: {
       setName('')
     }, 'That configuration could not be added.')
   }
+  function saveConfiguration(event: FormEvent) {
+    event.preventDefault()
+    if (!editing || !editing.name.trim() || !validTimeout(editing.timeout)) return
+    const draft = editing
+    void act(async () => {
+      await api<void>(`/api/providers/${encodeURIComponent(draft.id)}`, jsonRequest({
+        name: draft.name.trim(), type: kind.kind, model: draft.model, requestTimeoutSeconds: Number(draft.timeout),
+        enabled: draft.enabled, displayOrder: draft.displayOrder, configuration: {},
+      }, 'PUT'))
+      setEditing(null)
+    }, 'That configuration could not be saved.')
+  }
   const titleId = `account-provider-${kind.kind}-title`
   const login = signIn.providerLogin
   return <section aria-labelledby={titleId} className={`${workspaceClasses.surface} provider-auth-card`}>
@@ -128,16 +152,13 @@ function NativeKindCard({ active, kind, plugin, reload }: {
       title={kind.displayName}
       titleId={titleId}
     />
-    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {formatLocalDateTime(kind.status.verifiedAt)}</small>}</p>
+    <p role="status"><strong>{stateLabel(kind)}</strong>{kind.status.verifiedAt && <small> · {formatDateTime(kind.status.verifiedAt)}</small>}</p>
     {kind.status.refreshFailed && <p className="muted">The last check could not reach {kind.displayName}, so this may be out of date.</p>}
     {kind.status.state === 'signed_in' && (kind.status.displayIdentifier || kind.status.planType) && <dl className="provider-detail-grid provider-auth-details">
       {kind.status.displayIdentifier && <div><dt>Account</dt><dd>{kind.status.displayIdentifier}</dd></div>}
       {kind.status.planType && <div><dt>Plan</dt><dd>{kind.status.planType}</dd></div>}
     </dl>}
     {status && <p className="field-error" role="alert">{status}</p>}
-    {!login && <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy} label={`Erase ${kind.displayName} account`}
-      message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
-      onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>}
     {signIn.providerAccountError && <p className="provider-auth-login-error" role="alert">{signIn.providerAccountError}</p>}
     {signIn.providerLoginError && <p className="provider-auth-login-error" role="alert">{signIn.providerLoginError}</p>}
     {!login && signIn.providerLoginCancelled && <p className="provider-auth-login-error" role="status">Sign-in cancelled. {kind.displayName} is unavailable until a new sign-in completes.</p>}
@@ -168,21 +189,55 @@ function NativeKindCard({ active, kind, plugin, reload }: {
       <p className="muted">If you cancel, {kind.displayName} stays unavailable until a new sign-in completes.</p>
       <button className="secondary-button" disabled={signIn.providerLoginCancelling} onClick={() => void signIn.cancelProviderLogin()} type="button">{signIn.providerLoginCancelling ? 'Cancelling sign-in…' : 'Cancel sign-in'}</button>
     </div>}
-    {kind.configurations.length > 0 && <ul className="provider-list">
-      {kind.configurations.map((configuration) => <li key={configuration.id}>
-        <span><strong>{configuration.name}</strong><small> {configuration.model}{configuration.enabled ? '' : ' · disabled'}{configuration.isPersonalDefaultChat ? ' · your default' : ''}</small></span>
-        <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${configuration.name}`} disabled={busy} label={`Remove ${configuration.name}`}
-          message={`Remove ${configuration.name}? Your ${kind.displayName} sign-in stays in place for your other configurations.`}
-          onConfirm={() => void act(() => api<void>(`/api/providers/${encodeURIComponent(configuration.id)}`, { method: 'DELETE' }), 'That configuration could not be removed.')}>Remove</ConfirmButton>
-      </li>)}
-    </ul>}
-    {kind.status.state === 'signed_in' && <form onSubmit={addConfiguration}>
-      <label>Name<input maxLength={100} onChange={(event) => setName(event.target.value)} required value={name} /></label>
-      <label>Model<select onChange={(event) => setModel(event.target.value)} value={model}>
-        {kind.models.map((option) => <option key={option.id} value={option.id}>{option.displayName ?? option.id}</option>)}
-      </select></label>
-      {kind.models.length === 0 && <p className="muted">Use Check now to list the models your account offers.</p>}
-      <button disabled={busy || kind.models.length === 0 || !name.trim()} type="submit">Add configuration</button>
-    </form>}
+    <div className="provider-configurations">
+      <h3>Configurations</h3>
+      <p className="muted">A configuration is one {kind.displayName} model under a name of your choice. Each appears in the provider pickers of your conversations, projects and scheduled jobs.</p>
+      {kind.configurations.length === 0 && <p className="muted">{kind.status.state === 'signed_in'
+        ? `None yet: add one below to use ${kind.displayName} in conversations.`
+        : `None yet. Sign in to ${kind.displayName} first, then add one.`}</p>}
+      {kind.configurations.length > 0 && <ul className="provider-list">
+        {kind.configurations.map((configuration) => <li key={configuration.id}>
+          {editing?.id === configuration.id
+            ? <form aria-label={`Edit ${configuration.name}`} className="provider-configuration-editor" onSubmit={saveConfiguration}>
+              <label>Name<input maxLength={100} onChange={(event) => setEditing({ ...editing, name: event.target.value })} required value={editing.name} /></label>
+              <label>Model<select onChange={(event) => setEditing({ ...editing, model: event.target.value })} value={editing.model}>
+                {!kind.models.some((option) => option.id === editing.model) && <option value={editing.model}>{editing.model}</option>}
+                {kind.models.map((option) => <option key={option.id} value={option.id}>{option.displayName ?? option.id}</option>)}
+              </select></label>
+              <label>Timeout (seconds)<input aria-describedby={`${configuration.id}-timeout-help`} max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} min={1} onChange={(event) => setEditing({ ...editing, timeout: event.target.value })} required type="number" value={editing.timeout} /></label>
+              <small id={`${configuration.id}-timeout-help`}>1–{MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}. A turn fails after this long without any output from {kind.displayName}; time spent running tools does not count. Raise it for models that think for a long time.</small>
+              <label className="provider-checkbox"><input checked={editing.enabled} onChange={(event) => setEditing({ ...editing, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
+              <div className="form-actions">
+                <button disabled={busy || !editing.name.trim() || !validTimeout(editing.timeout)} type="submit">Save configuration</button>
+                <button className="secondary-button" onClick={() => setEditing(null)} type="button">Cancel</button>
+              </div>
+            </form>
+            : <>
+              <span><strong>{configuration.name}</strong><small> {kind.models.find((option) => option.id === configuration.model)?.displayName ?? configuration.model} · timeout {configuration.requestTimeoutSeconds} s{configuration.enabled ? '' : ' · disabled'}{configuration.isPersonalDefaultChat ? ' · your default' : ''}</small></span>
+              <span className="provider-list-actions">
+                <button aria-label={`Edit ${configuration.name}`} className="secondary-button" disabled={busy || editing !== null} onClick={() => setEditing({ id: configuration.id, name: configuration.name, model: configuration.model, timeout: String(configuration.requestTimeoutSeconds), enabled: configuration.enabled, displayOrder: configuration.displayOrder })} type="button">Edit</button>
+                <ConfirmButton className="danger-button" confirmLabel={`Confirm remove ${configuration.name}`} disabled={busy} label={`Remove ${configuration.name}`}
+                  message={`Remove ${configuration.name}? Your ${kind.displayName} sign-in stays in place for your other configurations.`}
+                  onConfirm={() => void act(() => api<void>(`/api/providers/${encodeURIComponent(configuration.id)}`, { method: 'DELETE' }), 'That configuration could not be removed.')}>Remove</ConfirmButton>
+              </span>
+            </>}
+        </li>)}
+      </ul>}
+      {kind.status.state === 'signed_in' && <form aria-label={`Add a ${kind.displayName} configuration`} className="provider-configuration-editor" onSubmit={addConfiguration}>
+        <h4>Add a configuration</h4>
+        <label>Name<input maxLength={100} onChange={(event) => setName(event.target.value)} placeholder={`For example: ${kind.displayName} main`} required value={name} /></label>
+        <label>Model<select onChange={(event) => setModel(event.target.value)} value={model}>
+          {kind.models.map((option) => <option key={option.id} value={option.id}>{option.displayName ?? option.id}</option>)}
+        </select></label>
+        {kind.models.length === 0 && <p className="muted">Use Check now to list the models your account offers.</p>}
+        <div className="form-actions"><button disabled={busy || kind.models.length === 0 || !name.trim()} type="submit">Add configuration</button></div>
+      </form>}
+    </div>
+    {!login && <div className="provider-account-erase" data-confirm-scope>
+      <div><strong>Erase {kind.displayName} account</strong><p>Removes the sign-in and session files Harness keeps for you. Your configurations stay, and need a new sign-in to work.</p></div>
+      <ConfirmButton className="danger-button" confirmLabel={`Confirm erase ${kind.displayName} account`} disabled={busy} label={`Erase ${kind.displayName} account`}
+      message={`This removes the ${kind.displayName} sign-in and session files Harness keeps for you, which may start your environment. Tokens already issued stay valid at the provider until they expire.`}
+      onConfirm={() => void act(() => api<unknown>(accountProviderPaths.erase(kind.kind), { method: 'POST' }), 'That account could not be erased. Work may still be using it.')}>Erase account</ConfirmButton>
+    </div>}
   </section>
 }

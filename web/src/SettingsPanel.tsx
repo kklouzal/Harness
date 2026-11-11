@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react'
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
@@ -16,6 +17,13 @@ import {
   MAX_PROVIDER_USERNAME,
   providerCredentialAction,
   providerCredentialOriginChanged,
+  defaultProviderTimeoutSeconds,
+  providerDefaultRoleBadges,
+  providerDefaultRoles,
+  providerDefaultRoleServerName,
+  providerEligibleForRole,
+  providerFormFieldGroups,
+  registryProviderStatusText,
   initialProviderConfiguration,
   providerModelValue,
   providerSupports,
@@ -32,6 +40,7 @@ import { MAX_CREDENTIAL_TOKEN } from './httpCredential.ts'
 import { providerModelLabel } from './providerSelection.ts'
 import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
+import { goalLedgerDeploymentSummary } from './goalLedgerStatus.ts'
 import type { GoalLedgerDeploymentStatus, HttpsCompanionStatus, HttpsTrustStatus } from './appTypes.ts'
 import { rootCertificatePath, transitionRootGeneration, trustPhaseLabels } from './httpsAutomation.ts'
 import { api } from './appApi.ts'
@@ -47,11 +56,13 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { describeHousekeeping } from './storageGovernance.ts'
 import { AccountsSettings } from './AccountsSettings.tsx'
 import { FeedbackAdmin } from './FeedbackViews.tsx'
 import { useFeedbackShell } from './FeedbackDialog.tsx'
 import { sessionResourceUrl } from './sessionTransport.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
 export function SettingsPanel({ active, bindingsActive, settings }: {
@@ -88,9 +99,10 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
 
 function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { openProviderForm, openSettingsRegistry, openSettingsSection, providerFormMode, providerMutation,
-    providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
+    providerPlugins, providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
   const newFeedback = useFeedbackShell()?.newCount ?? 0
+  const outages = new Map(settings.providerOutages.map((outage) => [outage.providerId, outage]))
   return (
       <WorkspaceRail label="Settings navigation">
     <WorkspaceHeader
@@ -105,7 +117,7 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
     />
     <nav aria-label="Settings sections" className="settings-navigation">
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'connections' ? 'true' : undefined} onClick={() => openSettingsSection('connections')} type="button">
-        <span><strong>Connections</strong><small>Provider accounts and HTTPS</small></span>
+        <span><strong>Connections</strong><small>Default providers and HTTPS</small></span>
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'accounts' ? 'true' : undefined} onClick={() => openSettingsSection('accounts')} type="button">
@@ -160,21 +172,11 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
         <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
           <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
             <span><strong>{provider.name}</strong><small>{fixedProviderModels[provider.type]?.summary ?? provider.model}</small></span>
-            <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
+            <span className={`status-chip ${provider.enabled && !outages.has(provider.id) ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outages.has(provider.id) ? 'not responding' : 'enabled'}</span>
           </button>
           <div className="provider-badges">
-            <span>{provider.type}</span>
-            {provider.isDefaultChat && <span>Chat default</span>}
-            {provider.isDefaultCompaction && <span>Compaction default</span>}
-            {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
-            {provider.isDefaultEmbedding && <span>Embedding default</span>}
-            {provider.isDefaultImageGeneration && <span>Image default</span>}
-            {provider.isDefaultMusicGeneration && <span>Music default</span>}
-            {provider.isDefaultSoundEffectGeneration && <span>Sound-effect default</span>}
-            {provider.isDefaultReranking && <span>Reranking default</span>}
-            {provider.isDefaultFeedbackCuration && <span>Feedback curation</span>}
-            {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
-            {provider.isDefaultSkillLearning && <span>Skill learning</span>}
+            <span>{providerPlugins.find((plugin) => plugin.type === provider.type)?.displayName ?? provider.type}</span>
+            {providerDefaultRoleBadges(provider).map((badge) => <span key={badge}>{badge}</span>)}
           </div>
           <div className="provider-row-actions">
             <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
@@ -233,13 +235,14 @@ function SettingsContent({ settings, channelSettings, mcp }: { settings: Setting
         {selectedRegistryProvider && <ProviderDetailCard key={selectedRegistryProvider.id} provider={selectedRegistryProvider} settings={settings} />}
         </section>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && <>
+        <ProviderRolesCard settings={settings} />
         <ManagedHttpsForm settings={settings} />
         </>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'mcp' && mcp.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'accounts' && <AccountsSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
-        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings agents={settings.agents} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
           clearProjectFilter={settings.clearRulesProjectFilter} projectFilter={settings.rulesProjectFilter} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}
@@ -256,11 +259,13 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
     providerFormMode, providerFormPlugin, providerModelCatalog, providerModelCatalogLoading, providerMutation,
     providerPlugins, saveProvider, selectedProviderFormModel, setProviderDiscoveryConnectionStatus,
     setProviderForm, setProviderModelCatalog, visibleProviderFormErrors } = settings
+  const { primary, advanced } = providerFormFieldGroups(providerFormPlugin)
+  const discovers = providerSupports(providerFormPlugin, 'modelCatalog')
   return (
     <form aria-labelledby="provider-form-title" className={`${workspaceClasses.surface} ${workspaceClasses.form}`} noValidate onSubmit={saveProvider}>
       <WorkspaceSurfaceHeader
         actions={<button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>}
-        description="Configure an installed provider plugin."
+        description={providerFormMode === 'edit' ? 'Connection, model and options of this provider.' : 'Connect one model server or generation service.'}
         title={providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}
         titleId="provider-form-title"
       />
@@ -273,27 +278,75 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
             ...providerForm,
             type,
             model: providerModelValue(type, fixedProviderModels[providerForm.type] ? '' : providerForm.model),
+            // The timeout follows the type's default until someone has typed another.
+            requestTimeoutSeconds: providerForm.requestTimeoutSeconds === defaultProviderTimeoutSeconds(providerFormPlugin)
+              ? defaultProviderTimeoutSeconds(plugin) : providerForm.requestTimeoutSeconds,
             configuration: initialProviderConfiguration(plugin),
           })
           setProviderModelCatalog(null)
           setProviderDiscoveryConnectionStatus(null)
-        }}>{providerPlugins.filter((plugin) => !isNativeProviderKind(plugin.type) || plugin.type === providerForm.type).map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
-        {providerFormPlugin?.configurationFields.map((field) => field.kind === 'choice'
-          ? <label key={field.key}>{field.label}<select disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })}>{(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>
-          : field.kind === 'boolean'
-          ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
-          : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
+        }}>{providerPlugins.filter((plugin) => !isNativeProviderKind(plugin.type) || plugin.type === providerForm.type).map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">The type cannot change. Add another provider to use a different type.</small>}</label>
+        {primary.map((field) => <ProviderConfigurationField field={field} key={field.key} settings={settings} />)}
         {providerTakesCredential(providerFormPlugin) && <ProviderCredentialFieldset settings={settings} />}
-        {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
+        {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This type needs no further configuration.</small></div>}
         {fixedProviderModels[providerForm.type]
           ? <div className="provider-wide-field"><strong>{providerForm.type === 'automatic1111' ? 'Settings from A1111' : fixedProviderModels[providerForm.type]!.summary}</strong><small>{fixedProviderModels[providerForm.type]!.detail}</small></div>
-          : <label>Model<div className="provider-model-control">{providerModelCatalog?.availability === 'available' && providerModelCatalog.models.length > 0 ? <select aria-label="Model" disabled={providerMutation !== null} id="provider-model" required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })}>{providerModelCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select> : <input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.model ? 'provider-model-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />}<button className="secondary-button" disabled={providerMutation !== null || providerModelCatalogLoading} onClick={discoverProviderModels} type="button">{providerModelCatalogLoading ? 'Discovering…' : 'Discover models'}</button></div><small id="provider-model-help">Discover models from this provider after entering its connection settings. Manual entry remains available when discovery is unavailable.</small>{providerDiscoveryConnectionStatus && <small className={providerDiscoveryConnectionStatus === 'reachable' ? 'provider-discovery-success' : 'field-error'}>{providerDiscoveryConnectionStatus === 'reachable' ? 'Connection verified.' : 'Model catalog loaded, but the provider health check was unavailable.'}</small>}{selectedProviderFormModel && <small className="provider-model-metadata">{selectedProviderFormModel.contextMaximum ? `Context window: ${selectedProviderFormModel.contextMaximum.toLocaleString()} tokens.` : 'Context window was not advertised.'}{selectedProviderFormModel.supportedReasoningEfforts?.length ? ` Reasoning: ${selectedProviderFormModel.supportedReasoningEfforts.join(', ')}.` : ''}</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
-        <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
+          : <label>Model<div className="provider-model-control">{providerModelCatalog?.availability === 'available' && providerModelCatalog.models.length > 0 ? <select aria-describedby="provider-model-help" aria-label="Model" disabled={providerMutation !== null} id="provider-model" required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })}>{providerModelCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select> : <input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.model ? 'provider-model-help provider-model-error' : 'provider-model-help'} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />}{discovers && <button className="secondary-button" disabled={providerMutation !== null || providerModelCatalogLoading} onClick={discoverProviderModels} type="button">{providerModelCatalogLoading ? 'Discovering…' : 'Discover models'}</button>}</div><small id="provider-model-help">{discovers
+            ? 'Enter the connection settings, then Discover models to choose from what the server offers. You can also type the model name.'
+            : 'The model name this server expects in its requests. This type cannot list its models.'}</small>{providerDiscoveryConnectionStatus && <small className={providerDiscoveryConnectionStatus === 'reachable' ? 'provider-discovery-success' : 'field-error'}>{providerDiscoveryConnectionStatus === 'reachable' ? 'Connection verified.' : 'Model catalog loaded, but the provider health check was unavailable.'}</small>}{selectedProviderFormModel && <small className="provider-model-metadata">{selectedProviderFormModel.contextMaximum ? `Context window: ${selectedProviderFormModel.contextMaximum.toLocaleString()} tokens.` : 'Context window was not advertised.'}{selectedProviderFormModel.supportedReasoningEfforts?.length ? ` Reasoning: ${selectedProviderFormModel.supportedReasoningEfforts.join(', ')}.` : ''}</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
+        <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-help provider-timeout-error' : 'provider-timeout-help'} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max={MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS} required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} /><small id="provider-timeout-help">1–{MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}. A streamed reply fails after this long without any data; every other request (summaries, embeddings, speech, images, audio) must finish within it, queueing included.</small>{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
       </div>
+      {advanced.length > 0 && <ProviderAdvancedFields fields={advanced} key={`${providerFormMode}:${settings.editingProvider?.id ?? ''}:${providerForm.type}`} settings={settings} />}
       <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
       <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
     </form>
   )
+}
+
+type ProviderFormField = ReturnType<typeof providerFormFieldGroups>['primary'][number]
+
+/** One descriptor-driven configuration field: its control, help text and error. */
+function ProviderConfigurationField({ settings, field }: { settings: SettingsController; field: ProviderFormField }) {
+  const { providerForm, providerMutation, setProviderDiscoveryConnectionStatus, setProviderForm, setProviderModelCatalog,
+    visibleProviderFormErrors } = settings
+  const id = `provider-configuration-${field.key}`
+  const error = visibleProviderFormErrors.configuration?.[field.key]
+  const described = [field.helpText ? `${id}-help` : null, error ? `${id}-error` : null].filter(Boolean).join(' ') || undefined
+  const value = providerForm.configuration[field.key]
+  const set = (next: string | boolean) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: next } })
+  // A connection setting makes a discovered catalog stale; the Use for choice does not.
+  const setConnection = (next: string | boolean) => { set(next); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }
+  const notes = <>
+    {field.helpText && <small id={`${id}-help`}>{field.helpText}</small>}
+    {error && <small className="field-error" id={`${id}-error`}>{error}</small>}
+  </>
+  if (field.kind === 'choice') return <label>{field.label}<select disabled={providerMutation !== null} aria-describedby={described}
+    aria-invalid={Boolean(error)} aria-label={field.label} id={id} value={typeof value === 'string' ? value : ''} onChange={(event) => set(event.target.value)}>
+    {(field.options ?? []).map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}</select>{notes}</label>
+  if (field.kind === 'boolean') return <div className="provider-boolean-field">
+    <label className="provider-checkbox"><input disabled={providerMutation !== null} aria-describedby={described} aria-label={field.label}
+      checked={value === true} id={id} onChange={(event) => setConnection(event.target.checked)} type="checkbox" /> {field.label}</label>{notes}</div>
+  return <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined}>{field.label}<input disabled={providerMutation !== null}
+    aria-describedby={described} aria-invalid={Boolean(error)} aria-label={field.label} id={id} inputMode={field.kind === 'httpUrl' ? 'url' : undefined}
+    max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined}
+    min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'}
+    value={typeof value === 'string' ? value : ''} onChange={(event) => setConnection(event.target.value)} />{notes}</label>
+}
+
+/** The optional fields of a type, collapsed until one is set: most providers need none of them. An invalid one opens them. */
+function ProviderAdvancedFields({ settings, fields }: { settings: SettingsController; fields: ProviderFormField[] }) {
+  const { providerForm, visibleProviderFormErrors } = settings
+  const isSet = (field: ProviderFormField) => {
+    const value = providerForm.configuration[field.key]
+    return value === true || typeof value === 'string' && value.trim().length > 0
+  }
+  const [open, setOpen] = useState(() => fields.some(isSet))
+  const invalid = fields.some((field) => visibleProviderFormErrors.configuration?.[field.key])
+  const setCount = fields.filter(isSet).length
+  return <details className="provider-advanced" open={open || invalid} onToggle={(event) => setOpen(event.currentTarget.open)}>
+    <summary>Advanced settings<small>{setCount === 0 ? `${fields.length} optional, none set` : `${setCount} of ${fields.length} set`}</small></summary>
+    <div className="provider-form-grid">{fields.map((field) => <ProviderConfigurationField field={field} key={field.key} settings={settings} />)}</div>
+  </details>
 }
 
 const credentialKindLabels: Record<ProviderCredentialKind, string> = {
@@ -383,33 +436,32 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
   const supportsSoundEffectGeneration = supports('soundEffectGeneration')
   const supportsReranking = supports('reranking')
   const supportsFeedbackCuration = supports('feedbackCuration')
+  const roleBadges = providerDefaultRoleBadges(provider)
+  const outage = settings.providerOutages.find((item) => item.providerId === provider.id) ?? null
+  const liveStatus = registryProviderStatus ? registryProviderStatusText(registryProviderStatus, providerServesConversations(provider.useFor)) : null
   return (
   <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
     <WorkspaceSurfaceHeader
-      actions={<span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>}
+      actions={<span className={`status-chip ${provider.enabled && !outage ? 'reachable' : 'unavailable'}`}>{!provider.enabled ? 'disabled' : outage ? 'not responding' : 'enabled'}</span>}
       description="Check current reachability and assign this provider to supported workloads."
       title="Health and roles"
     />
-    <div className="provider-badges provider-detail-badges">
-      {provider.isDefaultChat && <span>Default chat</span>}
-      {provider.isDefaultCompaction && <span>Default compaction</span>}
-      {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
-      {provider.isDefaultEmbedding && <span>Default embedding</span>}
-      {provider.isDefaultSpeechToText && <span>Default speech to text</span>}
-      {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
-      {provider.isDefaultImageGeneration && <span>Default image generation</span>}
-      {provider.isDefaultMusicGeneration && <span>Default music generation</span>}
-      {provider.isDefaultSoundEffectGeneration && <span>Default sound effects</span>}
-      {provider.isDefaultReranking && <span>Default reranking</span>}
-      {provider.isDefaultFeedbackCuration && <span>Feedback curation</span>}
-      {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
-      {provider.isDefaultSkillLearning && <span>Skill learning</span>}
-    </div>
+    {roleBadges.length > 0 && <div className="provider-badges provider-detail-badges">
+      {roleBadges.map((badge) => <span key={badge}>{badge}</span>)}
+    </div>}
+    {outage && <p className="provider-network-warning" role="status">
+      <strong>Not responding since {formatDateTime(outage.since)}.</strong> {outage.failure ? `${outage.failure}. ` : ''}Work that needs
+      this provider is paused and resumes by itself when it answers{outage.pausedConversationIds.length > 0
+        ? `; ${outage.pausedConversationIds.length} of your conversations ${outage.pausedConversationIds.length === 1 ? 'is' : 'are'} waiting` : ''}. Harness
+      tries again at {new Date(outage.nextAttemptAt).toLocaleTimeString()}; Refresh status checks now.
+    </p>}
     <div className="provider-live-status" aria-live="polite">
       <strong>Live status</strong>
-      {!hasHealth && <span>This plugin does not expose health information.</span>}
+      {!hasHealth && <span>This provider type has no health check; a failed request is the first sign of a problem.</span>}
       {hasHealth && registryStatusLoading && <span>Checking…</span>}
-      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status}{providerServesConversations(provider.useFor) && <> · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</>}</span>}
+      {hasHealth && !registryStatusLoading && liveStatus && <span>{liveStatus.summary}</span>}
+      {hasHealth && !registryStatusLoading && !liveStatus && <span>Could not be checked. Use Refresh status to try again.</span>}
+      {hasHealth && !registryStatusLoading && liveStatus?.detail && <span className="provider-live-status-detail">{liveStatus.detail}</span>}
     </div>
     <div className="provider-detail-actions">
       {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
@@ -455,7 +507,9 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     </p>}
     <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
       <div>
-        <div><strong>Remove provider</strong><p>Its conversations move to the chat default; history is kept.</p></div>
+        <div><strong>Remove provider</strong><p>{supportsChat
+          ? 'Its conversations move to the chat default; history is kept.'
+          : 'A default role it holds must move to another provider first; history is kept.'}</p></div>
         <ConfirmButton key={provider.id} className="danger-button" confirmLabel="Confirm removal" disabled={providerMutation !== null}
           message={`${review && !blocker ? `${providerDeletionConsequences(review).join(' ')} ` : ''}This cannot be undone.`}
           onCancel={cancelProviderRemoval} onConfirm={() => void removeReviewedProvider()} prepare={() => reviewProviderRemoval(provider)}>
@@ -469,6 +523,52 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
       </div>}
     </section>
   </article>
+  )
+}
+
+/**
+ * Every instance default role with the provider that holds it, changed in place: the one view of "which provider does
+ * what". A provider's own page keeps its Set and Clear buttons for the same routes.
+ */
+function ProviderRolesCard({ settings }: { settings: SettingsController }) {
+  const { mutateProvider, openProviderForm, providerMutation, providerPlugins, providers, providersLoading, unavailableDefaultRoles } = settings
+  const plugin = (provider: ProviderRecord) => providerPlugins.find((item) => item.type === provider.type)
+  return (
+    <section aria-labelledby="provider-roles-title" className={`${workspaceClasses.surface} provider-roles`}>
+      <WorkspaceSurfaceHeader description="Which provider does each job for this Harness. Conversations can still choose their own provider." meta="Providers" title="Default providers" titleId="provider-roles-title" />
+      {providersLoading && providers.length === 0 && <p className="muted" role="status">Loading providers…</p>}
+      {!providersLoading && providers.length === 0 && <div className="provider-roles-empty">
+        <p>No provider is registered yet. Add the model server this Harness should talk to; it becomes available for the roles below.</p>
+        <button onClick={() => openProviderForm()} type="button">Add provider</button>
+      </div>}
+      {providers.length > 0 && <ul className="provider-roles-list">
+        {providerDefaultRoles.map((definition) => {
+          const current = providers.find((provider) => provider[definition.flag]) ?? null
+          const options = providers.filter((provider) => provider === current || providerEligibleForRole(provider, plugin(provider), definition))
+          const unavailable = current === null && unavailableDefaultRoles.includes(providerDefaultRoleServerName(definition.role))
+          const id = `provider-role-${definition.role}`
+          const note = current && !current.enabled ? `${current.name} is disabled, so this role does not work until it is enabled or another provider is chosen.`
+            : unavailable ? 'Its former provider is no longer available. Nothing takes its place until you choose one.'
+              : current === null ? options.length === 0 ? `${definition.unset} No enabled provider can do this yet.` : definition.unset
+                : definition.role === 'feedback-curation' && current.leavesNetwork ? 'Outside your network: the text and screenshots of every feedback submission are sent there.'
+                  : null
+          return <li key={definition.role}>
+            <label htmlFor={id}>{definition.label}</label>
+            <select aria-describedby={note ? `${id}-note` : undefined} disabled={providerMutation !== null || options.length === 0} id={id} value={current?.id ?? ''}
+              onChange={(event) => {
+                const chosen = providers.find((provider) => provider.id === event.target.value)
+                void (chosen
+                  ? mutateProvider(defaultProviderPath(definition.role, chosen.id), 'PUT', `default-${definition.role}:${chosen.id}`, `${definition.label}: ${chosen.name}.`)
+                  : mutateProvider(defaultProviderPath(definition.role), 'DELETE', `clear-${definition.role}`, `${definition.label}: no provider. ${definition.unset}`))
+              }}>
+              {(current === null || definition.clearable) && <option value="">{current === null && !definition.clearable ? 'Choose a provider' : 'None'}</option>}
+              {options.map((provider) => <option key={provider.id} value={provider.id}>{provider.name} · {fixedProviderModels[provider.type]?.summary ?? provider.model}{provider.enabled ? '' : ' (disabled)'}{definition.role === 'feedback-curation' && provider.leavesNetwork ? ' (outside your network)' : ''}</option>)}
+            </select>
+            {note && <small className={unavailable || current && !current.enabled ? 'provider-role-warning' : undefined} id={`${id}-note`}>{note}</small>}
+          </li>
+        })}
+      </ul>}
+    </section>
   )
 }
 
@@ -499,9 +599,9 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           {clearingCompanion && <p className="warning-notice" role="alert">Saving with this field empty clears the companion hostname. Devices become unavailable, and registered computers cannot reach Harness until a name is saved again.</p>}
           {httpsAutomation.configured && <dl className="https-certificate-details">
             <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
-            <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
-            <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? new Date(httpsAutomation.renewAt).toLocaleString() : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
-            <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? new Date(httpsAutomation.caNotAfter).toLocaleString() : 'Issuing…'}</dd></div>
+            <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? formatDateTime(httpsAutomation.notAfter) : 'Issuing…'}</dd></div>
+            <div><dt>Automatic renewal</dt><dd>{httpsAutomation.renewAt ? formatDateTime(httpsAutomation.renewAt) : `At ${httpsAutomation.certificateRenewBeforeDays} days remaining`}</dd></div>
+            <div><dt>CA trust expires</dt><dd>{httpsAutomation.caNotAfter ? formatDateTime(httpsAutomation.caNotAfter) : 'Issuing…'}</dd></div>
           </dl>}
           <CompanionHttpsStatus companion={companion} trust={httpsAutomation.trust ?? null} />
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
@@ -520,7 +620,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
   )
 }
 
-const shownDate = (value: string | null, none: string) => value ? new Date(value).toLocaleString() : none
+const shownDate = (value: string | null, none: string) => value ? formatDateTime(value) : none
 
 /** Spec 10.2/10.3: the companion endpoint's certificate, and the root's lifecycle with any failure. */
 function CompanionHttpsStatus({ companion, trust }: { companion: HttpsCompanionStatus | null; trust: HttpsTrustStatus | null }) {
@@ -561,38 +661,31 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     settingsInteractiveError, settingsInteractiveSessionLimit, settingsLoading, settingsMemoryPromptCaching,
     settingsPercentage, settingsRecentError, settingsRecentSummaryCharacters, settingsSaving,
     settingsSkillLearningPromptCaching, settingsStatus, settingsTokenError, settingsTokens,
-    updateSettingsPercentage, markRuntimeSettingsDraftChanged } = settings
+    updateSettingsPercentage, markRuntimeSettingsDraftChanged, settingsDirty, discardRuntimeSettingsDraft,
+    settingsDeviceCaptureRetentionDays, setSettingsDeviceCaptureRetentionDays, settingsDeviceCaptureError } = settings
+  // The goal ledger's deployment in words (goalLedgerDeploymentSummary), with a warning when observation cannot run.
+  const goalLedgerStatus = goalLedgerDeployment
+    ? <GoalLedgerDeployment status={goalLedgerDeployment} />
+    : goalLedgerDeploymentError ? <p className="muted" role="status">Goal-ledger status is unavailable: {goalLedgerDeploymentError}</p> : null
   return (
-    <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
-      <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
-    {!goalLedgerDeployment && goalLedgerDeploymentError && <p className="muted" role="status">Goal-ledger deployment status is unavailable: {goalLedgerDeploymentError}</p>}
-    {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
-      <div>
-        <strong id="goal-ledger-deployment-title">Goal ledger</strong>
-        <span className={`status-chip${goalLedgerDeployment.mode === 'disabled' ? '' : goalLedgerDeployment.providerEligible ? ' reachable' : ' unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
-      </div>
-      <p>{goalLedgerDeployment.mode === 'disabled'
-        ? 'Observer calls and prompt projection are disabled.'
-        : goalLedgerDeployment.mode === 'shadow'
-          ? 'The observer records goals without adding new goal guidance. Observation still runs at the normal conversation boundaries.'
-          : goalLedgerDeployment.mode === 'activeCanary'
-            ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
-            : 'The observer tracks goals and supplies current goal guidance to new model calls. Observation failures remain visible and preserve accepted goals.'}</p>
-      <small>{goalLedgerDeployment.providerConfigured
-        ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · eligible' : ' · not eligible for goal observation'}`
-        : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
-    </section>}
+    <form aria-labelledby="runtime-settings-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
+      <WorkspaceSurfaceHeader description="For every account. Saved values apply to new model calls, summaries, commands and terminals." meta="Instance-wide" title="Runtime settings" titleId="runtime-settings-title" />
     {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
+    {!settingsLoading && !runtimeSettings && goalLedgerStatus}
     {!settingsLoading && runtimeSettings && <>
       <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
-      <label htmlFor="settings-reserve-percentage">Headroom percentage</label>
-      <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
-      {!providerStatus?.contextMaximum && <small>Percentage editing requires a live context maximum. Exact tokens remain editable.</small>}
-      <label htmlFor="settings-reserve-tokens">Exact token headroom</label>
-      <input aria-describedby={settingsTokenError ? 'settings-reserve-tokens-error' : undefined} aria-invalid={Boolean(settingsTokenError)} id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsError(null); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} />
-      {settingsTokenError && <small className="field-error" id="settings-reserve-tokens-error">{settingsTokenError}</small>}
-      <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
+      <fieldset className="settings-timeouts">
+        <legend>Context headroom</legend>
+        <small>Kept free in the context window for each new assistant response. Enter it as a share of the chat default’s window or as tokens; the two follow each other.</small>
+        <label htmlFor="settings-reserve-percentage">Headroom percentage</label>
+        <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
+        {!providerStatus?.contextMaximum && <small>The percentage needs the chat default’s live context window, which is not known right now. Enter tokens instead.</small>}
+        <label htmlFor="settings-reserve-tokens">Exact token headroom</label>
+        <div className="settings-input-suffix"><input aria-describedby={settingsTokenError ? 'settings-reserve-tokens-error' : undefined} aria-invalid={Boolean(settingsTokenError)} id="settings-reserve-tokens" min="1" max="131072" step="1" type="number" value={settingsTokens} onChange={(event) => { setSettingsTokens(event.target.value); setSettingsError(null); setSettingsStatus(null); const percentage = reservePercentage(Number(event.target.value), providerStatus?.contextMaximum ?? null); setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, '')) }} /><span>tokens</span></div>
+        {settingsTokenError && <small className="field-error" id="settings-reserve-tokens-error">{settingsTokenError}</small>}
+        <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2) ?? '–'}%)` : ' · live percentage unavailable'}. Default: 4,096 tokens.</p>
+      </fieldset>
       <fieldset className="settings-timeouts">
         <legend>Conversation summary slots</legend>
         <label><input checked={settingsCompactionEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for summarization and compaction</label>
@@ -607,22 +700,30 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Newly compacted verbatim context enters this slot. Default: 8,192 characters. Each target permits up to 15% model spill before trimming.</small>
       </fieldset>
       <fieldset className="settings-timeouts">
-        <legend>Native exec runtime limits</legend>
+        <legend>Command and terminal limits</legend>
         <label htmlFor="settings-foreground-exec-seconds">Foreground command limit</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsForegroundError ? 'settings-foreground-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsForegroundError)} id="settings-foreground-exec-seconds" min="1" max="86400" step="1" type="number" value={settingsForegroundExecSeconds} onChange={(event) => { setSettingsForegroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
         {settingsForegroundError && <small className="field-error" id="settings-foreground-exec-seconds-error">{settingsForegroundError}</small>}
-        <small>Applies to an exec call that waits for completion. Default: 900 seconds (15 minutes).</small>
+        <small>The longest an agent’s command may run while the agent waits for it. Default: 900 seconds (15 minutes).</small>
         <label htmlFor="settings-background-exec-seconds">Background job limit</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsBackgroundError ? 'settings-background-exec-seconds-error' : undefined} aria-invalid={Boolean(settingsBackgroundError)} id="settings-background-exec-seconds" min="1" max="604800" step="1" type="number" value={settingsBackgroundExecSeconds} onChange={(event) => { setSettingsBackgroundExecSeconds(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>sec</span></div>
         {settingsBackgroundError && <small className="field-error" id="settings-background-exec-seconds-error">{settingsBackgroundError}</small>}
-        <small>Applies when exec queues a durable background job. Default: 3,600 seconds (1 hour).</small>
+        <small>The longest a command started as a background job may run, unless the agent asks for no limit. Default: 3,600 seconds (1 hour).</small>
         <label htmlFor="settings-interactive-session-limit">Concurrent interactive terminals</label>
         <input aria-describedby={settingsInteractiveError ? 'settings-interactive-session-limit-error' : undefined} aria-invalid={Boolean(settingsInteractiveError)} id="settings-interactive-session-limit" min="1" max="8" step="1" type="number" value={settingsInteractiveSessionLimit} onChange={(event) => { setSettingsInteractiveSessionLimit(event.target.value); setSettingsError(null); setSettingsStatus(null) }} />
         {settingsInteractiveError && <small className="field-error" id="settings-interactive-session-limit-error">{settingsInteractiveError}</small>}
         <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
       </fieldset>
+      {runtimeSettings.deviceCaptureRetentionDays !== undefined && <fieldset className="settings-timeouts">
+        <legend>Devices</legend>
+        <label htmlFor="settings-device-capture-retention-days">Keep device captures for</label>
+        <div className="settings-input-suffix"><input aria-describedby={settingsDeviceCaptureError ? 'settings-device-capture-retention-days-help settings-device-capture-retention-days-error' : 'settings-device-capture-retention-days-help'} aria-invalid={Boolean(settingsDeviceCaptureError)} id="settings-device-capture-retention-days" min="1" max="365" step="1" type="number" value={settingsDeviceCaptureRetentionDays} onChange={(event) => { setSettingsDeviceCaptureRetentionDays(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>days</span></div>
+        {settingsDeviceCaptureError && <small className="field-error" id="settings-device-capture-retention-days-error">{settingsDeviceCaptureError}</small>}
+        <small id="settings-device-capture-retention-days-help">Screenshots and recordings an agent takes of a registered computer, and their previews, are deleted after this long. 1–365 days. Default: 7.</small>
+      </fieldset>}
       <fieldset className="settings-timeouts">
         <legend>Goal ledger</legend>
+        {goalLedgerStatus}
         <label htmlFor="settings-goal-ledger-mode">Goal-ledger mode</label>
         <select id="settings-goal-ledger-mode" disabled={settingsSaving} value={settingsGoalLedgerMode} onChange={(event) => { setSettingsGoalLedgerMode(event.target.value as GoalLedgerDeploymentStatus['mode']); setSettingsError(null); setSettingsStatus(null) }}>
           <option value="disabled">Disabled</option>
@@ -635,7 +736,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Used when the goal provider supports thinking. It can increase latency and consume response capacity.</small>
         <label htmlFor="settings-goal-ledger-max-tokens">Goal ledger token target</label>
         <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
-        <small id="settings-goal-ledger-max-tokens-help">Target for the rendered ledger, with 25% spillover. Supported main providers count the actual guidance carrier; native providers without exact counting use the same numeric bound as explicitly labeled UTF-8 safety bytes. Corrections preserve evidence if they fail. Delivery and retained context have separate limits.</small>
+        <small id="settings-goal-ledger-max-tokens-help">How large the goal guidance given to the model may be; it can run up to 25% over before it is cut. Default: 16,384. Codex and Claude Code cannot count tokens exactly, so for them the same number limits UTF-8 bytes.</small>
         {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
       </fieldset>
       <fieldset className="settings-timeouts">
@@ -651,37 +752,88 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Enabled by default for repeated skill-learning work.</small>
       </fieldset>
       </div>
-      <SkillModeSettings setting={settings.skillMode} />
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
-      <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
+      <div className="form-actions">
+        <button disabled={settingsSaving || !settingsDirty} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
+        <button className="secondary-button" disabled={settingsSaving || !settingsDirty} onClick={discardRuntimeSettingsDraft} type="button">Discard changes</button>
+      </div>
+      <SkillModeSettings setting={settings.skillMode} />
     </>}
     </form>
   )
 }
 
+const storageTime = (time: number) => formatDateTime(time)
+
 function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
-  const { storageError, storageLoading, storageStatus } = settings
+  const { storageError, storageLoading, storageStatus, loadStorageStatus } = settings
+  // Measured when the section is shown (and on Refresh), not with every visit to Settings.
+  useEffect(() => {
+    void loadStorageStatus()
+    // `loadStorageStatus` is a fresh closure per render of its owner; each mount reads once.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+  const housekeeping = storageStatus?.housekeeping ? describeHousekeeping(storageStatus.housekeeping, storageTime) : null
+  const due = (count: number, what: string) => count > 0 ? <small className="storage-due">{count.toLocaleString()} {what}</small> : null
   return (
-    <section aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
-        <WorkspaceSurfaceHeader description="Bounded cleanup without age-only memory loss." meta="Durability" title="Storage governance" titleId="storage-governance-title" />
-        {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
+    <section aria-busy={storageLoading} aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
+        <WorkspaceSurfaceHeader description="What Harness keeps for you, and what it cleans up by itself." title="Storage" titleId="storage-governance-title"
+          actions={<button disabled={storageLoading} onClick={() => void loadStorageStatus()} type="button">{storageLoading ? 'Refreshing…' : 'Refresh'}</button>} />
+        {storageLoading && !storageStatus && <p className="muted" role="status">Measuring storage…</p>}
         {storageError && <p className="error" role="alert">{storageError}</p>}
-        {!storageLoading && storageStatus && <>
-          <p>Age-based housekeeping does not retire anything newer than <strong>{storageStatus.minimumAgeDays} days</strong>. Canonical conversations and attached files are never deleted automatically. Cleanup of an already-retired managed copy can retry sooner.</p>
+        {storageStatus && <>
+          <p>Conversations, their attached files and Memory Wiki pages are never deleted automatically; they go only when you delete them. Housekeeping removes leftovers, and only once they are older than <strong>{storageStatus.minimumAgeDays} days</strong> (from before {new Date(storageStatus.eligibleBefore).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' })}).</p>
+          {housekeeping && <p>{housekeeping.schedule} {housekeeping.last}</p>}
+          {housekeeping?.failure && <p className="storage-warning" role="status">{housekeeping.failure}</p>}
           <dl className="storage-metrics">
-            <div><dt>Database (all owners)</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd></div>
-            <div><dt>Transcript</dt><dd>{storageStatus.messageCount.toLocaleString()} messages · {compactByteCount(storageStatus.messageBytes)}</dd></div>
+            <div><dt>Messages</dt><dd>{storageStatus.messageCount.toLocaleString()} · {compactByteCount(storageStatus.messageBytes)}</dd></div>
             <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
-            <div><dt>Staged uploads</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd></div>
-            {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined &&
-              <div><dt>Retired managed copies</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()} pending cleanup · {storageStatus.blockedManagedCopyRetirements.toLocaleString()} blocked; canonical retirement is already committed</dd></div>}
-            <div><dt>Memory wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
-            <div><dt>Semantic index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} hot ({compactByteCount(storageStatus.semanticIndexBytes)}) · {storageStatus.retiredSemanticIndexCount.toLocaleString()} retired</dd></div>
-            <div><dt>Dream backlog</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd></div>
-            <div><dt>Channel ingress cache</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} payloads · {compactByteCount(storageStatus.channelPayloadBytes)}</dd></div>
+            <div><dt>Memory Wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
+            <div>
+              <dt>Waiting for Dreaming</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd>
+              <small>Not yet read into the Memory Wiki.</small>
+            </div>
+            <div>
+              <dt>Memory search index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} entries · {compactByteCount(storageStatus.semanticIndexBytes)}</dd>
+              <small>What memory search looks through. An entry is retired once the Memory Wiki covers its message.</small>
+              {due(storageStatus.eligibleSemanticIndexCount, 'due to retire')}
+              {due(storageStatus.retiredSemanticIndexCount, 'retired so far')}
+            </div>
+            <div>
+              <dt>Unsent files</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd>
+              <small>Uploaded or produced, never sent in a message.</small>
+              {due(storageStatus.eligibleStagedFileCount, `due for removal (${compactByteCount(storageStatus.eligibleStagedFileBytes)})`)}
+            </div>
+            {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined && storageStatus.pendingManagedCopyRetirements > 0 &&
+              <div>
+                <dt>File copies awaiting deletion</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()}</dd>
+                <small>Removed unsent files whose copy on disk is still to be deleted.</small>
+                {due(storageStatus.blockedManagedCopyRetirements, 'could not be deleted automatically; the server log names them')}
+              </div>}
+            <div>
+              <dt>Channel message copies</dt><dd>{storageStatus.channelPayloadCount.toLocaleString()} · {compactByteCount(storageStatus.channelPayloadBytes)}</dd>
+              <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
+              {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
+            </div>
+            {storageStatus.databaseBytes !== null && <div>
+              <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd>
+              <small>The whole server, every account.</small>
+            </div>}
           </dl>
-          <p className="storage-policy-note"><strong>Currently eligible:</strong> {storageStatus.eligibleSemanticIndexCount.toLocaleString()} fully dreamed and consolidated semantic indexes; {storageStatus.eligibleStagedFileCount.toLocaleString()} abandoned staged files ({compactByteCount(storageStatus.eligibleStagedFileBytes)}); {storageStatus.eligibleChannelPayloadCount.toLocaleString()} duplicate channel payloads. Eligibility requires both age and lifecycle proof.</p>
+          <p className="storage-policy-note">Learned skills follow their own rule: one nobody has used for {storageStatus.minimumAgeDays} days is removed, and the Skill Library shows each skill’s date. Database backups and volume snapshots are not managed here.</p>
         </>}
     </section>
   )
+}
+
+function GoalLedgerDeployment({ status }: { status: GoalLedgerDeploymentStatus }) {
+  const summary = goalLedgerDeploymentSummary(status)
+  return <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
+    <div>
+      <strong id="goal-ledger-deployment-title">Now in effect</strong>
+      <span className={`status-chip${status.mode === 'disabled' ? '' : status.providerEligible ? ' reachable' : ' unavailable'}`}>{summary.chip}</span>
+    </div>
+    <p>{summary.description}</p>
+    <small className={summary.blocked ? 'goal-ledger-blocked' : undefined} role={summary.blocked ? 'alert' : undefined}>{summary.provider}</small>
+  </section>
 }

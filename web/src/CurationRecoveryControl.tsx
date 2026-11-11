@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { requeueFailedCuration } from './curationRecovery.ts'
+import { describeRequeueRefusal, requeueFailedCuration } from './curationRecovery.ts'
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
 
@@ -32,12 +32,13 @@ export function CurationRecoveryControl({ agentId, failed, request, onSettled }:
     try {
       const result = await requeueFailedCuration(request, owner, () => { accepted = true })
       if (currentAgent.current === owner)
-        setNotice(`Requeue acknowledged for ${result.requeued} request${result.requeued === 1 ? '' : 's'}`
-          + `${result.remainingFailed > 0 ? `; ${result.remainingFailed} remain failed (superseded, or beyond this batch of 100)` : ''}`
-          + '. Curation completion remains pending; requests are reconciled against the current Wiki in their original order.')
+        setNotice(`Requeue acknowledged for ${result.requeued} request${result.requeued === 1 ? '' : 's'}. `
+          + `${result.requeued === 1 ? 'It is' : 'They are'} curated again in the original order with five new attempts${result.requeued === 1 ? '' : ' each'}; the result shows here when the curator has finished.`
+          + (result.remainingFailed > 0
+            ? ` ${result.remainingFailed.toLocaleString()} still failed: requeue again for the next 100, but a request that a later one replaced stays failed.` : ''))
     } catch (reason) {
       if (currentAgent.current === owner)
-        setError(reason instanceof Error ? reason.message : accepted ? 'Requeue was acknowledged; refresh its status.' : 'Requeue request failed.')
+        setError(accepted ? reason instanceof Error ? reason.message : 'Requeue was acknowledged; refresh its status.' : describeRequeueRefusal(reason))
     } finally {
       setRecovering(false)
       if (currentAgent.current === owner) onSettled()

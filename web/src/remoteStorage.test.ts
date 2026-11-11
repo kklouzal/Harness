@@ -20,6 +20,11 @@ test('servers: hostnames, canonical dotted quads and unicast IPv6 (NFS only)', (
     'nas-.lan', 'a..b', `${'a'.repeat(64)}.lan`, 'fe80::1%eth0', '[fd00::5', '::', 'ff02::1', '0.0.0.0', '255.255.255.255', '224.0.0.1',
     'nas/export', `${'a.'.repeat(127)}aa`])
     assert.notEqual(serverError(value, 'nfs'), null, value)
+  // RemoteStorageAddressPolicy.Refusal's fixed classes, in the server's words: refused inline, not only after the request.
+  for (const [value, fixedClass] of [['127.0.0.1', 'a loopback address'], ['0.1.2.3', 'an unspecified address'], ['169.254.10.1', 'a link-local address'],
+    ['224.0.0.1', 'a multicast address'], ['255.255.255.255', 'the broadcast address'], ['::1', 'a loopback address'], ['fe80::1', 'a link-local address'],
+    ['ff02::1', 'a multicast address'], ['::', 'an unspecified address']] as const)
+    assert.equal(serverError(value, 'nfs'), `Server address ${value} is ${fixedClass}; a project share must be on another host on the network.`, value)
   assert.match(serverError('fd00::5', 'smb')!, /IPv6 literals are not supported for SMB/)
   assert.equal(serverError('10.0.0.5', 'smb'), null)
 })

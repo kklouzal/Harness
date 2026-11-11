@@ -268,7 +268,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("decline", (await answered.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 var stale = await ReceiveAndProcessAsync(fixture, Envelope("interaction:2", "allowed", "Staging") with { QuestionId = id }, token);
                 Assert.Equal("ignored/stale_mcp_elicitation", await Disposition(fixture, stale.Id));
-                Assert.Equal("That MCP request for input is no longer pending. Please use the current conversation instead.", await Reply(fixture, stale.Id));
+                Assert.Equal("That MCP request for input is no longer pending: it was already answered, or it expired or was cancelled.", await Reply(fixture, stale.Id));
                 var cancelPress = await ReceiveAndProcessAsync(fixture, Envelope("interaction:3", "allowed", "cancel") with { QuestionId = secondId }, token);
                 Assert.Equal("cancel", (await second.WaitAsync(TimeSpan.FromSeconds(10), token)).Action);
                 Assert.Equal("admitted/mcp_elicitation_answered", await Disposition(fixture, cancelPress.Id));
@@ -339,7 +339,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "moon" } }, HttpStatusCode.BadRequest), "content.target");
                 var unknown = await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(
                     $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{Guid.NewGuid()}", new { action = "decline" }, token), HttpStatusCode.NotFound);
-                Assert.Equal(["error"], unknown.EnumerateObject().Select(property => property.Name));
+                Assert.Equal(["error", "code"], unknown.EnumerateObject().Select(property => property.Name));
+                Assert.Equal("elicitation_not_found", unknown.GetProperty("code").GetString());
                 var answered = await PostAsync(new { action = "accept", content = new { target = "staging" } }, HttpStatusCode.OK);
                 Assert.Equal((id, "accepted"), (answered.GetProperty("id").GetGuid(), answered.GetProperty("status").GetString()));
                 Assert.Equal(["id", "status"], answered.EnumerateObject().Select(property => property.Name));

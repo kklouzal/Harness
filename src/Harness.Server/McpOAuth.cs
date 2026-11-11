@@ -357,7 +357,8 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
             throw McpException.InvalidField("state", "The authorization response has no state; paste the complete address from the browser.");
         var consumed = await ConsumeAsync(initiator, serverId, state, token)
             ?? throw new McpException("sign_in_stale", serverId is null
-                ? "This sign-in is unknown or was already used. Start the sign-in again."
+                ? "This sign-in is unknown, was already used, or was started in another browser or Harness session. If it was started elsewhere, "
+                    + "paste this page’s address there (Sign-in → “Paste the address instead”); otherwise start the sign-in again."
                 : "This sign-in is unknown, was already used, or belongs to another MCP server (paste it where it was started).");
         if (!consumed.Current)
             throw new McpException("sign_in_stale", "This sign-in expired (sign-ins last ten minutes). Start it again.");

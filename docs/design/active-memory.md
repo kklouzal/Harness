@@ -152,6 +152,11 @@ A weekly background job (idle-time gate, `BackgroundProviderLoadGate`) per agent
 - Report in the agent's settings: how often active memory fired, estimated precision, and threshold changes.
 - All data stays inside Harness.
 
+Added 2026-11-11 (feature audit): the report also says when the next calibration is due and how many of the agent's
+bindings have active memory on, and **Try a message** runs sections 5 to 8 for one typed message without recording
+anything (`POST /api/agents/{agentId}/active-memory/preview`), so a threshold or setting can be judged without waiting
+for the weekly report.
+
 ## 11. Data, release and rollback
 
 Schema version 8: agent settings columns; binding settings columns (defaulted off, forced off for multi-user); the Wiki

@@ -1073,6 +1073,49 @@ public sealed partial class ChannelTransportPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
 
+        // Cloak carries up to eight files on a message and Harness takes six on a turn: the sender is told the limit.
+        // (The adapter boundary once refused the event itself, which ended the account's bridge process.)
+        [PostgreSqlFact]
+        public async Task AMessageWithMoreFilesThanATurnTakesIsAnsweredWithTheLimit()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-file-count-{Guid.NewGuid():N}", "Channel file count"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var accountId = Guid.NewGuid();
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                    conversation.AgentId, conversation.Id, AttachmentPlugin.Type);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var account = new ChannelAccountContext(accountId, owner.Id, AttachmentPlugin.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                var plugin = new AttachmentPlugin("bytes"u8.ToArray());
+                var worker = CreateInboxWorker(factory, inbox, new ChannelAttachmentIngressService(
+                    factory.Services.GetRequiredService<IConfiguration>(), factory.Services, new ChannelAdapterCatalog([plugin])));
+                ChannelAttachmentReference[] Files(int count) => [.. Enumerable.Range(1, count).Select(index =>
+                    new ChannelAttachmentReference($"file-{index}", $"{index}.txt", "file", "text/plain", null, new("server", "channel", null)))];
+
+                await inbox.ReceiveAsync(account, Envelope("seven-files", "allowed", "look at these") with
+                { Attachments = Files(AttachmentLimits.MaxFilesPerTurn + 1) }, CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await worker.ProcessAsync(receipt, CancellationToken.None);
+                Assert.Equal("attachment_limit", await ScalarAsync<string>(connectionString,
+                    "SELECT disposition FROM channel_inbound_events WHERE id=@id", receipt.Id));
+                Assert.Equal($"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.", await ScalarAsync<string>(connectionString,
+                    "SELECT content FROM channel_outbox WHERE source_event_id=@id", receipt.Id));
+                Assert.Equal(0, plugin.DownloadCount);
+
+                // More than any adapter may report stays a protocol violation.
+                await Assert.ThrowsAsync<ChannelProtocolException>(() => inbox.ReceiveAsync(account,
+                    Envelope("nine-files", "allowed", "x") with { Attachments = Files(AttachmentLimits.MaxChannelAttachmentReferences + 1) },
+                    CancellationToken.None));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
         [PostgreSqlFact]
         public async Task AttachmentFailureAfterNativeEditRetriesTheRevisedMessage()
         {
@@ -1417,7 +1460,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await outbox.CompleteAsync(partialDelivery,
                     new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
                 var failedDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
-                Assert.Equal("Harness could not complete that request.",
+                Assert.Equal("Harness could not complete that request. You can send it again; the error is shown in the Harness web app.",
                     failedDelivery.Delivery.Content);
                 Assert.Empty(failedDelivery.Delivery.Attachments!);
             }

@@ -6,7 +6,8 @@ import {
   WorkspaceRail,
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
-import { workspaceClasses } from './viewArchitecture.ts'
+import { administrativeViewIds, workspaceClasses, workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+import { isApplePlatform, paletteShortcutLabel } from './commandPalette.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 
 const vllmCore = `--enable-prefix-caching
@@ -33,29 +34,168 @@ const tensorFoldCore = `python3 /opt/harness/tensorfold_harness.py serve <model-
 --vision-max-images 50
 --thinking`
 
+/** The guide's topics in reading order; the rail and the article are both drawn from it, so they cannot disagree. */
+const guideTopics = [
+  { id: 'help-start', title: 'Getting around', summary: 'Views, search and status' },
+  { id: 'help-chat', title: 'Chat', summary: 'Messages, files and context' },
+  { id: 'help-commands', title: 'Slash commands', summary: 'Typed in the message box' },
+  { id: 'help-coding', title: 'Coding', summary: 'Projects, changes and rewinds' },
+  { id: 'help-agents', title: 'Agents and memory', summary: 'Prompts, Wiki and skills' },
+  { id: 'help-cron', title: 'Cron', summary: 'Scheduled prompts' },
+  { id: 'help-devices', title: 'Devices and SSH', summary: 'Your computers and hosts' },
+  { id: 'help-channels', title: 'Channels', summary: 'Cloak text and voice' },
+  { id: 'help-account', title: 'Account', summary: 'Sign-in, providers, notifications' },
+  { id: 'help-keyboard', title: 'Keyboard and times', summary: 'Shortcuts and how times are shown' },
+] as const
+
+const providerTopics = [
+  { id: 'provider-setup', title: 'Provider setup', summary: 'Shared requirements' },
+  { id: 'vllm-launch', title: 'vLLM', summary: 'Flags and feature gates' },
+  { id: 'llama-launch', title: 'llama.cpp', summary: 'Flags, slots, and cache lanes' },
+  { id: 'tensorfold-launch', title: 'TensorFold', summary: 'Setup, flags, and tokenizer requirements' },
+  { id: 'reasoning-controls', title: 'Reasoning', summary: 'Effort and token budgets' },
+  { id: 'telemetry', title: 'Telemetry', summary: 'Cache and provider metrics' },
+  { id: 'maintenance-status', title: 'Maintenance', summary: 'Failures, recovery, and execution status' },
+] as const
+
 function HelpNavigation() {
+  const link = (topic: { id: string; title: string; summary: string }) =>
+    <a className={workspaceClasses.row} href={`#${topic.id}`} key={topic.id}><span><strong>{topic.title}</strong><small>{topic.summary}</small></span></a>
   return (
     <WorkspaceRail labelledBy="help-title">
       <WorkspaceHeader eyebrow="Reference" title="Help" titleId="help-title" />
       <nav aria-label="Help topics" className={`${workspaceClasses.list} help-navigation`}>
-        <a className={workspaceClasses.row} href="#provider-setup"><span><strong>Provider setup</strong><small>Shared requirements</small></span></a>
-        <a className={workspaceClasses.row} href="#vllm-launch"><span><strong>vLLM</strong><small>Flags and feature gates</small></span></a>
-        <a className={workspaceClasses.row} href="#llama-launch"><span><strong>llama.cpp</strong><small>Flags, slots, and cache lanes</small></span></a>
-        <a className={workspaceClasses.row} href="#tensorfold-launch"><span><strong>TensorFold</strong><small>Setup, flags, and tokenizer requirements</small></span></a>
-        <a className={workspaceClasses.row} href="#reasoning-controls"><span><strong>Reasoning</strong><small>Effort and token budgets</small></span></a>
-        <a className={workspaceClasses.row} href="#telemetry"><span><strong>Telemetry</strong><small>Cache and provider metrics</small></span></a>
-        <a className={workspaceClasses.row} href="#maintenance-status"><span><strong>Maintenance</strong><small>Failures, recovery, and execution status</small></span></a>
+        <p className="eyebrow help-navigation-group">Using Harness</p>
+        {guideTopics.map(link)}
+        <p className="eyebrow help-navigation-group">Running model servers</p>
+        {providerTopics.map(link)}
       </nav>
     </WorkspaceRail>
   )
 }
 
+const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
+
+/** The views in navigation order with what each is for; the two administrative ones say so. */
+const viewPurposes: Record<WorkspaceViewId, string> = {
+  chat: 'Talk to an agent. Chat mode holds ordinary conversations; Coding mode holds conversations that work in a project.',
+  cron: 'Prompts an agent runs on a schedule.',
+  agents: 'Each agent’s name, system prompt, step limit and active memory.',
+  devices: 'Computers running the Harness companion, and SSH hosts, where your agents can run tools.',
+  'memory-wiki': 'The pages an agent has remembered, with their upkeep.',
+  'skill-library': 'Procedures learned from past work and shared by all your agents.',
+  'channel-bindings': 'Which Cloak channels reach which agent, who may talk and the voice options.',
+  settings: 'Providers, accounts, limits, rules and the other configuration shared by everyone.',
+  account: 'Your profile, password, sessions, own providers, notifications, storage use and feedback.',
+  help: 'This guide.',
+}
+
 export function HelpView() {
+  const shortcut = paletteShortcutLabel(applePlatform)
   return (
     <WorkspaceFrame labelledBy="help-title" railLabel="Help topics" view="help" rail={<HelpNavigation />}>
       <WorkspaceContent label="Harness help">
-        <WorkspaceHeader eyebrow="Provider compatibility" title="Run providers with full Harness support" titleId="help-content-title" meta="Use flags supported by the exact server build and parsers appropriate for the served model." />
+        <WorkspaceHeader eyebrow="Guide and reference" title="Using Harness" titleId="help-content-title" meta="What each view is for and how to work in it, then the launch reference for model servers." />
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
+          <section className={workspaceClasses.surface} id="help-start">
+            <WorkspaceSurfaceHeader title="Getting around" description="The bar at the top is always there: the views, Go to, the system status and Feedback." />
+            <dl className="help-flag-list help-term-list">
+              {workspaceViewIds.map((view) => <div key={view}>
+                <dt>{workspaceViews[view].label}{administrativeViewIds.includes(view) && <small> Administrators</small>}</dt>
+                <dd>{viewPurposes[view]}</dd>
+              </div>)}
+            </dl>
+            <p><strong>Go to</strong> (the magnifier, or <kbd>{shortcut}</kbd>) searches the views, the current agent’s conversations, your agents and, for an Administrator, the Settings sections. Type a few letters, move with the arrow keys and press Enter.</p>
+            <p>On a phone the views are behind the button that names the current one, and a view shows one pane at a time: the page you opened, with a back control at the top that shows its list (conversations, jobs, sections) again.</p>
+            <p>The browser’s Back and Forward buttons move between views, and a reload reopens the view you were in with the same agent and conversation. Each agent remembers the conversation and Wiki page you last had open.</p>
+            <p>The <strong>status</strong> pill shows whether Harness and its database answer and which provider and model new conversations use by default. Open it for details, including any provider that is down and the conversations waiting for it; they continue by themselves when it returns.</p>
+            <p><strong>Feedback</strong>, at the right end, sends a problem, idea or question to the Administrators, with an optional screenshot. Account → Feedback shows what you sent and its status.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-chat">
+            <WorkspaceSurfaceHeader title="Chat" description="One agent at a time; each conversation keeps its own provider, model and thinking level." />
+            <p>Choose the agent above the conversation list. <strong>New conversation</strong> and <strong>Manage selected</strong> (rename, delete) are at the bottom of the list. The selectors under the title change the provider, the model and, where the model offers levels, how much it thinks; <strong>MCP</strong> chooses which connected tool servers this conversation may use.</p>
+            <p>Write in the message box. <kbd>Enter</kbd> sends and <kbd>Shift</kbd>+<kbd>Enter</kbd> starts a new line. <strong>Attach files</strong>, or paste a file, to send it with the message.</p>
+            <p>While the agent is working the button reads <strong>Queue</strong>: what you send waits its turn, and each waiting message can be edited, removed or sent as <strong>Steer</strong>, which hands it to the agent at its next pause instead of after it finishes. <strong>Stop</strong> ends the work in progress.</p>
+            <p><strong>Edit</strong> on one of your messages puts it back in the box; sending it hides that message and everything after it and continues from there.</p>
+            <p>When an agent asks you something, or a device asks before a risky change, a card appears in the conversation and the Chat entry shows a count. The agent waits for your answer.</p>
+            <p>The line under the message box shows how much of the model’s context the conversation uses. Older history is summarized automatically when it fills; <strong>Compact</strong> does that now, and <strong>Clear Ctx</strong> starts the model’s context empty while keeping the messages on screen. <strong>Expand Reasoning</strong> opens the model’s thinking, and <strong>Show Injections</strong> shows what Harness added to the prompt (remembered facts, status, instructions).</p>
+            <p><strong>Runtime</strong>, at the right edge, lists the commands and terminals the conversation started, with their output and a way to stop them.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-commands">
+            <WorkspaceSurfaceHeader title="Slash commands" description="Type / at the start of a message; a menu lists what this conversation offers. The same commands work from a Cloak channel." />
+            <dl className="help-flag-list">
+              <div><dt><code>/new</code></dt><dd>Starts a new conversation with the same agent, provider, model and thinking level. The old one is kept.</dd></div>
+              <div><dt><code>/stop</code>, <code>/cancel</code></dt><dd>Cancels the queued or running response. With nothing running, stops pending follow-ups such as timers.</dd></div>
+              <div><dt><code>/model [id]</code></dt><dd>Lists the provider’s models, or selects one by its exact ID.</dd></div>
+              <div><dt><code>/think [level|default]</code></dt><dd>Lists or sets the thinking level of the current model.</dd></div>
+              <div><dt><code>/status</code></dt><dd>The conversation’s provider, model, thinking level and whether anything is running.</dd></div>
+              <div><dt><code>/help</code></dt><dd>The commands available in this conversation, including its templates.</dd></div>
+              <div><dt><code>/compact</code></dt><dd>Summarizes older history now, like the Compact button.</dd></div>
+              <div><dt><code>/btw question</code></dt><dd>Answers a side question from the conversation as it stands, without adding the question or the answer to it. Not available with Codex or Claude Code.</dd></div>
+              <div><dt><code>/mcp …</code></dt><dd>Lists this conversation’s MCP servers and switches servers or single tools on and off.</dd></div>
+              <div><dt><code>/init [focus]</code></dt><dd>Asks the agent to inspect the workspace and write or improve its <code>AGENTS.md</code>.</dd></div>
+              <div><dt><code>/plan</code>, <code>/build</code></dt><dd>Coding conversations: Plan mode reads and proposes without changing files; Build mode makes the changes.</dd></div>
+              <div><dt><code>/undo</code>, <code>/redo</code></dt><dd>Coding conversations: take back the newest turn’s file changes and messages, or restore them.</dd></div>
+              <div><dt><code>/checkpoints</code>, <code>/diff</code></dt><dd>Coding conversations: the newest checkpoints, and a summary of the branch’s changes.</dd></div>
+            </dl>
+            <p>Templates add commands of your own: a markdown file whose text becomes the message, with <code>$ARGUMENTS</code>, <code>$1</code>, <code>$2</code> replaced by what you type after the name. Administrators manage the shared ones under Settings → Commands; a project can carry its own in <code>.harness/commands/</code>. Prompts offered by a connected MCP server appear in the same menu.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-coding">
+            <WorkspaceSurfaceHeader title="Coding" description="Chat → Coding: conversations that work in a git repository Harness manages." />
+            <p>A <strong>project</strong> is a repository: empty, copied from an agent’s workspace or cloned from GitHub, stored on the server or on a network share. Every coding conversation gets its own branch and working folder, so conversations never overwrite each other.</p>
+            <p>The bar above the messages shows the branch and its state and switches between <strong>Plan</strong> and <strong>Build</strong>. The inspector beside the conversation has <strong>Changes</strong> (the diff against the base), <strong>Checkpoints</strong> (restore the files, or the files and the conversation, to an earlier point), <strong>Files</strong>, <strong>Problems</strong> (diagnostics from the installed language packs), <strong>Terminal</strong> and <strong>Runtime</strong>.</p>
+            <p>Each finished turn that changed files is committed to the conversation’s branch. With a GitHub upstream configured on the project, the bar also opens a pull request for the branch.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-agents">
+            <WorkspaceSurfaceHeader title="Agents and memory" description="An agent is a name, a system prompt and its own memory and workspace." />
+            <p><strong>Agents</strong> edits the name, the system prompt and the step limit, and turns on <strong>active memory</strong>, which looks up relevant remembered facts before each reply. Deleting an agent removes its conversations and history.</p>
+            <p><strong>Memory Wiki</strong> shows the pages an agent keeps. Agents write to it when asked to remember something, and nightly <strong>Dreaming</strong> reads the day’s conversations and files what is worth keeping. Dreaming starts at midnight in the server’s time zone, which the Wiki’s Memory status page names; that page also shows what is pending and lets you retry failures.</p>
+            <p><strong>Skill Library</strong> holds procedures learned from finished work, shared by all your agents. <strong>Disabled</strong> neither learns nor uses them, <strong>Shadow</strong> learns without using them, and <strong>Active</strong> does both. A skill learned in Shadow stays unused until you read and activate it; retiring one stops its use, and deleting removes it.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-cron">
+            <WorkspaceSurfaceHeader title="Cron" description="A prompt sent to an agent on a schedule, without you." />
+            <p>Choose the agent at the top of the list, then <strong>Add cron job</strong>: the prompt, the provider and model, how often it runs and the longest one run may take. A <strong>one-shot</strong> job runs once. A <strong>continuous</strong> job keeps one history across its runs, so each run sees the earlier ones; an <strong>isolated</strong> job starts every run fresh.</p>
+            <p>The list shows each job’s state and schedule. Open a job to see its next run, change it, cancel a run in progress or delete it.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-devices">
+            <WorkspaceSurfaceHeader title="Devices and SSH" description="Places other than the Harness server where your agents can run commands." />
+            <p><strong>Add device</strong> gives you an installer for the Harness companion. Once a computer is registered, a conversation can run commands on it, read and write its files and, where a desktop is available, see and control the screen. Choose where a conversation’s tools run with the node selector in Chat.</p>
+            <p>A device asks you before deleting outside its <strong>approved folders</strong>, before writing to system or protected files and before commands that could break the system. The request appears as a card in the conversation. This is a guard against accidents, not a sandbox: read what Add device says before installing.</p>
+            <p><strong>SSH</strong> hosts are servers and network devices reached with a key Harness keeps. Add or generate a key, install its public half on the host, then use <strong>Test connection</strong> to confirm the host’s own key. Nothing runs on a host until that is done.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-channels">
+            <WorkspaceSurfaceHeader title="Channels" description="Talking to an agent from Cloak, in text or by voice. Administrators set this up." />
+            <p>Settings → Channels holds the Cloak account Harness signs in with. <strong>Channel Bindings</strong> then connects one Cloak channel to one agent: who is allowed to talk to it, which provider and model answer, which tools are on, and for voice channels when the agent listens and what stops it speaking.</p>
+            <p>In a bound channel the slash commands above work as messages. <strong>Open chat</strong> on a binding shows the same conversation here, and <strong>Start fresh</strong> gives the channel a new one while keeping the old.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-account">
+            <WorkspaceSurfaceHeader title="Account" description="Everything that belongs to you rather than to the whole Harness." />
+            <p><strong>Profile and security</strong> changes your display name and password; a new password signs you out everywhere. <strong>Sessions</strong> lists the browsers you are signed in from and ends any of them.</p>
+            <p><strong>Providers</strong> signs in your own Codex or Claude Code subscription, which only your account can use, and chooses the provider new conversations start with.</p>
+            <p><strong>Notifications</strong> turns on browser notifications for questions, finished turns and failures. They work with the page closed only over the trusted HTTPS address. <strong>Usage</strong> shows what your conversations, files and Wiki pages store.</p>
+          </section>
+
+          <section className={workspaceClasses.surface} id="help-keyboard">
+            <WorkspaceSurfaceHeader title="Keyboard and times" description="Every control is reachable with Tab; these keys do more." />
+            <dl className="help-flag-list help-term-list">
+              <div><dt><kbd>{shortcut}</kbd></dt><dd>Open Go to from anywhere. In a terminal the key stays with the terminal.</dd></div>
+              <div><dt><kbd>Enter</kbd> / <kbd>Shift</kbd>+<kbd>Enter</kbd></dt><dd>In the message box: send, or start a new line.</dd></div>
+              <div><dt><kbd>/</kbd></dt><dd>At the start of a message: open the command menu. <kbd>↑</kbd> <kbd>↓</kbd> choose, <kbd>Enter</kbd> or <kbd>Tab</kbd> completes, <kbd>Esc</kbd> closes.</dd></div>
+              <div><dt><kbd>Esc</kbd></dt><dd>Close the open dialog, menu or status panel, or take back an armed Confirm.</dd></div>
+              <div><dt><kbd>Tab</kbd> from the top</dt><dd>The first stops are <strong>Skip to workspace</strong> and, in a conversation, <strong>Skip to message composer</strong>.</dd></div>
+            </dl>
+            <p>A button that deletes or cannot be undone asks twice in place: the first press turns it into <strong>Confirm</strong> beside a Cancel, and the second does it. The agent and channel binding editors ask before a switch would discard unsaved changes.</p>
+            <p>Dates and times are shown in this browser’s time zone and language. Work the server schedules by the clock, such as nightly Dreaming, follows the server’s time zone, which can differ.</p>
+          </section>
+
           <section className={workspaceClasses.surface} id="provider-setup">
             <WorkspaceSurfaceHeader title="Provider setup contract" description="Harness probes capabilities, but server launch policy still controls what is available." />
             <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding endpoint you select must be reachable from Harness.</p>
@@ -128,8 +268,8 @@ export function HelpView() {
             <WorkspaceSurfaceHeader title="Maintenance and execution status" description="Accepted work and absent metrics are not proof of success." />
             <p>Chat reports context-maintenance failures even when prompt measurement fails before a summary record can be created. The original context remains authoritative; a resolved notice is separate from an active error. TensorFold fragment planning uses native-template-valid windows containing a retained real user query, while final admission still measures the complete request exactly.</p>
             <p>The Runtime inspector separates finite jobs from indefinite services, shows queue capacity, and distinguishes dispatch from application readiness. Verify a server's HTTP endpoint before browser navigation. A cancelled or failed command can still hold capacity until owned processes are confirmed stopped; Confirm stopped processes retries cleanup, never the command.</p>
-            <p>Memory Wiki's Conversation memory index panel shows quarantined indexing failures separately from Wiki curation. Large llama.cpp projections use bounded native-token windows without silently clipping the source to fit. Correct the cause before selecting failed sources for recovery. An acknowledged recovery schedules work; refresh failures must not cause automatic write replay.</p>
-            <p>Memory Wiki maintenance keeps curation requests pending, without spending their attempt budget, while the curator provider is unavailable; they retry at most every 15 minutes until it recovers. Other curation failures end after five attempts. <strong>Requeue failed curation requests</strong> schedules up to 100 of them with a fresh budget in their original order; recall-suppressed or already-active duplicates stay failed. Acknowledgement is not completion.</p>
+            <p>Memory Wiki → Memory status lists, under Conversation search index, the messages set aside after indexing failures, separately from Wiki curation. Large llama.cpp projections use bounded native-token windows without silently clipping the source to fit. Correct the cause before selecting failed sources for recovery. An acknowledged recovery schedules work; refresh failures must not cause automatic write replay.</p>
+            <p>Memory Wiki → Memory status shows when Dreaming next reviews each conversation and why not sooner, the memory request queue and Wiki consolidation. You can send a request to remember, correct or forget something there or from any Wiki page; the curator applies it. The queue keeps curation requests pending, without spending their attempt budget, while the curator provider is unavailable; they retry at most every 15 minutes until it recovers. Other curation failures end after five attempts. <strong>Requeue failed curation requests</strong> schedules up to 100 of them with a fresh budget in their original order; recall-suppressed or already-active duplicates stay failed. Acknowledgement is not completion.</p>
           </section>
         </WorkspaceBody>
       </WorkspaceContent>

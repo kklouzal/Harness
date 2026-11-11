@@ -63,7 +63,7 @@ All local git runs in the execution container ([Execution](execution.md#sandboxe
 
 **Sync from upstream** (`POST /api/projects/{id}/upstream/sync`, and the scheduled fetch) fetches the default branch and fast-forwards local main. Local main cannot diverge by design; if it has commits the upstream lacks, sync reports `diverged` as an **invariant violation**, leaves it untouched and records it in the project's fetch status.
 
-**Clone from GitHub** is part of project creation: the projects module creates the project and an empty bare repository through the execution container, then calls `CloneProjectAsync`, which verifies repository and token, fetches the default branch into local main and saves the upstream (the project starts with it configured, auto-update on, 900-second fetch interval). An empty GitHub repository is refused (`repository_empty`): push an initial commit first.
+**Clone from GitHub** is part of project creation: the projects module creates the project and an empty bare repository through the execution container, then calls `CloneProjectAsync`, which verifies repository and token, fetches the default branch into local main and saves the upstream (the project starts with it configured, auto-update on, 900-second fetch interval). An empty GitHub repository is refused (`repository_empty`): push an initial commit first. A repository whose default branch cannot be a project's default branch (a name with a `/`, longer than 63 characters, or `harness`) is refused with `invalid_settings` before anything is fetched.
 
 ## Worker
 

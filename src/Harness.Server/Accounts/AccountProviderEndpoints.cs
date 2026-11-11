@@ -8,7 +8,13 @@ internal static class AccountProviderEndpoints
     internal sealed record StatusView(string State, string? AccountType, string? DisplayIdentifier, string? PlanType, bool RefreshFailed, DateTimeOffset? VerifiedAt);
     internal sealed record KindView(string Kind, string DisplayName, StatusView Status, IReadOnlyList<ProviderModel> Models, IReadOnlyList<ConfigurationView> Configurations);
     internal sealed record ChatOptionView(Guid Id, string Name, string Type, string Model, string Scope);
-    internal sealed record DefaultChatView(Guid? PersonalProviderId, ChatOptionView? InstanceDefault, IReadOnlyList<ChatOptionView> Options);
+    /// <param name="PersonalUnavailable">
+    /// The personal preference when it cannot start a conversation and so is not among <paramref name="Options"/>: a shared
+    /// service an Administrator disabled or set to another use after it was chosen. New conversations still take it
+    /// (harness_effective_chat_provider) and are refused, so the page must show it and let the person choose again.
+    /// </param>
+    internal sealed record DefaultChatView(Guid? PersonalProviderId, ChatOptionView? InstanceDefault, IReadOnlyList<ChatOptionView> Options,
+        ChatOptionView? PersonalUnavailable = null);
 
     internal static IEndpointRouteBuilder MapAccountProviders(this IEndpointRouteBuilder app)
     {
@@ -40,6 +46,7 @@ internal static class AccountProviderEndpoints
         var options = new List<ChatOptionView>();
         Guid? personal = null;
         Guid? instanceDefault = null;
+        ChatOptionView? preferred = null;
         await using (var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, cancellationToken))
         {
             await using var command = new NpgsqlCommand("""
@@ -49,6 +56,10 @@ internal static class AccountProviderEndpoints
                 ORDER BY p.owner_user_id IS NOT NULL, p.display_order, p.id;
                 SELECT (SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner),
                        (SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id IS NULL);
+                -- The preference's own row whatever its state; a retiring one no longer counts (harness_effective_chat_provider).
+                SELECT p.id, p.owner_user_id IS NULL, p.name, p.type, p.model
+                FROM provider_defaults d JOIN providers p ON p.id=d.default_chat_provider_id
+                WHERE d.owner_user_id=@owner AND p.retiring_at IS NULL AND (p.owner_user_id=@owner OR p.owner_user_id IS NULL);
                 """, ownerDb.Connection);
             command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -64,6 +75,10 @@ internal static class AccountProviderEndpoints
             await reader.ReadAsync(cancellationToken);
             personal = reader.IsDBNull(0) ? null : reader.GetGuid(0);
             instanceDefault = reader.IsDBNull(1) ? null : reader.GetGuid(1);
+            await reader.NextResultAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+                preferred = new(reader.GetGuid(0), reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.GetBoolean(1) ? ProviderScope.Instance : ProviderScope.Personal);
         }
         var kinds = new List<KindView>();
         foreach (var native in natives)
@@ -77,7 +92,12 @@ internal static class AccountProviderEndpoints
                 models,
                 rows.Where(row => row.Type == kind).Select(row => row.View with { IsPersonalDefaultChat = row.View.Id == personal }).ToArray()));
         }
-        return new { kinds, defaultChat = new DefaultChatView(personal, options.FirstOrDefault(option => option.Id == instanceDefault), options) };
+        return new
+        {
+            kinds,
+            defaultChat = new DefaultChatView(personal, options.FirstOrDefault(option => option.Id == instanceDefault), options,
+                preferred is not null && options.All(option => option.Id != preferred.Id) ? preferred : null)
+        };
     }
 
     private static ProviderAuthenticationActor Actor(HttpContext context, CurrentIdentity identity) => new(

@@ -65,6 +65,18 @@ export function terminalTabLeavesFocus(lastEscapeAt: number | null, now: number)
   return lastEscapeAt !== null && now - lastEscapeAt >= 0 && now - lastEscapeAt <= TERMINAL_FOCUS_ESCAPE_MILLISECONDS
 }
 
+/** Consecutive "not found" answers of a terminal's stream before the terminal is taken as gone. */
+export const TERMINAL_GONE_AFTER_REFUSALS = 5
+
+/**
+ * Whether a refused terminal stream means the terminal is gone. A lost cursor or an invalid request (409, 400) cannot
+ * change; "not found" (404, 410) can be a server that has just restarted and does not hold its sessions again yet, so
+ * it counts only after {@link TERMINAL_GONE_AFTER_REFUSALS} refusals in a row (the reconnect backoff spreads them over
+ * up to about half a minute; any other failure or an open stream starts the count again).
+ */
+export const terminalStreamGone = (status: number, consecutiveRefusals: number): boolean =>
+  status === 400 || status === 409 || consecutiveRefusals >= TERMINAL_GONE_AFTER_REFUSALS
+
 export type TerminalStatus = 'connecting' | 'live' | 'reconnecting' | 'ended' | 'unavailable'
 
 /** The status line of a project terminal. */
@@ -74,7 +86,7 @@ export function terminalStatusText(status: TerminalStatus, readOnly: boolean, ex
     case 'live': return `Connected · ${access}`
     case 'connecting': return 'Connecting…'
     case 'reconnecting': return 'Reconnecting…'
-    case 'unavailable': return 'Terminal output is unavailable'
+    case 'unavailable': return 'Terminal output is unavailable here. Close this terminal and open a new one.'
     case 'ended':
       if (!exit) return 'Terminal ended'
       if (exit.status === 'succeeded' || exit.status === 'failed')

@@ -59,6 +59,8 @@ export type RuntimeSettings = {
   memoryPromptCaching: boolean
   skillLearningPromptCaching: boolean
   recentSummaryTargetCharacters: number
+  /** Days device captures are kept; absent from a server that predates the setting. */
+  deviceCaptureRetentionDays?: number
   revision: number
 }
 
@@ -112,7 +114,8 @@ export type HttpsTrustStatus = {
 export type StorageGovernanceStatus = {
   minimumAgeDays: number
   eligibleBefore: string
-  databaseBytes: number
+  /** The whole database, every account: null unless the reader is an Administrator. */
+  databaseBytes: number | null
   messageCount: number
   messageBytes: number
   attachedFileCount: number
@@ -134,6 +137,17 @@ export type StorageGovernanceStatus = {
   canonicalHistoryAutomaticDeletion: boolean
   pendingManagedCopyRetirements?: number
   blockedManagedCopyRetirements?: number
+  /** The cleanup worker's schedule and last finished pass since the server started; absent from an older server. */
+  /** The last housekeeping pass over every account: null unless the reader is an Administrator. */
+  housekeeping?: StorageHousekeeping | null
+}
+
+export type StorageHousekeeping = {
+  intervalHours: number
+  lastCompletedAt: string | null
+  lastRemoved: number | null
+  lastFailedSteps: string[]
+  nextRunAt: string | null
 }
 
 export type Agent = {
@@ -179,6 +193,8 @@ type MemoryMaintenanceRoutine = {
   nextDueAt: string
 }
 
+export type DreamRunState = 'running' | 'queued' | 'due' | 'after_failure' | 'message_age' | 'next_midnight' | 'next_stage' | 'none'
+
 export type MemoryMaintenanceStatus = {
   curation?: {
     readyExplicit: number; readyDream: number; delayed: number; processing: number; failed: number;
@@ -186,6 +202,8 @@ export type MemoryMaintenanceStatus = {
     completed: number; applied: number; alreadyRepresented: number; notRetained: number;
     // Coarse persisted categories (null: unrecognized); optional for older servers.
     headLastError?: string | null; failedErrors?: CurationFailureCount[];
+    /** Of `failed`, the requests a requeue would schedule; the rest were replaced by a later request. Absent from older servers. */
+    requeueableFailed?: number;
   }
   pageCount: number
   dreamBacklog: number
@@ -227,7 +245,26 @@ export type MemoryMaintenanceStatus = {
     nextEligibleAt: string | null
     lastDreamedAt: string | null
     activeStatus: 'pending' | 'processing' | null
+    /** Finished messages no review holds yet, and when the first of them is old enough. Absent from older servers, like the fields below. */
+    newMessages?: number
+    newMessagesEligibleAt?: string | null
+    /** The conversation's latest Dream run. */
+    lastRunStatus?: 'pending' | 'processing' | 'succeeded' | 'failed' | null
+    lastRunError?: string | null
+    lastRunAt?: string | null
+    /** Why the next Dream run is when it is (server: MemoryDreamForecast); nextRunAt is null while running, queued, due or none. */
+    nextRunState?: DreamRunState
+    nextRunAt?: string | null
   }>
+  /** More conversations have Dream work than the list shows. */
+  transcriptsTruncated?: boolean
+  /** The next local midnight of the server, when the next daily cycle starts. */
+  nextCycleAt?: string
+  /** Queued Dream runs wait while this many memory requests are uncurated. */
+  dreamHeldForCuration?: boolean
+  dreamCandidateHoldLimit?: number
+  /** Conversation-index sources waiting for explicit recovery. */
+  quarantinedIndexSources?: number
   dream: MemoryMaintenanceRoutine | null
   consolidation: MemoryMaintenanceRoutine | null
 }
@@ -245,6 +282,8 @@ export type Conversation = {
   projectId: string | null
   /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
   parentConversationId: string | null
+  /** When its newest turn started, from the agent's conversation list; absent on other reads and before any turn. */
+  lastActivityAt?: string | null
 }
 
 /** Canonical context choices for one owned conversation, read independently
@@ -353,6 +392,8 @@ export type ProviderOutage = {
 export type RegistryProviderStatus = {
   providerId: string
   status: 'reachable' | 'unavailable' | 'unknown' | 'signed_in' | 'sign_in_required'
+  /** Why the provider is not reachable, in the server's fixed wording; absent when reachable or not reported. */
+  detail?: string | null
   metadata: {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }

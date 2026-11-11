@@ -18,7 +18,9 @@ export const VISIBLE_ASCII = /^[\x21-\x7e]+$/
 const PRINTABLE_ASCII = /^[\x20-\x7e]+$/
 /** Headers an HTTP client sets itself (lower case); a credential cannot configure them. */
 export const TRANSPORT_HEADERS: readonly string[] = ['host', 'content-length', 'content-type', 'content-encoding', 'accept', 'accept-encoding',
-  'connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'expect']
+  'connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'keep-alive', 'proxy-authorization', 'proxy-connection', 'expect',
+  // Content headers .NET keeps on the request body, which the servers refuse as well.
+  'allow', 'content-language', 'content-location', 'content-disposition', 'content-range', 'content-md5', 'expires', 'last-modified']
 
 export const emptyCredentialHeaders = (): CredentialHeaderDraft[] => [{ name: '', value: '' }]
 

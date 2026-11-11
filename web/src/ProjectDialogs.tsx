@@ -1,15 +1,15 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
-import { api, failureText, jsonRequest } from './appApi.ts'
+import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
-  codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
+  codingConversationBody, codingPaths, decodeCodingConversationCreated, decodeDeletionCheck, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
-  type CodingCheckpoint, type CodingConversationCreated, type CodingProject, type ProjectCreated, type ProjectDraft,
+  type CodingCheckpoint, type CodingConversationCreated, type CodingConversationRow, type CodingProject, type ProjectCreated, type ProjectDraft,
   type ProjectSettingsDraft, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
 import {
-  fetchIntervals, gitConfigFacts, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
+  fetchIntervals, gitConfigFacts, tokenExpired, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
 } from './codingModel.ts'
 import {
   DEFAULT_SMB_MODE, expectedStorageDifferences, forcedStorageOptions, isStorageOffline, nfsIntegerOptions, nfsVersions, smbCacheModes,
@@ -25,6 +25,7 @@ import { compactByteCount } from './byteCount.ts'
 import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } from './clientBootstrap.ts'
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 // Project creation -----------------------------------------------------------------------------
 
@@ -165,7 +166,9 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
             <input maxLength={MAX_IMPORT_PATH_LENGTH} onChange={event => set({ importPath: event.target.value })}
               placeholder="Whole workspace" spellCheck={false} value={draft.importPath} /></label>
           <small className="dialog-grid-wide">A path relative to the workspace, such as <code>projects/site</code>. Links are copied as links;
-            runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes) and nested repositories are skipped.</small>
+            runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes), dependency and cache folders
+            (<code>node_modules</code>, <code>.venv</code>, <code>__pycache__</code>) and nested repositories are skipped. Files your <code>.gitignore</code> ignores
+            and files over 5 MiB are not part of the first commit.</small>
         </div>}
         <StorageChoiceFields draft={draft.storage} errors={shownErrors} leave={field => setTouched(current => new Set([...current, field]))}
           set={setStorage} />
@@ -411,7 +414,7 @@ function importSummary(result: ProjectCreated): string {
   const skipped = report.skippedRuntime + report.skippedRepositories + report.skippedSpecial
   return `Project “${result.project.name}” created: copied ${report.files.toLocaleString()} ${report.files === 1 ? 'file' : 'files'}`
     + ` (${compactByteCount(report.bytes)})${report.symbolicLinks ? ` and ${report.symbolicLinks} links` : ''}`
-    + (skipped ? `; skipped ${skipped} runtime, repository or special ${skipped === 1 ? 'entry' : 'entries'}.` : '.')
+    + (skipped ? `; skipped ${skipped} runtime, dependency, repository or special ${skipped === 1 ? 'entry' : 'entries'}.` : '.')
 }
 
 // New coding conversation ----------------------------------------------------------------------
@@ -480,8 +483,8 @@ const settingsTabs: readonly { id: ProjectSettingsTab; label: string }[] = [
   { id: 'general', label: 'General' }, { id: 'github', label: 'GitHub' }, { id: 'storage', label: 'Storage' }, { id: 'project', label: 'Delete' },
 ]
 
-export function ProjectSettingsDialog({ project, agents, providers, upstream, initialTab, saved, upstreamChanged, reloadUpstream, deleted,
-  openRules, storageObserved, close }: {
+export function ProjectSettingsDialog({ project, agents, providers, upstream, conversations, initialTab, saved, upstreamChanged, reloadUpstream,
+  reloadConversations, conversationsDeleted, deleted, openRules, storageObserved, close }: {
   project: CodingProject
   agents: readonly Agent[]
   /** Enabled chat providers. */
@@ -491,6 +494,11 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   saved: (project: CodingProject) => void
   upstreamChanged: (view: UpstreamView) => void
   reloadUpstream: () => void
+  /** The rail's list of the project's conversations (undefined until read), which the Delete tab offers to delete with it. */
+  conversations: Loadable<CodingConversationRow[]> | undefined
+  reloadConversations: () => void
+  /** Conversations the Delete tab deleted on the server: the page forgets them (and stops showing a selected one). */
+  conversationsDeleted: (conversations: readonly CodingConversationRow[]) => void
   deleted: (projectId: string) => void
   /** Null for a User: rules live in Settings, which only an Administrator has. */
   openRules: ((project: CodingProject) => void) | null
@@ -501,6 +509,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   const [tab, setTab] = useState(initialTab)
   const [draft, setDraft] = useState<ProjectSettingsDraft>(() => projectSettingsDraft(project))
   const [saving, setSaving] = useState(false)
+  /** The Delete tab is deleting conversations and the project: the dialog stays open on that tab until it ends. */
+  const [deleting, setDeleting] = useState(false)
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const baseId = useId()
   // The rail reads a project's upstream only once the project is expanded; settings opened from a
@@ -531,7 +541,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
     }
   }
   const savable = tab === 'general' || tab === 'storage'
-  return <Dialog busy={saving} className="project-settings" description={project.name} onClose={close} size="large" title="Project settings"
+  return <Dialog busy={saving || deleting} className="project-settings" description={project.name} onClose={close} size="large" title="Project settings"
     footer={savable ? <>
       {notice && <span className={notice.tone === 'success' ? 'dialog-footer-success' : 'dialog-footer-error'} role={notice.tone === 'error' ? 'alert' : 'status'}>
         {notice.text}</span>}
@@ -548,8 +558,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
       setTab(settingsTabs[next]!.id)
       document.getElementById(`${baseId}-${settingsTabs[next]!.id}`)?.focus()
     }}>
-      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} id={`${baseId}-${item.id}`}
-        key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
+      {settingsTabs.map(item => <button aria-controls={`${baseId}-panel`} aria-selected={tab === item.id} disabled={deleting && tab !== item.id}
+        id={`${baseId}-${item.id}`} key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
       {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : null} project={project}
@@ -557,7 +567,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
         saved={saved} saving={saving} setDraft={setDraft} />}
-      {tab === 'project' && <DeleteProject deleted={() => { deleted(project.id); close() }} project={project} />}
+      {tab === 'project' && <DeleteProject conversations={conversations} conversationsDeleted={conversationsDeleted}
+        deleted={() => { deleted(project.id); close() }} project={project} reloadConversations={reloadConversations} setDeleting={setDeleting} />}
     </div>
   </Dialog>
 }
@@ -768,8 +779,10 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
     ? <span className="tone-badge tone-danger">Token storage unavailable on this server</span>
     : !view.credentialConfigured ? <span className="tone-badge tone-neutral">No token</span>
       : !view.credentialUsable ? <span className="tone-badge tone-danger">Saved token unusable: enter it again</span>
-        : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
-          ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
+        : tokenExpired(view.credentialExpiresAt, Date.now())
+          ? <span className="tone-badge tone-danger">Token expired {new Date(view.credentialExpiresAt!).toLocaleDateString()}: replace it</span>
+          : <span className="tone-badge tone-positive">Token saved{view.credentialExpiresAt
+            ? ` · expires ${new Date(view.credentialExpiresAt).toLocaleDateString()}` : ''}</span>
   return <form className="dialog-form plain" id={formId} onSubmit={save}>
     <p className="muted">{view.configured
       ? <>Pull requests from this project go to <a href={view.url ?? undefined} rel="noopener noreferrer" target="_blank">
@@ -816,7 +829,7 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
       </fieldset>
     </fieldset>
     {error && <p className="error" role="alert">{error}</p>}
-    {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{new Date(view.lastFetch.at).toLocaleString()}</time>
+    {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{formatDateTime(view.lastFetch.at)}</time>
       {view.lastFetch.status ? ` · ${view.lastFetch.status.replaceAll('_', ' ')}` : ''}{view.lastFetch.error ? ` · ${view.lastFetch.error}` : ''}</p>}
     {sync && <p className={sync.status === 'diverged' ? 'coding-notice danger compact' : 'workspace-success'} role="status">{sync.message}</p>}
     {view.configured && <p className="muted dialog-note">Remove upstream also deletes the saved token and every branch record. Pull requests stay on GitHub.</p>}
@@ -841,16 +854,17 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   observed: (location: StorageLocation) => void
 }) {
   const [report, setReport] = useState<Loadable<StorageReport>>({ status: 'loading' })
-  const [refresh, setRefresh] = useState<{ attempt: number; measure: boolean }>({ attempt: 0, measure: false })
-  /** A refresh read (re-probe and measure) is in flight. */
+  /** `check` re-probes the share (Check now), `measure` also schedules a measurement (Measure now), null only reads. */
+  const [refresh, setRefresh] = useState<{ attempt: number; kind: 'check' | 'measure' | null }>({ attempt: 0, kind: null })
+  /** A read that re-probes the share is in flight. */
   const [probing, setProbing] = useState(false)
   const observedRef = useRef(observed)
   observedRef.current = observed
   useEffect(() => {
     const controller = new AbortController()
     setReport(current => current.status === 'loaded' ? current : { status: 'loading' })
-    setProbing(refresh.measure)
-    api<unknown>(codingPaths.storage(project.id, refresh.measure), { signal: controller.signal })
+    setProbing(refresh.kind !== null)
+    api<unknown>(codingPaths.storage(project.id, refresh.kind), { signal: controller.signal })
       .then(value => {
         const decoded = decodeStorageReport(value)
         setReport({ status: 'loaded', value: decoded })
@@ -863,14 +877,14 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
   const value = report.status === 'loaded' ? report.value : null
   const usage = value ? storageUsage(value) : null
   const measurement = value?.measurement ?? null
-  const reread = (measure: boolean) => setRefresh(current => ({ attempt: current.attempt + 1, measure }))
+  const reread = (kind: 'check' | 'measure' | null) => setRefresh(current => ({ attempt: current.attempt + 1, kind }))
   return <div className="dialog-form plain storage-settings">
     {project.storageKind === 'local'
       ? <div className="dialog-facts"><p><Icon name="folder" /><span>Location: {storageKindLabel.local} (the existing workspace volume).</span></p></div>
-      : value && <ShareLocation checking={probing} check={() => reread(true)}
-        location={value.location} project={project} reread={() => reread(false)} saved={saved} />}
+      : value && <ShareLocation checking={probing} check={() => reread('check')}
+        location={value.location} project={project} reread={() => reread(null)} saved={saved} />}
     {report.status === 'loading' && <p className="muted" role="status">Reading storage…</p>}
-    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(false)} />}
+    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(null)} />}
     {value && <>
       <h3 className="storage-subheading">Usage</h3>
       {usage?.usedBytes !== null && usage && <div className={`quota-meter${usage.overQuota ? ' over' : usage.ratio !== null && usage.ratio > 0.8 ? ' near' : ''}`}>
@@ -894,13 +908,13 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
           <dd>{value.disk ? `${compactByteCount(value.disk.freeBytes)} of ${compactByteCount(value.disk.totalBytes)}` : '—'}</dd></div>}
       </dl>
       <p className="muted dialog-note">{measurement
-        ? <>Measured <time dateTime={measurement.measuredAt}>{new Date(measurement.measuredAt).toLocaleString()}</time>
+        ? <>Measured <time dateTime={measurement.measuredAt}>{formatDateTime(measurement.measuredAt)}</time>
           {measurement.truncated ? ' (partial: very large trees are sampled)' : ''}. Dependencies are counted inside worktrees.</>
         : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}
         {project.storageKind !== 'local' && ' The share’s free space is the file server’s; Harness does not read it.'}</p>
       <div className="dialog-actions">
-        <button className="secondary-button" onClick={() => reread(true)} type="button"><Icon name="refresh" />Measure now</button>
-        <button className="ghost-button" onClick={() => reread(false)} type="button">Refresh</button>
+        <button className="secondary-button" onClick={() => reread('measure')} type="button"><Icon name="refresh" />Measure now</button>
+        <button className="ghost-button" onClick={() => reread(null)} type="button">Refresh</button>
       </div>
     </>}
     <label>Soft quota (GiB)
@@ -935,7 +949,7 @@ function ShareLocation({ project, location, check, checking, reread, saved }: {
     <p className="muted share-state" role="status">{location.state === 'online'
       ? <>The share answers{location.probeMilliseconds !== null ? ` (probe ${location.probeMilliseconds} ms)` : ''}.</>
       : <>{location.reason}</>}
-      {location.checkedAt && <> Checked <time dateTime={location.checkedAt}>{new Date(location.checkedAt).toLocaleString()}</time>.</>}</p>
+      {location.checkedAt && <> Checked <time dateTime={location.checkedAt}>{formatDateTime(location.checkedAt)}</time>.</>}</p>
     <dl className="share-facts">
       <div><dt>Location</dt><dd><code>{location.source ?? (settings ? storageSourceLabel(settings) : '—')}</code></dd></div>
       <div><dt>Your mount options</dt><dd>{settings && settings.options.length > 0
@@ -954,6 +968,9 @@ function ShareLocation({ project, location, check, checking, reread, saved }: {
       storage (import or clone it), then delete this one; deleting unmounts the share and leaves its files there.</p>
   </section>
 }
+
+const isCredentialField = (field: StorageField | null) =>
+  field === 'credential.username' || field === 'credential.password' || field === 'credential.domain'
 
 /** Replace the SMB credential (PUT .../{id} `storageCredential: replace`): write-only, an offline share is remounted with it at once. */
 function ShareCredential({ project, credential, offline, reread, saved }: {
@@ -1013,7 +1030,8 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
           <small>{offline ? 'The share is offline: Harness mounts it with the new credential as soon as it is saved.'
             : 'Used from the next mount (after a restart or an outage); the current mount stays.'}</small>
         </fieldset>
-        {error && error.field === null && <p className="error" role="alert">{error.message}</p>}
+        {/* A refusal that names no credential input (the location is no longer approved, the share is offline) is shown whole. */}
+        {error && !isCredentialField(error.field) && <p className="error" role="alert">{error.message}</p>}
         <div className="dialog-actions">
           <button className="secondary-button" disabled={busy} onClick={() => { setDraft(null); setError(null) }} type="button">Cancel</button>
           <button className="primary-button" disabled={busy} type="submit">{busy ? 'Saving…' : 'Save credential'}</button>
@@ -1023,28 +1041,96 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
   </fieldset>
 }
 
-function DeleteProject({ project, deleted }: { project: CodingProject; deleted: () => void }) {
-  const [busy, setBusy] = useState(false)
+/**
+ * The Delete tab. A project with conversations is deleted together with them: each conversation through its own settled
+ * deletion (DELETE /api/conversations/{id}, as the rail's Delete does), one after another, then the project. A refused
+ * conversation stops it there: what was deleted stays deleted, and the project is kept.
+ */
+function DeleteProject({ project, conversations, reloadConversations, conversationsDeleted, setDeleting, deleted }: {
+  project: CodingProject
+  conversations: Loadable<CodingConversationRow[]> | undefined
+  reloadConversations: () => void
+  conversationsDeleted: (conversations: readonly CodingConversationRow[]) => void
+  setDeleting: (deleting: boolean) => void
+  deleted: () => void
+}) {
+  const [progress, setProgress] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The rail reads a project's conversations only once it is expanded; settings opened from a collapsed project read them
+  // here (the owner's reload is a per-render closure over this dialog's fixed project, so only the missing value triggers it).
+  const listKnown = conversations !== undefined
+  useEffect(() => {
+    if (!listKnown) reloadConversations()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listKnown])
+  // A list that could not be read offers the plain deletion: the server refuses a project that still has conversations.
+  const rows = conversations?.status === 'loaded' ? conversations.value : []
+  const count = rows.length
+  const busy = progress !== null
   const remove = async () => {
-    setBusy(true); setError(null)
-    try {
-      await api<unknown>(codingPaths.project(project.id), { method: 'DELETE' })
-      deleted()
-    } catch (failure) {
-      setError(failureText(failure, 'The project was not deleted.'))
-      setBusy(false)
+    setError(null)
+    setDeleting(true)
+    const removed: CodingConversationRow[] = []
+    let refusal: string | null = null
+    // All or nothing from the user's view: what would keep the project (a channel binding that targets it) is asked
+    // first, so no conversation is deleted for a project that then stays.
+    if (rows.length > 0) {
+      setProgress('Checking that the project can be deleted…')
+      try {
+        const blocker = decodeDeletionCheck(await api<unknown>(codingPaths.projectDeletion(project.id)))
+        if (blocker !== null) refusal = `${blocker} Nothing was deleted.`
+      } catch (failure) {
+        refusal = `${failureText(failure, 'Whether the project can be deleted could not be checked.')} Nothing was deleted.`
+      }
     }
+    for (const row of refusal === null ? rows : []) {
+      setProgress(`Deleting conversation ${removed.length + 1} of ${rows.length}…`)
+      try { await api<void>(`/api/conversations/${encodeURIComponent(row.conversationId)}`, { method: 'DELETE' }) } catch (failure) {
+        // Already deleted elsewhere (another tab, a channel): gone is what was asked for.
+        if (failure instanceof ApiError && failure.status === 404) { removed.push(row); continue }
+        refusal = `“${row.title ?? 'Untitled conversation'}” was not deleted: ${failureText(failure, 'The conversation could not be deleted.')} `
+          + `${removed.length === 0 ? 'Nothing was deleted' : `${removed.length} of ${rows.length} conversations were deleted`} and the project was kept. `
+          + 'Finish or stop what that conversation is doing, then delete the project again.'
+        break
+      }
+      removed.push(row)
+    }
+    if (refusal === null) {
+      setProgress('Deleting the project…')
+      try { await api<unknown>(codingPaths.project(project.id), { method: 'DELETE' }) } catch (failure) {
+        refusal = failureText(failure, 'The project was not deleted.')
+      }
+    }
+    // What is gone is forgotten whether or not the rest followed (a selected conversation among them is no longer shown).
+    if (removed.length > 0) conversationsDeleted(removed)
+    // The dialog closes with the project: no state of this tab is left to reset.
+    if (refusal === null) { deleted(); return }
+    // Any refusal may mean the list is not what the server has (a conversation started elsewhere): read it again.
+    reloadConversations()
+    setError(refusal)
+    setProgress(null)
+    setDeleting(false)
   }
+  const stays = project.storageKind === 'local' ? 'Branches and pull requests already on GitHub stay there.'
+    : 'Branches and pull requests already on GitHub stay there, and so do the repository and every other file on the share.'
   return <div className="danger-panel">
     <strong>Delete {project.name}</strong>
     <p>{project.storageKind === 'local'
       ? 'Deletes the repository, its worktrees, checkpoints and project rules from this server.'
-      : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness; the repository and everything else on the share stay there.'}
-      {' '}Branches already pushed to GitHub stay there. A project with conversations cannot be deleted: delete its conversations first.</p>
+      : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness.'} {stays}</p>
+    {count > 0 && <p><strong>This also deletes {count === 1 ? 'the project’s conversation' : `the project’s ${count} conversations`}:</strong>{' '}
+      {count === 1 ? 'its transcript, its branch and worktree with any work that was not merged or pushed, and its checkpoints.'
+        : 'their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints.'}
+      {' '}A conversation that is still working is not deleted: the deletion stops there and names it. Its open terminals are closed. While a
+      Cloak channel binding targets this project nothing is deleted: remove the project from that binding first.</p>}
+    {conversations?.status === 'loading' && <p role="status">Reading the project’s conversations…</p>}
+    {conversations?.status === 'failed' && <PaneError message={conversations.error} retry={reloadConversations} />}
     {error && <p className="error" role="alert">{error}</p>}
-    <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy}
-      message={`Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
-      {busy ? 'Deleting…' : 'Delete project'}</ConfirmButton>
+    {busy && <p role="status">{progress}</p>}
+    <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy || conversations === undefined || conversations.status === 'loading'}
+      message={count > 0
+        ? `Delete “${project.name}” and its ${count === 1 ? 'conversation, with its transcript, branch,' : `${count} conversations, with their transcripts, branches,`} unmerged work and checkpoints, and everything else Harness stores for the project? This cannot be undone.`
+        : `Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
+      {busy ? 'Deleting…' : count > 1 ? `Delete project and its ${count} conversations` : count === 1 ? 'Delete project and its conversation' : 'Delete project'}</ConfirmButton>
   </div>
 }

@@ -278,7 +278,7 @@ fn draw_welcome(ui: &mut egui::Ui, intro: &SetupIntro) {
     fact(ui, "This computer:", &intro.computer_name);
     ui.add_space(10.0);
     ui.label(egui::RichText::new("What it can do").strong());
-    ui.label("Anyone who can use your Harness web page can have an agent run commands, change files, and see and control the desktop here, as your user account. You can stop the agent or exit at any time from its tray icon.");
+    ui.label("Anyone signed in to your Harness account can have an agent run commands, change files, and see and control the desktop here, as your user account. You can stop the agent or exit at any time from its tray icon.");
     ui.add_space(10.0);
     ui.label(egui::RichText::new("What setup will do").strong());
     ui.label(format!("It installs the program for your user account and adds the Harness root certificate for everyone on this computer, so it and your browsers trust your server. A root certificate can vouch for any website, so only do this for a Harness you trust. {}", intro.permission_note));

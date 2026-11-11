@@ -12,6 +12,8 @@ const MIN_SUMMARY_TARGET_CHARACTERS = 512
 const MAX_SUMMARY_TARGET_CHARACTERS = 32_768
 const MIN_GOAL_LEDGER_MAX_TOKENS = 1
 const MAX_GOAL_LEDGER_MAX_TOKENS = 131_072
+const MIN_DEVICE_CAPTURE_RETENTION_DAYS = 1
+const MAX_DEVICE_CAPTURE_RETENTION_DAYS = 365
 
 export function reservePercentage(tokens: number, contextMaximum: number | null): number | null {
   if (!Number.isInteger(tokens) || tokens < 0 || !contextMaximum || contextMaximum <= 0) return null
@@ -70,6 +72,13 @@ export function validateGoalLedgerMaxTokens(tokens: number): string | null {
   return null
 }
 
+export function validateDeviceCaptureRetentionDays(days: number): string | null {
+  if (!Number.isInteger(days) || days < MIN_DEVICE_CAPTURE_RETENTION_DAYS || days > MAX_DEVICE_CAPTURE_RETENTION_DAYS) {
+    return `Enter whole days to keep device captures from ${MIN_DEVICE_CAPTURE_RETENTION_DAYS} to ${MAX_DEVICE_CAPTURE_RETENTION_DAYS}.`
+  }
+  return null
+}
+
 const goalLedgerModes = new Set(['disabled', 'shadow', 'activeCanary', 'active'])
 const integerIn = (value: unknown, minimum: number, maximum: number): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum && value <= maximum
@@ -87,6 +96,8 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
       || !integerIn(value.recentSummaryTargetCharacters, MIN_SUMMARY_TARGET_CHARACTERS, MAX_SUMMARY_TARGET_CHARACTERS)
       || !integerIn(value.goalLedgerMaxTokens, MIN_GOAL_LEDGER_MAX_TOKENS, MAX_GOAL_LEDGER_MAX_TOKENS)
       || !integerIn(value.revision, 0, Number.MAX_SAFE_INTEGER)
+      || value.deviceCaptureRetentionDays !== undefined
+        && !integerIn(value.deviceCaptureRetentionDays, MIN_DEVICE_CAPTURE_RETENTION_DAYS, MAX_DEVICE_CAPTURE_RETENTION_DAYS)
       || !goalLedgerModes.has(value.goalLedgerMode as string)
       || ![value.goalLedgerEnableThinking, value.compactionEnableThinking, value.goalLedgerPromptCaching,
         value.compactionPromptCaching, value.memoryPromptCaching, value.skillLearningPromptCaching]
@@ -104,6 +115,7 @@ export function decodeRuntimeSettings(value: unknown): RuntimeSettings {
     compactionPromptCaching: value.compactionPromptCaching as boolean,
     memoryPromptCaching: value.memoryPromptCaching as boolean,
     skillLearningPromptCaching: value.skillLearningPromptCaching as boolean,
+    ...(value.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: value.deviceCaptureRetentionDays }),
     revision: value.revision,
   }
 }

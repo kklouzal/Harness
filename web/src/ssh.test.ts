@@ -121,5 +121,12 @@ test('labels for algorithms, host key files, statuses and host state', () => {
   assert.deepEqual(sshHostStatus(saved), { label: 'Ready', tone: 'reachable' })
   assert.equal(sshHostStatus({ ...saved, mismatch: { fingerprint, at: null } }).label, 'Host key changed')
   assert.equal(sshHostStatus({ ...saved, hostKey: null, state: 'not_pinned' }).tone, 'checking')
+  // A pinned host whose last check could not use it is not shown as Ready; results that say nothing about the host leave it Ready.
+  assert.deepEqual(sshHostStatus({ ...saved, lastStatus: 'auth_refused' }), { label: 'Key refused', tone: 'checking' })
+  assert.deepEqual(sshHostStatus({ ...saved, lastStatus: 'unreachable' }), { label: 'Unreachable', tone: 'checking' })
+  for (const lastStatus of ['ok', 'timed_out', 'cancelled', 'execution_unavailable', 'connection_lost', null])
+    assert.equal(sshHostStatus({ ...saved, lastStatus }).label, 'Ready', String(lastStatus))
+  // What blocks every call still comes first.
+  assert.equal(sshHostStatus({ ...saved, lastStatus: 'auth_refused', mismatch: { fingerprint, at: null } }).label, 'Host key changed')
   assert.equal(sshHostTarget({ username: 'root', address: 'fd00::1', port: 22 }), 'root@[fd00::1]:22')
 })

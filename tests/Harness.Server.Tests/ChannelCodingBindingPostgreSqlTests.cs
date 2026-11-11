@@ -278,6 +278,10 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         var plan = await ProcessAsync(fixture, worker, Command("post-b-plan", "allowed", "plan", new("server", "forum", "post-b")));
         Assert.Equal("coding_mode_set", await ScalarAsync<string>("SELECT disposition FROM channel_inbound_events WHERE id=@id", plan.Id));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));
+        // /status in a coding conversation names its branch and mode: a channel has no other place to see them.
+        var status = await CommandReplyAsync((await ProcessAsync(fixture, worker, Command("post-b-status", "allowed", "status", new("server", "forum", "post-b")))).Id);
+        Assert.EndsWith($"\nBranch: {await ScalarAsync<string>("SELECT branch_name FROM project_branches WHERE conversation_id=@id", postB.Conversation)}\nMode: plan",
+            status, StringComparison.Ordinal);
         await fixture.Inbox.ReceiveAsync(fixture.Account, Command("post-b-build", "stranger", "build", new("server", "forum", "post-b")), Token);
         Assert.Null(await fixture.Inbox.ClaimAsync(Token));
         Assert.Equal("plan", await ScalarAsync<string>("SELECT mode FROM coding_conversations WHERE conversation_id=@id", postB.Conversation));
@@ -382,6 +386,12 @@ public sealed class ChannelCodingBindingPostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
             Assert.Contains("channel binding(s) (Service chat)", await refused.Content.ReadAsStringAsync(Token), StringComparison.Ordinal);
         }
+        // The pre-check names the same blocker, so a client deletes no conversation for a project that would stay.
+        using (var check = await fixture.Client.GetAsync($"/api/projects/{project}/deletion", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, check.StatusCode);
+            Assert.Contains("channel binding(s) (Service chat)", await check.Content.ReadAsStringAsync(Token), StringComparison.Ordinal);
+        }
 
         // An update that keeps the project keeps the conversation; omitted attachDiff keeps its value.
         body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
@@ -472,7 +482,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
 
         var item = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The reply was not released.");
         var content = item.Delivery.Content;
-        Assert.StartsWith("I wrote the files.\n\nChanged 3 file(s), +", content, StringComparison.Ordinal);
+        Assert.StartsWith("I wrote the files.\n\nChanged 3 files, +", content, StringComparison.Ordinal);
         Assert.Contains($"on {branch.BranchName} (commit {commit[..12]}).", content, StringComparison.Ordinal);
         Assert.Contains("\n- big.txt\n- odd?name.txt\n- src/app.txt", content, StringComparison.Ordinal);
         Assert.DoesNotContain('\u0001', content);
@@ -496,7 +506,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         var retry = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The retry was not claimed.");
         Assert.Equal(item.Id, retry.Id);
         Assert.Equal(content, retry.Delivery.Content);
-        Assert.Equal(1, content.Split("Changed 3 file(s)").Length - 1);
+        Assert.Equal(1, content.Split("Changed 3 files").Length - 1);
         Assert.Equal(bytes, await ReadAsync(Assert.Single(retry.Delivery.Attachments!)));
         await fixture.Outbox.CompleteAsync(retry, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-1"), Token);
 
@@ -516,7 +526,7 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         await CompleteRunAsync(fixture, third.Run, conversation, "Edited.");
         await hooks.CommitTurnAsync(Claim(third.Run), Token);
         var summaryOnly = await fixture.Outbox.ClaimAsync(Token) ?? throw new InvalidOperationException("The third reply was not released.");
-        Assert.StartsWith("Edited.\n\nChanged 1 file(s), +1/-0, on ", summaryOnly.Delivery.Content, StringComparison.Ordinal);
+        Assert.StartsWith("Edited.\n\nChanged 1 file, +1/-0, on ", summaryOnly.Delivery.Content, StringComparison.Ordinal);
         Assert.EndsWith("\n- src/app.txt", summaryOnly.Delivery.Content, StringComparison.Ordinal);
         Assert.Empty(summaryOnly.Delivery.Attachments!);
         await fixture.Outbox.CompleteAsync(summaryOnly, new(ChannelSendOutcome.Sent, ExternalMessageId: "native-3"), Token);

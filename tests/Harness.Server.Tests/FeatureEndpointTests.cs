@@ -880,6 +880,74 @@ public sealed class FeatureEndpointTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
     }
 
+    // Title search over every agent of the caller, for the rail's search box and the "Go to" palette; the list also
+    // carries each conversation's newest turn time, which the rail orders by.
+    [PostgreSqlFact]
+    public async Task ConversationSearchFindsTitlesAcrossAgentsAndTheListCarriesLastActivity()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"conversation-search-{Guid.NewGuid():N}", "Search User"));
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"conversation-search-other-{Guid.NewGuid():N}", "Other User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var first = await PostgresTestSupport.CreateConversation(client);
+            using var secondAgent = await client.PostAsJsonAsync("/api/agents", new { name = "Planner", systemPrompt = "Plan." });
+            var planner = (await secondAgent.Content.ReadFromJsonAsync<AgentResponse>())!;
+            async Task<ConversationResponse> Create(Guid agent, string title)
+            {
+                using var response = await client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title });
+                return (await response.Content.ReadFromJsonAsync<ConversationResponse>())!;
+            }
+            var trip = await Create(planner.Id, "Trip to Lisbon");
+            var percent = await Create(planner.Id, "100% done_now");
+            var run = await CreateTurn(client, trip.Id, "Plan it", "search-turn");
+            await SetRunStatus(connectionString, run.Run.Id, "succeeded");
+            await using (var factoryOther = new DatabaseApplicationFactory(connectionString, other))
+            {
+                using var otherClient = factoryOther.CreateClient();
+                await PostgresTestSupport.CreateConversation(otherClient);
+            }
+
+            async Task<JsonElement> Search(string query)
+            {
+                using var response = await client.GetAsync("/api/conversations/search?q=" + Uri.EscapeDataString(query));
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return document.RootElement.Clone();
+            }
+            // Case-insensitive, across both agents, the conversation with a turn first; never another account's.
+            var found = await Search("CONVERSATION");
+            Assert.Equal([first.Id], found.EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            var lisbon = await Search("lisbon");
+            var hit = Assert.Single(lisbon.EnumerateArray());
+            Assert.Equal(trip.Id, hit.GetProperty("id").GetGuid());
+            Assert.Equal("Planner", hit.GetProperty("agentName").GetString());
+            Assert.Equal(JsonValueKind.String, hit.GetProperty("lastActivityAt").ValueKind);
+            var all = await Search("o");
+            Assert.Equal(trip.Id, all[0].GetProperty("id").GetGuid());
+            Assert.Equal(3, all.GetArrayLength());
+            // The text is literal: LIKE wildcards match themselves.
+            Assert.Equal([percent.Id], (await Search("100%")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            Assert.Equal([percent.Id], (await Search("e_n")).EnumerateArray().Select(item => item.GetProperty("id").GetGuid()));
+            Assert.DoesNotContain((await Search("%")).EnumerateArray(), item => item.GetProperty("id").GetGuid() != percent.Id);
+            using var empty = await client.GetAsync("/api/conversations/search?q=%20");
+            Assert.Equal(HttpStatusCode.BadRequest, empty.StatusCode);
+            using var tooMany = await client.GetAsync("/api/conversations/search?q=a&limit=51");
+            Assert.Equal(HttpStatusCode.BadRequest, tooMany.StatusCode);
+
+            // The agent's list says when each conversation was last active; a conversation without a turn has no time.
+            using var list = JsonDocument.Parse(await client.GetStringAsync($"/api/agents/{planner.Id}/conversations"));
+            var listed = list.RootElement.EnumerateArray().ToDictionary(item => item.GetProperty("id").GetGuid());
+            Assert.Equal(JsonValueKind.String, listed[trip.Id].GetProperty("lastActivityAt").ValueKind);
+            Assert.False(listed[percent.Id].TryGetProperty("lastActivityAt", out _));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id, other.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task CreateTurn_RequestId_RejectsDifferentContentWithoutWrites()
     {
@@ -899,9 +967,17 @@ public sealed class FeatureEndpointTests
                 $"/api/conversations/{conversation.Id}/turns",
                 new { content = "Different content", requestId });
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal(
-                "This request ID was already used with different turn content.",
-                (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            // The refusal says what happened in the user's terms and carries a code for clients.
+            using var conflictBody = JsonDocument.Parse(await conflict.Content.ReadAsStringAsync());
+            Assert.Equal("request_content_conflict", conflictBody.RootElement.GetProperty("code").GetString());
+            Assert.StartsWith("An earlier attempt to send this message was already accepted with different text.",
+                conflictBody.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            // A turn for a conversation that is gone (deleted from another tab) is refused with a reason, not a bare 404.
+            using var gone = await client.PostAsJsonAsync($"/api/conversations/{Guid.NewGuid()}/turns", new { content = "Anyone there?" });
+            Assert.Equal(HttpStatusCode.NotFound, gone.StatusCode);
+            using var goneBody = JsonDocument.Parse(await gone.Content.ReadAsStringAsync());
+            Assert.Equal("conversation_not_found", goneBody.RootElement.GetProperty("code").GetString());
+            Assert.StartsWith("This conversation no longer exists.", goneBody.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
             Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>(
                 $"/api/conversations/{conversation.Id}/messages"))!);
             Assert.Single((await client.GetFromJsonAsync<RunResponse[]>(

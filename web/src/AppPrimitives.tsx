@@ -27,6 +27,7 @@ import { mcpProgressText, type McpToolProgress } from './mcp.ts'
 import { useMcpToolProgress } from './mcpLiveActivity.ts'
 import { McpToolElicitations } from './McpElicitations.tsx'
 import { DeviceToolConfirmations } from './DeviceConfirmations.tsx'
+import { formatDateTime } from './dateTime.ts'
 
 const noSubscription = () => () => {}
 
@@ -203,12 +204,16 @@ export function ConversationCompactionBubble({
  * (Skill Library controls, an empty directory). Wider layouts show both panes and ignore
  * the pane state, which then never changes.
  */
+/** How long nothing must stay selected before a phone is shown the rail: longer than a selection's hand-over between renders. */
+const SELECTION_EMPTY_SETTLE_MS = 150
+
 export function WorkspaceFrame({
   view,
   labelledBy,
   rail,
   railLabel,
   contentRevision = 0,
+  selectionEmpty = false,
   children,
 }: {
   view: WorkspaceViewId
@@ -218,9 +223,20 @@ export function WorkspaceFrame({
   railLabel: string
   /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
   contentRevision?: number
+  /**
+   * True while the content pane only says that nothing is selected. A phone then starts on the rail, where the
+   * choice is, and returns to it when the selection goes away (the open item was deleted). A selection that is
+   * only absent for a moment (an agent switch, a list reloading) does not move the pane.
+   */
+  selectionEmpty?: boolean
   children: ReactNode
 }) {
-  const [pane, setPane] = useState<'rail' | 'content'>('content')
+  const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  useEffect(() => {
+    if (!selectionEmpty) return
+    const settled = window.setTimeout(() => setPane('rail'), SELECTION_EMPTY_SETTLE_MS)
+    return () => window.clearTimeout(settled)
+  }, [selectionEmpty])
   const [shownRevision, setShownRevision] = useState(contentRevision)
   if (shownRevision !== contentRevision) {
     setShownRevision(contentRevision)
@@ -598,9 +614,6 @@ export function FormStatus({ status }: { status: FormStatusValue | null }) {
   return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
 }
 
-/** A server timestamp in the reader's locale and time zone. */
-export const formatLocalDateTime = (value: string): string => new Date(value).toLocaleString()
-
 export function CountBadge({ count, label }: { count: number; label: string }) {
   return (
     <span className="count-badge">
@@ -822,7 +835,7 @@ export function UserQuestionCard({
           <span>
             <span role="status">{state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
             {contextLabel && <> · {contextLabel}</>}
-            {timestamp && <> · <time dateTime={timestamp}>{new Date(timestamp).toLocaleString()}</time></>}
+            {timestamp && <> · <time dateTime={timestamp}>{formatDateTime(timestamp)}</time></>}
           </span>
         </div>
         <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
@@ -1007,13 +1020,14 @@ export function AttachmentInlineMedia({ attachment }: { attachment: Attachment }
   if (!attachment.previewable || failed) return null
   const source = sessionResourceUrl(`/api/attachments/${encodeURIComponent(attachment.id)}/preview`)
   if (attachment.kind === 'image') {
-    return <img
+    // The inline image is capped in size; the link opens the picture itself in a new tab.
+    return <a className="attachment-image-link" href={source} rel="noopener noreferrer" target="_blank" title={`Open ${attachment.fileName} at full size in a new tab`}><img
       alt={attachment.fileName}
       className="attachment-image"
       loading="lazy"
       onError={() => setFailed(true)}
       src={source}
-    />
+    /></a>
   }
   if (attachment.kind === 'video') {
     return <video
@@ -1046,4 +1060,11 @@ export function attachmentKindLabel(kind: Attachment['kind']): string {
     video: 'Video',
     audio: 'Audio',
   }[kind]
+}
+
+/** "Jump to latest" for a transcript the reader has scrolled away from (useChatHistory `following`). It sits in a
+ * zero-height sticky row at the end of the scroller's content, so showing it never changes the transcript's height. */
+export function JumpToLatest({ following, jump }: { following: boolean; jump: () => void }) {
+  if (following) return null
+  return <div className="jump-to-latest"><button onClick={jump} type="button">Jump to latest ↓</button></div>
 }

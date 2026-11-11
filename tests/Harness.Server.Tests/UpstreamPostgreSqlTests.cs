@@ -865,6 +865,21 @@ public sealed class UpstreamPostgreSqlTests
         Assert.Equal("repository_empty", (await Assert.ThrowsAsync<UpstreamException>(() =>
             harness.Service.CloneProjectAsync(harness.Owner.Id, empty, "https://github.com/octo/empty", Token, token))).Code);
         Assert.False((await harness.Service.GetAsync(harness.Owner.Id, empty, token))!.Configured);
+
+        // A default branch that cannot be a project's default branch is refused before anything is fetched.
+        var unsupported = Guid.NewGuid();
+        harness.Directory.Projects[unsupported] = new(unsupported, harness.Owner.Id, "Unsupported", "main");
+        await ProjectRowAsync(harness.Owner.Id, unsupported, "Unsupported", null);
+        FixtureGit.InitBare(harness.ProjectRepositoryOf(unsupported));
+        harness.Api.Name = "widgets";
+        harness.Api.DefaultBranch = "release/2026";
+        var refused = await Assert.ThrowsAsync<UpstreamException>(() =>
+            harness.Service.CloneProjectAsync(harness.Owner.Id, unsupported, "https://github.com/octo/widgets", Token, token));
+        Assert.Equal("invalid_settings", refused.Code);
+        Assert.Contains("'release/2026'", refused.Message, StringComparison.Ordinal);
+        Assert.Contains("Nothing was cloned", refused.Message, StringComparison.Ordinal);
+        Assert.Empty(Directory.EnumerateFiles(Path.Combine(harness.ProjectRepositoryOf(unsupported), "objects"), "*", SearchOption.AllDirectories));
+        Assert.False((await harness.Service.GetAsync(harness.Owner.Id, unsupported, token))!.Configured);
     }
 
     [PostgreSqlFact]

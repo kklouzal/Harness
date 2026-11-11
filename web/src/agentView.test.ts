@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
+import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentNameTaken, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
 
 test('agent prompt previews make empty and multiline prompts quick to scan', () => {
   assert.equal(agentPromptPreview('   \n  '), 'No system prompt')
@@ -45,4 +45,13 @@ test('agent prompt limit counts UTF-8 bytes rather than characters or UTF-16 uni
   assert.equal(agentSystemPromptBytes('e\u0301'), 3)
   assert.equal(agentSystemPromptBytes('\ud800'), 3)
   assert.equal(agentSystemPromptBytes('\n'), 1)
+})
+
+test('a name is taken when another agent has it after trimming, whatever its case', () => {
+  const agents = [{ id: 'a', name: 'Claudia' }, { id: 'b', name: 'Research helper' }]
+  assert.equal(agentNameTaken(agents, ' claudia ', null), true)
+  assert.equal(agentNameTaken(agents, 'Claudia', 'a'), false)
+  assert.equal(agentNameTaken(agents, 'Claudia', 'b'), true)
+  assert.equal(agentNameTaken(agents, 'Claudia 2', null), false)
+  assert.equal(agentNameTaken(agents, '   ', null), false)
 })

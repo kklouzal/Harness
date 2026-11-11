@@ -42,3 +42,57 @@ test('account provider routes encode their arguments', () => {
   assert.equal(accountProviderPaths.defaultChat('a/b'), '/api/providers/default-chat/a%2Fb')
   assert.equal(accountProviderPaths.defaultChat(), '/api/providers/default-chat')
 })
+
+test('a saved Chat preference that can no longer be used is reported, and absent from older servers', () => {
+  const stale = { id: 'p1', name: 'Old vLLM', type: 'vllm', model: 'qwen', scope: 'instance' }
+  assert.deepEqual(decodeAccountProviders(providers({ defaultChat: { personalProviderId: null, instanceDefault: null, options: [], personalUnavailable: stale } }))
+    .defaultChat.personalUnavailable, stale)
+  assert.equal(decodeAccountProviders(providers()).defaultChat.personalUnavailable, null)
+  assert.throws(() => decodeAccountProviders(providers({ defaultChat: { personalProviderId: null, instanceDefault: null, options: [], personalUnavailable: { id: 'p1' } } })),
+    /invalid response/)
+})
+
+test('own profile carries the confirmed recovery address, and an older server without the field reads as none', async () => {
+  const { decodeOwnProfile } = await import('./accountApi.ts')
+  const base = { id: 'a', username: 'alice', displayName: 'Alice', role: 'User', recoveryEmailConfirmed: true }
+  assert.equal(decodeOwnProfile({ ...base, recoveryEmail: 'alice@example.com' }).recoveryEmail, 'alice@example.com')
+  assert.equal(decodeOwnProfile({ ...base, recoveryEmailConfirmed: false, recoveryEmail: null }).recoveryEmail, null)
+  assert.equal(decodeOwnProfile(base).recoveryEmail, null)
+  assert.throws(() => decodeOwnProfile({ ...base, recoveryEmail: 7 }), /invalid response/)
+})
+
+test('a session is named by its browser and operating system, not by the raw user agent', async () => {
+  const { sessionClientName } = await import('./accountApi.ts')
+  const cases: [string | null, string | null][] = [
+    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36', 'Chrome on Windows'],
+    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0', 'Edge on Windows'],
+    ['Mozilla/5.0 (X11; Linux x86_64; rv:144.0) Gecko/20100101 Firefox/144.0', 'Firefox on Linux'],
+    ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15', 'Safari on macOS'],
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Mobile/15E148 Safari/604.1', 'Safari on iOS'],
+    ['Mozilla/5.0 (Linux; Android 16; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Mobile Safari/537.36', 'Chrome on Android'],
+    ['Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 OPR/120.0.0.0', 'Opera on Linux'],
+    ['curl/8.5.0', null],
+    ['', null],
+    [null, null],
+  ]
+  for (const [agent, expected] of cases) assert.equal(sessionClientName(agent), expected, String(agent))
+})
+
+test('a settlement blocker reads as words, and an unknown code as itself', async () => {
+  const { settlementBlockerText } = await import('./accountApi.ts')
+  assert.equal(settlementBlockerText('runs_active'), 'its runs are ending')
+  assert.equal(settlementBlockerText('share_still_mounted'), 'a project share is still mounted')
+  assert.equal(settlementBlockerText('some_new_blocker'), 'some_new_blocker')
+})
+
+test('the audit query carries its filters only when set, and an account row carries its last sign-in', async () => {
+  const { auditQuery, decodeManagedAccounts } = await import('./accountApi.ts')
+  assert.equal(auditQuery(100, null, '', ''), '/api/admin/audit?limit=100')
+  assert.equal(auditQuery(100, 42, 'session', 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'), '/api/admin/audit?limit=100&before=42&area=session&account=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa')
+  const row = { id: 'a', username: 'alice', displayName: 'Alice', role: 'User', state: 'active', settlement: null, createdAt: '2026-11-01T00:00:00Z',
+    activatedAt: null, recoveryEmailConfirmed: false, networkAllowlist: [] }
+  const [signedIn, older] = decodeManagedAccounts([{ ...row, lastSignInAt: '2026-11-09T08:00:00Z' }, row])
+  assert.equal('removed' in signedIn! ? null : signedIn!.lastSignInAt, '2026-11-09T08:00:00Z')
+  assert.equal('removed' in older! ? 'x' : older!.lastSignInAt, null, 'a server without the field reads as no sign-in recorded')
+  assert.throws(() => decodeManagedAccounts([{ ...row, lastSignInAt: 'yesterday' }]), /invalid response/)
+})

@@ -1,5 +1,8 @@
-// Persisted memory-maintenance and curation failure categories (server:
-// MemoryMaintenanceCoordinator.FailureCategory, MemoryCuratorWorker.FailureCategory).
+// Persisted failure categories, worded for the Memory status page. Every category the server can store has a label
+// (wikiMaintenanceLabels.test.ts reads the server sources to keep it so):
+// - curation requests: MemoryCuratorWorker.FailureCategory, and "edit_conflict" from ProcessBatchAsync;
+// - Dreaming and consolidation runs: MemoryMaintenanceCoordinator.FailureCategory, "dream_chunk_narrowed"
+//   (ProcessDreamPageChunkAsync) and "dream_unprocessable" (MemoryMaintenanceStore).
 const failureLabels: Readonly<Record<string, string>> = {
   provider_timeout: 'provider timed out',
   provider_transport: 'provider connection failed',
@@ -10,10 +13,18 @@ const failureLabels: Readonly<Record<string, string>> = {
   context_unavailable: 'provider could not measure or admit the context',
   context_capacity: 'request exceeds the curator context capacity',
   wiki_validation_failed: 'wiki edit failed validation',
-  curation_deferred: 'curation deferred',
+  semantic_review_blocked: 'the check of the proposed Wiki change found a problem the curator did not resolve',
+  invalid_review_response: 'the check of the proposed Wiki change returned an invalid response',
+  edit_conflict: 'the Wiki changed while the request was being curated',
+  curation_deferred: 'the curator postponed it because it lacked the context to apply it safely',
   curation_failed: 'curation failed',
+  dream_chunk_narrowed: 'a review drew no valid decision and continues in smaller steps',
+  dream_unprocessable: 'a message could not be reviewed and was skipped',
   unexpected_failure: 'unexpected failure',
 }
+
+/** The categories that have wording here. */
+export const labeledMaintenanceFailures: readonly string[] = Object.keys(failureLabels)
 
 /** Human wording for a stored failure category. An unknown category is shown
  * verbatim apart from underscores, so new server codes are never hidden. */

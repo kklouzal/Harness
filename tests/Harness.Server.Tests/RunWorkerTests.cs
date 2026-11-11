@@ -3948,6 +3948,48 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         [PostgreSqlFact]
+        public async Task UnknownBackgroundJobIsAFailedLookupThatNamesExecHistory()
+        {
+            var fixture = await CreateFixture();
+            try
+            {
+                using var broadcaster = new AssistantDeltaBroadcaster();
+                using var cancellations = new ExecJobCancellationCoordinator();
+                var store = new ExecJobStore(
+                    PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                    Workspace(fixture).AgentRoots(), new ExecJobWakeSignal(), broadcaster, cancellations);
+                var unknown = JsonSerializer.Serialize(new { job_id = Guid.NewGuid() });
+                var providerCalls = 0;
+                using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+                {
+                    1 => Sse(HttpStatusCode.OK, ToolStream("status_unknown", ExecStatusTool.Name, unknown)),
+                    2 => Sse(HttpStatusCode.OK, ToolStream("cancel_unknown", ExecCancelTool.Name, unknown)),
+                    _ => Sse(HttpStatusCode.OK, TextStream("done"))
+                })));
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+                await ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                    Workspace(fixture), client, claim, broadcaster,
+                    providerContextService: CreateProviderContextService(),
+                    execJobStore: store);
+
+                var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+                Assert.Equal(2, executions.Length);
+                Assert.All(executions, execution =>
+                {
+                    Assert.Equal("execution_failed", execution.Status);
+                    Assert.Equal(ExecJobStore.JobNotFoundError, execution.Error);
+                    Assert.Contains("exec_history", execution.ProviderResultContent!, StringComparison.Ordinal);
+                });
+            }
+            finally
+            {
+                await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            }
+        }
+
+        [PostgreSqlFact]
         public async Task BackgroundTimeoutPoliciesAndModelCancellationAreDurable()
         {
             var fixture = await CreateFixture();
@@ -4030,8 +4072,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         .GetProperty("steer_on_complete").GetBoolean());
                 using var cancellationPayload = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 Assert.Equal("cancelled", cancellationPayload.RootElement.GetProperty("status").GetString());
-                Assert.Equal(JsonValueKind.Null,
-                    cancellationPayload.RootElement.GetProperty("error").ValueKind);
+                Assert.False(cancellationPayload.RootElement.TryGetProperty("error", out _));
                 foreach (var request in requests) request.Dispose();
             }
             finally
@@ -4118,29 +4159,18 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(65_537, payload.RootElement.GetProperty("stdout_bytes").GetInt64());
                 Assert.True(payload.RootElement.GetProperty("stdout_truncated").GetBoolean());
                 Assert.True(payload.RootElement.GetProperty("stdout_spilled").GetBoolean());
-                Assert.False(payload.RootElement.GetProperty("stderr_truncated").GetBoolean());
-                Assert.False(payload.RootElement.GetProperty("stderr_spilled").GetBoolean());
-                Assert.Equal(JsonValueKind.Null, payload.RootElement.GetProperty("stderr_spill_path").ValueKind);
+                // Only the cut stream reports counts; a command that ran repeats no environment description.
+                Assert.False(payload.RootElement.TryGetProperty("stderr_bytes", out _));
+                Assert.False(payload.RootElement.TryGetProperty("stderr_spill_path", out _));
                 var path = payload.RootElement.GetProperty("stdout_spill_path").GetString()!;
                 Assert.StartsWith(".harness/exec-output/", path, StringComparison.Ordinal);
                 Assert.EndsWith("/stdout.log", path, StringComparison.Ordinal);
                 Assert.False(Path.IsPathFullyQualified(path));
-                Assert.Equal("/bin/bash",
-                    payload.RootElement.GetProperty("environment").GetProperty("shell").GetString());
+                Assert.False(payload.RootElement.TryGetProperty("environment", out _));
+                Assert.False(payload.RootElement.TryGetProperty("execution", out _));
                 var workspace = workspaceSettings.EnsureAgentWorkspace(fixture.UserId, fixture.AgentId);
-                Assert.Equal(Path.Combine(workspace, ".home"),
-                    payload.RootElement.GetProperty("environment").GetProperty("home").GetString());
-                Assert.Equal($"{Path.Combine(workspace, ".tools", "bin")}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    payload.RootElement.GetProperty("environment").GetProperty("path").GetString());
-                Assert.Equal(Path.Combine(workspace, ".tmp"),
-                    payload.RootElement.GetProperty("environment").GetProperty("tmpdir").GetString());
                 Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
                     StringComparison.Ordinal);
-                Assert.Equal("/bin/bash --noprofile --norc -c",
-                    payload.RootElement.GetProperty("execution").GetProperty("shell").GetString());
-                Assert.Equal("002",
-                    payload.RootElement.GetProperty("execution").GetProperty("umask").GetString());
-                Assert.False(payload.RootElement.GetProperty("execution").GetProperty("sourced_files").GetBoolean());
                 Assert.Equal(65_537, new FileInfo(Path.Combine(workspace, path)).Length);
 
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -4161,8 +4191,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 using var persistedPayload = JsonDocument.Parse(reader.GetString(1));
                 Assert.True(persistedPayload.RootElement.GetProperty("stdout_truncated").GetBoolean());
                 Assert.True(persistedPayload.RootElement.GetProperty("stdout_spilled").GetBoolean());
-                Assert.False(persistedPayload.RootElement.GetProperty("stderr_truncated").GetBoolean());
-                Assert.False(persistedPayload.RootElement.GetProperty("stderr_spilled").GetBoolean());
+                Assert.False(persistedPayload.RootElement.TryGetProperty("stderr_truncated", out _));
                 foreach (var request in requests) request.Dispose();
             }
             finally
@@ -4403,7 +4432,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal("conflict", result.RootElement.GetProperty("outcome").GetString());
                     Assert.Equal("already_exists", result.RootElement.GetProperty("code").GetString());
                     Assert.Equal(createdHash, result.RootElement.GetProperty("current_sha256").GetString());
-                    Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("operation").ValueKind);
+                    Assert.False(result.RootElement.TryGetProperty("operation", out _));
                 }
                 var replacementFollowup = requests[3].RootElement.GetProperty("messages").EnumerateArray().ToArray();
                 Assert.Equal(new[] { "write_create", "create_existing", "replace_exact" }, ToolResultIds(requests[3]));
@@ -4513,10 +4542,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 {
                     Assert.Equal("success", providerPayload.RootElement.GetProperty("outcome").GetString());
                     Assert.Equal(content, providerPayload.RootElement.GetProperty("content").GetString());
-                    Assert.Equal(0,
-                        providerPayload.RootElement.GetProperty("returned_start_byte").GetInt32());
-                    Assert.Equal(fileBytes.Length,
-                        providerPayload.RootElement.GetProperty("returned_end_byte").GetInt32());
+                    // A whole line read reports its lines; byte offsets are for byte reads and continuing pages.
+                    Assert.Equal(1, providerPayload.RootElement.GetProperty("returned_start_line").GetInt32());
+                    Assert.False(providerPayload.RootElement.GetProperty("has_more").GetBoolean());
+                    Assert.False(providerPayload.RootElement.TryGetProperty("returned_end_byte", out _));
                 }
 
                 var execution = Assert.Single(await ReadToolExecutions(
@@ -4598,8 +4627,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal("exact_revision", result.RootElement.GetProperty("strategy").GetString());
                     Assert.Equal(exactMissingHash,
                         result.RootElement.GetProperty("before_sha256").GetString());
-                    Assert.Equal(JsonValueKind.Null,
-                        result.RootElement.GetProperty("after_sha256").ValueKind);
+                    Assert.False(result.RootElement.TryGetProperty("after_sha256", out _));
                     Assert.Contains("copy old_text exactly", result.RootElement.GetProperty("error").GetString(),
                         StringComparison.Ordinal);
                     Assert.False(string.IsNullOrWhiteSpace(result.RootElement.GetProperty("hint").GetString()));
@@ -4612,8 +4640,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.Equal("unique_relocation", result.RootElement.GetProperty("strategy").GetString());
                     Assert.Equal(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(duplicateBefore))
                         .ToLowerInvariant(), result.RootElement.GetProperty("before_sha256").GetString());
-                    Assert.Equal(JsonValueKind.Null,
-                        result.RootElement.GetProperty("after_sha256").ValueKind);
+                    Assert.False(result.RootElement.TryGetProperty("after_sha256", out _));
                     Assert.Contains("matches exactly once", result.RootElement.GetProperty("error").GetString(),
                         StringComparison.Ordinal);
                 }
@@ -5362,8 +5389,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T12:01:30.000Z. Harness will wake this conversation then.\n\n" +
-                    "Reason: Check the rollout health.",
+                    // In the instance zone of this host (the format is YieldUntilToolTests's).
+                    YieldUntilTool.AssistantContent(new DateTime(2026, 9, 2, 12, 1, 30, DateTimeKind.Utc), "Check the rollout health.", InstanceTimeZone.Current),
                     state.Messages[^1]);
 
                 await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -5562,8 +5589,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
                 Assert.Equal("succeeded", state.Status);
                 Assert.Equal(
-                    "Paused until 2026-09-02T14:05:00.000Z. Harness will wake this conversation then.\n\n" +
-                    "Reason: Recheck the canary.",
+                    // In the instance zone of this host (the format is YieldUntilToolTests's).
+                    YieldUntilTool.AssistantContent(new DateTime(2026, 9, 2, 14, 5, 0, DateTimeKind.Utc), "Recheck the canary.", InstanceTimeZone.Current),
                     state.Messages[^1]);
                 var execution = Assert.Single(
                     await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
@@ -5784,12 +5811,19 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(MemoryTools.StableId(page.Id), memory.GetProperty("id").GetString());
                 Assert.Equal("The alpha editor preference is modal editing.",
                     memory.GetProperty("content").GetString());
-                Assert.Equal(2, memory.EnumerateObject().Count());
+                // A curated memory is a Wiki page: its title and path are what the Wiki and search snippets show for it,
+                // not where it is stored (no source or table name appears).
+                Assert.Equal(["id", "title", "path", "content"], memory.EnumerateObject().Select(property => property.Name));
+                Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("title").GetString()));
+                Assert.False(string.IsNullOrWhiteSpace(memory.GetProperty("path").GetString()));
                 using var list = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 var recent = list.RootElement.GetProperty("memories").EnumerateArray().ToArray();
                 Assert.Equal(2, recent.Length);
                 Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "pending");
                 Assert.Contains(recent, item => item.GetProperty("curation_status").GetString() == "curated");
+                // The curated page is listed with its title and path; a memory awaiting curation has neither.
+                Assert.All(recent, item => Assert.Equal(item.GetProperty("curation_status").GetString() == "curated",
+                    item.TryGetProperty("title", out _) && item.TryGetProperty("path", out _)));
                 Assert.DoesNotContain("wiki", executions[0].ProviderResultContent!,
                     StringComparison.OrdinalIgnoreCase);
                 Assert.DoesNotContain("candidate", executions[0].ProviderResultContent!,
@@ -5929,6 +5963,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("memory_search could not read memory right now; nothing was changed. Retry once later, " +
                     "or continue without recalled memory and say that recall was unavailable.", failed.Error);
                 Assert.DoesNotContain("write", failed.ProviderResultContent!, StringComparison.OrdinalIgnoreCase);
+                // A tool that is not exec fails with a status and an error, not an exec result's stdout and exit code.
+                using var failure = JsonDocument.Parse(failed.ProviderResultContent!);
+                Assert.Equal(["status", "error"], failure.RootElement.EnumerateObject().Select(property => property.Name));
+                Assert.Equal("execution_failed", failure.RootElement.GetProperty("status").GetString());
             }
             finally
             {
@@ -5982,7 +6020,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "{\"results\":[],\"note\":\"2 conversation messages are still being indexed and are not searchable yet; " +
                     "retry later if older conversation details may matter.\"}",
                     executions[0].ProviderResultContent);
-                Assert.Equal("{\"found\":false,\"memory\":null}", executions[1].ProviderResultContent);
+                Assert.Equal("{\"found\":false}", executions[1].ProviderResultContent);
             }
             finally
             {
@@ -6113,7 +6151,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("succeeded", execution.Status);
                 using var result = JsonDocument.Parse(execution.ProviderResultContent!);
                 Assert.True(result.RootElement.GetProperty("found").GetBoolean());
-                Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("memory").ValueKind);
+                Assert.False(result.RootElement.TryGetProperty("memory", out _));
                 var receipt = result.RootElement.GetProperty("receipt");
                 Assert.Equal(MemoryTools.StableId(saved.Id), receipt.GetProperty("id").GetString());
                 Assert.Equal("remember", receipt.GetProperty("action").GetString());
@@ -6184,7 +6222,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("pending", providerResult.RootElement.GetProperty("curation_status").GetString());
                 var candidateReference = providerResult.RootElement.GetProperty("id").GetString()!;
                 var candidateId = Guid.Parse(candidateReference["memory:".Length..]);
-                Assert.Equal(5, providerResult.RootElement.EnumerateObject().Count());
+                // queued, action, saved, searchable_now, curation_status, id: the receipt names what was queued.
+                Assert.Equal("remember", providerResult.RootElement.GetProperty("action").GetString());
+                Assert.Equal(6, providerResult.RootElement.EnumerateObject().Count());
                 using var receiptResult = JsonDocument.Parse(executions[1].ProviderResultContent!);
                 Assert.True(receiptResult.RootElement.GetProperty("found").GetBoolean());
                 var remembered = receiptResult.RootElement.GetProperty("memory");
@@ -6313,6 +6353,11 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.True(createdJob.GetProperty("isolated").GetBoolean());
                 Assert.True(createdJob.GetProperty("one_shot").GetBoolean());
                 Assert.Equal("test-model", createdJob.GetProperty("model").GetString());
+                // Only the create receipt says where occurrences run: the job's own conversation, not this one.
+                Assert.Equal(RunWorker.CronCreatedNote, createReceipt.RootElement.GetProperty("note").GetString());
+                using var editReceipt = JsonDocument.Parse(executions[1].ProviderResultContent!);
+                Assert.Equal("updated", editReceipt.RootElement.GetProperty("status").GetString());
+                Assert.False(editReceipt.RootElement.TryGetProperty("note", out _));
                 using var listReceipt = JsonDocument.Parse(executions[2].ProviderResultContent!);
                 Assert.True(listReceipt.RootElement.GetProperty("found").GetBoolean());
                 Assert.Equal(

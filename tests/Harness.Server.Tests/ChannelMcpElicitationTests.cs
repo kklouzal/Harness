@@ -121,6 +121,9 @@ public sealed class ChannelMcpElicitationTests
     {
         Assert.Equal("Request answered", ChannelMcpElicitationCardWorker.Outcome("accepted", "Answered by the owner."));
         Assert.Equal("Request declined", ChannelMcpElicitationCardWorker.Outcome("declined", "Answered by the owner."));
+        // A device confirmation's control reads Deny.
+        Assert.Equal("Denied", ChannelMcpElicitationCardWorker.Outcome("declined", "Answered by the owner.", deviceConfirmation: true));
+        Assert.Equal("Approved once", ChannelMcpElicitationCardWorker.Outcome("approved_once", null, deviceConfirmation: true));
         Assert.Equal("Request cancelled: The tool call ended before an answer.",
             ChannelMcpElicitationCardWorker.Outcome("cancelled", "The tool call ended before an answer."));
         Assert.Equal("Request expired: Not answered within 10 minutes.", ChannelMcpElicitationCardWorker.Outcome("expired", "Not answered within 10 minutes."));

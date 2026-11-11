@@ -13,6 +13,7 @@ import {
   createYtDlpPlaylistReader, downloadFailureText, musicGain, parseMusicCommand, prepareMusicDirectory, youtubeLink,
 } from './voice-music.mjs'
 import { referenceVoiceMix } from './test-fixtures/voice-mix-reference.mjs'
+import { MUSIC_HELP, runMusicCommand } from './bridge.mjs'
 
 const BOT = '0123456789abcdef0123456789abcdef'
 const BOT_DASHED = '01234567-89ab-cdef-0123-456789abcdef'
@@ -1215,10 +1216,84 @@ test('a playlist of unplayable tracks posts its first few notices, and an emptie
   h.enqueue('aaaaaaaaaaa')
   assert.equal(h.music.pause('s1'), 'paused')
   assert.equal(h.music.skip('s1'), true)
-  await until(() => h.music.paused('s1') === false, 'pause ended')
+  // At once: the skip's own reply and a /resume right after it read this state.
+  assert.equal(h.music.paused('s1'), false)
+  assert.equal(h.music.resume('s1'), false)
   h.enqueue('bbbbbbbbbbb')
+  await until(() => h.downloads.has('bbbbbbbbbbb'), 'download after the abandoned one')
   h.downloads.get('bbbbbbbbbbb').finish('B')
   await until(() => h.player.active, 'plays without resume')
+  await h.music.close()
+})
+
+test('a skip and a play-now make the next track current before they return', async () => {
+  const h = harness()
+  h.music.enqueue({ serverId: 's1', tracks: ids(3), reply() {} })
+  await until(() => h.downloads.has(ids(3)[0].videoId), 'first download')
+  assert.equal(h.music.skip('s1'), true)
+  // What the skip's reply and the agent's status report: the second track, with one upcoming.
+  assert.equal(h.music.nowPlaying('s1').title, 'Song 1')
+  assert.deepEqual(h.music.upcoming('s1').map(track => track.title), ['Song 2'])
+  // Paused music stays paused while a track follows.
+  assert.equal(h.music.pause('s1'), 'paused')
+  assert.equal(h.music.skip('s1'), true)
+  assert.equal(h.music.paused('s1'), true)
+  assert.equal(h.music.nowPlaying('s1').title, 'Song 2')
+  assert.equal(h.music.resume('s1'), true)
+  const { place } = h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'nnnnnnnnnnn', title: 'Now' }], reply() {}, when: 'now' })
+  assert.equal(place, 0)
+  assert.equal(h.music.nowPlaying('s1').title, 'Now')
+  assert.deepEqual(h.music.upcoming('s1'), [])
+  await h.music.close()
+})
+
+test('the text music commands answer from the state they leave', async () => {
+  const h = harness()
+  const replies = []
+  const levels = new Map()
+  const volumes = { get: id => levels.get(id) ?? MUSIC_VOLUME_DEFAULT, set: async (id, level) => { levels.set(id, level) } }
+  const say = async (text, { serverId = 's1', inVoice = true } = {}) => {
+    const command = parseMusicCommand(`<@${BOT}> ${text}`, BOT)
+    assert.notEqual(command, null, text)
+    replies.length = 0
+    await runMusicCommand({ music: h.music, volumes, serverId, command, inVoice, requester: 'kyle',
+      reply: async reply => { replies.push(reply) }, reportError(reason) { throw reason } })
+    return replies.join('\n')
+  }
+  // Nothing queued: every command says so instead of doing nothing.
+  assert.equal(await say('/skip'), 'Nothing is playing.')
+  assert.equal(await say('/pause'), 'Nothing is playing.')
+  assert.equal(await say('/resume'), 'Nothing is paused.')
+  assert.equal(await say('/clear'), 'The queue is already empty.')
+  assert.equal(await say('/nowplaying'), 'Nothing is playing.')
+  assert.equal(await say('/shuffle'), 'There is nothing to shuffle.')
+  assert.equal(await say('/remove 1'), 'The queue is empty.')
+  assert.equal(await say('/remove 2'), 'There is no #2 in the queue.')
+  assert.equal(await say('/remove x'), 'Mention me with /remove and a number from /queue.')
+  assert.equal(await say('/volume'), `Volume is ${MUSIC_VOLUME_DEFAULT}/10.`)
+  assert.equal(await say('/volume 11'), 'Volume must be a whole number from 1 to 10.')
+  assert.equal(await say('/volume 3'), 'Volume set to 3/10.')
+  assert.equal(await say('/stop'), 'Use /pause to pause, or /clear to stop the music and clear the queue.')
+  assert.equal(await say('/music'), MUSIC_HELP)
+  for (const name of ['play', 'playlist', 'pause', 'resume', 'skip', 'queue', 'nowplaying', 'shuffle', 'remove', 'volume', 'clear'])
+    assert.match(MUSIC_HELP, new RegExp(`/${name}\\b`), name)
+  assert.equal(await say('/play'), 'Mention me with /play and a YouTube or YouTube Music link.')
+  assert.equal(await say(`/play https://youtu.be/${VIDEO}`, { inVoice: false }), "I'm not in a voice channel in this server.")
+
+  // A paused track that is the only one: the skip ends the pause, and says nothing about one.
+  h.music.enqueue({ serverId: 's1', tracks: ids(1), reply() {} })
+  assert.equal(await say('/remove 1'), '#1 is the current track; use /skip for it.')
+  assert.equal(await say('/pause'), 'Paused.')
+  assert.equal(await say('/pause'), 'Already paused.')
+  assert.equal(await say('/skip'), 'Skipped.')
+  assert.equal(await say('/resume'), 'Nothing is paused.')
+  // With a track to follow, the pause stays and the reply says how to go on.
+  h.music.enqueue({ serverId: 's1', tracks: ids(3), reply() {} })
+  assert.equal(await say('/pause'), 'Paused.')
+  assert.equal(await say('/skip'), 'Skipped. Music is still paused; /resume to play.')
+  assert.equal(await say('/resume'), 'Resumed.')
+  assert.equal(await say('/remove 2'), 'Removed #2: Song 2.')
+  assert.equal(await say('/clear'), 'Stopped, and cleared the queue.')
   await h.music.close()
 })
 

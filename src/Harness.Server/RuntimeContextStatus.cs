@@ -6,8 +6,8 @@ internal sealed class RuntimeContextStatusService(
     IOwnerRuntimes? ownerRuntimes = null,
     string? timeZoneId = null)
 {
-    // The instance's local time zone (HARNESS_EXEC_TIME_ZONE, the one commands run in), for the snapshot's local date and time.
-    private readonly string timeZoneId = timeZoneId ?? ExecTool.ConfiguredTimeZone();
+    // The instance's time zone (InstanceTimeZone: the one commands run in and Dreaming's days follow), for the snapshot's local date and time.
+    private readonly InstanceTimeZone.Value timeZone = timeZoneId is null ? InstanceTimeZone.Current : InstanceTimeZone.Named(timeZoneId);
     internal const int MaxSupportProbeCacheEntries = 256;
     private readonly object supportGate = new();
     private readonly Dictionary<ProviderIdentity, Lazy<Task<bool>>> support = [];
@@ -137,9 +137,10 @@ internal sealed class RuntimeContextStatusService(
         // Persisted with its run's input and replayed unchanged, so it states facts as of the run's start. The provider,
         // model and effort are not repeated here: they do not change what the model should do.
         return "[Harness context status]\n" +
-            $"Snapshot: {LocalSnapshot(timeProvider.GetUtcNow(), timeZoneId)}\n" +
-            $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} " +
-            "(visible shared limits, not free).\n" +
+            $"Snapshot: {LocalSnapshot(timeProvider.GetUtcNow(), timeZone)}\n" +
+            // No running Pod, or one whose limits could not be read: three unknowns tell the model nothing.
+            (budget is { Cpu: "unknown", Memory: "unknown", Pids: "unknown" } ? ""
+                : $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} (visible shared limits, not free).\n") +
             (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
             $"Context utilization: {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
@@ -160,15 +161,29 @@ internal sealed class RuntimeContextStatusService(
     /// "date=2026-11-08 (Sunday) time=14:05 MST": the local date, weekday and 24-hour time in the zone, with the zone's
     /// abbreviation from its tzdata rule (daylight or standard as it applies at that instant), or its UTC offset.
     /// </summary>
-    internal static string LocalSnapshot(DateTimeOffset utc, string timeZoneId)
+    internal static string LocalSnapshot(DateTimeOffset utc, string timeZoneId) => LocalSnapshot(utc, InstanceTimeZone.Named(timeZoneId));
+
+    internal static string LocalSnapshot(DateTimeOffset utc, InstanceTimeZone.Value timeZone)
     {
-        var zone = TimeZoneInfo.FindSystemTimeZoneById(timeZoneId);
-        var local = TimeZoneInfo.ConvertTime(utc, zone);
-        var abbreviation = Abbreviation(timeZoneId, zone.IsDaylightSavingTime(local))
-            ?? "UTC" + local.ToString("zzz", CultureInfo.InvariantCulture);
+        var (local, abbreviation) = Local(utc, timeZone);
         return $"date={local.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)} " +
             $"({local.ToString("dddd", CultureInfo.InvariantCulture)}) " +
             $"time={local.ToString("HH:mm", CultureInfo.InvariantCulture)} {abbreviation}";
+    }
+
+    /// <summary>"2026-11-08 14:05 MST": the snapshot's local date, time and zone name, for a time people read.</summary>
+    internal static string LocalDateTime(DateTimeOffset utc, InstanceTimeZone.Value timeZone)
+    {
+        var (local, abbreviation) = Local(utc, timeZone);
+        return $"{local.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)} {abbreviation}";
+    }
+
+    // A zone without a name (InstanceTimeZone.Value.Id null) has no zone file to take an abbreviation from: its offset is shown.
+    private static (DateTimeOffset Local, string Abbreviation) Local(DateTimeOffset utc, InstanceTimeZone.Value timeZone)
+    {
+        var local = TimeZoneInfo.ConvertTime(utc, timeZone.Zone);
+        return (local, (timeZone.Id is { } id ? Abbreviation(id, timeZone.Zone.IsDaylightSavingTime(local)) : null)
+            ?? "UTC" + local.ToString("zzz", CultureInfo.InvariantCulture));
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Standard, string? Daylight)?> Abbreviations = new();

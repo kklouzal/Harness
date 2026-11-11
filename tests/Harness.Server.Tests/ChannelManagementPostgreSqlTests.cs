@@ -897,6 +897,22 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(HttpStatusCode.OK, joinMovedVoice.StatusCode);
                 Assert.Equal("voice-2",
                     (await Json(joinMovedVoice)).GetProperty("conversationId").GetString());
+                // A voice binding's conversation is started fresh from management like a text channel's (nobody can
+                // say /new in a call); the bot stays in the room and the earlier transcript is kept.
+                var movedVoice = await Json(moveVoice);
+                using var freshVoice = await client.PostAsJsonAsync(
+                    $"/api/channel-bindings/{voiceBindingId}/conversation", new
+                    {
+                        requestId = "management:voice-fresh",
+                        expectedRevision = movedVoice.GetProperty("revision").GetInt64()
+                    });
+                Assert.True(freshVoice.IsSuccessStatusCode, freshVoice.StatusCode.ToString());
+                var freshVoiceRotation = await Json(freshVoice);
+                Assert.Equal(movedVoice.GetProperty("conversationId").GetGuid(),
+                    freshVoiceRotation.GetProperty("previousConversationId").GetGuid());
+                Assert.NotEqual(movedVoice.GetProperty("conversationId").GetGuid(),
+                    freshVoiceRotation.GetProperty("conversationId").GetGuid());
+                Assert.True(plugin.IsVoiceConnected(accountId));
                 // Deleting revalidates the channel it left: a binding moved meanwhile survives.
                 plugin.DuringVoiceLeave = () => ExecuteBindingSqlAsync(connectionString,
                     "UPDATE channel_bindings SET native_conversation_id='voice-3' WHERE id=@id", voiceBindingId);

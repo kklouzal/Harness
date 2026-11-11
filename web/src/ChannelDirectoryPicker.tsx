@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { formatDateTime } from './dateTime.ts'
 import { channelDirectoryPath, decodeChannelDirectory, type ChannelDirectory,
   type ChannelDirectoryEntry, type ChannelDirectoryKind, type ChannelDiscoveryRequest } from './channelDiscovery.ts'
 
@@ -88,13 +89,13 @@ export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, se
   if (!active) return null
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} channel-directory-picker`}>
     <WorkspaceSurfaceHeader title="Browse server channels" titleId={`${id}-title`} headingLevel="h4"
-      description="Load the selected server's current channel directory, then choose an eligible channel. Manual address fields remain available."
+      description="Load this server’s channels and choose one, or type the IDs below yourself."
       actions={<button type="button" disabled={disabled || loading || !scopeId.trim() || !accountId}
         onClick={() => { void load() }}>Load channels</button>} />
     {loading && <p role="status">Loading server channels…</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {visible && <>
-      <p className="muted">Observed <time dateTime={visible.observedAt}>{new Date(visible.observedAt).toLocaleString()}</time></p>
+      <p className="muted">Observed <time dateTime={visible.observedAt}>{formatDateTime(visible.observedAt)}</time></p>
       <div className={workspaceClasses.toolbar}>
         <label htmlFor={`${id}-filter`}>Filter channel names or IDs</label>
         <input id={`${id}-filter`} value={nameFilter} maxLength={500} disabled={disabled || loading}

@@ -62,11 +62,24 @@ Liveness identifies the responding runtime. Readiness checks database availabili
 On **Chat**, use the **Agent** dropdown directly below **Conversations** to
 switch agents and see their conversations. The **Agents** page manages agent
 creation, editing and deletion; choosing an agent there does not change Chat or
-discard its draft. Chat keeps its selection across view changes and same-tab
+discard its draft, and **Open chat** in the editor's header goes to Chat with
+that agent selected. Chat keeps its selection across view changes and same-tab
 reloads, and returning to an agent reopens the conversation you last had open
 with it. If its selected agent is deleted, Chat selects a remaining agent, or
 shows the empty state when none remain. **Memory Wiki** has its own Agent
 dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
+
+The editor holds the agent's name, system prompt (up to 48 KiB) and optional
+[step limit](providers.md#run-loop-recovery-and-limits), and its
+[Active memory](memory.md) settings. An `AGENTS.md` in the agent's workspace is
+delivered to every run as well ([project instructions](context.md#project-instructions));
+the system prompt takes precedence where they conflict. Names need not be
+unique, but agent lists show names only, so the editor points out a name
+another agent already has. Deleting an agent removes everything stored under
+it: its conversations and their history, its memory (wiki pages and saved
+memories), its Cron jobs and its channel bindings; shared skills stay in the
+Skill Library. Deletion is refused while one of its conversations has an active
+run or an unsettled background job.
 
 ## Persistent state and backup
 
@@ -105,7 +118,7 @@ A database cannot detect wholesale rollback using only state rolled back with it
    ```
 4. Reconcile accounts by hand against what happened after the backup: a role, a disablement, a recovery address or a deletion made since then is not in the restored state. Use `--recover-account` and the account routes once Harness is up; until then, keep any account in doubt disabled with `UPDATE users SET state='disabled' WHERE id=...`. A deletion made after the backup has to be requested again, since its rows are back while its files are gone. An account created after the backup is the reverse: its rows are gone and its files stay under `workspaces/users/<uuid>` and `native/<uuid>` for you to remove.
 5. Start Harness. Startup reconciliation lists actual Pods, deletes any no row claims, and proves each restored generation ended before admitting anything.
-6. Sign in again and re-enroll each computer from the Devices page. Each gets a new device UUID.
+6. Sign in again and add each computer again from the Devices page (Add device, then run the new setup file with `--replace`). Each gets a new device UUID.
 
 What the fence does (`harness_instance.restore_epoch` advances and `recovery_cutoff` records when):
 

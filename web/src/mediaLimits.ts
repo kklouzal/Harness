@@ -49,8 +49,16 @@ export function uploadRefusal(
   files: ReadonlyArray<{ name: string; type: string; size: number }>,
   staged: ReadonlyArray<{ byteLength: number }>,
   limits: ComposerMediaLimits,
+  /** Files held by this conversation's queued messages. The server counts every file not yet sent with a message
+   * against the same limit, so they take room until their message is sent. */
+  queuedFiles = 0,
 ): string | null {
   if (staged.length + files.length > limits.maxFiles) return `A turn can include at most ${limits.maxFiles} files.`
+  if (queuedFiles > 0 && queuedFiles + staged.length + files.length > limits.maxFiles) {
+    const room = Math.max(0, limits.maxFiles - queuedFiles - staged.length)
+    return `Queued messages hold ${queuedFiles} file${queuedFiles === 1 ? '' : 's'} that count toward the ${limits.maxFiles}-file limit until they are sent, so ${
+      room === 0 ? 'no more files fit' : `only ${room} more file${room === 1 ? ' fits' : 's fit'}`} now. Attach the rest after the queued messages are sent.`
+  }
   for (const file of files) {
     if (!limits.known) {
       if (file.size > limits.fileBytes) return `Each file must be no larger than ${mib(limits.fileBytes)} until the selected model’s limits have loaded.`

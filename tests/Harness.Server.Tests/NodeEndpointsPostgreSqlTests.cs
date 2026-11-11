@@ -189,6 +189,62 @@ public sealed class NodeEndpointsPostgreSqlTests
         Assert.Equal("node_selection_fixed", (await refused.Content.ReadFromJsonAsync<JsonElement>(Rig.Token)).GetProperty("code").GetString());
     }
 
+    // Devices → device → Used by: what is set to a device, so its owner sees what removing it leaves behind. A cron job's
+    // conversation counts as the cron job, not a second time as a conversation; another device, a pending registration and
+    // an unknown ID list nothing of this one.
+    [PostgreSqlFact]
+    public async Task ADeviceListsTheConversationsAndCronJobsSetToIt()
+    {
+        await using var rig = await RigAsync();
+        var device = await rig.DeviceAsync("dev-01");
+        var other = await rig.DeviceAsync("dev-02");
+        var pending = await rig.DeviceAsync("abandoned", "pending");
+        async Task<JsonElement> UsageAsync(Guid id) => await rig.Client.GetFromJsonAsync<JsonElement>($"/api/devices/{id}/usage", Rig.Token);
+
+        var empty = await UsageAsync(device);
+        foreach (var kind in new[] { "conversations", "bindings", "cronJobs" })
+        {
+            Assert.Equal(0, empty.GetProperty(kind).GetProperty("count").GetInt32());
+            Assert.Equal(0, empty.GetProperty(kind).GetProperty("items").GetArrayLength());
+        }
+
+        await rig.SqlAsync("UPDATE conversations SET default_node_id=@device WHERE id=@conversation AND owner_user_id=@owner", ("device", device));
+        var web = await UsageAsync(device);
+        Assert.Equal(1, web.GetProperty("conversations").GetProperty("count").GetInt32());
+        var listed = web.GetProperty("conversations").GetProperty("items")[0];
+        Assert.Equal(rig.Conversation, listed.GetProperty("id").GetGuid());
+        Assert.Equal(rig.Agent, listed.GetProperty("agentId").GetGuid());
+        Assert.False(string.IsNullOrEmpty(listed.GetProperty("title").GetString()));
+        Assert.Equal(0, (await UsageAsync(other)).GetProperty("conversations").GetProperty("count").GetInt32());
+
+        // A conversation a channel binding owns runs where the binding says: a device chosen on it earlier decides nothing.
+        await rig.SqlAsync("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title,default_node_id) VALUES(@bound,@owner,@agent,'Bound',@device);
+            INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state) VALUES(@account,@owner,'Cloak','cloak','not_required');
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                    native_scope_id,native_conversation_id,channel_mode)
+                VALUES(gen_random_uuid(),@owner,@account,@agent,@bound,'Room','group','server','room','text');
+            """, ("device", device), ("bound", Guid.NewGuid()), ("account", Guid.NewGuid()));
+        var bound = await UsageAsync(device);
+        Assert.Equal(1, bound.GetProperty("conversations").GetProperty("count").GetInt32());
+        Assert.Equal(rig.Conversation, bound.GetProperty("conversations").GetProperty("items")[0].GetProperty("id").GetGuid());
+        Assert.Equal(0, bound.GetProperty("bindings").GetProperty("count").GetInt32());
+
+        await rig.SqlAsync("""
+            INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,next_run_at,node_id)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,'Check the backups',3600,60,FALSE,FALSE,clock_timestamp()+interval '1 day',@device);
+            """, ("device", device));
+        var cron = await UsageAsync(device);
+        Assert.Equal(0, cron.GetProperty("conversations").GetProperty("count").GetInt32());
+        Assert.Equal(1, cron.GetProperty("cronJobs").GetProperty("count").GetInt32());
+        Assert.Equal("Check the backups", cron.GetProperty("cronJobs").GetProperty("items")[0].GetProperty("prompt").GetString());
+
+        using (var unknown = await rig.Client.GetAsync($"/api/devices/{Guid.NewGuid()}/usage", Rig.Token))
+            Assert.Equal(HttpStatusCode.NotFound, unknown.StatusCode);
+        using var unregistered = await rig.Client.GetAsync($"/api/devices/{pending}/usage", Rig.Token);
+        Assert.Equal(HttpStatusCode.NotFound, unregistered.StatusCode);
+    }
+
     [PostgreSqlFact]
     public async Task AnUnknownConversationIsNotFound()
     {

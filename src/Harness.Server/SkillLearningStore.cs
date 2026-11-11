@@ -174,7 +174,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     {
         await using var ownerDb = await OwnerDb.ScopeAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             WITH jobs AS MATERIALIZED (
                 SELECT j.id,j.stage,j.failure_category,j.updated_at FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN conversations c ON c.id=s.conversation_id WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent)
@@ -184,13 +184,21 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 FROM skill_learning_calls WHERE job_id IN (SELECT id FROM jobs)
             ) SELECT (SELECT count(*) FROM jobs WHERE stage IN ('discovery','distill','review','publish')),
                 (SELECT count(*) FROM jobs WHERE stage='done'),(SELECT count(*) FROM jobs WHERE stage='failed'),(SELECT count(*) FROM jobs WHERE stage='stale'),
-                calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage='failed' ORDER BY updated_at DESC,id DESC LIMIT 1) FROM calls;
+                calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage='failed' ORDER BY updated_at DESC,id DESC LIMIT 1),
+                (SELECT count(*) FROM skill_learning_scopes cursor JOIN execution_scopes s ON s.id=cursor.scope_id
+                    JOIN conversations c ON c.id=s.conversation_id
+                    WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent)
+                      -- As the selection: nothing waits to be read while the owner's mode is Disabled.
+                      AND EXISTS(SELECT 1 FROM user_skill_settings settings WHERE settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled')
+                      AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
+                      AND {UnreadEvidenceSql("cursor", "s")}) FROM calls;
             """, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
-            reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7), reader.IsDBNull(8) ? null : reader.GetString(8));
+            reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7), reader.IsDBNull(8) ? null : reader.GetString(8))
+        { Waiting = reader.GetInt64(9) };
     }
 
     private const string ExhaustedAttemptsSql = """
@@ -259,7 +267,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     }
 
     // Selection starts model work, so it visits active owners only, and returns the first job any yields.
-    internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
+    // An owner `canLearn` declines (no usable learning provider) is passed over whole: nothing is frozen or
+    // selected for it, so its evidence and queued history wait behind their cursors instead of failing.
+    internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token,
+        Func<Guid, CancellationToken, Task<bool>>? canLearn = null)
     {
         if (Environment.TickCount64 >= _purgeDue)
         {
@@ -271,6 +282,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         var progressed = false;
         foreach (var owner in _rotation.Order(await AccountDirectory.ActiveOwnersAsync(connectionString, token)))
         {
+            if (canLearn is not null && !await canLearn(owner, token)) continue;
             _rotation.Served(owner);
             var selection = await SelectAsync(owner, token);
             if (selection.Job is not null) return selection;
@@ -392,6 +404,24 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     private static string JobSourceSql(string j) =>
         $"{j}.learning_evidence IS NOT NULL AND {j}.learning_evidence_at IS NOT NULL AND {TranscriptVisibility.ExecJobSql(j)}";
 
+    // A scope with something left to read: its history pass is open, or it has a source after its cursor that the
+    // descriptor query could return (that query's conditions, less the run-group and history bounds, which only
+    // narrow it). Shared by the selection and the status count, so "waiting" means what the worker would visit.
+    private static string UnreadEvidenceSql(string cursor, string s) => $"""
+        ({cursor}.history_after_at IS NOT NULL AND {cursor}.history_after_at<>'infinity'
+                OR EXISTS(SELECT 1 FROM messages m WHERE m.execution_scope_id={s}.id AND {MessageSourceSql("m")}
+                  AND COALESCE(m.goal_ledger_changed_at,m.created_at)>={cursor}.after_at
+                  AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>({cursor}.after_at,{cursor}.after_kind,{cursor}.after_id))
+                OR EXISTS(SELECT 1 FROM runs r JOIN tool_executions t ON t.run_id=r.id
+                  WHERE r.execution_scope_id={s}.id AND {ToolSourceSql("t")}
+                  AND COALESCE(t.goal_ledger_changed_at,t.completed_at)>={cursor}.after_at
+                  AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>({cursor}.after_at,{cursor}.after_kind,{cursor}.after_id))
+                OR EXISTS(SELECT 1 FROM runs r JOIN exec_jobs j ON j.originating_run_id=r.id
+                  WHERE r.execution_scope_id={s}.id AND {JobSourceSql("j")}
+                  AND j.learning_evidence_at>={cursor}.after_at
+                  AND (j.learning_evidence_at,2,j.id)>({cursor}.after_at,{cursor}.after_kind,{cursor}.after_id)))
+        """;
+
     private async Task<SkillLearningSelection> FreezeNextAsync(Guid owner, CancellationToken token)
     {
         Guid scope, agent, conversation, afterId;
@@ -405,9 +435,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await using var ownerDb = await OwnerDb.BeginAsync(connectionString, owner, token);
         var connection = ownerDb.Connection;
         var transaction = ownerDb.Transaction;
-        // A scope is checked only while its history pass is open or it has a source after its cursor that the
-        // descriptor query below could return (that query's conditions, less the run-group and history bounds,
-        // which only narrow it). Any other check would find no descriptor and only record the check time, so a
+        // A scope is checked only while it has something left to read (UnreadEvidenceSql). Any other check would
+        // find no descriptor and only record the check time, so a
         // dormant scope (a finished cron occurrence or subagent child, an idle conversation) costs this
         // statement's index probes instead of a locked check every minute.
         await using (var select = new NpgsqlCommand($"""
@@ -417,18 +446,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
             WHERE s.owner_user_id=@owner AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
               AND cursor.last_checked_at<clock_timestamp()-interval '1 minute'
-              AND (cursor.history_after_at IS NOT NULL AND cursor.history_after_at<>'infinity'
-                OR EXISTS(SELECT 1 FROM messages m WHERE m.execution_scope_id=s.id AND {MessageSourceSql("m")}
-                  AND COALESCE(m.goal_ledger_changed_at,m.created_at)>=cursor.after_at
-                  AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>(cursor.after_at,cursor.after_kind,cursor.after_id))
-                OR EXISTS(SELECT 1 FROM runs r JOIN tool_executions t ON t.run_id=r.id
-                  WHERE r.execution_scope_id=s.id AND {ToolSourceSql("t")}
-                  AND COALESCE(t.goal_ledger_changed_at,t.completed_at)>=cursor.after_at
-                  AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(cursor.after_at,cursor.after_kind,cursor.after_id))
-                OR EXISTS(SELECT 1 FROM runs r JOIN exec_jobs j ON j.originating_run_id=r.id
-                  WHERE r.execution_scope_id=s.id AND {JobSourceSql("j")}
-                  AND j.learning_evidence_at>=cursor.after_at
-                  AND (j.learning_evidence_at,2,j.id)>(cursor.after_at,cursor.after_kind,cursor.after_id)))
+              AND {UnreadEvidenceSql("cursor", "s")}
             ORDER BY cursor.last_checked_at,s.id LIMIT 1;
             """, connection, transaction))
         {
@@ -978,6 +996,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         JsonSerializer.Deserialize<SkillLearningState>(reader.GetString(8))!, reader.GetString(9));
 }
 
-internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Stale, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure);
+internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Stale, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure)
+{
+    /// <summary>Whether the owner has a selected, enabled provider the learner can use; set by the status endpoint.</summary>
+    public bool? LearningProviderReady { get; init; }
+    /// <summary>Enrolled scopes with no job in progress that still have something to read: an open pass over past
+    /// conversations, or evidence after their cursor.</summary>
+    public long Waiting { get; init; }
+}
 
 internal sealed record SkillLearningSelection(SkillLearningJob? Job, bool MadeProgress);

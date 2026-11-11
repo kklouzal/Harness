@@ -3,11 +3,12 @@
 // what to build; a topic's decision (Planned, Done, Declined) reaches every ready submission in it; merge and split topics.
 import { useCallback, useEffect, useId, useMemo, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
-import { ConfirmButton, FormStatus, formatLocalDateTime, type FormStatusValue } from './AppPrimitives.tsx'
+import { ConfirmButton, FormStatus, type FormStatusValue } from './AppPrimitives.tsx'
 import { TOPIC_STATUSES, topicStatusLabel, type TopicStatus, feedbackPaths } from './feedback.ts'
 import {
   arrangeTopics, decodeTopics, isWebLink, sourceLabel, topicAreas, type FeedbackTopic, type TopicFilter, type TopicSort,
 } from './feedbackCuration.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const CATEGORY_LABELS: Readonly<Record<string, string>> = { bug: 'Bug', enhancement: 'Enhancement', other: 'Other', mixed: 'Mixed' }
 const priorityBand = (priority: number): string => priority >= 60 ? 'High' : priority >= 30 ? 'Medium' : 'Low'
@@ -34,7 +35,7 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
     <p className="feedback-analysis-facts">
       <span>Priority {topic.priority} ({priorityBand(topic.priority)})</span>
       <span>{topic.reports} report{topic.reports === 1 ? '' : 's'}</span>
-      {topic.firstReport && <span>{formatLocalDateTime(topic.firstReport)}{topic.lastReport !== topic.firstReport && topic.lastReport ? ` – ${formatLocalDateTime(topic.lastReport)}` : ''}</span>}
+      {topic.firstReport && <span>{formatDateTime(topic.firstReport)}{topic.lastReport !== topic.firstReport && topic.lastReport ? ` – ${formatDateTime(topic.lastReport)}` : ''}</span>}
       <span>{CATEGORY_LABELS[content.category] ?? content.category}</span>
       {content.areas.length > 0 && <span>{content.areas.join(', ')}</span>}
       <span>Size {content.size}</span>
@@ -68,7 +69,7 @@ function TopicCard({ topic, others, busy, onOpen, onAct }: {
           onChange={(event) => setSplit((current) => { const next = new Set(current); if (event.target.checked) next.add(item.feedbackId); else next.delete(item.feedbackId); return next })}
           type="checkbox" /><span className="visually-hidden">Select {item.submitter}'s submission for splitting</span></label>
         <button className="link-button" onClick={() => onOpen(item.feedbackId)} type="button">{item.excerpt || '(empty)'}</button>
-        <small> · {item.submitter} · {formatLocalDateTime(item.createdAt)}{item.screenshotCount > 0 && ` · ${item.screenshotCount} screenshot${item.screenshotCount === 1 ? '' : 's'}`}</small>
+        <small> · {item.submitter} · {formatDateTime(item.createdAt)}{item.screenshotCount > 0 && ` · ${item.screenshotCount} screenshot${item.screenshotCount === 1 ? '' : 's'}`}</small>
         {item.contribution && <small className="feedback-contribution">Adds: {item.contribution}</small>}
       </li>)}
     </ul>

@@ -362,7 +362,9 @@ builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
-builder.Services.AddHostedService<UserNotificationWorker>();
+// One instance, hosted and resolvable: the test-notification route sends through the worker that owns the push transport.
+builder.Services.AddSingleton<UserNotificationWorker>();
+builder.Services.AddHostedService(services => services.GetRequiredService<UserNotificationWorker>());
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 var execScheduling = ExecJobSchedulingPolicy.Read(builder.Configuration);
 builder.Services.AddSingleton(execScheduling);
@@ -413,6 +415,7 @@ builder.Services.AddSingleton<McpOAuthSettings>();
 builder.Services.AddSingleton<McpOAuthRefreshGates>();
 builder.Services.AddSingleton<McpConnectionManager>();
 builder.Services.AddSingleton<McpOAuthService>();
+builder.Services.AddSingleton<Microsoft.AspNetCore.Authorization.IAuthorizationMiddlewareResultHandler, McpOAuthCallbackRefusal>();
 builder.Services.AddSingleton<McpServerViews>();
 builder.Services.AddSingleton<McpElicitationService>();
 builder.Services.AddSingleton<McpToolExecutor>();
@@ -668,26 +671,34 @@ app.MapPut("/api/settings", async (
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
     }
 
-    // The instance's own default, never whatever this Administrator personally chats with. A new instance has none yet,
-    // and then there is no context maximum to check against.
-    var provider = await providerRegistry.GetInstanceDefaultChatAsync(cancellationToken);
-
+    // The headroom is checked against the context window of the instance's own default, never whatever this
+    // Administrator personally chats with. A new instance has none yet, and then there is no maximum to check against.
+    // Only a changed headroom is checked: an unchanged one was accepted before, and every other setting must stay
+    // savable while that provider is down.
     ProviderContextCapability? capability = null;
-    try
+    if (request.ReservedCompletionTokens != (await store.GetAsync(cancellationToken)).ReservedCompletionTokens)
     {
-        if (provider is not null && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
-                provider.Type, out var promptMetrics))
-            capability = ProviderResultContract.Validate(
-                await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
-    }
-    catch (Exception exception) when (
-        exception is ProviderUnavailableException or ProviderProtocolException
-        || (exception is OperationCanceledException
-            && !cancellationToken.IsCancellationRequested))
-    {
-        return Results.Json(
-            new { error = "Provider context metadata is unavailable." },
-            statusCode: StatusCodes.Status503ServiceUnavailable);
+        var provider = await providerRegistry.GetInstanceDefaultChatAsync(cancellationToken);
+        try
+        {
+            if (provider is not null && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                    provider.Type, out var promptMetrics))
+                capability = ProviderResultContract.Validate(
+                    await promptMetrics!.GetMetadataAsync(provider, cancellationToken)).Capability;
+        }
+        catch (Exception exception) when (
+            exception is ProviderUnavailableException or ProviderProtocolException
+            || (exception is OperationCanceledException
+                && !cancellationToken.IsCancellationRequested))
+        {
+            return Results.Json(
+                new
+                {
+                    error = "The chat default provider is not answering, so the new context headroom cannot be checked against its context window. "
+                        + "Save again when it answers, or leave the headroom unchanged to save the other settings now."
+                },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
     if (capability?.ContextMaximum is int contextMaximum
         && request.ReservedCompletionTokens >= contextMaximum)

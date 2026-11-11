@@ -90,7 +90,11 @@ const SERVER_MESSAGE = 'Server must be a DNS hostname or an IPv4/IPv6 address (n
 const COMPONENT_MESSAGE = 'Path components must be 1-255 letters, digits, ‘.’, ‘-’, ‘_’, ‘~’ or ‘+’, separated by single ‘/’, without ‘.’ or ‘..’.'
 const component = /^[A-Za-z0-9._~+-]+$/
 
-/** The server's NormalizeServer: null when valid for `kind`, otherwise the refusal. */
+/** RemoteStorageAddressPolicy.Refusal's fixed classes (the node addresses and denied networks are known only to the server). */
+const addressClassMessage = (address: string, fixedClass: string) =>
+  `Server address ${address} is ${fixedClass}; a project share must be on another host on the network.`
+
+/** The server's NormalizeServer and its fixed address classes: null when valid for `kind`, otherwise the refusal. */
 export function serverError(value: string, kind: RemoteStorageKind): string | null {
   if (value.length === 0) return 'Enter the file server’s hostname or IP address.'
   if (value.length > MAX_SERVER_LENGTH + 2 || !/^[A-Za-z0-9.:[\]-]+$/.test(value)) return SERVER_MESSAGE
@@ -100,7 +104,9 @@ export function serverError(value: string, kind: RemoteStorageKind): string | nu
     // The URL parser is the platform's IPv6 grammar; it canonicalises the address it accepts.
     let canonical: string
     try { canonical = new URL(`http://[${literal}]/`).hostname.slice(1, -1) } catch { return SERVER_MESSAGE }
-    if (canonical === '::' || /^ff[0-9a-f]{2}:/.test(canonical)) return 'Server address must be a unicast host address.'
+    const fixedClass = canonical === '::' ? 'an unspecified address' : canonical === '::1' ? 'a loopback address'
+      : /^fe[89ab][0-9a-f]:/.test(canonical) ? 'a link-local address' : /^ff[0-9a-f]{2}:/.test(canonical) ? 'a multicast address' : null
+    if (fixedClass) return addressClassMessage(canonical, fixedClass)
     return kind === 'smb' ? 'Use a hostname or IPv4 address for an SMB server; IPv6 literals are not supported for SMB.' : null
   }
   if (value.includes('[') || value.includes(']') || value.length > MAX_SERVER_LENGTH) return SERVER_MESSAGE
@@ -110,8 +116,10 @@ export function serverError(value: string, kind: RemoteStorageKind): string | nu
     if (octets.length !== 4 || octets.some(octet => octet.length < 1 || octet.length > 3 || octet.length > 1 && octet[0] === '0' || Number(octet) > 255))
       return SERVER_MESSAGE
     const first = Number(octets[0])
-    if (value === '0.0.0.0' || value === '255.255.255.255' || first >= 224 && first <= 239) return 'Server address must be a unicast host address.'
-    return null
+    const fixedClass = first === 0 ? 'an unspecified address' : first === 127 ? 'a loopback address'
+      : first === 169 && Number(octets[1]) === 254 ? 'a link-local address' : first >= 224 && first <= 239 ? 'a multicast address'
+        : value === '255.255.255.255' ? 'the broadcast address' : null
+    return fixedClass ? addressClassMessage(value, fixedClass) : null
   }
   const labels = value.toLowerCase().split('.')
   if (labels.some(label => label.length < 1 || label.length > 63 || label.startsWith('-') || label.endsWith('-'))

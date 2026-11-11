@@ -78,3 +78,20 @@ test('memory maintenance status decodes the server DTO and rejects malformed par
     { transcripts: [{ ...maintenance.transcripts[0], activeStatus: 'done' }] }])
     assert.throws(() => decodeMemoryMaintenanceStatus({ ...maintenance, ...invalid }), /Memory maintenance status is invalid/, JSON.stringify(invalid))
 })
+
+test('the Dream forecast and schedule fields decode when sent, whole or not at all', () => {
+  const forecast = { newMessages: 2, newMessagesEligibleAt: '2026-10-02T03:00:00Z', lastRunStatus: 'failed', lastRunError: 'provider_timeout',
+    lastRunAt: '2026-10-01T00:00:01Z', nextRunState: 'after_failure', nextRunAt: '2026-10-02T07:00:00Z' }
+  const current = { ...maintenance, nextCycleAt: '2026-10-02T07:00:00Z', dreamHeldForCuration: true, dreamCandidateHoldLimit: 100,
+    transcriptsTruncated: false, quarantinedIndexSources: 2, transcripts: [{ ...maintenance.transcripts[0], ...forecast }] }
+  assert.equal(decodeMemoryMaintenanceStatus(current), current)
+  for (const invalid of [{ nextCycleAt: 'tonight' }, { dreamHeldForCuration: 1 }, { dreamCandidateHoldLimit: -1 }, { transcriptsTruncated: 'no' },
+    { quarantinedIndexSources: 1.5 },
+    { transcripts: [{ ...current.transcripts[0], nextRunState: 'tomorrow' }] },
+    { transcripts: [{ ...current.transcripts[0], lastRunStatus: 'cancelled' }] },
+    { transcripts: [{ ...current.transcripts[0], nextRunAt: 'soon' }] },
+    // A forecast is all of its fields or none: a partial one is a different contract, not an older server.
+    { transcripts: [{ ...maintenance.transcripts[0], nextRunState: 'due' }] },
+    { transcripts: [{ ...maintenance.transcripts[0], newMessages: 2 }] }])
+    assert.throws(() => decodeMemoryMaintenanceStatus({ ...current, ...invalid }), /Memory maintenance status is invalid/, JSON.stringify(invalid))
+})

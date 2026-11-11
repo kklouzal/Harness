@@ -352,3 +352,38 @@ test('push configuration follows the server contract: available exactly when a k
     { secureContextRequired: undefined }, { enabled: false, available: undefined }])
     assert.throws(() => decodePushConfiguration({ ...configured, ...invalid }), /configuration is invalid/, JSON.stringify(invalid))
 })
+
+test('a turn that ended in the conversation on screen does not toast; a question always does', async () => {
+  const { toastRepeatsVisibleChat } = await import('./notifications.ts')
+  const view = { chatActive: true, selectedConversationId: 'c1', pageVisible: true }
+  for (const kind of ['turn_completed', 'turn_failed', 'turn_cancelled'] as const) {
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, view), true, kind)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c2' }, view), false)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, { ...view, chatActive: false }), false)
+    assert.equal(toastRepeatsVisibleChat({ kind, conversationId: 'c1' }, { ...view, pageVisible: false }), false)
+  }
+  assert.equal(toastRepeatsVisibleChat({ kind: 'needs_input', conversationId: 'c1' }, view), false)
+  assert.equal(toastRepeatsVisibleChat({ kind: 'needs_input_reminder', conversationId: 'c1' }, view), false)
+})
+
+test('the reminder delay is stated in the unit that gives it exactly', async () => {
+  const { reminderDelayText } = await import('./notifications.ts')
+  assert.equal(reminderDelayText(900), '15 minutes')
+  assert.equal(reminderDelayText(60), '1 minute')
+  assert.equal(reminderDelayText(7200), '2 hours')
+  assert.equal(reminderDelayText(90), '90 seconds')
+})
+
+test('a test push goes to this browser\'s saved subscription, and without one nothing is requested', async () => {
+  const { sendTestPush } = await import('./notifications.ts')
+  const id = '11111111-1111-4111-8111-111111111111'
+  const requests: string[] = []
+  const request = async (path: string, init: RequestInit) => { requests.push(`${init.method} ${path}`) }
+  const stored = (value: string | null) => ({ getItem: () => value, setItem: () => undefined, removeItem: () => undefined })
+  await sendTestPush(stored(id) as never, request)
+  assert.deepEqual(requests, [`POST /api/push/subscriptions/${id}/test`])
+  await assert.rejects(sendTestPush(stored(null) as never, request), /no saved notification subscription/)
+  await assert.rejects(sendTestPush(stored('not-a-uuid') as never, request), /no saved notification subscription/)
+  await assert.rejects(sendTestPush({ getItem: () => { throw new Error('blocked') } } as never, request), /no saved notification subscription/)
+  assert.equal(requests.length, 1)
+})

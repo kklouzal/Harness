@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 
@@ -296,6 +297,88 @@ public sealed partial class SkillEvidenceRegressionTests
             Assert.Equal(HttpStatusCode.NoContent, retired.StatusCode);
         Assert.Equal("running", await f.Scalar("SELECT status FROM runs WHERE id=@run"));
         Assert.Empty(await f.Store.LookupAsync(f.Owner, f.Claim.AgentId, "zebra", f.Token));
+    }
+
+    // The Library lists by title, filters by status and text, counts the whole library and says when each
+    // skill was last used and when the inactivity sweep may remove it.
+    [PostgreSqlFact]
+    public async Task LibraryListIsOrderedByTitleFilteredAndDescribesLifecycle()
+    {
+        await using var f = await Fixture.Create();
+        var origin = await LibraryOrigin(f);
+        await f.Store.SetModeAsync(f.Owner, SkillMode.Active, f.Token);
+        var sequence = 10;
+        async Task<Guid> Publish(string title, string summary, bool shadow)
+        {
+            var evidence = Guid.NewGuid(); var text = $"Evidence for {title}.";
+            await f.Execute("""
+                INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                VALUES(@evidence,@owner,@origin_conversation,@origin_run,@sequence,'assistant',@content);
+                """, ("evidence", evidence), ("origin_conversation", origin.Conversation), ("origin_run", origin.Run),
+                ("sequence", sequence++), ("content", text));
+            // A skill is published shadow only in Shadow mode and active only in Active mode.
+            await f.Store.SetModeAsync(f.Owner, shadow ? SkillMode.Shadow : SkillMode.Active, f.Token);
+            await using var transaction = await f.Connection.BeginTransactionAsync(f.Token);
+            var skill = await f.Store.PublishAsync(f.Connection, transaction, f.Owner, origin.Agent,
+                SkillContractTests.Example with { Title = title, Summary = summary },
+                [new("message", evidence, SkillContract.HashContent(text))], shadow, f.Token);
+            await transaction.CommitAsync(f.Token);
+            return Assert.IsType<StoredSkill>(skill).Id;
+        }
+        var gamma = await Publish("Gamma restore", "Restore a volume from a snapshot.", shadow: false);
+        var beta = await Publish("beta rollout", "Roll a deployment and watch it.", shadow: true);
+        var percent = await Publish("Delta reaches 100% coverage", "Measure line coverage.", shadow: false);
+        var alpha = await Publish("Alpha archive", "Pack a ROLLOUT bundle.", shadow: false);
+        await using var factory = new DatabaseApplicationFactory(f.ConnectionString, new CurrentUser(f.Owner, "Library list"));
+        using var client = factory.CreateClient();
+        using (var retire = await client.PostAsync($"/api/skills/{gamma}/retire", null, f.Token))
+            Assert.Equal(HttpStatusCode.NoContent, retire.StatusCode);
+        async Task<(Guid[] Ids, JsonElement Root)> List(string suffix)
+        {
+            var document = await client.GetFromJsonAsync<JsonElement>("/api/skills" + suffix, f.Token);
+            return ([.. document.GetProperty("skills").EnumerateArray().Select(entry => entry.GetProperty("id").GetGuid())], document);
+        }
+
+        var (all, root) = await List("");
+        Assert.Equal([alpha, beta, percent, gamma], all);
+        var counts = root.GetProperty("counts");
+        Assert.Equal((2, 1, 1), (counts.GetProperty("active").GetInt32(), counts.GetProperty("shadow").GetInt32(), counts.GetProperty("retired").GetInt32()));
+        var first = root.GetProperty("skills")[0];
+        Assert.Equal("Pack a ROLLOUT bundle.", first.GetProperty("summary").GetString());
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("lastUsedAt").ValueKind);
+        var remaining = first.GetProperty("expiresAt").GetDateTime().ToUniversalTime() - DateTime.UtcNow;
+        Assert.InRange(remaining.TotalDays, StorageGovernanceStore.MinimumAgeDays - 1, StorageGovernanceStore.MinimumAgeDays);
+        Assert.InRange((DateTime.UtcNow - first.GetProperty("revisedAt").GetDateTime().ToUniversalTime()).TotalMinutes, -1, 10);
+
+        Assert.Equal([beta], (await List("?status=shadow")).Ids);
+        Assert.Equal([gamma], (await List("?status=retired")).Ids);
+        Assert.Equal([alpha, percent], (await List("?status=active")).Ids);
+        // Text matches title or summary without regard to case; wildcard characters are literal.
+        Assert.Equal([alpha, beta], (await List("?query=rollout")).Ids);
+        Assert.Equal([percent], (await List("?query=" + Uri.EscapeDataString("100%"))).Ids);
+        Assert.Equal([percent], (await List("?query=" + Uri.EscapeDataString("%"))).Ids);
+        Assert.Empty((await List("?query=_")).Ids);
+        Assert.Equal([alpha], (await List("?status=active&query=ROLLOUT")).Ids);
+        // The filtered counts still describe the whole library.
+        Assert.Equal(2, (await List("?status=shadow")).Root.GetProperty("counts").GetProperty("active").GetInt32());
+        // A cursor continues in title order; one whose skill is gone ends the listing.
+        Assert.Equal([beta, percent, gamma], (await List($"?after={alpha}")).Ids);
+        Assert.Equal([gamma], (await List($"?after={percent}")).Ids);
+        Assert.Equal([percent], (await List($"?status=active&after={alpha}")).Ids);
+        var (gone, goneRoot) = await List($"?after={Guid.NewGuid()}");
+        Assert.Empty(gone);
+        Assert.False(goneRoot.GetProperty("hasMore").GetBoolean());
+        using (var alias = await client.GetAsync($"/api/agents/{origin.Agent}/skills?status=shadow", f.Token))
+            Assert.Equal([beta], (await alias.Content.ReadFromJsonAsync<JsonElement>(f.Token)).GetProperty("skills").EnumerateArray().Select(entry => entry.GetProperty("id").GetGuid()));
+        using (var invalid = await client.GetAsync("/api/skills?status=unknown", f.Token))
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        using (var tooLong = await client.GetAsync("/api/skills?query=" + new string('a', 161), f.Token))
+            Assert.Equal(HttpStatusCode.BadRequest, tooLong.StatusCode);
+        // Mining status says whether the learner has a provider it can use, by the worker's own test.
+        var mining = await client.GetFromJsonAsync<JsonElement>("/api/skills/mining", f.Token);
+        var selected = await factory.Services.GetRequiredService<IProviderRegistryReader>().GetDefaultSkillLearningAsync(f.Owner, f.Token);
+        Assert.Equal(selected is not null && SkillLearningWorker.CanLearnWith(selected, factory.Services.GetRequiredService<ProviderAdapterCatalog>()),
+            mining.GetProperty("learningProviderReady").GetBoolean());
     }
 
     [PostgreSqlFact]

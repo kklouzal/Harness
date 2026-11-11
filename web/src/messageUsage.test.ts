@@ -38,3 +38,10 @@ test('a run index gives the same labels as the run list', () => {
     { role: 'user' as const, runId: null }, { role: 'assistant' as const, runId: 'run-a', completionTokens: 7 },
   ]) assert.equal(messageUsageLabel(message, indexed), messageUsageLabel(message, runs))
 })
+
+test('a turn’s input shows how much of it was read from the prompt cache', () => {
+  assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a' }, [{ ...runs[0]!, promptTokens: 1_250_000, cachedPromptTokens: 1_100_000 }]),
+    '1,250,000 TOKENS IN · 1,100,000 CACHED')
+  assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a' }, [{ ...runs[0]!, cachedPromptTokens: 0 }]), '3,459 TOKENS IN')
+  assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a' }, [{ ...runs[0]!, cachedPromptTokens: null }]), '3,459 TOKENS IN')
+})

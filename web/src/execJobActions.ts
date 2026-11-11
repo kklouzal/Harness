@@ -46,26 +46,26 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
           if (!(reason instanceof ExecJobSchedulingDecodeError)) throw reason
           if (reason.receipt?.id === job.id && reason.receipt.status === 'cancelled')
             setExecJobs((current) => reconcileExecJobs(current, [reason.receipt!]))
-          setExecJobError('Cancellation was acknowledged, but scheduling metadata was invalid. Waiting for canonical state; do not repeat the cancellation.')
-          setExecJobNotice({ conversationId, jobId: job.id, text: 'Cancellation was acknowledged; invalid returned scheduling metadata was discarded. The command was not replayed.' })
+          setExecJobError('The cancellation was accepted, but the server’s reply about this job could not be read. Its state updates by itself; do not cancel it again.')
+          setExecJobNotice({ conversationId, jobId: job.id, text: 'The cancellation was accepted. The command was not run again.' })
         }
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId) {
         const conflict = reason instanceof ApiError && reason.status === 409
         if (conflict) {
-          setExecJobError('This job is already terminal. Refreshing its durable state…')
+          setExecJobError('This job had already ended. Reading its final state…')
           try {
             const durable = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
             if (selectedConversationIdRef.current === conversationId) {
               if (durable.id !== job.id) throw new ExecJobSchedulingDecodeError()
               setExecJobs((current) => reconcileExecJobs(current, [durable]))
               setExecJobError(null)
-              setExecJobNotice({ conversationId, jobId: job.id, text: 'This job is already terminal. Its durable state was refreshed.' })
+              setExecJobNotice({ conversationId, jobId: job.id, text: 'This job had already ended; its final state is shown.' })
             }
           } catch (refreshReason) {
             if (selectedConversationIdRef.current === conversationId)
-              setExecJobError(`This job is already terminal, but canonical state refresh failed: ${refreshReason instanceof Error ? refreshReason.message : 'unavailable'}. The cancellation was not repeated.`)
+              setExecJobError(`This job had already ended, but its final state could not be read: ${refreshReason instanceof Error ? refreshReason.message : 'unavailable'}. It was not cancelled a second time.`)
           }
         } else {
           setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')
@@ -85,10 +85,10 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
     try {
       const result = await requestExecJobSettlement<unknown>(api, conversationId, job.id)
       if (selectedConversationIdRef.current !== conversationId) return
-      setExecJobNotice({ conversationId, jobId: job.id, text: 'Settlement request acknowledged; refreshing canonical process state. The command was not replayed.' })
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Checking that the command’s processes have stopped…' })
       if (!isRecord(result) || result.jobId !== job.id || result.settlementConfirmed !== true)
-        throw new Error('Settlement request was acknowledged, but its confirmation metadata is invalid. Refresh canonical state; do not repeat automatically.')
-      setExecJobNotice({ conversationId, jobId: job.id, text: 'Process settlement confirmed. The command was not replayed.' })
+        throw new Error('The server answered without confirming that the processes stopped. Look at the job again before retrying.')
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Process settlement confirmed: the command’s processes have stopped and its capacity is free. The command was not run again.' })
       try {
         const receipt = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
         if (selectedConversationIdRef.current !== conversationId) return
@@ -96,11 +96,11 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
         setExecJobs((current) => reconcileExecJobs(current, [receipt]))
       } catch (reason) {
         if (selectedConversationIdRef.current === conversationId)
-          setExecJobError(`Process settlement was confirmed, but canonical state refresh failed: ${reason instanceof Error ? reason.message : 'unavailable'}. The command was not replayed.`)
+          setExecJobError(`The processes are confirmed stopped, but the job’s state could not be read again: ${reason instanceof Error ? reason.message : 'unavailable'}. The command was not run again.`)
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId)
-        setExecJobError(reason instanceof Error ? reason.message : 'Process settlement could not be confirmed; its capacity lease remains held.')
+        setExecJobError(reason instanceof Error ? reason.message : 'The processes could not be confirmed stopped; the job keeps counting against the capacity limit until they are.')
     } finally {
       if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
     }

@@ -24,7 +24,7 @@ public sealed class CommandRegistryTests : IDisposable
         new(Configuration, modules, new CommandTemplateCatalog(null!, null!, null!));
 
     private static BuiltInCommands BuiltIns() =>
-        new(Configuration, null!, null!, null!, null!, null!, null!, null!);
+        new(Configuration, null!, null!, null!, null!, null!, null!, null!, TimeProvider.System);
 
     private sealed class Module(params CommandDefinition[] commands) : ICommandModule
     {
@@ -53,6 +53,18 @@ public sealed class CommandRegistryTests : IDisposable
         ], native);
     }
 
+    // A failure is never shown as plain information, whatever its disposition is called.
+    [Fact]
+    public void AFailureWithoutANamedToneIsAWarning()
+    {
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("mcp_usage", "Usage: /mcp on <server>").Tone);
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("command_template_invalid", "Invalid.").Tone);
+        Assert.Equal(CommandTone.Error, CommandResult.Failed("mcp_prompt_failed", "Failed.").Tone);
+        Assert.Equal(CommandTone.Warning, CommandResult.Failed("coding_busy", "Busy.").Tone);
+        Assert.Equal(CommandTone.Info, CommandResult.Completed("command_status", "Idle.").Tone);
+        Assert.Equal(CommandTone.Success, CommandResult.Completed("command_compaction_started", "Started.").Tone);
+    }
+
     [Fact]
     public void HelpKeepsTheOriginalLinesFirstAndAddsLaterCommands()
     {
@@ -67,7 +79,7 @@ public sealed class CommandRegistryTests : IDisposable
             /stop or /cancel — stop the active response
             /model [exact-model-id] — show or select the model
             /think [level|default] — show or select the thinking level
-            /status — show the current binding state
+            /status — show this conversation's status
             /help — show this message
             /compact — summarize older history now
             /init [focus] — create or improve the workspace AGENTS.md

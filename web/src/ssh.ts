@@ -250,8 +250,14 @@ export function sshHostStatus(host: SshHost): { label: string; tone: SshTone } {
   if (host.mismatch) return { label: 'Host key changed', tone: 'unavailable' }
   if (host.state === 'disabled') return { label: 'Disabled', tone: 'unavailable' }
   if (host.state === 'not_pinned') return { label: 'Host key not confirmed', tone: 'checking' }
+  // Set up, but the last call or Test could not use it: say that instead of a green Ready beside "Key refused".
+  if (host.lastStatus !== null && lastCheckFailures.has(host.lastStatus)) return { label: sshStatusLabel(host.lastStatus), tone: 'checking' }
   return { label: 'Ready', tone: 'reachable' }
 }
+
+/** Last results that mean the host itself could not be used. A timeout ran the command, and a missing execution
+ * environment, a lost connection or a cancellation says nothing about the host. */
+const lastCheckFailures: ReadonlySet<string> = new Set(['auth_refused', 'unreachable', 'ssh_failed', 'key_unavailable'])
 
 const statusLabels: Record<string, string> = {
   ok: 'OK',
