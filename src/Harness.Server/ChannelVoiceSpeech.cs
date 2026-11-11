@@ -16,13 +16,11 @@ internal sealed class VoiceSpeechSegmenter
 {
     internal const int MinimumPieceCharacters = 24;
     internal const int MaximumPieceCharacters = 320;
-    // The least unfinished text an overdue cut takes at a clause mark or a space.
-    internal const int OverdueCharacters = 60;
 
     /// <summary>A piece and the offset just past it (and the white space after it) in the text fed.</summary>
     internal readonly record struct Piece(string Text, int End);
 
-    private enum Mode { Streaming, Overdue, Final }
+    private enum Mode { Streaming, Final }
 
     private static readonly HashSet<string> Abbreviations = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -46,18 +44,6 @@ internal sealed class VoiceSpeechSegmenter
     /// <summary>The text has ended: everything pending is released.</summary>
     internal void Flush(List<Piece> ready) => Drain(ready, Mode.Final);
 
-    /// <summary>
-    /// The maximum wait passed with nothing to speak: releases a finished sentence whatever its length (also one whose
-    /// end the next character would otherwise confirm), else cuts <see cref="OverdueCharacters"/> or more of
-    /// unfinished text at its last clause mark or space. False when nothing could be released.
-    /// </summary>
-    internal bool CutOverdue(List<Piece> ready)
-    {
-        var before = ready.Count;
-        Drain(ready, Mode.Overdue);
-        return ready.Count > before;
-    }
-
     /// <summary>Drops the pending text; the next character fed is at <paramref name="start"/>.</summary>
     internal void Reset(int start)
     {
@@ -78,7 +64,6 @@ internal sealed class VoiceSpeechSegmenter
             _fence = fence;
             var piece = text.AsSpan(0, cut).Trim();
             if (Speakable(piece)) ready.Add(new(piece.ToString(), _start));
-            if (mode == Mode.Overdue) mode = Mode.Streaming;
         }
     }
 
@@ -109,7 +94,7 @@ internal sealed class VoiceSpeechSegmenter
                 {
                     code = false;
                     // A line with nothing to say (a rule, stray markup) ends here whatever its length, and is dropped.
-                    if (!fence && (mode == Mode.Overdue || !speakable || index - first >= MinimumPieceCharacters))
+                    if (!fence && (!speakable || index - first >= MinimumPieceCharacters))
                         return SkipWhiteSpace(text, index);
                 }
                 space = index + 1;
@@ -132,7 +117,7 @@ internal sealed class VoiceSpeechSegmenter
             if (character is '。' or '！' or '？')
             {
                 var after = SkipClosers(text, index + 1);
-                if (mode == Mode.Overdue || after - first >= MinimumPieceCharacters) return SkipWhiteSpace(text, after);
+                if (after - first >= MinimumPieceCharacters) return SkipWhiteSpace(text, after);
                 index = after - 1;
                 continue;
             }
@@ -145,9 +130,7 @@ internal sealed class VoiceSpeechSegmenter
                 if (after == text.Length)
                 {
                     // The next character decides (a digit continues a number, a space may end the sentence).
-                    if (mode == Mode.Streaming) return 0;
-                    if (mode == Mode.Final || !single || !NotAnEnd(text, index, first)) return after;
-                    return 0;
+                    return mode == Mode.Final ? after : 0;
                 }
                 if (!char.IsWhiteSpace(text[after]) || single && NotAnEnd(text, index, first))
                 {
@@ -159,7 +142,7 @@ internal sealed class VoiceSpeechSegmenter
                 while (next < text.Length && char.IsWhiteSpace(text[next])) lineBreak |= text[next++] == '\n';
                 if (next == text.Length && !lineBreak && mode == Mode.Streaming) return 0;
                 if (next < text.Length && !lineBreak && char.IsLower(text[next])
-                    || mode != Mode.Overdue && after - first < MinimumPieceCharacters)
+                    || after - first < MinimumPieceCharacters)
                 {
                     index = after - 1;
                     continue;
@@ -170,8 +153,6 @@ internal sealed class VoiceSpeechSegmenter
                 clause = index + 1;
         }
         if (mode == Mode.Final) return text.Length;
-        if (mode == Mode.Overdue && first >= 0 && text.Length - first >= OverdueCharacters)
-            return clause - first >= MinimumPieceCharacters ? clause : space - first >= MinimumPieceCharacters ? space : 0;
         return 0;
     }
 
@@ -591,18 +572,6 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
             if (_closed) return;
             _ready.Enqueue(new(text));
             _spoken.Append(_spoken.Length == 0 ? "" : " ").Append(text);
-        }
-    }
-
-    /// <summary>The maximum wait passed with nothing to speak (<see cref="VoiceSpeechSegmenter.CutOverdue"/>).</summary>
-    internal bool CutOverdue()
-    {
-        lock (_gate)
-        {
-            if (_closed || _held || _replay is not null) return false;
-            var cut = _segmenter.CutOverdue(_pieces);
-            Release();
-            return cut;
         }
     }
 

@@ -1,4 +1,6 @@
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
@@ -11,7 +13,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
 {
     // A voice turn whose run is "running", its stream, and a delivery worker that follows it.
     private sealed class LiveVoice(VoiceFixture voice, string root, Func<string, Task>? onPlay = null, string? failSynthesisOf = null,
-        bool live = true) : IDisposable
+        bool live = true, string? providerType = null) : IDisposable
     {
         internal AssistantDeltaBroadcaster Stream { get; } = new();
         internal ChannelVoiceLiveReplies? Replies { get; private set; }
@@ -43,10 +45,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 TimeSpan.FromSeconds(10), true, 0);
             Worker = new(voice.Outbox, new ChannelVoiceOutboxWakeSignal(), Player,
                 new ProviderSpeechService(new SpeechRegistry(speechProvider), new ProviderAdapterCatalog([Tts])), settings,
-                new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance, stops: Stops, liveReplies: Replies)
+                new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance,
+                voice.Services.GetRequiredService<ChannelVoiceActivityLog>(), Stops, Replies,
+                voice.Services.GetRequiredService<ProviderPluginDescriptorCatalog>())
             { QuietAgainAfter = TimeSpan.FromHours(1) };
             Run = await voice.RunOfAsync(await voice.SayAsync($"live-{Guid.NewGuid():N}", "allowed", "james", "Nova, tell me about Everest."));
-            await voice.StartAsync(Run);
+            await voice.StartAsync(Run, providerType);
             Assert.True(Stream.Start(voice.Owner, voice.Conversation.Id, Run));
             return this;
         }
@@ -69,6 +73,21 @@ public sealed partial class ChannelTransportPostgreSqlTests
             FROM channel_voice_outbox WHERE source_run_id=@id
             """, Run);
 
+        // The run waits for its provider after an outage: still running, its stream ended (RunWorker, RunPausedException).
+        internal async Task PauseAsync()
+        {
+            await ExecuteAsync(voice.Cs, """
+                UPDATE runs SET provider_wait_since=clock_timestamp(), provider_wait_state='{}'::jsonb WHERE id=@id
+                """, Run);
+            EndStream();
+        }
+
+        // The agent_speech entry the delivery recorded, empty when there is none.
+        internal Task<string> SpeechDetailAsync() => ScalarAsync<string>(voice.Cs, """
+            SELECT COALESCE(max(v.detail::text), '') FROM channel_voice_activity v JOIN channel_voice_outbox o ON o.id=v.outbox_id
+            WHERE o.source_run_id=@id AND v.kind='agent_speech'
+            """, Run);
+
         internal Task EndRunAsync(string status) => ExecuteAsync(voice.Cs, $"""
             UPDATE runs SET status='{status}', completed_at=clock_timestamp(),
                 error=CASE WHEN '{status}'='failed' THEN 'Provider failed.' END WHERE id=@id
@@ -82,13 +101,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     private static async Task WithLiveVoiceAsync(string name, Func<VoiceFixture, LiveVoice, Task> body,
-        Func<LiveVoice, string, Task>? onPlay = null, string? failSynthesisOf = null, bool live = true)
+        Func<LiveVoice, string, Task>? onPlay = null, string? failSynthesisOf = null, bool live = true, string? providerType = null)
     {
         await WithVoiceFixtureAsync(name, async voice =>
         {
             LiveVoice? self = null;
             using var session = new LiveVoice(voice, Directory.CreateTempSubdirectory("harness-voice-live-").FullName,
-                onPlay is null ? null : played => onPlay(self!, played), failSynthesisOf, live);
+                onPlay is null ? null : played => onPlay(self!, played), failSynthesisOf, live, providerType);
             self = session;
             await session.StartAsync();
             await body(voice, session);
@@ -141,10 +160,20 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(1, await command.ExecuteNonQueryAsync());
     }
 
+    // A stored reply's speech: the first sentence alone, then the rest in order (grouped by this reply's measured
+    // synthesis rate, ChannelVoiceOutboxWorker.SegmentRoom), each play but the last saying more follows.
+    private static void AssertSpokenAs(LiveVoice session, string rest)
+    {
+        const string first = ChannelVoiceIncrementalSpeechPostgreSqlCases.First;
+        Assert.Equal("speech:" + first, session.Player.Played[0]);
+        Assert.Equal(rest, string.Join(' ', session.Player.Played.Skip(1).Select(played => played["speech:".Length..])));
+        Assert.Equal([.. Enumerable.Repeat(true, session.Player.Played.Count - 1), false], session.Player.Continues);
+    }
+
     /// <summary>One of ChannelTransportPostgreSqlTests' groups: a test class of its own, so it runs beside the others with its own schema.</summary>
     public sealed class ChannelVoiceIncrementalSpeechPostgreSqlCases
     {
-        private const string First = "Mount Everest is the tallest mountain on Earth.";
+        internal const string First = "Mount Everest is the tallest mountain on Earth.";
         private const string Second = "It sits in the Himalayas on the border of Nepal and Tibet.";
 
         [PostgreSqlFact]
@@ -158,11 +187,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 session.Write("mountain on Earth. It sits in the Himalayas");
 
                 var (item, delivery) = await session.DeliverAsync();
-                await UntilAsync(() => session.Player.Played.Count == 1, "the first sentence");
+                // The guard: the first sentence is synthesized, but waits until the second is too.
+                await UntilAsync(() => session.Tts.Requests.Count == 1, "the first sentence's synthesis");
+                await Task.Delay(200);
+                Assert.Empty(session.Player.Played);
+                session.Write(" on the border of Nepal and Tibet. Would you like");
+                await UntilAsync(() => session.Player.Played.Count >= 1, "the first sentence");
                 // First audio while the run is still running and its reply unfinished.
                 Assert.Equal("running", await voice.RunStateAsync(session.Run));
                 Assert.Equal($"playing|true||{First}", await session.RowAsync());
-                Assert.Equal(["speech:" + First], session.Player.Played);
+                Assert.Equal("speech:" + First, session.Player.Played[0]);
 
                 // What was said is not taken back: a new utterance no longer supersedes the turn, it waits for the next one.
                 var waiting = await voice.SayAsync("second", "ann", null, "and K2?");
@@ -173,8 +207,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
                 Assert.Null(await voice.Outbox.ClaimAsync(CancellationToken.None));
 
-                session.Write(" on the border of Nepal and Tibet. Would you like");
-                await UntilAsync(() => session.Tts.Requests.Count == 2, "the second sentence's synthesis");
+                await UntilAsync(() => session.Player.Played.Count == 2, "the second sentence");
                 session.Write(" to hear more?");
                 await voice.CompleteAsync(session.Run, $"{First} {Second} Would you like to hear more?");
                 session.EndStream();
@@ -244,6 +277,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
             });
 
         [PostgreSqlFact]
+        public Task TheStopWordWhileTheReplyWaitsForItsNextSentenceEndsIt() =>
+            WithLiveVoiceAsync("stop-waiting", async (voice, session) =>
+            {
+                session.Write($"{First} {Second} And");
+                var (_, delivery) = await session.DeliverAsync();
+                await UntilAsync(() => session.Player.Played.Count == 2, "the first two sentences");
+                // The delivery waits for the run to finish its next sentence; the stop word ends it there.
+                Assert.True(await session.Stops.StopAsync(voice.Account.Id, CancellationToken.None));
+                await delivery;
+                session.Write(" there is much more to tell you about it.");
+                Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
+                Assert.StartsWith("played|true|Stopped by the voice stop word; the rest of this reply was not played.|",
+                    await session.RowAsync(), StringComparison.Ordinal);
+                using var detail = JsonDocument.Parse(await session.SpeechDetailAsync());
+                Assert.Equal("stopped", detail.RootElement.GetProperty("outcome").GetString());
+            });
+
+        [PostgreSqlFact]
         public Task ASpeechFailureOnALaterPieceKeepsWhatWasSpokenAndRecordsTheRestAsNotSpoken() =>
             WithLiveVoiceAsync("tts-later", async (voice, session) =>
             {
@@ -262,7 +313,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 session.Write($"{First} The second highest");
                 var (_, delivery) = await session.DeliverAsync();
-                await UntilAsync(() => session.Player.Played.Count == 1, "the first sentence");
+                await UntilAsync(() => session.Tts.Requests.Count == 1, "the first sentence's synthesis");
                 await session.EndRunAsync("failed");
                 session.EndStream();
                 await delivery;
@@ -290,7 +341,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 session.Write($"{First} It sits in the Hima");
                 var (_, delivery) = await session.DeliverAsync();
-                await UntilAsync(() => session.Player.Played.Count == 1, "the first sentence");
+                await UntilAsync(() => session.Tts.Requests.Count == 1, "the first sentence's synthesis");
                 // The provider call is repeated (a refused continuation, a resumed run): the same start, then the rest.
                 session.EndTurn(kept: false);
                 session.Write($"{First} It sits in the Himalayas");
@@ -313,9 +364,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 await voice.CompleteAsync(session.Run, $"{First} {Second} Would you like to hear more?");
                 var item = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
                 await session.WorkerWithoutStream().DeliverAsync(item, CancellationToken.None);
-                // The stored reply through the same pipeline: its first sentence alone, then the rest together.
-                Assert.Equal(["speech:" + First, $"speech:{Second} Would you like to hear more?"], session.Player.Played);
-                Assert.Equal([true, false], session.Player.Continues);
+                // The stored reply through the same pipeline: its first sentence alone, then the rest.
+                AssertSpokenAs(session, $"{Second} Would you like to hear more?");
                 Assert.StartsWith("played|true||", await session.RowAsync(), StringComparison.Ordinal);
             });
 
@@ -324,21 +374,111 @@ public sealed partial class ChannelTransportPostgreSqlTests
             WithLiveVoiceAsync("busy-quiet", async (voice, session) =>
             {
                 session.Worker.QuietAgainAfter = TimeSpan.FromMilliseconds(100);
-                session.Write($"{First} It sits");
+                session.Write($"{First} {Second} And");
                 await session.Worker.BeginLiveRepliesAsync(CancellationToken.None);
                 // An account with a delivery in progress is not claimed from.
                 Assert.Null(await voice.Outbox.ClaimAsync(CancellationToken.None, busyAccounts: [voice.Account.Id],
                     liveRuns: session.Replies!.BegunRuns()));
                 var (_, delivery) = await session.DeliverAsync();
-                await UntilAsync(() => session.Player.Played.Count == 1, "the first sentence");
+                await UntilAsync(() => session.Player.Played.Count == 2, "the first two sentences");
                 // The run pauses (a tool call) longer than the limit before it writes on.
                 await Task.Delay(400);
-                session.Write(" in the Himalayas on the border of Nepal and Tibet.");
-                await voice.CompleteAsync(session.Run, $"{First} {Second}");
+                session.Write(" there is much more to tell you about it.");
+                await voice.CompleteAsync(session.Run, $"{First} {Second} And there is much more to tell you about it.");
                 session.EndStream();
                 await delivery;
-                Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
-                Assert.Equal([true, true], session.Player.Quiet);
+                Assert.Equal(["speech:" + First, "speech:" + Second, "speech:And there is much more to tell you about it."],
+                    session.Player.Played);
+                Assert.Equal([true, false, true], session.Player.Quiet);
             });
+
+        [PostgreSqlFact]
+        public Task EachReplyRecordsItsPartsAndTheSilenceBetweenThemAsTheBridgeTimedIt() =>
+            WithLiveVoiceAsync("pauses", async (voice, session) =>
+            {
+                // Three parts; the bridge reports 0.1 s, then 0.45 s, of silence before the second and the third.
+                var start = new DateTime(2026, 11, 11, 12, 0, 0, DateTimeKind.Utc);
+                (double Start, double End)[] times = [(0, 3), (3.1, 6), (6.45, 8)];
+                session.Player.Timing = index => new(start.AddSeconds(times[index].Start), start.AddSeconds(times[index].End), 0, "quiet");
+                session.Write($"{First} {Second} And");
+                var (_, delivery) = await session.DeliverAsync();
+                await UntilAsync(() => session.Player.Played.Count == 2, "the first two sentences");
+                session.Write(" there is much more to tell you about it.");
+                await voice.CompleteAsync(session.Run, $"{First} {Second} And there is much more to tell you about it.");
+                session.EndStream();
+                await delivery;
+                Assert.Equal(3, session.Player.Played.Count);
+                using var detail = JsonDocument.Parse(await session.SpeechDetailAsync());
+                var root = detail.RootElement;
+                Assert.Equal("played", root.GetProperty("outcome").GetString());
+                Assert.True(root.GetProperty("incremental").GetBoolean());
+                Assert.Equal(3, root.GetProperty("chunksPlayed").GetInt32());
+                Assert.Equal(450, root.GetProperty("pauseMaxMs").GetInt64());
+                Assert.Equal(550, root.GetProperty("pauseTotalMs").GetInt64());
+                Assert.Equal(1, root.GetProperty("audiblePauses").GetInt32());
+            });
+
+        [PostgreSqlFact]
+        public Task ARunPausedForItsProviderGivesItsUnheardReplyBackAndDoesNotHoldTheAccount() =>
+            WithLiveVoiceAsync("paused", async (voice, session) =>
+            {
+                session.Write($"{First} It sits");
+                var (_, delivery) = await session.DeliverAsync();
+                await UntilAsync(() => session.Tts.Requests.Count == 1, "the first sentence's synthesis");
+                // The provider goes down before anything was heard: the delivery ends and the row is queued again,
+                // unclaimable while the run waits, so the account's other replies are not held up behind it.
+                await session.PauseAsync();
+                await delivery;
+                Assert.Empty(session.Player.Played);
+                Assert.Equal($"queued|false||{First}", await session.RowAsync());
+                Assert.Empty(await session.SpeechDetailAsync());
+                Assert.Empty(session.Replies!.BegunRuns());
+                Assert.Null(await voice.Outbox.ClaimAsync(CancellationToken.None, liveRuns: session.Replies.BegunRuns()));
+                // A paused run begins no delivery either.
+                Assert.False(await voice.Outbox.BeginLiveAsync(voice.Owner, session.Run, First, [voice.ProviderType],
+                    CancellationToken.None));
+                // The run resumes and ends: its reply is spoken whole, through the same pipeline.
+                await voice.CompleteAsync(session.Run, $"{First} {Second}");
+                var item = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
+                await session.Worker.DeliverAsync(item, CancellationToken.None);
+                Assert.Equal(["speech:" + First, "speech:" + Second], session.Player.Played);
+                Assert.StartsWith("played|true||", await session.RowAsync(), StringComparison.Ordinal);
+
+                // Paused after the reply was heard: what was played stays played, the rest is recorded as not spoken.
+                using var next = await new LiveVoice(voice, Directory.CreateTempSubdirectory("harness-voice-live-").FullName).StartAsync();
+                next.Write($"{First} {Second} And");
+                var (_, heard) = await next.DeliverAsync();
+                await UntilAsync(() => next.Player.Played.Count == 2, "the first two sentences");
+                await next.PauseAsync();
+                await heard;
+                Assert.Equal($"played|true|The run paused while its provider is unavailable; the rest of its reply was not spoken.|{First} {Second}",
+                    await next.RowAsync());
+                using var detail = JsonDocument.Parse(await next.SpeechDetailAsync());
+                Assert.Equal("interrupted_run_paused", detail.RootElement.GetProperty("outcome").GetString());
+            });
+
+        [PostgreSqlTheory]
+        [InlineData(ProviderTypes.ClaudeCode)]
+        [InlineData(ProviderTypes.Codex)]
+        public Task AReplyOfAProviderThatRunsToolsItselfIsSpokenWhenItsRunHasEnded(string providerType) =>
+            WithLiveVoiceAsync("inline-tools-" + providerType, async (voice, session) =>
+            {
+                // Its tool calls run inside the provider's own process, so its stream is not spoken while it runs.
+                session.Write($"{First} {Second} And");
+                await session.Worker.BeginLiveRepliesAsync(CancellationToken.None);
+                Assert.Equal(0L, await ScalarAsync<long>(voice.Cs, "SELECT count(*) FROM channel_voice_outbox WHERE owner_user_id=@id", voice.Owner));
+                Assert.Empty(session.Replies!.BegunRuns());
+                session.Write(" there is much more to tell you about it.");
+                await voice.CompleteAsync(session.Run, $"{First} {Second} And there is much more to tell you about it.");
+                session.EndStream();
+                await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
+                var item = Require(await voice.Outbox.ClaimAsync(CancellationToken.None, liveRuns: session.Replies.BegunRuns()));
+                await session.Worker.DeliverAsync(item, CancellationToken.None);
+                // The stored reply, through the same pipeline and guard: the first sentence alone, then the rest.
+                AssertSpokenAs(session, $"{Second} And there is much more to tell you about it.");
+                Assert.StartsWith("played|true||", await session.RowAsync(), StringComparison.Ordinal);
+                using var detail = JsonDocument.Parse(await session.SpeechDetailAsync());
+                Assert.False(detail.RootElement.GetProperty("incremental").GetBoolean());
+            }, providerType: providerType);
     }
 }

@@ -191,6 +191,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal List<string?> SpeechReports { get; } = [];
         // Off for replies with a pause in them: the segment after a pause waits for quiet again.
         internal bool OnlyFirstWaitsForQuiet { get; init; } = true;
+        // When each play (by its index) started and ended, as the bridge reports it; none by default.
+        internal Func<int, VoicePlaybackTiming?>? Timing { get; set; }
 
         public Task ReportVoiceSpeechAsync(Guid accountId, string? failure)
         {
@@ -216,7 +218,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 var played = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(spool.Path, cancellationToken));
                 Played.Add(played);
                 await onPlay(played);
-                return new(Session, null);
+                return new(Session, Timing?.Invoke(Played.Count - 1));
             }
             finally { spool.Finish(); }
         }

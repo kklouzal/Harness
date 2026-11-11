@@ -82,27 +82,55 @@ public sealed class ChannelVoiceSpeechTests
     }
 
     [Fact]
-    public void TextThatWaitedTooLongIsCutWithoutItsSentenceEnd()
+    public void UnfinishedTextWaitsForItsSentenceEndHoweverLongItTakes()
     {
+        // An underrun waits at a sentence end: nothing but the end of a sentence, a line or the reply releases text.
         var segmenter = new VoiceSpeechSegmenter();
         var pieces = new List<VoiceSpeechSegmenter.Piece>();
-        segmenter.Append("Sure! Let me expl", pieces);
+        segmenter.Append("Sure! Let me explain how the whole thing works, step by step, starting with", pieces);
         Assert.Empty(pieces);
-        // A finished sentence is released whatever its length; a few unfinished words are not.
-        Assert.True(segmenter.CutOverdue(pieces));
-        Assert.Equal([new("Sure!", 6)], pieces);
-        Assert.False(segmenter.CutOverdue(pieces));
-        segmenter.Append("ain how the whole thing works, step by step, starting with the very first part of", pieces);
-        Assert.Single(pieces);
-        Assert.True(segmenter.CutOverdue(pieces));
-        Assert.Equal("Let me explain how the whole thing works, step by step,", pieces[1].Text);
-        // A sentence whose end only the next character would confirm.
-        pieces.Clear();
-        segmenter.Reset(0);
-        segmenter.Append("It is done.", pieces);
-        Assert.Empty(pieces);
-        Assert.True(segmenter.CutOverdue(pieces));
-        Assert.Equal([new("It is done.", 11)], pieces);
+        segmenter.Append(" the first part. Then", pieces);
+        Assert.Equal(["Sure! Let me explain how the whole thing works, step by step, starting with the first part."],
+            pieces.Select(piece => piece.Text));
+    }
+
+    [Fact]
+    public void ASegmentGrowsWithThePreviousOnesAudioAndShrinksWithTheSlowestMeasuredSynthesis()
+    {
+        // 4.9 s of audio, synthesized at 11 ms a character: 0.6 x 4,900 / 11 = 267 characters may follow.
+        Assert.Equal(267, ChannelVoiceOutboxWorker.SegmentRoom(4_900, 11));
+        // Slower synthesis, smaller segments; longer audio, larger ones, up to paragraph size.
+        Assert.Equal(98, ChannelVoiceOutboxWorker.SegmentRoom(4_900, 30));
+        Assert.Equal(ChannelVoiceOutboxWorker.MaximumSegmentCharacters, ChannelVoiceOutboxWorker.SegmentRoom(18_000, 11));
+        // Before any measurement: the conservative rate.
+        Assert.Equal((int)(0.6 * 4_900 / ChannelVoiceOutboxWorker.AssumedSynthesisMsPerCharacter),
+            ChannelVoiceOutboxWorker.SegmentRoom(4_900, 0));
+    }
+
+    [Fact]
+    public void ASegmentsAudioLengthIsReadFromItsWaveHeader()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            // 24 kHz, 16-bit mono (48,000 bytes a second) with a LIST chunk before the data: 1.5 s.
+            static byte[] Chunk(string id, byte[] body) =>
+                [.. System.Text.Encoding.ASCII.GetBytes(id), .. BitConverter.GetBytes((uint)body.Length), .. body,
+                    .. body.Length % 2 == 1 ? new byte[1] : []];
+            byte[] format = [1, 0, 1, 0, .. BitConverter.GetBytes(24_000u), .. BitConverter.GetBytes(48_000u), 2, 0, 16, 0];
+            byte[] wave = [.. "WAVE"u8, .. Chunk("fmt ", format), .. Chunk("LIST", [1, 2, 3]), .. Chunk("data", new byte[72_000])];
+            File.WriteAllBytes(path, [.. "RIFF"u8, .. BitConverter.GetBytes((uint)wave.Length), .. wave]);
+            Assert.Equal(1_500, ChannelVoiceOutboxWorker.WaveDurationMs(path));
+            // A streamed WAV whose data size is unknown: the rest of the file is the audio.
+            var streamed = File.ReadAllBytes(path);
+            BitConverter.GetBytes(uint.MaxValue).CopyTo(streamed, streamed.Length - 72_000 - 4);
+            File.WriteAllBytes(path, streamed);
+            Assert.Equal(1_500, ChannelVoiceOutboxWorker.WaveDurationMs(path));
+            // Not a WAV (another format, or text from a test provider): unknown.
+            File.WriteAllText(path, "speech:Hello there.");
+            Assert.Null(ChannelVoiceOutboxWorker.WaveDurationMs(path));
+        }
+        finally { File.Delete(path); }
     }
 
     private static List<string?> Drain(ChannelVoiceLiveReply reply)
