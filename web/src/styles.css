@@ -1688,6 +1688,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .coding-notice-actions button { min-height: var(--control-height-sm); font-size: var(--text-xs); }
 .coding-notice details { flex: 1 1 100%; color: var(--color-text-soft); }
 .coding-notice details ul { margin: var(--space-1) 0 0; padding-left: 1.1rem; }
+.coding-notice.sync-notice > ul { flex: 1 1 100%; order: 3; margin: 0; padding-left: 1.1rem; overflow-wrap: anywhere; }
 .rewind-notice { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; }
 /* The selected conversation's pending question from a turn outside the loaded history. */
 .earlier-question { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; max-height: 40vh; overflow-y: auto; }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { ApiError } from './appApi.ts'
 import {
   decodeDeletionCheck, codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
   decodeCodingSnapshot, decodeCodingState, decodeParkedDiff, decodeParkedMerge, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
@@ -7,6 +8,7 @@ import {
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
   MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
+  decodeSyncResult, syncConflicts,
 } from './codingApi.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -562,4 +564,19 @@ test('the analysis request decodes its activity, and the problems routes are bou
     `/api/conversations/${id(10)}/project-diagnostics?severity=warning&limit=50&path=src%2Fa%20b.py&cursor=a_b-c`)
   for (const limit of [0, 501, 1.5]) assert.throws(() => codingPaths.projectDiagnostics(id(10), { severity: 'all', limit }), RangeError)
   assert.equal(codingPaths.projectDiagnosticsAnalyze(id(10)), `/api/conversations/${id(10)}/project-diagnostics/analyze`)
+})
+
+test('the user\'s sync decodes its two outcomes strictly, and its conflict refusal names the files', () => {
+  assert.deepEqual(decodeSyncResult({ status: 'synced', ahead: 2, behind: 0 }), { status: 'synced', ahead: 2, behind: 0 })
+  assert.deepEqual(decodeSyncResult({ status: 'up_to_date', ahead: 0, behind: 0 }), { status: 'up_to_date', ahead: 0, behind: 0 })
+  for (const bad of [{ status: 'conflicts', ahead: 0, behind: 0 }, { status: 'synced', ahead: -1, behind: 0 }, { status: 'synced', ahead: 1 }, null])
+    assert.throws(() => decodeSyncResult(bad), /The sync result/, JSON.stringify(bad))
+  const refusal = (status: number, code: string | null, details: unknown) => new ApiError('Syncing with main conflicts in 2 files; nothing was changed.', status, code, details)
+  assert.deepEqual(syncConflicts(refusal(409, 'sync_conflicts', { code: 'sync_conflicts', conflicts: ['src/a.ts', 'README.md'] })), ['src/a.ts', 'README.md'])
+  // The refusal stands even when its list is unreadable: nothing was changed either way.
+  assert.deepEqual(syncConflicts(refusal(409, 'sync_conflicts', { conflicts: [1] })), [])
+  assert.deepEqual(syncConflicts(refusal(409, 'sync_conflicts', null)), [])
+  assert.equal(syncConflicts(refusal(409, 'turn_settling', { conflicts: ['a'] })), null)
+  assert.equal(syncConflicts(refusal(409, null, null)), null)
+  assert.equal(syncConflicts(new Error('offline')), null)
 })

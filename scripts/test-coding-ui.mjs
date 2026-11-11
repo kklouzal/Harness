@@ -113,6 +113,10 @@ function fixture() {
     teamMessages: {},
     /** Conversation -> its isolated subagents' parked branches (GET .../coding `parkedBranches`); merges and deletes by member. */
     parked: {}, parkedMerges: [], parkedDeletes: [],
+    /** Conversation -> the paths its next sync (POST .../coding/sync) conflicts in; none: the sync is clean. */
+    syncConflicts: {},
+    /** While set, every sync is refused (409) with this text. */
+    syncRefusal: null,
     /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
     problems: {},
   }
@@ -585,7 +589,7 @@ async function route(state, request) {
     }
     const entry = Object.values(state.projectConversations).flat().find(item => item.conversationId === id)
     const offline = entry && shareOffline(state, entry.projectId)
-    if (offline && (['diff', 'rewind', 'rewind/redo'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
+    if (offline && (['diff', 'rewind', 'rewind/redo', 'coding/sync'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
       || (tail === 'pull-request' && method === 'POST') || (tail === 'terminals' && method === 'POST'))) {
       if (method !== 'GET') body()
       return offlineRefusal(state, entry.projectId)
@@ -632,6 +636,20 @@ async function route(state, request) {
         state.parked[id] = state.parked[id].filter(item => item !== parked)
         return { status: 204 }
       }
+    }
+    // The user's own sync (CodingService.SyncWithBaseAsync): conflicts change nothing; a clean one records a sync
+    // checkpoint without a run and the branch is no longer behind.
+    if (tail === 'coding/sync') {
+      state.bodies.push({ method, path: p, body: null })
+      const conflicts = state.syncConflicts[id]
+      if (state.syncRefusal) return json({ error: state.syncRefusal }, 409)
+      if (conflicts) return json({ error: `Syncing with main conflicts in ${conflicts.length} ${conflicts.length === 1 ? 'file' : 'files'}; nothing was changed. Ask the agent to sync: it resolves the conflicts in a turn.`,
+        code: 'sync_conflicts', conflicts }, 409)
+      const counts = state.counts[id] ?? { ahead: 0, behind: 0 }
+      if (counts.behind === 0) return json({ status: 'up_to_date', ahead: counts.ahead, behind: 0 })
+      state.counts[id] = { ahead: counts.ahead, behind: 0 }
+      state.checkpoints[id].unshift(checkpoint(state.checkpoints[id][0].sequence + 1, 'sync', null, 'Synced with main', 46, 0, 0, 0))
+      return json({ status: 'synced', ahead: counts.ahead, behind: 0 })
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -1235,6 +1253,115 @@ try {
     await context.close()
   })
 
+  // 2s. The user's own sync (docs/coding.md): a confirmation first; a conflicting sync changes nothing, lists the files
+  // and hands over to the agent; a clean one is reported and the control leaves with the branch no longer behind; while
+  // a turn runs the control is disabled and says why.
+  sections.add(async () => {
+    const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
+    const syncs = state => state.bodies.filter(item => item.path === `/api/conversations/${c1}/coding/sync`).length
+    {
+      const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+        value.syncConflicts[c1] = ['src/codingApi.ts', 'README.md']
+      } })
+      const bar = page.locator('.coding-bar')
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      const dialog = page.getByRole('dialog', { name: 'Sync with main' })
+      await check('Sync with main asks first; a conflicting sync changes nothing, lists the files and hands over to the agent', async () => {
+        await sync.click()
+        await dialog.getByText(/rebases this conversation’s commits onto the latest/).waitFor()
+        await dialog.getByText(/nothing is changed: you can then ask the agent/).waitFor()
+        await dialog.getByText('3 commits ahead of main, 1 behind', { exact: false }).waitFor()
+        assert.equal(await dialog.getByText(/force-updated/).count(), 0, 'no pull request is open')
+        await shot('desktop-sync-confirm')
+        await page.keyboard.press('Escape')
+        await dialog.waitFor({ state: 'detached' })
+        assert.equal(syncs(state), 0, 'closing the confirmation sends nothing')
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Sync with main', 'focus returns to the opener')
+        // Keyboard only: Enter opens the confirmation, whose Sync button has the focus.
+        await page.keyboard.press('Enter')
+        await dialog.waitFor()
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Sync')
+        await page.keyboard.press('Enter')
+        await dialog.waitFor({ state: 'detached' })
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('Sync with main stopped: 2 files conflict with the latest main. Nothing was changed.').waitFor()
+        assert.equal(await notice.getAttribute('role'), 'alert')
+        assert.deepEqual(await notice.getByRole('list', { name: 'Conflicting files' }).locator('li').allTextContents(), ['src/codingApi.ts', 'README.md'])
+        await shot('desktop-sync-conflicts')
+        const box = page.locator('.message-form textarea')
+        await box.fill('Also run the tests.')
+        await notice.getByRole('button', { name: 'Ask the agent to sync' }).click()
+        assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
+        assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
+        await notice.waitFor({ state: 'detached' })
+        assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
+        await box.fill('')
+      })
+      await check('a clean sync is reported, retried while the last turn settles, and the control leaves once the branch is not behind', async () => {
+        delete state.syncConflicts[c1]
+        state.settlingRefusals = { 'coding/sync': 1 }
+        await sync.click()
+        await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('Synced: this branch now contains the latest main.').waitFor()
+        assert.equal(await notice.getAttribute('role'), 'status')
+        assert.deepEqual(state.settlingBodies.map(item => item.tail), ['coding/sync'])
+        assert.equal(syncs(state), 2, 'one conflicting and one clean sync reached the server')
+        await bar.getByText('3 commits ahead of main, 0 behind').waitFor()
+        await sync.waitFor({ state: 'detached' })
+        await shot('desktop-sync-synced')
+        await notice.getByRole('button', { name: 'Dismiss' }).click()
+        await notice.waitFor({ state: 'detached' })
+        // The sync is its own entry in the timeline.
+        await emitState(c1, agentA)
+        const inspector = page.locator('.coding-inspector')
+        await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+        await inspector.getByRole('button', { name: /Synced with main #7/ }).click()
+        await inspector.getByText('This sync was made outside any turn, so only its files can be restored.').waitFor()
+        assert.equal(await inspector.getByRole('button', { name: 'Rewind files & conversation' }).count(), 0)
+      })
+      await check('a refused sync shows the server\'s reason', async () => {
+        state.counts[c1] = { ahead: 3, behind: 1 }
+        state.checkpoints[c1].unshift(checkpoint(8, 'turn', runB, 'Coder: Later turn', 47))
+        await emitState(c1, agentA)
+        await sync.waitFor()
+        state.syncRefusal = 'This conversation has uncommitted changes. Send a message so the turn commits them, then sync.'
+        await sync.click()
+        await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+        const notice = bar.locator('.sync-notice')
+        await notice.getByText('This conversation has uncommitted changes. Send a message so the turn commits them, then sync.').waitFor()
+        assert.equal(await notice.getByRole('button', { name: 'Ask the agent to sync' }).count(), 0)
+        await notice.getByRole('button', { name: 'Dismiss' }).click()
+      })
+      await check('sync: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+      await context.close()
+    }
+    {
+      const { context, page, state, emitState } = await open({ navigation: coding, setup: (value) => {
+        value.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
+          content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
+        runs: [{ id: runA, ownerUserId: 'fixture-user', conversationId: c1, status: 'running', createdAt: stamp(10), startedAt: stamp(10),
+          completedAt: null, error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+          cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+          providerReasoningEffort: null }] }
+      } })
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await check('while a turn runs the sync is disabled and says when it is available', async () => {
+        const sync = page.locator('.coding-bar').getByRole('button', { name: 'Sync with main' })
+        await sync.waitFor()
+        await page.locator('.coding-bar').getByText('Plan and Build switch after the current turn finishes.').waitFor()
+        assert.equal(await sync.isDisabled(), true)
+        assert.equal(await sync.getAttribute('title'), 'Sync with main once the current turn finishes.')
+        assert.equal(syncs(state), 0)
+      })
+      await check('sync while running: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+      await context.close()
+    }
+  })
+
   // 2. A restored coding conversation: Plan/Build refusal, checkpoints, rewinds, changes, files, PR, plan, settings.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
@@ -1259,6 +1386,10 @@ try {
       assert.deepEqual(modes, [{ mode: 'plan', revision: 1, cancelRunning: false }, { mode: 'plan', revision: 1, cancelRunning: true }])
       assert.equal(await bar.getByRole('button', { name: 'Plan', exact: true }).getAttribute('aria-pressed'), 'true')
       assert.equal(await bar.getByRole('alert').count(), 0)
+      // Plan mode changes no files: the sync says so instead of being refused.
+      const sync = bar.getByRole('button', { name: 'Sync with main' })
+      assert.equal(await sync.isDisabled(), true)
+      assert.equal(await sync.getAttribute('title'), 'Plan mode changes no files: switch to Build to bring in main.')
     })
     await check('the plan file opens from the header', async () => {
       await bar.getByRole('button', { name: 'Plan file' }).click()
@@ -1271,20 +1402,6 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), 'Plan file', 'focus returns to the opener')
       await bar.getByRole('button', { name: 'Build', exact: true }).click()
       await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
-    })
-    await check('a branch behind its base offers Sync with main, which writes the request for the agent into the message box', async () => {
-      const sync = bar.getByRole('button', { name: 'Sync with main' })
-      await sync.waitFor()
-      const box = page.locator('.message-form textarea')
-      await box.fill('Also run the tests.')
-      await sync.click()
-      const request = 'Bring the latest main into this branch with git_sync and resolve any conflicts, then tell me what changed.'
-      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`)
-      assert.equal(await box.evaluate(element => element === document.activeElement), true, 'the message box has focus')
-      await sync.click()
-      assert.equal(await box.inputValue(), `Also run the tests.\n\n${request}`, 'a second press writes nothing more')
-      assert.equal(state.requests.some(r => r.method === 'POST' && r.path.endsWith('/turns')), false, 'nothing is sent until the user sends it')
-      await box.fill('')
     })
     await check('Changes lists files with stats and expands a unified diff; Uncommitted reads against head', async () => {
       await inspector.getByRole('tab', { name: /Changes/ }).click()
@@ -2889,6 +3006,21 @@ try {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
+    await check(`phone ${width}px: the sync confirmation and its conflict notice fit`, async () => {
+      state.syncConflicts[c1] = ['src/codingApi.ts', 'web/src/a/rather/long/path/to/a/conflicting/file/CodingInspector.tsx']
+      const bar = page.locator('.coding-bar')
+      await bar.getByRole('button', { name: 'Sync with main' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Sync with main' })
+      await dialog.getByText(/nothing is changed/).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`phone-${width}-sync-confirm`)
+      await dialog.getByRole('button', { name: 'Sync', exact: true }).click()
+      await bar.locator('.sync-notice').getByText(/2 files conflict with the latest main\. Nothing was changed\./).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`phone-${width}-sync-conflicts`)
+      await bar.locator('.sync-notice').getByRole('button', { name: 'Dismiss' }).click()
+      await bar.locator('.sync-notice').waitFor({ state: 'detached' })
+    })
     await check(`phone ${width}px: one pane at a time, no horizontal overflow`, async () => {
       assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).colorScheme), 'dark')
       await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()

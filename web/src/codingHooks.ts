@@ -2,11 +2,12 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'r
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingConversations, decodeCodingState, decodeModeResult, decodeProjects, decodePullRequestOpened,
-  decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport, decodeUpstream, runningJobsRefusal,
+  decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport, decodeSyncResult, decodeUpstream, runningJobsRefusal,
+  syncConflicts,
   type CodingCheckpoint, type CodingConversationRow, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type PullRequest, type RewindScope, type StorageLocation, type UpstreamView,
 } from './codingApi.ts'
-import { effectiveMode, modeSwitchReducer, observeStorage, type ProjectStorageView, type StorageObservation } from './codingModel.ts'
+import { effectiveMode, modeSwitchReducer, observeStorage, type ProjectStorageView, type StorageObservation, type SyncOutcome } from './codingModel.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 import { retryWhileSettling } from './settlingRetry.ts'
@@ -221,7 +222,9 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   /** A rewind this tab redid: its banner hides at once, before the snapshot reports it gone. */
   const [redoneRewindId, setRedoneRewindId] = useState<string | null>(null)
   const [action, setAction] = useState<{ kind: 'rewind' | 'redo' | 'pull-request'; error: string | null; busy: boolean } | null>(null)
-  /** Bumped after this tab changed the branch (rewind, redo) so panes re-read. */
+  /** The user's last "Sync with <base>" here: busy, then its outcome until dismissed. */
+  const [syncOutcome, setSyncOutcome] = useState<SyncOutcome | null>(null)
+  /** Bumped after this tab changed the branch (rewind, redo, sync) so panes re-read. */
   const [revision, setRevision] = useState(0)
   /** Bumped by Retry after the git view could not be read. */
   const [stateAttempt, setStateAttempt] = useState(0)
@@ -245,6 +248,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     setOwner(conversationId)
     setRedoneRewindId(null)
     setAction(null)
+    setSyncOutcome(null)
     dispatchModeSwitch({ type: 'dismiss' })
   }
 
@@ -358,6 +362,28 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     }
   }, [conversationId])
 
+  /**
+   * The user's sync (POST .../coding/sync): the server rebases the branch onto its base, or undoes the rebase and
+   * names the conflicted files. Resolves when the outcome is known; it is shown from `syncOutcome`.
+   */
+  const sync = useCallback(async () => {
+    if (!conversationId) return
+    setSyncOutcome({ status: 'busy' })
+    try {
+      const result = decodeSyncResult(await retryWhileSettling(() => api<unknown>(codingPaths.sync(conversationId),
+        { method: 'POST' }), settlingRetries.current.signal))
+      if (conversationRef.current !== conversationId) return
+      setSyncOutcome({ status: result.status })
+      setRevision(value => value + 1)
+    } catch (failure) {
+      if (conversationRef.current !== conversationId) return
+      storageRef.current.report(failure)
+      const conflicts = syncConflicts(failure)
+      setSyncOutcome(conflicts ? { status: 'conflicts', conflicts } : { status: 'failed', message: failureText(failure, 'The sync failed.') })
+    }
+  }, [conversationId])
+  const dismissSync = useCallback(() => setSyncOutcome(current => current?.status === 'busy' ? current : null), [])
+
   const openPullRequest = useCallback(async () => {
     if (!conversationId || !agentId) return false
     setAction({ kind: 'pull-request', error: null, busy: true })
@@ -398,6 +424,9 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     rewind,
     redo,
     openPullRequest,
+    sync,
+    syncOutcome,
+    dismissSync,
     revision,
   }
 }

@@ -5,7 +5,8 @@ import {
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
 import {
-  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
+  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, syncRequestText, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation,
+  SYNC_CONFLICTS_SHOWN, syncDisabledReason, syncOutcomeText, type ModeSwitch, type ProjectStorageView, type SyncOutcome,
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
@@ -41,6 +42,10 @@ type CodingBarProps = {
   checkStorage: () => void
   /** Puts a request to the agent into the message box (kept after any text already there) and focuses it. */
   prepareMessage: (text: string) => void
+  /** Rebases the branch onto its base on the server (POST .../coding/sync); its outcome arrives as `syncOutcome`. */
+  sync: () => Promise<void>
+  syncOutcome: SyncOutcome | null
+  dismissSync: () => void
 }
 
 /**
@@ -50,9 +55,12 @@ type CodingBarProps = {
  */
 export const CodingBar = memo(function CodingBar({
   snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, stateError, retryState, project, upstream, pullRequest, pullRequestError, pullRequestAction,
-  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage, prepareMessage,
+  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage, prepareMessage, sync, syncOutcome, dismissSync,
 }: CodingBarProps) {
   const offline = storage?.state === 'offline'
+  const [syncOpen, setSyncOpen] = useState(false)
+  const syncBusy = syncOutcome?.status === 'busy'
+  const syncBlocked = syncDisabledReason({ runActive, plan: mode.mode === 'plan', offline }, snapshot.base)
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const issuesId = useId()
@@ -84,12 +92,11 @@ export const CodingBar = memo(function CodingBar({
           ]}
           value={mode.mode}
         />
-        {/* Bringing the base branch in is the agent's work (git_sync: it resolves conflicts in a turn); the bar only writes the request. */}
-        {git && git.behind > 0 && snapshot.worktreeState !== 'removed' && <button className="ghost-button sync-request" disabled={mode.mode === 'plan'}
-          onClick={() => prepareMessage(syncRequestText(snapshot.base))} type="button"
-          title={mode.mode === 'plan' ? `Plan mode changes no files: switch to Build to bring in ${snapshot.base}.`
-            : `Writes a request in the message box: the agent brings the latest ${snapshot.base} into this branch and resolves conflicts. Nothing is sent until you send it.`}>
-          <Icon name="refresh" /><span>Sync with {snapshot.base}</span>
+        {/* The server rebases an idle, clean branch itself; conflicts change nothing and are handed to the agent (git_sync resolves them in a turn). */}
+        {git && git.behind > 0 && snapshot.worktreeState !== 'removed' && <button aria-haspopup="dialog" className="ghost-button sync-request"
+          disabled={syncBlocked !== null || syncBusy} onClick={() => setSyncOpen(true)} type="button"
+          title={syncBlocked ?? `Rebases this conversation's commits onto the latest ${snapshot.base}.`}>
+          <Icon name="refresh" /><span>{syncBusy ? 'Syncing…' : `Sync with ${snapshot.base}`}</span>
         </button>}
         <button className="ghost-button" disabled={offline} onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog"
           title={offline ? 'The plan file is on the share, which is offline.' : undefined}>
@@ -114,6 +121,22 @@ export const CodingBar = memo(function CodingBar({
         <CodingIssues diagnostics={snapshot.diagnostics} gitError={gitError} readError={readError} retryRead={retryState}
           violations={violations} />
       </div>}
+      {syncOutcome && syncOutcome.status !== 'busy' && <SyncNotice base={snapshot.base} dismiss={dismissSync} outcome={syncOutcome}
+        askAgent={() => { prepareMessage(syncRequestText(snapshot.base)); dismissSync() }} />}
+      {syncBusy && <p className="visually-hidden" role="status">Syncing with {snapshot.base}…</p>}
+      {syncOpen && <Dialog busy={syncBusy} onClose={() => setSyncOpen(false)} size="small" title={`Sync with ${snapshot.base}`}
+        description={<>Branch <code>{snapshot.branch}</code>, {git ? aheadBehindLabel(git.ahead, git.behind, snapshot.base) : `based on ${snapshot.base}`}.</>}
+        footer={<>
+          <button className="secondary-button" disabled={syncBusy} onClick={() => setSyncOpen(false)} type="button">Cancel</button>
+          <button className="primary-button" data-autofocus disabled={syncBusy} onClick={() => void sync().then(() => setSyncOpen(false))} type="button">
+            {syncBusy ? 'Syncing…' : 'Sync'}</button>
+        </>}>
+        <p>This rebases this conversation’s commits onto the latest <code>{snapshot.base}</code>, so the branch contains everything
+          that was added there since it started. A checkpoint records the result.</p>
+        <p>If a change here conflicts with <code>{snapshot.base}</code>, nothing is changed: you can then ask the agent to sync and
+          resolve the conflicts in a turn.{pullRequest?.state === 'open'
+          && ' The open pull request is force-updated (with a lease) the next time the branch is pushed.'}</p>
+      </Dialog>}
       {modeSwitch.status === 'jobs' && <div className="coding-notice attention" role="alert">
         <p>
           {modeSwitchBusyText(modeSwitch.jobs.length, modeSwitch.terminals.length).description} Plan mode makes the worktree
@@ -137,6 +160,30 @@ export const CodingBar = memo(function CodingBar({
     </section>
   )
 })
+
+/** A finished sync: what happened, the conflicted files when it stopped on them, and the hand-over to the agent. */
+function SyncNotice({ outcome, base, dismiss, askAgent }: {
+  outcome: Exclude<SyncOutcome, { status: 'busy' }>
+  base: string
+  dismiss: () => void
+  askAgent: () => void
+}) {
+  const failed = outcome.status === 'conflicts' || outcome.status === 'failed'
+  const conflicts = outcome.status === 'conflicts' ? outcome.conflicts : []
+  return <div className={`coding-notice sync-notice ${outcome.status === 'conflicts' ? 'attention' : outcome.status === 'failed' ? 'danger' : 'success'}`}
+    data-sync={outcome.status} role={failed ? 'alert' : 'status'}>
+    <p>{syncOutcomeText(outcome, base)}</p>
+    {conflicts.length > 0 && <ul aria-label="Conflicting files">
+      {conflicts.slice(0, SYNC_CONFLICTS_SHOWN).map(path => <li key={path}><code>{path}</code></li>)}
+      {conflicts.length > SYNC_CONFLICTS_SHOWN && <li>and {conflicts.length - SYNC_CONFLICTS_SHOWN} more</li>}
+    </ul>}
+    <div className="coding-notice-actions">
+      {outcome.status === 'conflicts' && <button className="primary-button" onClick={askAgent} type="button"
+        title="Writes a request in the message box: the agent syncs and resolves the conflicts. Nothing is sent until you send it.">Ask the agent to sync</button>}
+      <button className="secondary-button" onClick={dismiss} type="button">Dismiss</button>
+    </div>
+  </div>
+}
 
 /** Commits ahead of and behind the base branch: arrows on screen, the sentence for assistive technology. */
 export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: number; base: string }) {

@@ -1,4 +1,5 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
+import { ApiError } from './appApi.ts'
 import { isOneOf, isRecord, isUuid } from './jsonValues.ts'
 import {
   emptyStorageDraft, MAX_SERVER_LENGTH, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH,
@@ -686,6 +687,28 @@ export function decodeParkedMerge(value: unknown): ParkedMerge {
     || !isCount(value.filesChanged) || !isCount(value.insertions) || !isCount(value.deletions)) invalid('The merge result')
   return { status: value.status, commit: value.commit as string | null, filesChanged: value.filesChanged, insertions: value.insertions,
     deletions: value.deletions }
+}
+
+/**
+ * POST .../coding/sync (the user's "Sync with <base>"): the branch's commits were rebased onto the base branch, or it
+ * already contained it; `ahead` and `behind` are the branch's counts afterwards.
+ */
+export type SyncResult = { status: 'synced' | 'up_to_date'; ahead: number; behind: number }
+
+export function decodeSyncResult(value: unknown): SyncResult {
+  if (!isRecord(value) || !(value.status === 'synced' || value.status === 'up_to_date') || !isCount(value.ahead) || !isCount(value.behind))
+    invalid('The sync result')
+  return { status: value.status, ahead: value.ahead, behind: value.behind }
+}
+
+/**
+ * The conflicted paths of that route's `409 sync_conflicts` (the rebase was undone: branch and files are as before),
+ * or null for any other failure. At most 200 paths are sent.
+ */
+export function syncConflicts(failure: unknown): string[] | null {
+  if (!(failure instanceof ApiError) || failure.status !== 409 || failure.code !== 'sync_conflicts') return null
+  const details = failure.details
+  return isRecord(details) && isStrings(details.conflicts, 200) ? details.conflicts : []
 }
 
 export type ModeResult = { mode: CodingMode; revision: number }
@@ -1418,6 +1441,7 @@ export const codingPaths = {
   diff: (conversationId: string, base: 'base' | 'head', options: { path?: string } = {}) =>
     `/api/conversations/${segment(conversationId)}/diff?base=${base}&maxBytes=${MAX_DIFF_BYTES}`
       + (options.path === undefined ? '' : `&path=${segment(options.path)}`),
+  sync: (conversationId: string) => `/api/conversations/${segment(conversationId)}/coding/sync`,
   rewind: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind`,
   redo: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind/redo`,
   pullRequest: (conversationId: string) => `/api/conversations/${segment(conversationId)}/pull-request`,

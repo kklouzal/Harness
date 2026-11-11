@@ -356,6 +356,7 @@ public sealed class CodingProjectsPostgreSqlTests
                     (HttpMethod.Get, $"/api/projects/{project}/storage", null),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/coding", null),
                     (HttpMethod.Put, $"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }),
+                    (HttpMethod.Post, $"/api/conversations/{conversation}/coding/sync", new { }),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints", null),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/checkpoints/{unknown}/diff", null),
                     (HttpMethod.Get, $"/api/conversations/{conversation}/diff", null),
@@ -2042,6 +2043,166 @@ public sealed class CodingProjectsPostgreSqlTests
             var moved = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
             Assert.Null(moved.RenamingDefaultBranch);
             Assert.Equal("trunk", moved.DefaultBranch);
+        }
+    }
+
+    /// <summary>One of CodingProjectsPostgreSqlTests' groups: the user's own sync and milestones (checkpoints without a run).</summary>
+    public sealed class CodingProjectsCases5
+    {
+        private sealed record Rig(Harness Harness, Guid Project, Guid Conversation, CodingWorktree Worktree, string File)
+        {
+            // One committed turn of the conversation that writes `content` to its notes file.
+            internal async Task<CodingCheckpoint> TurnAsync(string content)
+            {
+                var run = await AdmitTurnAsync(Harness, Conversation, content);
+                await System.IO.File.WriteAllTextAsync(File, content + "\n", Token);
+                var turn = (await Harness.Service.CommitTurnAsync(Worktree, Harness.Owner.Id, run, Token))!;
+                await FinishRunAsync(Harness, run);
+                return turn;
+            }
+
+            // Another conversation of the project commits `path` and the default branch moves to that commit.
+            internal async Task<Guid> AdvanceMainAsync(string path, string content)
+            {
+                using var created = await Harness.Client.PostAsJsonAsync($"/api/projects/{Project}/conversations", new { title = "Elsewhere" }, Token);
+                var other = (await Json(created)).GetProperty("conversation").GetProperty("conversationId").GetGuid();
+                var worktree = Harness.Service.Worktree((await Harness.Store.GetBranchAsync(Harness.Owner.Id, other, Token))!);
+                var run = await AdmitTurnAsync(Harness, other, "Change " + path);
+                await System.IO.File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, path), content, Token);
+                var turn = (await Harness.Service.CommitTurnAsync(worktree, Harness.Owner.Id, run, Token))!;
+                await FinishRunAsync(Harness, run);
+                await GitAsync(Harness, worktree.Branch.ProjectRoot, "update-ref", "refs/heads/main", turn.CommitSha);
+                return other;
+            }
+
+            internal async Task<(HttpStatusCode Status, JsonElement Body)> PostAsync(string tail, object? body = null)
+            {
+                using var response = body is null
+                    ? await Harness.Client.PostAsync($"/api/conversations/{Conversation}/{tail}", null, Token)
+                    : await Harness.Client.PostAsJsonAsync($"/api/conversations/{Conversation}/{tail}", body, Token);
+                return (response.StatusCode, await Json(response));
+            }
+
+            internal async Task SetModeAsync(string mode)
+            {
+                using var response = await Harness.Client.PutAsJsonAsync($"/api/conversations/{Conversation}/coding/mode", new { mode }, Token);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            }
+
+            internal Task<string> HeadAsync() => Harness.Service.Engine.HeadAsync(Worktree.Root, Token);
+        }
+
+        private static async Task<Rig> RigAsync(Harness harness)
+        {
+            var agent = await CreateAgentAsync(harness.Client, "Ada");
+            var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+            var worktree = harness.Service.Worktree((await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!);
+            return new(harness, project, conversation, worktree, Path.Combine(worktree.ServerPath, "notes.txt"));
+        }
+
+        private static void AssertRefused(HttpStatusCode expected, string text, (HttpStatusCode Status, JsonElement Body) response)
+        {
+            Assert.Equal(expected, response.Status);
+            Assert.Contains(text, response.Body.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+
+        [PostgreSqlFact]
+        public async Task TheUsersSyncRebasesOntoTheBaseRecordsACheckpointWithoutARunAndUndoStepsOverIt()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-user-sync");
+            var rig = await RigAsync(harness);
+            await rig.TurnAsync("one");
+            await rig.AdvanceMainAsync("other.txt", "from main\n");
+            var main = await GitAsync(harness, rig.Worktree.Root, "rev-parse", "refs/heads/main");
+
+            // Refused while a turn is queued, in Plan mode and with uncommitted changes; each says what to do, and nothing moves.
+            var queued = await AdmitTurnAsync(harness, rig.Conversation, "two");
+            AssertRefused(HttpStatusCode.Conflict, "Cannot sync while the conversation has an active or queued turn", await rig.PostAsync("coding/sync"));
+            await File.WriteAllTextAsync(rig.File, "two\n", Token);
+            var turn2 = (await harness.Service.CommitTurnAsync(rig.Worktree, harness.Owner.Id, queued, Token))!;
+            await FinishRunAsync(harness, queued);
+            await rig.SetModeAsync("plan");
+            AssertRefused(HttpStatusCode.Conflict, "Switch to Build first", await rig.PostAsync("coding/sync"));
+            await rig.SetModeAsync("build");
+            await File.WriteAllTextAsync(rig.File, "dirty\n", Token);
+            AssertRefused(HttpStatusCode.Conflict, "Send a message so the turn commits them, then sync", await rig.PostAsync("coding/sync"));
+            await File.WriteAllTextAsync(rig.File, "two\n", Token);
+            Assert.Equal(turn2.CommitSha, await rig.HeadAsync());
+
+            // Clean: both turn commits now sit on main, main's file is in the worktree, and a sync checkpoint without a run
+            // records the new tip, which was handed to the upstream push queue.
+            var (status, synced) = await rig.PostAsync("coding/sync");
+            Assert.Equal(HttpStatusCode.OK, status);
+            Assert.Equal(("synced", 2, 0), (synced.GetProperty("status").GetString(), synced.GetProperty("ahead").GetInt32(), synced.GetProperty("behind").GetInt32()));
+            var head = await rig.HeadAsync();
+            Assert.NotEqual(turn2.CommitSha, head);
+            Assert.Equal(main, await GitAsync(harness, rig.Worktree.Root, "rev-parse", "HEAD~2"));
+            Assert.Equal("from main\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree.ServerPath, "other.txt"), Token));
+            Assert.Equal("two\n", await File.ReadAllTextAsync(rig.File, Token));
+            var checkpoint = (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+            Assert.Equal((CodingCheckpointKind.Sync, null, "Synced with main", head), (checkpoint.Kind, checkpoint.RunId, checkpoint.Label, checkpoint.CommitSha));
+            Assert.Equal(head, await harness.Store.NotifiedTipAsync(harness.Owner.Id, rig.Conversation, Token));
+            Assert.Null((await harness.Store.GetBranchAsync(harness.Owner.Id, rig.Conversation, Token))!.SyncOperation);
+            var listed = (await GetJsonAsync(harness, $"/api/conversations/{rig.Conversation}/checkpoints")).GetProperty("checkpoints")[0];
+            Assert.Equal(("sync", JsonValueKind.Null), (listed.GetProperty("kind").GetString(), listed.GetProperty("runId").ValueKind));
+
+            // Again: nothing to do, and no second checkpoint.
+            (status, synced) = await rig.PostAsync("coding/sync");
+            Assert.Equal((HttpStatusCode.OK, "up_to_date"), (status, synced.GetProperty("status").GetString()));
+            Assert.Equal(checkpoint.Id, (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!.Id);
+
+            // The sync belongs to no turn: the conversation cannot rewind to it (its files can), and after another turn
+            // /undo steps over it to the turn before.
+            AssertRefused(HttpStatusCode.BadRequest, "This sync was made outside any turn, so only its files can be restored",
+                await rig.PostAsync("rewind", new { checkpointId = checkpoint.Id, scope = "files_and_conversation" }));
+            await rig.TurnAsync("three");
+            var undo = await harness.Service.UndoAsync(harness.Owner.Id, rig.Conversation, Token);
+            Assert.Equal((turn2.Id, "files_and_conversation"), (undo.Checkpoint.Id, undo.Rewind.Scope));
+            Assert.Equal("two\n", await File.ReadAllTextAsync(rig.File, Token));
+        }
+
+        [PostgreSqlFact]
+        public async Task TheUsersSyncThatConflictsChangesNothingAndNamesTheFilesAndAMissingWorktreeIsRefused()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-user-sync-conflict");
+            var rig = await RigAsync(harness);
+            var turn = await rig.TurnAsync("one");
+            var other = await rig.AdvanceMainAsync("notes.txt", "from main\n");
+            var before = (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!;
+
+            var (status, body) = await rig.PostAsync("coding/sync");
+            Assert.Equal(HttpStatusCode.Conflict, status);
+            Assert.Equal("sync_conflicts", body.GetProperty("code").GetString());
+            Assert.Equal(["notes.txt"], body.GetProperty("conflicts").EnumerateArray().Select(item => item.GetString()));
+            Assert.Contains("nothing was changed", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Equal(turn.CommitSha, await rig.HeadAsync());
+            Assert.Equal("one\n", await File.ReadAllTextAsync(rig.File, Token));
+            Assert.Empty((await harness.Service.Engine.StatusAsync(rig.Worktree.Root, 10, Token)).Item1);
+            // No rebase is left in progress and the worktree is on its branch (the guard's only finding is this test's own move of main).
+            Assert.Equal(["main_rewritten"], (await harness.Service.CheckInvariantsAsync(rig.Worktree, Token)).Select(violation => violation.Code));
+            Assert.Null((await harness.Store.GetBranchAsync(harness.Owner.Id, rig.Conversation, Token))!.SyncOperation);
+            Assert.Equal(before.Id, (await harness.Store.LatestCheckpointAsync(harness.Owner.Id, rig.Conversation, Token))!.Id);
+            // The claim is released: the next turn is admitted.
+            await AdmitTurnAsync(harness, rig.Conversation, "Resolve it");
+
+            // A worktree that was never created is not created for a sync; a removed one is refused as everywhere.
+            async Task<(HttpStatusCode Status, JsonElement Body)> SyncInAsync(string state)
+            {
+                await using (var ownerDb = await harness.Store.ScopeAsync(harness.Owner.Id, Token))
+                await using (var set = new NpgsqlCommand("UPDATE project_branches SET worktree_state = @state WHERE conversation_id = @id;", ownerDb.Connection))
+                {
+                    set.Parameters.AddWithValue("state", state);
+                    set.Parameters.AddWithValue("id", other);
+                    await set.ExecuteNonQueryAsync(Token);
+                }
+                using var response = await harness.Client.PostAsync($"/api/conversations/{other}/coding/sync", null, Token);
+                return (response.StatusCode, await Json(response));
+            }
+            AssertRefused(HttpStatusCode.Conflict, "worktree is not created yet", await SyncInAsync("pending"));
+            var removed = await SyncInAsync("removed");
+            Assert.Equal((HttpStatusCode.Conflict, "worktree_removed"), (removed.Status, removed.Body.GetProperty("code").GetString()));
         }
     }
 }

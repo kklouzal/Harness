@@ -8,8 +8,7 @@ using System.Text.Json.Nodes;
 /// </summary>
 /// <param name="diagnostics">Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): turn
 /// activity feeds its scheduler, and the run session renders its frame and the tool's project scope.</param>
-internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger, UpstreamService? upstream = null,
-    ProjectDiagnosticsService? diagnostics = null)
+internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger, ProjectDiagnosticsService? diagnostics = null)
 {
     internal CodingService Service { get; } = service;
     internal ProjectDiagnosticsService? Diagnostics { get; } = diagnostics;
@@ -80,14 +79,8 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
             if (branch is { ConversationExists: true, WorktreeState: "present" })
             {
                 committed = await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
-                // A new tip (turn commit, milestone, sync or rewind) updates an open pull request;
-                // the upstream service only queues the push.
-                if (upstream is not null && await Service.UnnotifiedTipAsync(branch, cancellationToken) is { } moved)
-                {
-                    await upstream.UpdateAfterTurnCommitAsync(claim.OwnerUserId, branch.ProjectId, branch.ConversationId,
-                        moved.Tip, moved.Rewritten, cancellationToken);
-                    await Service.Store.SetNotifiedTipAsync(claim.OwnerUserId, branch.ConversationId, moved.Tip, cancellationToken);
-                }
+                // A new tip (turn commit, milestone, sync or rewind) updates an open pull request.
+                await Service.QueueMovedTipAsync(branch, cancellationToken);
             }
         }
         catch (Exception failure)

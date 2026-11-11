@@ -3591,6 +3591,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           openPullRequest={codingSession.openPullRequest}
           openSettings={openCodingBarSettings}
           prepareMessage={prepareCodingMessage}
+          sync={codingSession.sync}
+          syncOutcome={codingSession.syncOutcome}
+          dismissSync={codingSession.dismissSync}
           project={codingProject}
           pullRequest={codingSession.pullRequest?.value ?? null}
           pullRequestAction={codingSession.action?.kind === 'pull-request' ? codingSession.action : null}

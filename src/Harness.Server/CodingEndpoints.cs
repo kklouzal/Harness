@@ -30,6 +30,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}/storage", StorageAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/coding", CodingStateAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/coding/mode", SetModeAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/coding/sync", SyncAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints", ListCheckpointsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/checkpoints/{checkpointId:guid}/diff", CheckpointDiffAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
@@ -599,6 +600,24 @@ internal static class CodingEndpoints
         var (current, revision) = await service.SetModeAsync(identity.User.Id, conversationId, mode.Value, request.Revision,
             request.CancelRunning == true, cancellationToken);
         return Results.Ok(new { mode = CodingModes.Name(current), revision });
+    });
+
+    /// <summary>
+    /// The user's "Sync with base": <c>{ status: synced | up_to_date, ahead, behind }</c>, or <c>409 sync_conflicts</c>
+    /// with the conflicted paths (at most 200) after the rebase was undone.
+    /// </summary>
+    private static Task<IResult> SyncAsync(Guid conversationId, CodingService service, CurrentIdentity identity,
+        CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        try
+        {
+            var synced = await service.SyncWithBaseAsync(identity.User.Id, conversationId, cancellationToken);
+            return Results.Ok(new { status = synced.Status, ahead = synced.Ahead, behind = synced.Behind });
+        }
+        catch (CodingSyncConflictException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, code = "sync_conflicts", conflicts = exception.Conflicts.Take(200) });
+        }
     });
 
     internal static object? PendingRewindResponse(CodingPendingRewind? rewind) => rewind is null ? null : new
