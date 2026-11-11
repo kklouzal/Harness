@@ -36,7 +36,8 @@ const snapshot = (overrides: Record<string, unknown> = {}) => ({
   pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()],
   terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], projectDiagnosticsRevision: null, ...overrides,
 })
-const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, ...overrides })
+const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, running: false,
+  needsInput: false, ...overrides })
 const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
   checkpointId: id(103), sequence: 3, restoredFileCount: 2, createdAt: stamp, ...overrides })
 
@@ -149,6 +150,16 @@ test('conversation rows carry ahead/behind and their pull request', () => {
   assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
     { title: null, agentId: id(2), forkFromCheckpointId: null })
   assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
+})
+
+test('conversation rows say whether a turn is working and whether a question waits', () => {
+  const [idle, working, asking] = decodeCodingConversations([row(), row({ conversationId: id(11), running: true }),
+    row({ conversationId: id(12), needsInput: true })], id(1))
+  assert.deepEqual([idle?.running, idle?.needsInput], [false, false])
+  assert.deepEqual([working?.running, working?.needsInput], [true, false])
+  assert.deepEqual([asking?.running, asking?.needsInput], [false, true])
+  for (const change of [{ running: undefined }, { needsInput: undefined }, { running: 1 }, { needsInput: 'yes' }, { running: null }])
+    assert.throws(() => decodeCodingConversations([row(change)], id(1)), JSON.stringify(change))
 })
 
 test('maintenance\'s transient worktree states decode: a worktree being cleaned is present, one being removed is removed', () => {

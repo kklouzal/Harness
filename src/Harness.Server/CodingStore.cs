@@ -988,6 +988,32 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
+    /// What the project rail says of its conversations' work, for the whole list in one query: <c>Running</c> (a queued or
+    /// running run) and <c>NeedsInput</c> (a pending <c>ask_user</c> question: the <c>pending_user_questions</c> row the
+    /// attention list reads, <see cref="AttentionPages"/>). Only conversations with either are returned.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<Guid, (bool Running, bool NeedsInput)>> ListConversationActivityAsync(Guid ownerUserId,
+        Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await ScopeAsync(ownerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT b.conversation_id, work.running, question.pending
+            FROM project_branches b
+            CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = b.conversation_id
+                AND r.status IN ('queued', 'running')) AS running) work
+            CROSS JOIN LATERAL (SELECT EXISTS(SELECT 1 FROM pending_user_questions q WHERE q.conversation_id = b.conversation_id
+                AND q.owner_user_id = b.owner_user_id) AS pending) question
+            WHERE b.project_id = @project AND b.owner_user_id = @owner AND b.retired_at IS NULL AND (work.running OR question.pending);
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var activity = new Dictionary<Guid, (bool, bool)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) activity[reader.GetGuid(0)] = (reader.GetBoolean(1), reader.GetBoolean(2));
+        return activity;
+    }
+
+    /// <summary>
     /// Records that the turn commit of a channel-originated run was attempted, releasing its final
     /// channel reply (<see cref="CodingChannelReplies"/>). Runs from other surfaces need no record.
     /// </summary>

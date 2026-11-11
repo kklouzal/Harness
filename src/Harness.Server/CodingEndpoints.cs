@@ -375,7 +375,8 @@ internal static class CodingEndpoints
 
     /// <summary>
     /// The live conversations with each branch's ahead/behind against the default branch (null while
-    /// its branch does not exist: worktree pending, archived, or git unavailable) and its pull request.
+    /// its branch does not exist: worktree pending, archived, or git unavailable), its pull request, and
+    /// whether it is working (<c>running</c>) or waits for an answer (<c>needsInput</c>).
     /// </summary>
     private static async Task<IResult> ListConversationsAsync(Guid projectId, CodingService service, UpstreamService upstream,
         CurrentIdentity identity, ILogger<CodingService> logger, CancellationToken cancellationToken)
@@ -401,9 +402,11 @@ internal static class CodingEndpoints
             }
         }
         var pulls = await upstream.ListPullRequestSummariesAsync(identity.User.Id, projectId, cancellationToken);
+        var activity = await service.Store.ListConversationActivityAsync(identity.User.Id, projectId, cancellationToken);
         return Results.Ok(branches.Select(branch =>
         {
             var known = counts.TryGetValue($"refs/heads/{branch.BranchName}", out var count);
+            activity.TryGetValue(branch.ConversationId, out var work);
             // ToResponse's fields plus the rail's branch details.
             return new
             {
@@ -424,7 +427,9 @@ internal static class CodingEndpoints
                 ahead = known ? count.Ahead : (int?)null,
                 behind = known ? count.Behind : (int?)null,
                 pullRequest = pulls.TryGetValue(branch.ConversationId, out var pull)
-                    ? new { number = pull.Number, state = pull.State, url = pull.Url } : null
+                    ? new { number = pull.Number, state = pull.State, url = pull.Url } : null,
+                running = work.Running,
+                needsInput = work.NeedsInput
             };
         }));
     }

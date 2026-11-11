@@ -84,6 +84,8 @@ function fixture() {
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
     // Branch details the list reports per row (GET /api/projects/{id}/conversations); merged branches are archived.
     counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
+    /** Conversation -> what the list reports of its work: `running` (a queued or running turn), `needsInput` (a pending question). */
+    activity: {},
     rewinds: {},
     buildRequests: {},
     /** Project list reads fail (503) while set. */
@@ -189,6 +191,7 @@ const location = (state, value) => {
 
 const listRow = (state, item) => ({ ...item, ahead: state.counts[item.conversationId]?.ahead ?? null,
   behind: state.counts[item.conversationId]?.behind ?? null,
+  running: state.activity[item.conversationId]?.running ?? false, needsInput: state.activity[item.conversationId]?.needsInput ?? false,
   pullRequest: state.pullRequests[item.conversationId]?.number ? { number: state.pullRequests[item.conversationId].number,
     state: state.pullRequests[item.conversationId].state, url: state.pullRequests[item.conversationId].url } : null })
 
@@ -1021,6 +1024,43 @@ try {
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
     })
     await check('needs input: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 1d. Rail rows say which conversations are working or wait for an answer; the selected row follows its live state.
+  sections.add(async () => {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: (value) => {
+      // The list still says c1 is working (a stale read); c2's question waits; c3 is idle.
+      value.activity = { [c1]: { running: true, needsInput: false }, [c2]: { running: false, needsInput: true } }
+    } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const row = (title) => rail.locator('.coding-row', { hasText: title })
+    const listReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/conversations` && r.method === 'GET').length
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await check('rail rows show Needs input and Working from the list; the selected row shows its live state instead', async () => {
+      await row('Explore the parser').getByText('Needs input', { exact: true }).waitFor()
+      assert.equal(await row('Explore the parser').getByText('Working', { exact: true }).count(), 0)
+      assert.equal(await row('Old spike').locator('.tone-badge').count(), 1, 'an idle row has only its status')
+      // The selected conversation has no active run in its transcript, whatever the list read said.
+      assert.equal(await row('Add the coding UI').getByText('Working', { exact: true }).count(), 0)
+      await shot('desktop-rail-activity')
+    })
+    await check('a turn starting in the selected conversation shows Working on its row and re-reads the list once', async () => {
+      const before = listReads()
+      state.transcripts[c1] = { messages: [{ id: uuid(800), conversationId: c1, runId: null, runSequence: null, role: 'user',
+        content: 'Build the Coding mode UI.', createdAt: stamp(2) }], toolExecutions: [],
+      runs: [{ id: runA, ownerUserId: 'fixture-user', conversationId: c1, status: 'running', createdAt: stamp(10), startedAt: stamp(10),
+        completedAt: null, error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+        cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+        providerReasoningEffort: null }] }
+      await emitState(c1, agentA)
+      await row('Add the coding UI').getByText('Working', { exact: true }).waitFor()
+      for (let attempt = 0; attempt < 50 && listReads() === before; attempt++) await page.waitForTimeout(50)
+      await page.waitForTimeout(300)
+      assert.equal(listReads(), before + 1, 'the run start re-reads the project rows once, with no polling')
+    })
+    await check('rail activity: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   })
 

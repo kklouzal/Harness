@@ -1356,6 +1356,41 @@ public sealed class CodingProjectsPostgreSqlTests
             Assert.Equal(JsonValueKind.Null, (await Json(renamedOrdinary)).GetProperty("projectId").ValueKind);
         }
 
+        // The rail's Working and Needs input: a queued or running run, and a pending ask_user question as the attention list has it.
+        [PostgreSqlFact]
+        public async Task ConversationListSaysWhichConversationsAreWorkingAndWhichWaitForAnAnswer()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-activity");
+            var agent = await CreateAgentAsync(harness.Client);
+            var (project, asking) = await ProjectWithConversationAsync(harness, agent);
+            Guid working;
+            using (var second = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Working" }, Token))
+                working = (await Json(second)).GetProperty("conversation").GetProperty("conversationId").GetGuid();
+            async Task<(bool Running, bool NeedsInput)[]> ActivityAsync()
+            {
+                var rows = (await GetJsonAsync(harness, $"/api/projects/{project}/conversations")).EnumerateArray().ToArray();
+                return [.. new[] { working, asking }.Select(id => Assert.Single(rows, row => row.GetProperty("conversationId").GetGuid() == id))
+                    .Select(row => (row.GetProperty("running").GetBoolean(), row.GetProperty("needsInput").GetBoolean()))];
+            }
+            Assert.Equal(new[] { (false, false), (false, false) }, await ActivityAsync());
+
+            var run = await AdmitTurnAsync(harness, working, "Write the parser");
+            // The question's own run has ended: a waiting conversation is not also working.
+            await InsertPendingQuestionAsync(harness, agent, asking, "{\"question\":\"Which parser?\"}");
+            Assert.Equal(new[] { (true, false), (false, true) }, await ActivityAsync());
+
+            await FinishRunAsync(harness, run);
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var answered = new NpgsqlCommand("DELETE FROM pending_user_questions WHERE conversation_id = @conversation", connection);
+                answered.Parameters.AddWithValue("conversation", asking);
+                Assert.Equal(1, await answered.ExecuteNonQueryAsync(Token));
+            }
+            Assert.Equal(new[] { (false, false), (false, false) }, await ActivityAsync());
+        }
+
         [PostgreSqlFact]
         public async Task ConversationListCountsMovedBranchesOnlyTurnDiffsMatchTheirStatsAndPendingRewindsAreNamed()
         {

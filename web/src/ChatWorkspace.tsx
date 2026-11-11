@@ -3105,10 +3105,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       { value: 'coding', label: <><Icon name="code" />Coding</>, title: 'Projects: each conversation works on its own git branch' },
     ]} value={chatMode} />
   </div>, [chatMode, switchChatMode])
+  // The selected row's working and needs-input state: the transcript's runs and the attention read, as booleans so
+  // the memoized rail re-renders only when one flips.
+  const codingRunning = activeRun !== null
+  const codingNeedsInput = pendingQuestionExecutionId !== null
   const codingRailSelected = useMemo(() => selectedCoding && codingSession.mode ? {
     snapshot: selectedCoding, mode: codingSession.mode.mode, state: codingSession.state?.value ?? null,
-    pullRequest: codingSession.pullRequest?.value ?? null,
-  } : null, [codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
+    pullRequest: codingSession.pullRequest?.value ?? null, running: codingRunning, needsInput: codingNeedsInput,
+  } : null, [codingNeedsInput, codingRunning, codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
   const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
     conversationId={selectedConversation.id}
     conversationDeletionAllowed={conversationDeletionAllowed}

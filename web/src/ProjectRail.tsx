@@ -14,7 +14,13 @@ type ProjectRailProps = {
   coding: CodingProjects
   selectedConversationId: string | null
   /** Live state of the selected coding conversation, which its rail row shows instead of a read. */
-  selected: { snapshot: CodingSnapshot; mode: CodingMode; state: CodingState | null; pullRequest: PullRequest | null } | null
+  selected: {
+    snapshot: CodingSnapshot; mode: CodingMode; state: CodingState | null; pullRequest: PullRequest | null
+    /** A turn of it is queued or running. */
+    running: boolean
+    /** A question of the agent waits for the user's answer. */
+    needsInput: boolean
+  } | null
   openConversation: (conversation: CodingConversation) => void
   createProject: () => void
   openSettings: (project: CodingProject) => void
@@ -28,8 +34,8 @@ type ProjectRailProps = {
 
 /**
  * Coding mode's rail: projects, each expandable into its coding conversations with branch,
- * status, mode, ahead/behind and pull-request badges. Memoized like ConversationRail so
- * transcript streaming does not re-render it.
+ * status, mode, working and needs-input state, ahead/behind and pull-request badges. Memoized
+ * like ConversationRail so transcript streaming does not re-render it.
  */
 export const ProjectRail = memo(function ProjectRail({
   modeSwitch, agents, coding, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
@@ -59,9 +65,11 @@ export const ProjectRail = memo(function ProjectRail({
     }
   }, [checkStorage, conversations, expanded, items, reloadConversations, reloadUpstream, storage, upstreams])
   // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
-  // rewinds, and the default branch commit (a fast-forward of main changes every row's counts).
+  // rewinds, and the default branch commit (a fast-forward of main changes every row's counts);
+  // and its turns and questions, so the list's working and needs-input state is current when
+  // another conversation is selected.
   const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
-    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? ''].join('|') : null
+    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? '', selected.running, selected.needsInput].join('|') : null
   const followed = useRef<{ projectId: string; key: string } | null>(null)
   useEffect(() => {
     if (!selectedProjectId || selectedKey === null) return
@@ -174,12 +182,16 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
   const pullRequest = live?.pullRequest ?? conversation.pullRequest
   const status = branchStatusPresentation(conversation.status, pullRequest)
   const mode = live ? live.mode : conversation.mode
+  const running = live ? live.running : conversation.running
+  const needsInput = live ? live.needsInput : conversation.needsInput
   return (
     <button aria-current={selected ? 'true' : undefined} className={`${workspaceClasses.row} coding-row`} onClick={open} type="button">
       <strong>{conversation.title ?? 'Untitled conversation'}</strong>
       <small className="coding-row-branch"><code>{conversation.branchName}</code>{agentName && <> · {agentName}</>}</small>
       <span className="coding-row-badges">
         <span className={`tone-badge tone-${status.tone}`}>{status.label}</span>
+        {needsInput && <span className="tone-badge tone-warning" title="The agent asked a question and waits for your answer">Needs input</span>}
+        {running && <span className="tone-badge tone-info" title="A turn is queued or running">Working</span>}
         {mode === 'plan' && <span className="tone-badge mode-badge" data-mode="plan">Plan</span>}
         {conversation.worktree.state === 'pending' && <span className="tone-badge tone-warning">Worktree pending</span>}
         {ahead && <AheadBehind ahead={ahead.ahead} base={base} behind={ahead.behind} />}

@@ -358,6 +358,10 @@ export type CodingConversationRow = CodingConversation & {
   ahead: number | null
   behind: number | null
   pullRequest: PullRequestSummary | null
+  /** A turn of the conversation is queued or running. */
+  running: boolean
+  /** A question of the agent (`ask_user`) waits for the user's answer: the Chat rail's "Needs input". */
+  needsInput: boolean
 }
 
 const pullRequestUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/
@@ -366,7 +370,8 @@ function decodeCodingConversationRow(value: unknown, projectId: string): CodingC
   const label = 'The conversation list'
   const conversation = decodeCodingConversation(value, projectId)
   if (!isRecord(value) || (value.ahead === null) !== (value.behind === null)
-    || !(value.ahead === null || isCount(value.ahead)) || !(value.behind === null || isCount(value.behind))) invalid(label)
+    || !(value.ahead === null || isCount(value.ahead)) || !(value.behind === null || isCount(value.behind))
+    || typeof value.running !== 'boolean' || typeof value.needsInput !== 'boolean') invalid(label)
   let pullRequest: PullRequestSummary | null = null
   if (value.pullRequest !== null) {
     const raw = value.pullRequest
@@ -375,7 +380,8 @@ function decodeCodingConversationRow(value: unknown, projectId: string): CodingC
       invalid(label)
     pullRequest = { number: raw.number as number, state: raw.state, url: raw.url }
   }
-  return { ...conversation, ahead: value.ahead as number | null, behind: value.behind as number | null, pullRequest }
+  return { ...conversation, ahead: value.ahead as number | null, behind: value.behind as number | null, pullRequest,
+    running: value.running, needsInput: value.needsInput }
 }
 
 export const decodeCodingConversations = (value: unknown, projectId: string): CodingConversationRow[] =>
