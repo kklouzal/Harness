@@ -815,10 +815,10 @@ function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
               <small>Incoming channel messages as they arrived; each message also stays in its conversation.</small>
               {due(storageStatus.eligibleChannelPayloadCount, 'due for removal')}
             </div>
-            <div>
+            {storageStatus.databaseBytes !== null && <div>
               <dt>Database</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd>
               <small>The whole server, every account.</small>
-            </div>
+            </div>}
           </dl>
           <p className="storage-policy-note">Learned skills follow their own rule: one nobody has used for {storageStatus.minimumAgeDays} days is removed, and the Skill Library shows each skill’s date. Database backups and volume snapshots are not managed here.</p>
         </>}

@@ -188,6 +188,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (SELECT count(*) FROM skill_learning_scopes cursor JOIN execution_scopes s ON s.id=cursor.scope_id
                     JOIN conversations c ON c.id=s.conversation_id
                     WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent)
+                      -- As the selection: nothing waits to be read while the owner's mode is Disabled.
+                      AND EXISTS(SELECT 1 FROM user_skill_settings settings WHERE settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled')
                       AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
                       AND {UnreadEvidenceSql("cursor", "s")}) FROM calls;
             """, connection);

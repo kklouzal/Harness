@@ -3,7 +3,8 @@ using Npgsql;
 internal sealed record StorageGovernanceStatus(
     int MinimumAgeDays,
     DateTime EligibleBefore,
-    long DatabaseBytes,
+    // The whole database, every account: Administrators only (null for a User).
+    long? DatabaseBytes,
     long MessageCount,
     long MessageBytes,
     long AttachedFileCount,
@@ -25,7 +26,16 @@ internal sealed record StorageGovernanceStatus(
     bool CanonicalHistoryAutomaticDeletion,
     long PendingManagedCopyRetirements,
     long BlockedManagedCopyRetirements,
-    StorageHousekeepingStatus Housekeeping);
+    // The storage worker's last pass over every account: Administrators only (null for a User).
+    StorageHousekeepingStatus? Housekeeping)
+{
+    /// <summary>
+    /// What an account of this role may see. Every count but two is the account's own. The database size and the
+    /// housekeeping pass (items removed and failed steps across all accounts) are instance-wide.
+    /// </summary>
+    internal StorageGovernanceStatus VisibleTo(string role) =>
+        role == AccountRoles.Administrator ? this : this with { DatabaseBytes = null, Housekeeping = null };
+}
 
 /// <summary>
 /// The storage worker's schedule and its last finished pass in this server process (all accounts; nothing is
@@ -745,5 +755,5 @@ internal static class StorageGovernanceEndpoints
             StorageGovernanceStore store,
             CurrentIdentity identity,
             CancellationToken cancellationToken) =>
-            Results.Ok(await store.GetStatusAsync(identity.User.Id, cancellationToken)));
+            Results.Ok((await store.GetStatusAsync(identity.User.Id, cancellationToken)).VisibleTo(identity.User.Role)));
 }

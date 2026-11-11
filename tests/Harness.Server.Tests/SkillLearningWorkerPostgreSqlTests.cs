@@ -732,6 +732,11 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 await later.ExecuteNonQueryAsync(ct);
             }
             Assert.Equal(1, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
+            // Disabled, the worker visits nothing, so nothing is waiting to be read; Shadow again, it waits again.
+            await catalog.SetModeAsync(owner.Id, SkillMode.Disabled, ct);
+            Assert.Equal(0, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            Assert.Equal(1, (await store.GetStatusAsync(owner.Id, agent, ct)).Waiting);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

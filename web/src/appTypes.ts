@@ -114,7 +114,8 @@ export type HttpsTrustStatus = {
 export type StorageGovernanceStatus = {
   minimumAgeDays: number
   eligibleBefore: string
-  databaseBytes: number
+  /** The whole database, every account: null unless the reader is an Administrator. */
+  databaseBytes: number | null
   messageCount: number
   messageBytes: number
   attachedFileCount: number
@@ -137,7 +138,8 @@ export type StorageGovernanceStatus = {
   pendingManagedCopyRetirements?: number
   blockedManagedCopyRetirements?: number
   /** The cleanup worker's schedule and last finished pass since the server started; absent from an older server. */
-  housekeeping?: StorageHousekeeping
+  /** The last housekeeping pass over every account: null unless the reader is an Administrator. */
+  housekeeping?: StorageHousekeeping | null
 }
 
 export type StorageHousekeeping = {

@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Npgsql;
 using Xunit;
 
@@ -49,6 +50,22 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.True(binding.GetProperty("activeMemory").GetBoolean());
                 Assert.Equal("on", binding.GetProperty("activeMemorySummarize").GetString());
+                // The agent's report counts the binding while it is enabled: a disabled binding receives no message.
+                async Task<int> BindingsEnabledAsync() => (await fixture.Client.GetFromJsonAsync<JsonElement>(
+                    $"/api/agents/{agent}/active-memory")).GetProperty("bindingsEnabled").GetInt32();
+                async Task SetEnabledAsync(bool enabled)
+                {
+                    await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+                    await connection.OpenAsync();
+                    await using var command = new NpgsqlCommand("UPDATE channel_bindings SET enabled=@enabled WHERE id=@id", connection);
+                    command.Parameters.AddWithValue("enabled", enabled);
+                    command.Parameters.AddWithValue("id", binding.GetProperty("id").GetGuid());
+                    Assert.Equal(1, await command.ExecuteNonQueryAsync());
+                }
+                Assert.Equal(1, await BindingsEnabledAsync());
+                await SetEnabledAsync(false);
+                Assert.Equal(0, await BindingsEnabledAsync());
+                await SetEnabledAsync(true);
                 body["activeMemorySummarize"] = "sometimes";
                 body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
                 using (var invalid = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
@@ -68,6 +85,16 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 binding = await fixture.SaveAsync(binding, body);
                 Assert.True(binding.GetProperty("multiUser").GetBoolean());
                 Assert.False(binding.GetProperty("activeMemory").GetBoolean());
+                // The stored binding is multi-user now: asking for active memory alone (no multiUser field) is refused with
+                // the reason, not answered 200 and left off.
+                body = fixture.Binding("memory-main");
+                body["activeMemory"] = true;
+                body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
+                using (var stored = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{binding.GetProperty("id").GetGuid()}", body))
+                {
+                    Assert.Equal(HttpStatusCode.BadRequest, stored.StatusCode);
+                    Assert.Contains("multi-user binding unless it allows memory lookups", await stored.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                }
 
                 // The database refuses it too, whatever the writer.
                 await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!))
@@ -95,6 +122,11 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 using var noSearch = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{tools.GetProperty("id").GetGuid()}", body);
                 Assert.Equal(HttpStatusCode.BadRequest, noSearch.StatusCode);
                 Assert.Contains("memory_search", await noSearch.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+                // The same when the request leaves the stored tool switches alone.
+                body.Remove("disabledTools");
+                using var storedTools = await fixture.Client.PutAsJsonAsync($"/api/channel-bindings/{tools.GetProperty("id").GetGuid()}", body);
+                Assert.Equal(HttpStatusCode.BadRequest, storedTools.StatusCode);
+                Assert.Contains("memory_search", await storedTools.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             });
         }
     }
