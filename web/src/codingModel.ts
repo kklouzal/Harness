@@ -292,6 +292,8 @@ export function modeSwitchBusyText(jobs: number, terminals: number): { descripti
 /** The pending-rewind banner, from the server's record of the rewind (so it survives reloads). */
 export function rewindSummary(rewind: PendingRewindView): string {
   const files = `${rewind.restoredFileCount} ${rewind.restoredFileCount === 1 ? 'file' : 'files'} restored`
+  if (!rewind.redoable)
+    return `Files and conversation rewound to checkpoint #${rewind.sequence} (${files}). The later messages are hidden when you send your next message. Redo is no longer possible: the branch moved on with your sync or milestone.`
   return rewind.scope === 'files_and_conversation'
     ? `Files and conversation rewound to checkpoint #${rewind.sequence} (${files}). The later messages are hidden when you send your next message; until then you can redo.`
     : `Files rewound to checkpoint #${rewind.sequence} (${files}). The transcript is kept, and the agent is told the files changed.`

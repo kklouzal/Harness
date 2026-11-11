@@ -3,11 +3,12 @@ import { viewRouteHash } from './viewRoute.ts'
 
 // A panel of the Account view, opened from elsewhere: MCP servers from where a per-account server says it needs the
 // account's own sign-in (the conversation's MCP panel, Settings → MCP servers), Providers from Chat's first-run hint
-// (choose a provider, or sign in to Codex or Claude Code). The view changes through its hash route, as Back and Forward
+// (choose a provider, or sign in to Codex or Claude Code), and Rules from a coding project's settings for an account
+// without Settings. The view changes through its hash route, as Back and Forward
 // do; the panel is asked for here, once, and taken by the Account view when it is shown.
 
 /** The Account panels another view links to. */
-export type LinkedAccountPanel = 'mcp' | 'providers'
+export type LinkedAccountPanel = 'mcp' | 'providers' | 'rules'
 
 const REQUEST = 'harness:account-panel'
 let requested: LinkedAccountPanel | null = null

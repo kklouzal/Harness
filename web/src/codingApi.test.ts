@@ -41,7 +41,7 @@ const snapshot = (overrides: Record<string, unknown> = {}) => ({
 const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, running: false,
   needsInput: false, ...overrides })
 const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
-  checkpointId: id(103), sequence: 3, restoredFileCount: 2, createdAt: stamp, ...overrides })
+  checkpointId: id(103), sequence: 3, restoredFileCount: 2, createdAt: stamp, redoable: true, ...overrides })
 
 test('projects decode with their invariants', () => {
   assert.equal(decodeProjects([project(), project({ id: id(3), state: 'creating', mainCommit: null })]).length, 2)
@@ -185,7 +185,7 @@ test('the snapshot coding section is strict and bounded', () => {
     { worktreeState: 'deleted' }, { branch: 'main' }, { terminals: undefined }, { terminals: [{ id: 'x', mode: 'build', createdAt: stamp, cleanupError: null }] },
     { terminals: [1, 2, 3].map(n => ({ id: id(400 + n), mode: 'build', createdAt: stamp, cleanupError: null })) },
     { terminals: [{ id: id(400), mode: 'review', createdAt: stamp, cleanupError: null }] }, { mainCommit: 'main' },
-    { pendingRewind: pendingRewind({ scope: 'all' }) }, { pendingRewind: pendingRewind({ sequence: 0 }) }, { buildRequested: { questionId: 'q' } },
+    { pendingRewind: pendingRewind({ scope: 'all' }) }, { pendingRewind: pendingRewind({ sequence: 0 }) }, { pendingRewind: pendingRewind({ redoable: undefined }) }, { buildRequested: { questionId: 'q' } },
     { redoAvailable: true, pendingRewind: undefined }, { projectDiagnosticsRevision: undefined }, { projectDiagnosticsRevision: 0 },
     { projectDiagnosticsRevision: 1.5 }, { projectDiagnosticsRevision: '3' }, { projectDiagnosticsRevision: 2 ** 53 }])
     assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))

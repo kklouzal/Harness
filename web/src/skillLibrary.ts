@@ -165,7 +165,7 @@ const miningStageLabels: Record<string, string> = { discovery: 'finding routines
 export function describeMiningFailure(code: string): { summary: string; stage: string | null } | null {
   // The bare code is recorded when no enabled provider with the needed capabilities is selected.
   if (code.trim() === 'provider_unavailable')
-    return { summary: 'No usable skill-learning provider is selected. Choose one in Settings → Connections, then retry.', stage: null }
+    return { summary: 'No usable skill-learning provider is selected. An Administrator chooses one in Settings → Connections; then retry.', stage: null }
   const summary = miningFailureSummaries[code.split(/[:;]/, 1)[0]!.trim()]
   if (!summary) return null
   const stage = /(?:^|;)\s*stage=([a-z_]+)/.exec(code)?.[1] ?? null

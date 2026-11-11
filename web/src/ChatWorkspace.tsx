@@ -4003,8 +4003,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {selectedCoding && codingSession.pendingRewind && <div className="coding-notice info rewind-notice" role="status">
           <Icon name="rewind" />
           <p>{rewindSummary(codingSession.pendingRewind)}</p>
-          <button className="secondary-button" disabled={codingSession.action?.busy} onClick={() => void codingSession.redo()} type="button">
-            <Icon name="redo" />Redo</button>
+          {codingSession.pendingRewind.redoable && <button className="secondary-button" disabled={codingSession.action?.busy} onClick={() => void codingSession.redo()} type="button">
+            <Icon name="redo" />Redo</button>}
         </div>}
         {selectedCoding && codingSession.action?.kind === 'redo' && codingSession.action.error && <p className="coding-notice danger rewind-notice" role="alert">
           {codingSession.action.error}</p>}

@@ -640,7 +640,8 @@ internal static class CodingEndpoints
         checkpointId = rewind.CheckpointId,
         sequence = rewind.Sequence,
         restoredFileCount = rewind.RestoredFileCount,
-        createdAt = rewind.CreatedAt
+        createdAt = rewind.CreatedAt,
+        redoable = rewind.Redoable
     };
 
     /// <summary>The Plan-mode question that asks to switch to Build (<c>ask_user</c> intent), by tool execution ID.</summary>

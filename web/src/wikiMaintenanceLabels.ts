@@ -39,6 +39,6 @@ const providerFailures: ReadonlySet<string> = new Set(['provider_timeout', 'prov
 /** What the owner can check for a stored failure category; null when the category is not about the provider. */
 export function maintenanceFailureAdvice(category: string): string | null {
   return providerFailures.has(category)
-    ? 'Check in Settings that a memory curator provider is set, enabled and answering.'
+    ? 'An Administrator can check in Settings → Connections that a memory curator provider is set, enabled and answering.'
     : null
 }

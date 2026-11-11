@@ -444,9 +444,12 @@ internal sealed record CodingRewind(
     int? VisibleThroughRunSequence, string SafetyRef, string SafetyCommit, string PreviousTip, string? ResetTip,
     int RestoredPaths, string State, DateTime CreatedAt);
 
-/// <summary>The redoable user rewind as the UI names it (API <c>pendingRewind</c>).</summary>
+/// <summary>
+/// The open user rewind as the UI names it (API <c>pendingRewind</c>). <see cref="Redoable"/> is false for a
+/// files-and-conversation rewind whose redo the user's own sync or milestone ended; it still applies at the next message.
+/// </summary>
 internal sealed record CodingPendingRewind(Guid RewindId, string Scope, Guid CheckpointId, int Sequence, int RestoredFileCount,
-    DateTime CreatedAt);
+    DateTime CreatedAt, bool Redoable);
 
 internal sealed record CodingDiagnostic(
     Guid Id, Guid ProjectId, Guid? ConversationId, Guid? RunId, string Kind, string Code, string Message,
@@ -1631,10 +1634,20 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return rewind;
     }
 
-    private const string RedoableSql = """
+    private const string OpenUserRewindSql = """
         w.conversation_id = @conversation AND w.origin = 'user' AND w.state IN ('pending', 'restored')
         AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = w.conversation_id AND r.created_at > w.created_at)
         """;
+
+    // The user's own sync or milestone after the rewind moved the branch on from it: a redo would drop that commit (the
+    // tip is no longer the one the rewind left), so it ends the redo as a turn does. A files-and-conversation rewind is
+    // still applied at the next admission.
+    private const string MovedOnSql = """
+        EXISTS(SELECT 1 FROM coding_checkpoints moved WHERE moved.conversation_id = w.conversation_id AND moved.run_id IS NULL
+            AND moved.kind IN ('sync', 'milestone') AND moved.created_at > w.created_at)
+        """;
+
+    private const string RedoableSql = $"{OpenUserRewindSql} AND NOT {MovedOnSql}";
 
     /// <summary>
     /// The newest user rewind that can still be redone: pending, or a files-only restore with no
@@ -1653,30 +1666,32 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await reader.ReadAsync(cancellationToken) ? ReadRewind(reader, 0) : null;
     }
 
-    /// <summary>
-    /// The redoable user rewind (as <see cref="RedoableRewindAsync"/>) with its checkpoint's sequence,
-    /// for the API and the conversation state stream: what the pending-rewind banner names.
-    /// </summary>
-    /// <summary>The rewind a redo would return now, read in its own scope (for a command's reply).</summary>
+    /// <summary>The rewind the banner names now, read in its own scope (for a command's reply).</summary>
     internal async Task<CodingPendingRewind?> PendingRewindAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var ownerDb = await BeginAsync(ownerUserId, cancellationToken);
         return await PendingRewindAsync(ownerDb.Connection, ownerDb.Transaction, conversationId, cancellationToken);
     }
 
+    /// <summary>
+    /// For the API and the conversation state stream, what the pending-rewind banner names: the redoable user rewind (as
+    /// <see cref="RedoableRewindAsync"/>) with its checkpoint's sequence, or else a files-and-conversation rewind still
+    /// waiting for the next admission after the user's sync or milestone ended its redo (not redoable).
+    /// </summary>
     internal static async Task<CodingPendingRewind?> PendingRewindAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT w.id, w.scope, w.checkpoint_id, k.sequence, w.restored_paths, w.created_at
+            SELECT w.id, w.scope, w.checkpoint_id, k.sequence, w.restored_paths, w.created_at, NOT {MovedOnSql}
             FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
-            WHERE {RedoableSql}
+            WHERE {OpenUserRewindSql} AND (w.state = 'pending' OR NOT {MovedOnSql})
             ORDER BY w.created_at DESC LIMIT 1;
             """, connection, transaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetDateTime(5))
+            ? new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetDateTime(5),
+                reader.GetBoolean(6))
             : null;
     }
 

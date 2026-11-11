@@ -110,8 +110,12 @@ test('the Plan refusal names what still has write access and how it stops', () =
 
 test('the pending-rewind banner names the checkpoint and scope from the server record', () => {
   const rewind: PendingRewindView = { rewindId: id(1), scope: 'files_and_conversation', checkpointId: id(4), sequence: 4,
-    restoredFileCount: 2, createdAt: '2026-10-26T10:00:00Z' }
-  assert.match(rewindSummary(rewind), /Files and conversation rewound to checkpoint #4 \(2 files restored\).*hidden when you send your next message/)
+    restoredFileCount: 2, createdAt: '2026-10-26T10:00:00Z', redoable: true }
+  assert.match(rewindSummary(rewind), /Files and conversation rewound to checkpoint #4 \(2 files restored\).*hidden when you send your next message; until then you can redo/)
+  // The user's own sync or milestone after it ended the redo; the transcript part still waits for the next message.
+  const moved = rewindSummary({ ...rewind, redoable: false })
+  assert.match(moved, /hidden when you send your next message\. Redo is no longer possible/)
+  assert.doesNotMatch(moved, /you can redo/)
   assert.match(rewindSummary({ ...rewind, scope: 'files', restoredFileCount: 1 }), /^Files rewound to checkpoint #4 \(1 file restored\).*transcript is kept/)
 })
 

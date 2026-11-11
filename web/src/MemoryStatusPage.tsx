@@ -233,7 +233,7 @@ export function MemoryStatusPage({ agent, status, unavailable, refresh, request,
         {progress?.throughputWarning && <p className="memory-status-notice" role="status">
           The Wiki is changing faster than consolidation checks it ({progress.wikiChangesLastSevenDays.toLocaleString()} pages changed and {progress.pagesReviewedLastSevenDays.toLocaleString()} checked in the last 7 days). Checking everything takes at least {plural(progress.estimatedCatchUpDays, 'more night')} at the nightly limit; pages stay usable meanwhile.
         </p>}
-        {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider did not answer during the latest run, so related pages were found by wording only. The next night’s run tries it again; if this repeats, check the embedding provider in Settings.</p>}
+        {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider did not answer during the latest run, so related pages were found by wording only. The next night’s run tries it again; if this repeats, an Administrator should check the embedding provider in Settings → Connections.</p>}
         <details className="memory-status-details">
           <summary>Details</summary>
           {progress && <p>Wiki revision {progress.currentRevision.toLocaleString()}, consolidated through {progress.lastConsolidatedRevision.toLocaleString()} · {progress.dirtyIndexPages.toLocaleString()} pages to re-index · {progress.embeddedPages.toLocaleString()} embedded{progress.lastFullSweepAt ? ` · every page last checked by ${formatDateTime(progress.lastFullSweepAt)}` : ''} · unchanged pages are rechecked every {status.consolidationAssuranceDays} days.</p>}

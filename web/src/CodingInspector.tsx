@@ -26,7 +26,7 @@ import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
 import { ExecutionQuarantineNotice, TerminalPane } from './CodingTerminals.tsx'
-import { formatDateTime } from './dateTime.ts'
+import { formatDateTime, formatTime } from './dateTime.ts'
 
 export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
 
@@ -514,9 +514,9 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
   return <div className="coding-pane-content">
     {pendingRewind && <div className="coding-notice info" role="status">
       <p>{rewindSummary(pendingRewind)}</p>
-      <div className="coding-notice-actions">
+      {pendingRewind.redoable && <div className="coding-notice-actions">
         <button className="secondary-button" disabled={rewindAction?.busy || blocked} onClick={redo} type="button"><Icon name="redo" />Redo</button>
-      </div>
+      </div>}
     </div>}
     {rewindAction?.error && rewindAction.kind === 'redo' && <p className="coding-notice danger compact" role="alert">{rewindAction.error}</p>}
     {(violations.length > 0 || history.length > 0) && <CodingIssues diagnostics={history} gitError={null} violations={violations} />}
@@ -640,7 +640,8 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
       <span aria-hidden="true" className={`checkpoint-dot small ${kindTone[checkpoint.kind]}`} />
       <span className="checkpoint-row-copy">
         <strong>{label} <span className="checkpoint-sequence">#{checkpoint.sequence}</span></strong>
-        <small><time dateTime={checkpoint.createdAt}>{new Date(checkpoint.createdAt).toLocaleTimeString()}</time> · {changeSummary(checkpoint)}
+        {/* A lone entry (the branch start, the user's milestone or sync) has no group header to carry its date. */}
+        <small><time dateTime={checkpoint.createdAt}>{title ? formatDateTime(checkpoint.createdAt) : formatTime(checkpoint.createdAt)}</time> · {changeSummary(checkpoint)}
           {!checkpoint.available && ' · pruned'}</small>
       </span>
       <Icon className="checkpoint-chevron" name="chevronDown" />

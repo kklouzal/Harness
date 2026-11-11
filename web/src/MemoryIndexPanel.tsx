@@ -108,7 +108,7 @@ export function MemoryIndexPanel({ agentId, request, onSettled, openConversation
       {visible.quarantined === 0
         ? <p className="muted">{visible.pending + visible.running + visible.retrying === 0 ? 'Everything is indexed.' : 'Indexing continues in the background; a temporary failure is retried up to ' + visible.maxAttempts + ' times.'}</p>
         : <>
-          <p>{visible.quarantined.toLocaleString()} {visible.quarantined === 1 ? 'message was' : 'messages were'} set aside after failing. Fix the cause (usually the embedding provider in Settings), then select and retry. Until then {visible.quarantined === 1 ? 'it is' : 'they are'} found by wording only, not by meaning.</p>
+          <p>{visible.quarantined.toLocaleString()} {visible.quarantined === 1 ? 'message was' : 'messages were'} set aside after failing. Fix the cause (usually the embedding provider, which an Administrator sets in Settings → Connections), then select and retry. Until then {visible.quarantined === 1 ? 'it is' : 'they are'} found by wording only, not by meaning.</p>
           <div className="memory-index-toolbar">
             <label className="checkbox-label"><input checked={allSelected} disabled={recovering} type="checkbox"
               onChange={(event) => setSelected(event.target.checked ? failures.map((failure) => failure.sourceMessageId) : [])} />

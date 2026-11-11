@@ -89,7 +89,7 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
   },
   storage: {
     title: 'Storage',
-    description: 'Durable data usage and housekeeping policy.',
+    description: 'What Harness stores, and when it removes old data by itself.',
   },
   rules: {
     title: 'Rules',
