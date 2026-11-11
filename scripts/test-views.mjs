@@ -1457,9 +1457,9 @@ try {
   await scenario('Cron job runs at phone width', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, cronRunsRoutes,
     async ({ page, check, shot }) => {
       await check('the editor, its run controls and the run history fit a phone without sideways scrolling', async () => {
-        // A phone shows one pane: the job list is behind the pane switch, and choosing a job returns to the editor.
-        await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+        // A phone shows one pane: with no job chosen it is the job list, and choosing a job shows the editor.
         const rail = page.getByRole('complementary', { name: 'Cron jobs' })
+        await rail.getByRole('button', { name: /Scheduled prompt 1/ }).waitFor()
         await shot('cron-phone-list')
         await rail.getByRole('button', { name: /Scheduled prompt 1/ }).click()
         await page.getByRole('button', { name: 'Run now', exact: true }).scrollIntoViewIfNeeded()

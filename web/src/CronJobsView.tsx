@@ -405,10 +405,13 @@ export function CronJobsView({
 
   // A requested run history opens once its job is listed (the first load after the request, or at once).
   const shownHistoryToken = useRef<number | null>(null)
+  const [requestedHistories, setRequestedHistories] = useState(0)
   useEffect(() => {
     if (!showHistory || shownHistoryToken.current === showHistory.token || !jobs.some((job) => job.id === showHistory.jobId)) return
     shownHistoryToken.current = showHistory.token
     setHistoryJobId(showHistory.jobId)
+    // On a phone the frame may be showing the job list (nothing was selected): the history is the content to show.
+    setRequestedHistories((count) => count + 1)
     onHistoryShown?.()
   }, [jobs, onHistoryShown, showHistory])
 
@@ -797,6 +800,7 @@ export function CronJobsView({
     <WorkspaceFrame
       labelledBy="cron-title"
       railLabel="Cron jobs"
+      contentRevision={requestedHistories}
       selectionEmpty={formMode === 'closed' && historyJobId === null}
       view="cron"
       rail={(
