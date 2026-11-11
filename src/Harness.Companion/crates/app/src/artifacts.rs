@@ -225,14 +225,24 @@ impl ArtifactStore {
         Ok((bytes, meta))
     }
 
+    /// Either step failing is an error naming what is left, and repeating the delete finishes it. Bytes that
+    /// cannot be removed leave the artifact as it was; a record that cannot be removed leaves a tombstone
+    /// (`artifact_expired`), which `sweep` would also remove later.
     pub fn delete(&self, id: &str) -> Result<(), CallError> {
         let mut inner = self.inner.lock().expect("artifact lock");
-        if inner.metas.remove(id).is_none() {
+        let Some(meta) = inner.metas.get_mut(id) else {
             return Err(CallError::new(codes::ARTIFACT_UNKNOWN, "No such artifact."));
+        };
+        self.drop_bytes(meta).map_err(|e| CallError::new(codes::FILE_IO_ERROR, format!("The artifact's bytes could not be removed: {e}")))?;
+        match std::fs::remove_file(self.meta_path(id)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(CallError::new(codes::FILE_IO_ERROR, format!("The artifact's bytes are gone but its record could not be removed: {error}")))
+            }
+            _ => {
+                inner.metas.remove(id);
+                Ok(())
+            }
         }
-        let _ = std::fs::remove_file(self.data_path(id));
-        let _ = std::fs::remove_file(self.meta_path(id));
-        Ok(())
     }
 
     /// Bounded cleanup: expires bytes at their retention and forgets tombstones after a while. What could
@@ -366,6 +376,33 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         store.sweep(1 + ARTIFACT_RETENTION_SECONDS).unwrap();
         assert_eq!(store.get(&capture.id, 1 + ARTIFACT_RETENTION_SECONDS).unwrap_err().code, codes::ARTIFACT_EXPIRED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delete that cannot remove the bytes says so and leaves the artifact live and counted; once it can,
+    /// repeating it finishes. (The original forgot the artifact first and ignored both removals, so the bytes
+    /// stayed on disk uncounted until a restart.)
+    #[cfg(unix)]
+    #[test]
+    fn a_delete_that_cannot_remove_the_bytes_fails_and_can_be_repeated() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = store(1024);
+        let meta = store.store_bytes(&[3u8; 100], "a/b", ArtifactKind::File, 1).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        if std::fs::remove_file(dir.join(format!("{}.data", meta.id))).is_ok() {
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // root removes anything
+        }
+        let error = store.delete(&meta.id).unwrap_err();
+        assert_eq!(error.code, codes::FILE_IO_ERROR);
+        assert!(store.get(&meta.id, 1).is_ok(), "the bytes are still there, so the artifact is");
+        assert_eq!(store.used_bytes(), 100);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        store.delete(&meta.id).unwrap();
+        assert_eq!(store.get(&meta.id, 1).unwrap_err().code, codes::ARTIFACT_UNKNOWN);
+        assert_eq!(store.used_bytes(), 0);
+        assert!(!dir.join(format!("{}.data", meta.id)).exists() && !dir.join(format!("{}.json", meta.id)).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

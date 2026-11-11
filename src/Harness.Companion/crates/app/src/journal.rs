@@ -81,7 +81,9 @@ pub enum Reservation {
 
 struct Inner {
     records: HashMap<String, Record>,
-    log: std::fs::File,
+    /// None after a compaction replaced the file but could not reopen it: the old handle names the replaced
+    /// file, so appends through it would be lost. The next append reopens, or fails and refuses its work.
+    log: Option<std::fs::File>,
     log_bytes: u64,
 }
 
@@ -90,6 +92,8 @@ pub struct Journal {
     inner: Mutex<Inner>,
     #[cfg(test)]
     pub fail_writes: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_reopen: std::sync::atomic::AtomicBool,
 }
 
 fn log_path(dir: &Path) -> PathBuf {
@@ -152,9 +156,11 @@ impl Journal {
         }
         let journal = Self {
             dir: dir.to_path_buf(),
-            inner: Mutex::new(Inner { log: open_log(dir)?, records, log_bytes: 0 }),
+            inner: Mutex::new(Inner { log: Some(open_log(dir)?), records, log_bytes: 0 }),
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_reopen: std::sync::atomic::AtomicBool::new(false),
         };
         {
             let mut inner = journal.inner.lock().expect("journal lock");
@@ -170,8 +176,12 @@ impl Journal {
         }
         let mut line = serde_json::to_vec(record).map_err(|e| Failure::io("journal", e))?;
         line.push(b'\n');
-        inner.log.write_all(&line).map_err(|e| Failure::io("journal", e))?;
-        inner.log.sync_data().map_err(|e| Failure::io("journal", e))?;
+        let log = match &mut inner.log {
+            Some(log) => log,
+            empty => empty.insert(self.reopen()?),
+        };
+        log.write_all(&line).map_err(|e| Failure::io("journal", e))?;
+        log.sync_data().map_err(|e| Failure::io("journal", e))?;
         inner.log_bytes += line.len() as u64;
         Ok(())
     }
@@ -185,9 +195,18 @@ impl Journal {
             bytes.push(b'\n');
         }
         write_private(&log_path(&self.dir), &bytes)?;
-        inner.log = open_log(&self.dir)?;
         inner.log_bytes = bytes.len() as u64;
+        inner.log = None;
+        inner.log = Some(self.reopen()?);
         Ok(())
+    }
+
+    fn reopen(&self) -> Result<std::fs::File, Failure> {
+        #[cfg(test)]
+        if self.fail_reopen.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Failure::io("journal", "injected reopen failure"));
+        }
+        open_log(&self.dir)
     }
 
     /// Reserves the call before any execution. `Err` means durable state could not be kept, so
@@ -359,6 +378,25 @@ mod tests {
         assert!(matches!(journal.reserve("c1", "d1", "process.start", 200, 100).unwrap(), Reservation::Duplicate(_)));
         assert!(matches!(journal.reserve("c1", "d2", "process.start", 200, 100).unwrap(), Reservation::Conflict));
         assert!(matches!(journal.reserve("c1", "d1", "file.write", 200, 100).unwrap(), Reservation::Conflict));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A compaction that replaced the log but could not reopen it must not leave appends going to the replaced
+    /// file, where they would vanish at the next restart while reporting success.
+    #[test]
+    fn records_after_a_failed_reopen_reach_the_current_log_or_are_refused() {
+        let dir = dir();
+        let journal = Journal::open(&dir, 100).unwrap();
+        assert!(matches!(journal.reserve("before", "d", "process.start", 200, 100).unwrap(), Reservation::New));
+        journal.fail_reopen.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(journal.compact(&mut journal.inner.lock().unwrap(), 100).is_err());
+        assert!(journal.reserve("refused", "d", "process.start", 200, 100).is_err(), "no log to make it durable in");
+        journal.fail_reopen.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(journal.reserve("after", "d", "process.start", 200, 100).unwrap(), Reservation::New));
+        drop(journal);
+        let reopened = Journal::open(&dir, 100).unwrap();
+        assert!(reopened.inspect("before").is_some());
+        assert!(reopened.inspect("after").is_some(), "a record acknowledged after the compaction survives a restart");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

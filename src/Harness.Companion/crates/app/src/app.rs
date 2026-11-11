@@ -1211,7 +1211,10 @@ impl App {
                     self.diag("artifact_sweep", error.to_string());
                 }
                 self.jobs.sweep(time);
-                let _ = self.journal.maintain(time);
+                // A failed compaction keeps the current log; it is retried at the next pass.
+                if let Err(failure) = self.journal.maintain(time) {
+                    self.diag("journal_maintain", format!("{}: {}", failure.code, failure.message));
+                }
             }
         }
     }
