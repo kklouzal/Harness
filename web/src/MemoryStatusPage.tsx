@@ -1,0 +1,242 @@
+// The Memory Wiki's status page: what Dreaming, the request queue, consolidation and the
+// conversation index are doing for one agent, when each runs next and what needs the owner.
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { WorkspaceBody, WorkspaceEmptyState, WorkspaceHeader, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { CurationRecoveryControl } from './CurationRecoveryControl.tsx'
+import { MemoryIndexPanel } from './MemoryIndexPanel.tsx'
+import { describeCurationFailures } from './curationRecovery.ts'
+import {
+  decodeMemoryEdits, memoryEditActions, memoryEditPages, memoryEditStatusLabel, memoryEditsPath, submitMemoryEdit, validateMemoryEdit,
+  type MemoryEdit, type MemoryEditAction,
+} from './memoryEdits.ts'
+import {
+  curationStateLabel, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, formatWhen, relativeWhen, sortDreamTranscripts,
+} from './memoryStatus.ts'
+import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
+import type { Agent, MemoryMaintenanceStatus } from './appTypes.ts'
+
+type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
+
+const plural = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`
+
+/** Sends one request to remember, correct or forget something to the agent's curation queue. With `prefix`
+ * the request is about one Wiki page and starts by naming it. */
+export function MemoryRequestForm({ agentId, request, prefix = '', initialAction = 'remember', onQueued }: {
+  agentId: string
+  request: Request
+  prefix?: string
+  initialAction?: MemoryEditAction
+  onQueued?: () => void
+}) {
+  const id = useId()
+  const [action, setAction] = useState<MemoryEditAction>(initialAction)
+  const [text, setText] = useState('')
+  const [sending, setSending] = useState(false)
+  const sendingRef = useRef(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const current = memoryEditActions.find((item) => item.action === action)!
+  const checked = validateMemoryEdit(text)
+
+  async function send() {
+    if (sendingRef.current || 'error' in checked) return
+    sendingRef.current = true
+    let accepted = false
+    setSending(true); setError(null); setNotice(null)
+    try {
+      await submitMemoryEdit(request, agentId, action, prefix + checked.content, () => { accepted = true })
+      setNotice(action === 'remember'
+        ? 'Saved. The agent can find it now; the curator adds it to the Wiki shortly.'
+        : 'Queued. The Wiki changes once the curator has applied it; Memory status shows the result.')
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : accepted
+        ? 'The request was queued, but its receipt could not be read. Do not send it again.' : 'The request could not be sent.')
+    } finally {
+      sendingRef.current = false
+      setSending(false)
+    }
+    // An accepted request is never offered for sending again, whatever its receipt looked like.
+    if (accepted) { setText(''); onQueued?.() }
+  }
+
+  return <form className="memory-request-form" onSubmit={(event) => { event.preventDefault(); void send() }}>
+    <div aria-label="Kind of request" className="memory-request-actions" role="radiogroup">
+      {memoryEditActions.map((item) => <label key={item.action}>
+        <input checked={action === item.action} disabled={sending} name={`${id}-action`} onChange={() => setAction(item.action)} type="radio" value={item.action} />
+        <span>{item.label}</span>
+      </label>)}
+    </div>
+    <label className="visually-hidden" htmlFor={`${id}-text`}>{current.label}</label>
+    {prefix && <small className="memory-request-prefix">{prefix}</small>}
+    <textarea aria-describedby={`${id}-help`} disabled={sending} id={`${id}-text`} placeholder={current.placeholder} rows={3} value={text}
+      onChange={(event) => { setText(event.target.value); setNotice(null) }} />
+    <div className={workspaceClasses.toolbar}>
+      <small id={`${id}-help`}>{text.trim() && 'error' in checked ? checked.error : 'The curator applies requests in order; nothing is edited directly.'}</small>
+      <button disabled={sending || 'error' in checked} type="submit">{sending ? 'Sending…' : current.verb}</button>
+    </div>
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+  </form>
+}
+
+/** The agent's newest explicit requests and what became of each. */
+function MemoryRequestList({ agentId, request, revision, openPage }: {
+  agentId: string; request: Request; revision: number; openPage: (path: string) => void
+}) {
+  const [edits, setEdits] = useState<MemoryEdit[] | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    setError(null)
+    request<unknown>(memoryEditsPath(agentId), { signal: controller.signal })
+      .then((value) => { if (!controller.signal.aborted) setEdits(decodeMemoryEdits(value)) })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted && (reason as Error).name !== 'AbortError')
+          setError(reason instanceof Error ? reason.message : 'The requests could not be read.')
+      })
+    return () => controller.abort()
+  }, [agentId, request, revision])
+  if (error) return <p className="error" role="alert">Recent requests could not be read: {error}</p>
+  if (!edits) return <p className="muted" role="status">Loading recent requests…</p>
+  if (edits.length === 0) return <p className="muted">No requests yet. The agent adds one whenever it is told to remember, correct or forget something.</p>
+  return <ul aria-label="Recent requests" className="memory-request-list">
+    {edits.map((edit) => <li key={edit.id}>
+      <div><span className={`status-chip ${edit.status === 'failed' ? 'unavailable' : edit.status === 'curated' ? 'reachable' : 'checking'}`}>{memoryEditStatusLabel(edit)}</span>
+        <strong>{memoryEditActions.find((item) => item.action === edit.action)!.label}</strong>
+        <time dateTime={edit.createdAt} title={formatWhen(edit.createdAt)}>{relativeWhen(edit.createdAt, Date.now())}</time></div>
+      <p>{edit.snippet}{edit.truncated ? '…' : ''}</p>
+      {memoryEditPages(edit).length > 0 && <p className="memory-request-pages">{edit.outcome === 'already_represented' ? 'Found on' : 'Changed'}{' '}
+        {memoryEditPages(edit).map((path) => <button key={path} onClick={() => openPage(path)} type="button">{path}</button>)}</p>}
+    </li>)}
+  </ul>
+}
+
+export function MemoryStatusPage({ agent, status, unavailable, refresh, request, openPage }: {
+  agent: Agent
+  status: MemoryMaintenanceStatus | null
+  unavailable: boolean
+  refresh: () => void
+  request: Request
+  /** Opens a Wiki page by path. */
+  openPage: (path: string) => void
+}) {
+  const [requestsRevision, setRequestsRevision] = useState(0)
+  const reload = useCallback(() => { refresh(); setRequestsRevision((value) => value + 1) }, [refresh])
+  const now = Date.now()
+  const curation = status?.curation
+  const nextCycle = status ? describeNextCycle(status, now) : null
+  const progress = status?.consolidationProgress ?? null
+
+  return <>
+    <WorkspaceHeader actions={<button onClick={reload} type="button">Refresh</button>} eyebrow={agent.name} title="Memory status" titleId="memory-status-title" />
+    <WorkspaceBody className="memory-status" labelledBy="memory-status-title">
+      {!status && <WorkspaceEmptyState announce
+        description={unavailable ? 'The server did not return the status. Refresh to try again; the Wiki pages stay readable.' : 'Reading what Dreaming and the curator are doing.'}
+        title={unavailable ? 'Memory status is unavailable' : 'Loading memory status…'} />}
+
+      {status && <section aria-labelledby="memory-status-dreaming" className={`${workspaceClasses.surface} memory-status-section`}>
+        <WorkspaceSurfaceHeader
+          description={`Every night Dreaming reads this agent’s conversations and proposes what is worth keeping in the Wiki. A message is read once its turn has been finished for ${status.messageAgeHours} hours, and each batch of messages is reviewed three times on three nights (facts, then decisions, then corrections).`}
+          title="Dreaming" titleId="memory-status-dreaming" />
+        <dl className="memory-status-facts">
+          {nextCycle && <div><dt>Next run</dt><dd>{nextCycle}</dd></div>}
+          <div><dt>Latest run</dt><dd>{describeRoutine(status.dream, now)}</dd></div>
+          <div><dt>Last finished</dt><dd>{status.dream?.lastSucceededAt ? `${formatWhen(status.dream.lastSucceededAt)} (${relativeWhen(status.dream.lastSucceededAt, now)})` : 'Never'}</dd></div>
+          <div><dt>Waiting</dt><dd>{plural(status.dreamBacklog, 'message')} in {plural(status.transcripts.length, 'conversation')}{status.transcriptsTruncated ? ' or more' : ''}</dd></div>
+        </dl>
+        {status.dream?.status === 'failed' && <p className="error" role="alert">
+          The latest run failed{status.dream.lastError ? `: ${maintenanceFailureLabel(status.dream.lastError)}` : ''}. Dreaming tries that conversation again at the next midnight; nothing was lost.
+        </p>}
+        {status.dreamHeldForCuration && <p className="memory-status-notice" role="status">
+          Dreaming is paused: {status.dreamCandidateHoldLimit ?? 100} or more memory requests are waiting for the curator. It continues by itself once the request queue below drains.
+        </p>}
+        {status.transcripts.length === 0
+          ? <p className="muted">{status.dreamBacklog === 0 ? 'Every finished message has been reviewed.' : 'No conversation has review work right now.'}</p>
+          : <div className="memory-status-table-scroll"><table className="devices-table memory-dream-table">
+            <caption className="visually-hidden">Conversations waiting for Dreaming</caption>
+            <thead><tr><th scope="col">Conversation</th><th scope="col">Waiting</th><th scope="col">Next review</th><th scope="col">Why then</th></tr></thead>
+            <tbody>{sortDreamTranscripts(status.transcripts).map((transcript) => {
+              const wait = describeDreamWait(transcript, status.messageAgeHours, now)
+              return <tr key={transcript.conversationId}>
+                <th scope="row">{transcript.title || 'Untitled conversation'}
+                  <small>{transcript.lastDreamedAt ? `Last reviewed ${relativeWhen(transcript.lastDreamedAt, now)}` : 'Never reviewed'}</small></th>
+                <td data-label="Waiting">{describeDreamBacklog(transcript)}</td>
+                <td data-label="Next review">{wait
+                  ? <span className={wait.tone === 'problem' ? 'memory-wait-problem' : wait.tone === 'active' ? 'memory-wait-active' : undefined}>{wait.when}</span>
+                  : transcript.activeStatus ? (transcript.activeStatus === 'processing' ? 'Now' : 'Queued') : transcript.nextEligibleAt ? formatWhen(transcript.nextEligibleAt) : '—'}</td>
+                <td data-label="Why then">{wait?.why ?? '—'}</td>
+              </tr>
+            })}</tbody>
+          </table></div>}
+        {status.transcriptsTruncated && <p className="muted">Only the first {status.transcripts.length} conversations (by title) are listed.</p>}
+        {status.unprocessableDreamMessages > 0 && <p className="muted">
+          {plural(status.unprocessableDreamMessages, 'message')} could not be reviewed after repeated attempts and {status.unprocessableDreamMessages === 1 ? 'was' : 'were'} skipped. {status.unprocessableDreamMessages === 1 ? 'It stays' : 'They stay'} searchable as conversation history.
+        </p>}
+        <details className="memory-status-details">
+          <summary>Details</summary>
+          <p>{plural(status.pendingDreamPages, 'batch', 'batches')} of messages in review: {status.stageOnePages} waiting for review 1, {status.stageTwoPages} for review 2, {status.stageThreePages} for review 3; {status.delayedDreamPages} of them wait for a later night. {plural(status.activeDreamTranscripts, 'conversation')} queued or running.</p>
+          {status.dream && <p>Latest run: {plural(status.dream.processedCount, 'message review')} recorded · {plural(status.dream.attempts, 'failed attempt')} in a row (a run stops after five).</p>}
+        </details>
+      </section>}
+
+      {/* Mounted without a status too: a requeue's acknowledgement must survive a failed status refresh. */}
+      <section aria-labelledby="memory-status-requests" className={`${workspaceClasses.surface} memory-status-section`}>
+        <WorkspaceSurfaceHeader
+          description="Requests to remember, correct or forget something, from the agent (memory_edit) or from you, and Dreaming’s findings, are applied to the Wiki by the curator model, one batch at a time and in order."
+          title="Memory requests" titleId="memory-status-requests" />
+        {curation
+          ? <>
+            <dl className="memory-status-facts">
+              <div><dt>Queue</dt><dd>{curationStateLabel(curation.state)}</dd></div>
+              <div><dt>Waiting</dt><dd>{plural(curation.readyExplicit, 'request')} · {plural(curation.readyDream, 'Dreaming finding')}</dd></div>
+              <div><dt>In progress</dt><dd>{curation.processing.toLocaleString()}</dd></div>
+              <div><dt>Retrying later</dt><dd>{curation.delayed.toLocaleString()}{curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` · next ${relativeWhen(curation.nextRetryAt, now)}` : ''}</dd></div>
+              <div><dt>Failed</dt><dd>{curation.failed.toLocaleString()}</dd></div>
+              <div><dt>Done</dt><dd>{curation.applied.toLocaleString()} applied · {curation.alreadyRepresented.toLocaleString()} already in the Wiki · {curation.notRetained.toLocaleString()} not kept</dd></div>
+            </dl>
+            {curation.state === 'ordered_head_backoff' && <p className="memory-status-notice" role="status">
+              {curation.headLastError === 'provider_unavailable'
+                ? 'The curator model is unavailable. Requests stay queued and are tried again at most every 15 minutes until it is back; none is lost and no attempt is used up.'
+                : `The oldest request failed${curation.headLastError ? ` (${maintenanceFailureLabel(curation.headLastError)})` : ''} and is waiting to be tried again${curation.nextRetryAt && Date.parse(curation.nextRetryAt) > now ? ` at ${formatWhen(curation.nextRetryAt)}` : ''}. Requests are applied in order, so the others wait behind it.`}
+            </p>}
+            {curation.failed > 0 && <p className="error" role="alert">
+              {plural(curation.failed, 'request')} failed after five attempts{describeCurationFailures(curation.failedErrors) ? `: ${describeCurationFailures(curation.failedErrors)}` : ''}. They are not tried again by themselves. Fix the cause (for a provider failure, the curator provider in Settings), then requeue them.
+            </p>}
+          </>
+          : status && <p className="muted">This server does not report the request queue.</p>}
+        <CurationRecoveryControl agentId={agent.id} failed={curation?.failed ?? 0} key={`recovery-${agent.id}`} onSettled={reload} request={request} />
+        <h4>Send a request</h4>
+        <MemoryRequestForm agentId={agent.id} key={`form-${agent.id}`} onQueued={reload} request={request} />
+        <h4>Recent requests</h4>
+        <MemoryRequestList agentId={agent.id} openPage={openPage} request={request} revision={requestsRevision} />
+      </section>
+
+      {status && <section aria-labelledby="memory-status-consolidation" className={`${workspaceClasses.surface} memory-status-section`}>
+        <WorkspaceSurfaceHeader
+          description="After midnight Harness also tidies the Wiki: it compares related pages, removes duplicates and rewrites overlapping ones, a limited number of model calls per night. Changed pages come first; unchanged pages are rechecked in rotation."
+          title="Wiki consolidation" titleId="memory-status-consolidation" />
+        <dl className="memory-status-facts">
+          {status.consolidation && <div><dt>Next run</dt><dd>{status.consolidation.status === 'pending' || status.consolidation.status === 'processing' ? 'Running or queued now' : `${formatWhen(status.consolidation.nextDueAt)} (${relativeWhen(status.consolidation.nextDueAt, now)})`}</dd></div>}
+          <div><dt>Latest run</dt><dd>{describeRoutine(status.consolidation, now)}</dd></div>
+          <div><dt>Last finished</dt><dd>{status.consolidation?.lastSucceededAt ? `${formatWhen(status.consolidation.lastSucceededAt)} (${relativeWhen(status.consolidation.lastSucceededAt, now)})` : 'Never'}</dd></div>
+          <div><dt>Pages</dt><dd>{plural(status.pageCount, 'page')}{progress ? ` · ${progress.pendingReviewPages.toLocaleString()} waiting for a check` : ''}</dd></div>
+        </dl>
+        {status.consolidation?.status === 'failed' && <p className="error" role="alert">
+          The latest run failed{status.consolidation.lastError ? `: ${maintenanceFailureLabel(status.consolidation.lastError)}` : ''}. It runs again after the next midnight.
+        </p>}
+        {progress?.throughputWarning && <p className="memory-status-notice" role="status">
+          The Wiki is changing faster than consolidation checks it ({progress.wikiChangesLastSevenDays.toLocaleString()} pages changed and {progress.pagesReviewedLastSevenDays.toLocaleString()} checked in the last 7 days). Checking everything takes at least {plural(progress.estimatedCatchUpDays, 'more night')} at the nightly limit; pages stay usable meanwhile.
+        </p>}
+        {status.consolidation?.embeddingUnavailable && <p className="memory-status-notice" role="status">The embedding provider was unavailable for the latest run, so related pages were found by wording only.</p>}
+        <details className="memory-status-details">
+          <summary>Details</summary>
+          {progress && <p>Wiki revision {progress.currentRevision.toLocaleString()}, consolidated through {progress.lastConsolidatedRevision.toLocaleString()} · {progress.dirtyIndexPages.toLocaleString()} pages to re-index · {progress.embeddedPages.toLocaleString()} embedded{progress.lastFullSweepAt ? ` · every page last checked by ${formatWhen(progress.lastFullSweepAt)}` : ''} · unchanged pages are rechecked every {status.consolidationAssuranceDays} days.</p>}
+          {status.consolidation && <p>Latest run: {plural(status.consolidation.processedCount, 'page')} checked · {status.consolidation.databasePages.toLocaleString()} of {(status.consolidation.databasePageLimit ?? 0).toLocaleString()} pages compared without a model · {plural(status.consolidation.candidateCount, 'candidate')} · {status.consolidation.ambiguousCount.toLocaleString()} kept unchanged because the plan was uncertain · {plural(status.consolidation.attempts, 'failed attempt')} · {status.consolidation.consolidationComplete ? 'this pass is complete' : 'this pass continues tomorrow'}.</p>}
+        </details>
+      </section>}
+
+      <MemoryIndexPanel agentId={agent.id} key={agent.id} onSettled={refresh} request={request} />
+    </WorkspaceBody>
+  </>
+}

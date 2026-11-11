@@ -41,6 +41,8 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
     if (!loadingAgents && selectedAgentId !== chosenAgentId) setWikiAgentId(selectedAgentId)
   }, [chosenAgentId, loadingAgents, selectedAgentId, setWikiAgentId])
   const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
+  // The status page replaces the article until a page is chosen; it survives agent changes and leaving the view.
+  const [statusShown, setStatusShown] = useState(false)
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
   const [wikiAfter, setWikiAfter] = useState<string | null>(null)
@@ -115,6 +117,8 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
         selectedWikiPage={selectedWikiPage}
         selectedWikiPageId={selectedWikiPageId}
         setSelectedWikiPageId={setSelectedWikiPageId}
+        setStatusShown={setStatusShown}
+        statusShown={statusShown}
         setWikiAfter={setWikiAfter}
         setWikiLoading={setWikiLoading}
         setWikiMaintenanceRefresh={setWikiMaintenanceRefresh}

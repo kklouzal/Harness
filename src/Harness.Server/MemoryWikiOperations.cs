@@ -98,6 +98,56 @@ internal sealed partial class MemoryEditQueue
             errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray());
     }
 
+    internal async Task<bool> AgentExistsAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        return await command.ExecuteScalarAsync(token) is true;
+    }
+
+    internal const int MaxListedExplicitRequests = 30;
+    internal const int ExplicitRequestSnippetLength = 240;
+
+    // What became of an explicit request: its curation outcome and the pages it changed or
+    // already matched. The curator's free-text reason and error diagnostics stay private.
+    internal sealed record ExplicitRequest(Guid Id, string Action, string Snippet, bool Truncated, string Status,
+        string? Outcome, IReadOnlyList<string> PagePaths, string? Error, DateTime CreatedAt, DateTime UpdatedAt);
+
+    // The agent's newest explicit requests (memory_edit calls and Wiki-view requests), newest
+    // first; null when the agent is not the owner's.
+    internal async Task<IReadOnlyList<ExplicitRequest>?> ListExplicitRequestsAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        const string sql = """
+            SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
+            SELECT id, action, left(content, @snippet), char_length(content) > @snippet, status,
+                   curation_outcome->>'status',
+                   COALESCE(ARRAY(SELECT jsonb_array_elements_text(
+                       CASE WHEN jsonb_typeof(curation_outcome->'pagePaths')='array'
+                            THEN curation_outcome->'pagePaths' ELSE '[]'::jsonb END) LIMIT 8), ARRAY[]::text[]),
+                   substring(last_error from '^([a-z][a-z_]{0,63})(?::|$)'), created_at, updated_at
+            FROM memory_write_candidates
+            WHERE owner_user_id=@owner AND agent_id=@agent AND origin='explicit'
+            ORDER BY created_at DESC, id DESC LIMIT @limit;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, token);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("snippet", ExplicitRequestSnippetLength);
+        command.Parameters.AddWithValue("limit", MaxListedExplicitRequests);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        if (!reader.GetBoolean(0)) return null;
+        await reader.NextResultAsync(token);
+        var requests = new List<ExplicitRequest>();
+        while (await reader.ReadAsync(token))
+            requests.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetBoolean(3),
+                reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetFieldValue<string[]>(6),
+                reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetDateTime(8), reader.GetDateTime(9)));
+        return requests;
+    }
+
     internal sealed record MemoryQueueStatus(long ReadyExplicit, long ReadyDream, long Delayed,
         long Processing, long Failed, DateTime? OldestReadyAt, DateTime? NextRetryAt, string State,
         long Completed, long Applied, long AlreadyRepresented, long NotRetained,

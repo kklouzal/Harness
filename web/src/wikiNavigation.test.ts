@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeWikiDirectory, decodeWikiLinks, decodeWikiPage, wikiLinkPath, wikiPageEndpoint, wikiPath, wikiTopics } from './wikiNavigation.ts'
+import { decodeWikiDirectory, decodeWikiLinks, decodeWikiPage, wikiLinkPath, wikiPageEndpoint, wikiLintLabel, wikiPath, wikiTopics } from './wikiNavigation.ts'
 const page = (path: string, id = '12345678-1234-1234-1234-1234567890ab') => ({ id, path, title: path,
   createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' })
 for (const input of ['wiki:../secrets', 'wiki:Systems/x', 'wiki:a//b', 'wiki:a?x=1', 'wiki:a#title',
@@ -45,4 +45,10 @@ test('a wiki page response must be the page selected by id or by path', () => {
   assert.throws(() => decodeWikiPage({ ...article, id: 'not-a-uuid' }, 'not-a-uuid'), /Invalid Wiki page response/)
   assert.throws(() => decodeWikiPage({ ...article, markdown: null }, article.id), /Invalid Wiki page response/)
   assert.throws(() => decodeWikiPage({ ...article, updatedAt: 'later' }, article.id), /Invalid Wiki page response/)
+})
+
+test('a structure note addresses the reader; an unknown code keeps the server message', () => {
+  assert.equal(wikiLintLabel({ code: 'wiki_timeline_shape', message: 'Most headings are dates. Prefer current knowledge by topic.' }),
+    'Most headings are dates rather than subjects.')
+  assert.equal(wikiLintLabel({ code: 'wiki_new_rule', message: 'Server words.' }), 'Server words.')
 })

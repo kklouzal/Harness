@@ -7,16 +7,21 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   THRESHOLD_FIELDS,
   THRESHOLD_MODES,
+  calibrationChangeText,
   calibrationReasonText,
   calibrationStatusLabels,
+  decodeActiveMemoryPreview,
   decodeActiveMemoryView,
   firedRate,
   formatThreshold,
+  nextCalibrationText,
   outcomeRows,
   parseThresholdDraft,
   percent,
+  previewExplanation,
   profileSourceLabels,
   thresholdDraft,
+  type ActiveMemoryPreview,
   type ActiveMemorySettingsValues,
   type ActiveMemoryThresholds,
   type ActiveMemoryView,
@@ -28,7 +33,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 const date = (value: string) => new Date(value).toLocaleString()
 
 const settingRows: { key: keyof ActiveMemorySettingsValues; label: string; help: string }[] = [
-  { key: 'enabled', label: 'Active memory', help: 'Off by default. Web conversations follow this setting; each channel binding sets its own.' },
+  { key: 'enabled', label: 'Active memory', help: 'Off by default. Web conversations follow this setting; each channel binding has its own switch in Channel Bindings.' },
   { key: 'summarize', label: 'Summarize with model', help: 'The compaction model writes the note from the best matches. Off uses the single best match as it is, with stricter thresholds.' },
   { key: 'pastConversations', label: 'Include past conversations', help: 'Also search this agent’s earlier conversations, not only the Wiki.' },
 ]
@@ -38,8 +43,62 @@ function ThresholdTable({ thresholds, caption }: { thresholds: ActiveMemoryThres
     <caption className="visually-hidden">{caption}</caption>
     <thead><tr><th scope="col">Mode</th>{THRESHOLD_FIELDS.map(({ field, label }) => <th key={field} scope="col">{label}</th>)}</tr></thead>
     <tbody>{THRESHOLD_MODES.map(({ mode, label }) => <tr key={mode}><th scope="row">{label}</th>
-      {THRESHOLD_FIELDS.map(({ field }) => <td key={field}>{formatThreshold(thresholds[mode][field])}</td>)}</tr>)}</tbody>
+      {THRESHOLD_FIELDS.map(({ field, label: fieldLabel }) => <td data-label={fieldLabel} key={field}>{formatThreshold(thresholds[mode][field])}</td>)}</tr>)}</tbody>
   </table>
+}
+
+/** A dry run for one message with the agent's saved settings. A result belongs to the settings it ran with
+ * (`settingsKey`): it is cleared when they change. */
+function ActiveMemoryTry({ agentId, disabled, id, settingsKey }: { agentId: string; disabled: boolean; id: string; settingsKey: string }) {
+  const [message, setMessage] = useState('')
+  const [running, setRunning] = useState(false)
+  const [result, setResult] = useState<{ key: string; preview: ActiveMemoryPreview } | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const generation = useRef(0)
+  useEffect(() => () => { generation.current++ }, [])
+  const shown = result?.key === settingsKey ? result.preview : null
+
+  async function run() {
+    const text = message.trim()
+    if (!text || running) return
+    const current = ++generation.current
+    setRunning(true); setError(null); setResult(null)
+    try {
+      const preview = decodeActiveMemoryPreview(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/active-memory/preview`, jsonRequest({ message: text })))
+      if (current === generation.current) setResult({ key: settingsKey, preview })
+    } catch (reason) {
+      if (current === generation.current) setError(failureText(reason, 'The message could not be tried.'))
+    } finally {
+      if (current === generation.current) setRunning(false)
+    }
+  }
+
+  return <div aria-labelledby={`${id}-try-title`} className="active-memory-try" role="group">
+    <h4 id={`${id}-try-title`}>Try a message</h4>
+    <small id={`${id}-try-help`}>See what active memory would add to a message, with the settings saved above (it works while the switch is off). Nothing is recorded or sent to a conversation.</small>
+    <div className="active-memory-try-row">
+      <input aria-describedby={`${id}-try-help`} aria-label="Message to try" disabled={disabled || running} maxLength={4000} placeholder="When was Neo born?" value={message}
+        onChange={(event) => setMessage(event.target.value)}
+        onKeyDown={(event) => { if (event.key === 'Enter') { event.preventDefault(); void run() } }} />
+      <button disabled={disabled || running || !message.trim()} onClick={() => void run()} type="button">{running ? 'Trying…' : 'Try'}</button>
+    </div>
+    {error && <small role="alert">{error}</small>}
+    {shown && <div aria-live="polite" className="active-memory-try-result">
+      <p><strong>{previewExplanation(shown)}</strong></p>
+      {shown.note && <pre>{shown.note}</pre>}
+      {shown.candidates.length > 0 && <table className="devices-table active-memory-candidates">
+        <caption className="visually-hidden">Best matches for the tried message</caption>
+        <thead><tr><th scope="col">Match</th><th scope="col">{shown.reranked ? 'Reranker score' : 'Similarity'}</th><th scope="col">Shares a word</th><th scope="col">Passed</th></tr></thead>
+        <tbody>{shown.candidates.map((candidate, index) => <tr key={index}>
+          <td data-label="Match">{candidate.source}</td>
+          <td data-label={shown.reranked ? 'Reranker score' : 'Similarity'}>{formatThreshold(candidate.score)}</td>
+          <td data-label="Shares a word">{candidate.sharesWord ? 'Yes' : 'No'}</td>
+          <td data-label="Passed">{candidate.passed ? 'Yes' : 'No'}</td>
+        </tr>)}</tbody>
+      </table>}
+      <small>{shown.mode === 'summarize' ? 'With summary' : 'Without summary'}{shown.thresholds ? ` · thresholds ${THRESHOLD_FIELDS.map(({ field }) => formatThreshold(shown.thresholds![field])).join(' / ')}` : ''}{shown.background !== null ? ` · other matches at ${formatThreshold(shown.background)}` : ''} · {shown.milliseconds.toLocaleString()} ms</small>
+    </div>}
+  </div>
 }
 
 export function AgentActiveMemory({ agentId, agentName }: { agentId: string; agentName: string }) {
@@ -113,10 +172,11 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
   const profile = view?.profile ?? null
   const rate = view ? firedRate(view.usage) : null
   const outcomes = view ? outcomeRows(view.usage.outcomes) : []
+  const nextCalibration = view ? nextCalibrationText(view, Date.now()) : null
 
   return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} agent-active-memory`}>
     <WorkspaceSurfaceHeader
-      description="Notes are hidden memory hints added to this agent’s user messages when something relevant is found; Show Injections displays them. They come from the Wiki, and from past conversations only when included. Never in multi-user channels."
+      description="Before the agent answers, Harness looks in its memory and, when something clearly relevant is found, adds one short hidden note to your message. Show Injections in Chat displays the notes. They come from the Wiki, and from past conversations only when included. In a multi-user channel, only when its binding allows memory lookups."
       meta={busy ? 'Saving…' : status ?? undefined}
       title="Active memory"
       titleId={`${id}-title`}
@@ -132,6 +192,9 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
           <span>{label}<small id={`${id}-${key}-help`}>{help}</small></span>
         </label>)}
       </div>
+      {view.bindingsEnabled !== undefined && view.bindingsEnabled > 0 && <p className="muted">Also on in {view.bindingsEnabled} channel {view.bindingsEnabled === 1 ? 'binding' : 'bindings'} of this agent.</p>}
+
+      <ActiveMemoryTry agentId={agentId} disabled={busy} id={id} settingsKey={`${view.summarize}:${view.pastConversations}:${profile?.version ?? ''}`} />
 
       <h4>Last 7 days</h4>
       <p className="active-memory-usage">
@@ -142,6 +205,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
       </ul>}
 
       <h4>Thresholds</h4>
+      <small>A note is added when the best match reaches the minimum score and stands out from the other matches by the minimum margin. A match that shares no word with the message must also reach the semantic bypass. “With summary” passes up to four matches to the compaction model; “without summary” uses the single best match, so it is stricter.</small>
       {!profile
         ? <p className="muted">No embedding provider is set for embeddings, so active memory cannot run and has no thresholds.</p>
         : <>
@@ -155,6 +219,8 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
         </>}
 
       <h4>Calibrations</h4>
+      <small>Once a week Harness samples this agent’s recent messages, has the compaction model judge the matches, and refits the thresholds so notes stay precise. Nothing leaves this server.</small>
+      {nextCalibration && <p className="muted">{nextCalibration}</p>}
       {view.calibrations.length === 0
         ? <p className="muted">No weekly calibration has run for this agent yet.</p>
         : <ul aria-label="Calibrations" className="active-memory-calibrations">{view.calibrations.map((run) => {
@@ -167,7 +233,7 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
             </small>}
             {report.estimatedPrecision && <small>Estimated precision: without summary {percent(report.estimatedPrecision.strict)} · with summary {percent(report.estimatedPrecision.summarize)}</small>}
             {report.firedRate && <small>Would fire: without summary {percent(report.firedRate.strict)} · with summary {percent(report.firedRate.summarize)}</small>}
-            {report.changes.length > 0 && <small>Changes: {report.changes.map((change) => `${change.mode} ${change.field} ${formatThreshold(change.from)} → ${formatThreshold(change.to)}`).join('; ')}</small>}
+            {report.changes.length > 0 && <small>{run.status === 'applied' ? 'Changes' : 'Would change'}: {report.changes.map(calibrationChangeText).join('; ')}</small>}
             {reason && <small>{reason}</small>}
           </li>
         })}</ul>}
@@ -180,11 +246,11 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
             <caption className="visually-hidden">Threshold versions for {agentName}</caption>
             <thead><tr><th scope="col">Version</th><th scope="col">Source</th><th scope="col">Thresholds (score / margin / bypass)</th><th scope="col">Saved</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
             <tbody>{profile.history.map((entry) => <tr key={entry.version}>
-              <td>{entry.version}{entry.pinned && <span className="status-chip checking">Pinned</span>}</td>
-              <td>{profileSourceLabels[entry.source]}</td>
-              <td>{THRESHOLD_MODES.map(({ mode, label }) => <small key={mode}>{label}: {THRESHOLD_FIELDS.map(({ field }) => formatThreshold(entry.thresholds[mode][field])).join(' / ')}</small>)}</td>
-              <td>{date(entry.createdAt)}</td>
-              <td className="devices-actions">{entry.version === profile.version
+              <td data-label="Version">{entry.version}{entry.pinned && <span className="status-chip checking">Pinned</span>}</td>
+              <td data-label="Source">{profileSourceLabels[entry.source]}</td>
+              <td data-label="Thresholds">{THRESHOLD_MODES.map(({ mode, label }) => <small key={mode}>{label}: {THRESHOLD_FIELDS.map(({ field }) => formatThreshold(entry.thresholds[mode][field])).join(' / ')}</small>)}</td>
+              <td data-label="Saved">{date(entry.createdAt)}</td>
+              <td className="devices-actions" data-label="Actions">{entry.version === profile.version
                 ? <span className="muted">Current</span>
                 : <button aria-label={`Revert to version ${entry.version}`} disabled={busy} type="button"
                   onClick={() => void mutate('/revert', jsonRequest({ version: entry.version }), `Reverted to version ${entry.version}.`)}>Revert</button>}</td>

@@ -4,14 +4,18 @@ import {
   bindingActiveMemoryAvailability,
   bindingActiveMemoryFields,
   bindingActiveMemorySummary,
+  calibrationChangeText,
   calibrationReasonText,
+  decodeActiveMemoryPreview,
   decodeActiveMemoryView,
   decodeCalibrationReport,
   firedRate,
   formatThreshold,
+  nextCalibrationText,
   outcomeRows,
   parseThresholdDraft,
   percent,
+  previewExplanation,
   thresholdDraft,
 } from './activeMemory.ts'
 
@@ -113,4 +117,43 @@ test('a binding has active memory only when it keeps memory_search and, if multi
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemorySummarize: 'agent' }), 'on · summarize as the agent sets')
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemory: false }), 'off')
   assert.equal(bindingActiveMemorySummary({ ...draft, activeMemory: false, multiUser: true }), 'off · unavailable on this binding')
+})
+
+test('a calibration change and the next calibration read in the page\'s words', () => {
+  assert.equal(calibrationChangeText({ mode: 'strict', field: 'minScore', from: 0.85, to: 0.9 }), 'Without summary: minimum score 0.85 → 0.90')
+  assert.equal(calibrationChangeText({ mode: 'summarize', field: 'semanticBypass', from: null, to: 0.8 }), 'With summary: semantic bypass — → 0.80')
+  assert.equal(calibrationChangeText({ mode: 'other', field: 'x', from: 1, to: 2 }), 'other: x 1.00 → 2.00')
+
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const decoded = decodeActiveMemoryView({ ...view, bindingsEnabled: 2, nextCalibrationAt: '2026-11-15T00:00:00Z' })
+  assert.equal(decoded.bindingsEnabled, 2)
+  assert.match(nextCalibrationText(decoded, now)!, /^Next calibration: .+, when the compaction model is idle\.$/)
+  assert.match(nextCalibrationText({ ...decoded, nextCalibrationAt: '2026-11-10T00:30:00Z' }, now)!, /starts within the hour/)
+  assert.match(nextCalibrationText({ ...decoded, nextCalibrationAt: null }, now)!, /off everywhere, so none is scheduled/)
+  assert.equal(nextCalibrationText({ ...decoded, calibrations: [{ ...decoded.calibrations[0]!, status: 'running' }] }, now), 'A calibration is running now.')
+  // An older server does not say: the section shows nothing rather than a guess.
+  assert.equal(nextCalibrationText(decodeActiveMemoryView(view), now), null)
+  for (const broken of [{ ...view, bindingsEnabled: -1 }, { ...view, nextCalibrationAt: 'soon' }])
+    assert.throws(() => decodeActiveMemoryView(broken), /active memory response is invalid/)
+})
+
+test('a tried message explains its outcome with the numbers that decided it', () => {
+  const preview = { outcome: 'gated', note: null, mode: 'strict', reranked: true, reason: 'score', stage: null, topScore: 0.4123, background: 0.1,
+    margin: 0.3123, thresholds: thresholds.strict, milliseconds: 180,
+    candidates: [{ source: 'Pets › Neo', wiki: true, score: 0.4123, sharesWord: true, passed: false }] }
+  const decoded = decodeActiveMemoryPreview(preview)
+  assert.deepEqual(decoded.candidates[0], preview.candidates[0])
+  assert.equal(previewExplanation(decoded), 'No note: the best match scores 0.41, below the minimum score of 0.90.')
+  assert.equal(previewExplanation({ ...decoded, reason: 'margin' }),
+    'No note: the best match (0.41) does not stand out from the rest (0.10); the margin is 0.31, below the minimum of 0.30.')
+  assert.match(previewExplanation({ ...decoded, reason: 'anchor' }), /shares no word with the message .+\(semantic bypass 0\.80\)/)
+  assert.equal(previewExplanation({ ...decoded, outcome: 'injected', note: 'Pets › Neo: born 2019.', reason: 'passed' }), 'A note would be added.')
+  assert.match(previewExplanation({ ...decoded, outcome: 'injected', stage: 'summary_rejected' }), /summary was not usable/)
+  assert.match(previewExplanation({ ...decoded, outcome: 'trivial' }), /too short/)
+  assert.match(previewExplanation({ ...decoded, outcome: 'unavailable', stage: 'embedding' }), /embedding provider did not answer/)
+  assert.match(previewExplanation({ ...decoded, outcome: 'model_none' }), /judged none of them relevant/)
+  assert.equal(previewExplanation({ ...decoded, outcome: 'some_new_outcome' }), 'No note (some new outcome).')
+  for (const broken of [{ ...preview, mode: 'fast' }, { ...preview, candidates: [{ ...preview.candidates[0], score: 'high' }] },
+    { ...preview, milliseconds: -1 }, { ...preview, thresholds: { minScore: 1 } }])
+    assert.throws(() => decodeActiveMemoryPreview(broken), /active memory response is invalid/)
 })

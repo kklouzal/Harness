@@ -143,6 +143,8 @@ internal static class ActiveMemoryEndpoints
 
     internal sealed record RevertRequest([property: JsonRequired] int Version);
 
+    internal sealed record PreviewRequest(string? Message);
+
     internal static void MapActiveMemory(this WebApplication app)
     {
         app.MapGet("/api/agents/{agentId:guid}/active-memory", async (Guid agentId, IConfiguration configuration,
@@ -182,6 +184,18 @@ internal static class ActiveMemoryEndpoints
             await AppendForCurrentProfileAsync(configuration, registry, identity.User.Id, agentId, "reset", false,
                 history => history.FirstOrDefault(version => version.Source == "calibration")?.Thresholds, token,
                 builtIn: true));
+        // A dry run for one message with the agent's saved settings: nothing is recorded.
+        app.MapPost("/api/agents/{agentId:guid}/active-memory/preview", async (Guid agentId, PreviewRequest request,
+            IConfiguration configuration, IProviderRegistryReader registry, ActiveMemoryService activeMemory, CurrentIdentity identity,
+            CancellationToken token) =>
+        {
+            var message = request.Message?.Trim();
+            if (string.IsNullOrEmpty(message) || !TextBounds.IsPersistable(message)
+                || message.Length > ActiveMemoryService.MaximumPreviewMessageLength)
+                return Results.BadRequest(new { error = $"Message must contain 1 to {ActiveMemoryService.MaximumPreviewMessageLength} characters." });
+            if (await ReadAsync(configuration, registry, identity.User.Id, agentId, token) is not { } view) return NotFound();
+            return Results.Ok(await activeMemory.PreviewAsync(identity.User.Id, agentId, message, view.Summarize, view.PastConversations, token));
+        });
         app.MapPost("/api/agents/{agentId:guid}/active-memory/revert", async (Guid agentId, RevertRequest request,
             IConfiguration configuration, IProviderRegistryReader registry, CurrentIdentity identity, CancellationToken token) =>
             await AppendForCurrentProfileAsync(configuration, registry, identity.User.Id, agentId, "revert", null,
@@ -242,8 +256,11 @@ internal static class ActiveMemoryEndpoints
 
     internal sealed record CalibrationView(Guid Id, string Status, DateTime StartedAt, DateTime? CompletedAt, JsonElement Report);
 
+    // BindingsEnabled: channel bindings of the agent with active memory on (each also keeps calibration running).
+    // NextCalibrationAt: when the weekly job next becomes due (now when it has never run), or null while it is running
+    // or while active memory is on nowhere for the agent.
     internal sealed record View(bool Enabled, bool Summarize, bool PastConversations, ProfileView? Profile, UsageView Usage,
-        IReadOnlyList<CalibrationView> Calibrations);
+        IReadOnlyList<CalibrationView> Calibrations, int BindingsEnabled, DateTime? NextCalibrationAt);
 
     internal static async Task<View?> ReadAsync(IConfiguration configuration, IProviderRegistryReader registry, Guid owner, Guid agent,
         CancellationToken token)
@@ -251,15 +268,18 @@ internal static class ActiveMemoryEndpoints
         var profile = await CurrentProfileAsync(registry, owner, token);
         await using var ownerDb = await OwnerDb.BeginAsync(Connection(configuration), owner, token, System.Data.IsolationLevel.RepeatableRead);
         bool enabled, summarize, past;
+        int bindingsEnabled;
         await using (var settings = new NpgsqlCommand("""
-            SELECT active_memory, active_memory_summarize, active_memory_past_conversations FROM agents WHERE id=@agent AND owner_user_id=@owner
+            SELECT active_memory, active_memory_summarize, active_memory_past_conversations,
+                (SELECT count(*)::integer FROM channel_bindings b WHERE b.owner_user_id=@owner AND b.agent_id=@agent AND b.active_memory)
+            FROM agents WHERE id=@agent AND owner_user_id=@owner
             """, ownerDb.Connection, ownerDb.Transaction))
         {
             settings.Parameters.AddWithValue("agent", agent);
             settings.Parameters.AddWithValue("owner", owner);
             await using var reader = await settings.ExecuteReaderAsync(token);
             if (!await reader.ReadAsync(token)) return null;
-            (enabled, summarize, past) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2));
+            (enabled, summarize, past, bindingsEnabled) = (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetInt32(3));
         }
         ProfileView? profileView = null;
         if (profile is not null)
@@ -302,7 +322,13 @@ internal static class ActiveMemoryEndpoints
             }
         }
         await ownerDb.CommitAsync(token);
+        // The weekly job's own due rule (ActiveMemoryCalibrationWorker.DueAgentsAsync).
+        DateTime? nextCalibration = !enabled && bindingsEnabled == 0 ? null
+            : calibrations.FirstOrDefault() is not { } latest ? DateTime.UtcNow
+            : latest.Status == "running" ? null
+            : latest.StartedAt + (latest.Status == "failed" ? ActiveMemoryCalibrationWorker.FailedRetry : ActiveMemoryCalibrationWorker.Interval);
         return new(enabled, summarize, past, profileView,
-            new(since, outcomes.Values.Sum(), outcomes.GetValueOrDefault(ActiveMemoryOutcomes.Injected), outcomes), calibrations);
+            new(since, outcomes.Values.Sum(), outcomes.GetValueOrDefault(ActiveMemoryOutcomes.Injected), outcomes), calibrations,
+            bindingsEnabled, nextCalibration);
     }
 }

@@ -9,7 +9,7 @@ export function MaintenanceFailureNotices({ failures }: { failures: MaintenanceF
       <div aria-label="Context maintenance failure" role="alert">
         <div className="message-header"><strong>{kindLabel(failure.kind)} failed</strong><span>{failure.phase} phase</span></div>
         <p>{failure.diagnostic}</p>
-        <p>This notice is not a successful compaction. Inspect recorded outcomes before retrying.</p>
+        <p>Nothing was compacted: the conversation keeps its full context, and Harness tries again the next time it is needed. If it keeps failing, check the provider named below in Settings.</p>
         <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{new Date(failure.lastFailedAt).toLocaleString()}</time></small>
       </div>
     </article>

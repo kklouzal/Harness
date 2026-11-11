@@ -397,6 +397,7 @@ try {
       if (/\/memory-wiki\/pages\/[^/]+\/links$/.test(p)) return json({ error: 'Link inspection unavailable' }, 503)
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
+      if (/\/memory-wiki\/edits$/.test(p)) return json({ edits: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
       if (p === '/api/providers/provider-a/deletion-preview') return json({ providerId: 'provider-a', providerName: 'Fixture provider',
         conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',
@@ -749,21 +750,29 @@ try {
       await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
       await page.getByRole('heading', { name: 'Memory Wiki' }).waitFor()
       assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
+      await page.getByRole('heading', { name: 'This agent has no Wiki pages yet' }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
       const directoryReads = requested(/memory-wiki\/directory/).length
       await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
       await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
       assert.equal(requested(/memory-wiki\/directory/).length, directoryReads + 1)
-      await page.getByRole('group', { name: 'Memory maintenance status' }).locator('summary').click()
-      await page.getByText('Dreaming · provider could not measure or admit the context').waitFor()
-      assert.equal(await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('context_unavailable', { exact: false }).count(), 0)
+      // The rail row counts what needs the owner (2 failed requests and the failed Dream run) and opens the status page.
+      const statusRow = page.getByRole('button', { name: /^Memory status/ })
+      assert.match(await statusRow.textContent(), /3 items need attention/)
+      await statusRow.click()
+      const status = page.getByRole('region', { name: 'Memory status' })
+      await status.getByRole('heading', { name: 'Memory status' }).waitFor()
+      await status.getByText('The latest run failed: provider could not measure or admit the context.', { exact: false }).waitFor()
+      assert.equal(await status.getByText('context_unavailable', { exact: false }).count(), 0)
+      assert.equal(await statusRow.getAttribute('aria-current'), 'page')
     })
 
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
       await page.getByRole('button', { name: 'Requeue failed curation requests (2)' }).click()
       await page.getByText(/Requeue acknowledged for 2 requests/).waitFor()
-      await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('Unavailable', { exact: true }).waitFor() // the refresh after settling failed
+      await page.getByRole('heading', { name: 'Memory status is unavailable' }).waitFor() // the refresh after settling failed
+      assert.match(await page.getByRole('button', { name: /^Memory status/ }).textContent(), /Unavailable/)
       assert.equal(state.requeued, 1)
       assert.equal(await page.getByText(/Requeue acknowledged for 2 requests/).count(), 1)
     })
@@ -927,15 +936,6 @@ try {
       assert.equal(new URLSearchParams(goals[0].search).has('runId'), false)
     })
 
-    await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
-      const live = run(uuid(302), alpha, 'running', 8)
-      const session = { sessionId: uuid(600), agentId: agentA, runId: live.id, command: 'bash', status: 'running', exitCode: null,
-        outputBytes: 0, rows: 24, columns: 80, startedAt: stamp(8), completedAt: null, error: null }
-      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha,
-        data: snapshot(alpha, { runs: [...runs[alpha], live], interactiveSessions: [session] }) })
-      assert.equal(requested(/\/assets\/xterm-/).length, 0)
-      await page.getByRole('button', { name: /open inspector$/ }).click()
-      await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Show live terminal' }).click()
     await check('goal history filters by state from its first page and reads a goal\'s changes when opened', async () => {
       const history = page.locator('.goal-history')
       await history.getByText('g1: Ship the release', { exact: true }).waitFor()
@@ -952,6 +952,15 @@ try {
       assert.deepEqual([filtered.get('state'), filtered.has('after'), filtered.has('runId')], ['paused', false, false])
     })
 
+    await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
+      const live = run(uuid(302), alpha, 'running', 8)
+      const session = { sessionId: uuid(600), agentId: agentA, runId: live.id, command: 'bash', status: 'running', exitCode: null,
+        outputBytes: 0, rows: 24, columns: 80, startedAt: stamp(8), completedAt: null, error: null }
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha,
+        data: snapshot(alpha, { runs: [...runs[alpha], live], interactiveSessions: [session] }) })
+      assert.equal(requested(/\/assets\/xterm-/).length, 0)
+      await page.getByRole('button', { name: /open inspector$/ }).click()
+      await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Show live terminal' }).click()
       await page.waitForFunction(() => document.querySelector('.xterm'))
       assert.ok(requested(/\/assets\/xterm-.*\.js$/).length >= 1)
       assert.ok(requested(/\/assets\/xterm-.*\.css$/).length >= 1)
@@ -2893,7 +2902,7 @@ try {
       const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length
       await viewButton('Memory Wiki').click()
       await page.waitForFunction((id) => document.querySelector('#wiki-agent')?.value === id, agentC)
-      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.getByText('No Wiki pages yet.').waitFor()
       await page.locator('.workspace-content').getByText('Loading wiki page').waitFor({ state: 'detached' })
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length, betaReads)
       assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/pages/`)).length, 0, 'no page of another agent is read under this agent')

@@ -61,6 +61,19 @@ function isRoutine(value: unknown): boolean {
     nullableTimestamp(value.lastSucceededAt) && timestamp(value.nextDueAt)
 }
 
+const dreamRunStates = new Set(['running', 'queued', 'due', 'after_failure', 'message_age', 'next_midnight', 'next_stage', 'none'])
+
+/** The Dream forecast of one conversation: all of it, or (an older server) none of it. */
+function isForecast(transcript: Record<string, unknown>): boolean {
+  if (transcript.nextRunState === undefined)
+    return ['newMessages', 'newMessagesEligibleAt', 'lastRunStatus', 'lastRunError', 'lastRunAt', 'nextRunAt']
+      .every((field) => transcript[field] === undefined)
+  return dreamRunStates.has(transcript.nextRunState as string) && count(transcript.newMessages) &&
+    nullableTimestamp(transcript.newMessagesEligibleAt) && nullableTimestamp(transcript.nextRunAt) &&
+    (transcript.lastRunStatus === null || routineStatuses.has(transcript.lastRunStatus as string)) &&
+    nullableText(transcript.lastRunError) && nullableTimestamp(transcript.lastRunAt)
+}
+
 function isCuration(value: unknown): boolean {
   if (value === undefined) return true // Older servers omit curation status.
   return isRecord(value) && ['readyExplicit', 'readyDream', 'delayed', 'processing', 'failed', 'completed', 'applied',
@@ -92,7 +105,13 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
       typeof transcript.title === 'string' && ['backlogMessages', 'openPages', 'stageOnePages', 'stageTwoPages',
         'stageThreePages'].every((field) => count(transcript[field])) &&
       nullableTimestamp(transcript.nextEligibleAt) && nullableTimestamp(transcript.lastDreamedAt) &&
-      (transcript.activeStatus === null || transcript.activeStatus === 'pending' || transcript.activeStatus === 'processing')) ||
+      (transcript.activeStatus === null || transcript.activeStatus === 'pending' || transcript.activeStatus === 'processing') &&
+      isForecast(transcript)) ||
+    !(value.transcriptsTruncated === undefined || typeof value.transcriptsTruncated === 'boolean') ||
+    !(value.nextCycleAt === undefined || timestamp(value.nextCycleAt)) ||
+    !(value.dreamHeldForCuration === undefined || typeof value.dreamHeldForCuration === 'boolean') ||
+    !(value.dreamCandidateHoldLimit === undefined || count(value.dreamCandidateHoldLimit)) ||
+    !(value.quarantinedIndexSources === undefined || count(value.quarantinedIndexSources)) ||
     !isRoutine(value.dream) || !isRoutine(value.consolidation))
     throw new Error('Memory maintenance status is invalid.')
   return value as MemoryMaintenanceStatus

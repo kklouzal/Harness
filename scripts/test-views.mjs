@@ -1147,14 +1147,23 @@ try {
     ? { json: { pending: 0, running: 0, retrying: 0, quarantined: 1, maxAttempts: 8, failures: [{ sourceMessageId: sourceId, attempts: 1,
       historicalAttempts: 1, failureKind: 'permanent', errorCode: 'invalid_input', error: 'Fixture extraction failed', updatedAt: stamp }] } } : null,
   async ({ page, check }) => {
-    await page.locator('summary').click()
     await check('the refresh button name is its visible text', async () => {
       const button = page.getByRole('button', { name: /Refresh/ })
       assert.equal(await accessibleName(button), (await button.textContent()).trim())
     })
-    await check('single attempts are singular', async () => {
+    await check('a failure is worded, a single attempt is singular, and an unnamed source falls back to its id', async () => {
       await page.getByText(/Fixture extraction failed/).waitFor()
-      assert.match(await page.getByText(/Fixture extraction failed/).textContent(), /1 classified attempt; 1 historical attempt\)/)
+      assert.equal((await page.getByText(/Fixture extraction failed/).textContent()).trim(),
+        'the message could not be prepared for embedding: Fixture extraction failed 1 failed attempt.')
+      await page.getByRole('list', { name: 'Messages that need attention' }).getByText(sourceId).waitFor()
+    })
+    await check('Select all selects every listed message and enables the retry', async () => {
+      const retry = page.getByRole('button', { name: /^Retry selected/ })
+      assert.equal(await retry.isDisabled(), true)
+      await page.getByRole('checkbox', { name: 'Select all 1 shown' }).check()
+      assert.equal(await page.getByRole('list', { name: 'Messages that need attention' }).getByRole('checkbox').isChecked(), true)
+      assert.equal((await retry.textContent()).trim(), 'Retry selected (1)')
+      assert.equal(await retry.isEnabled(), true)
     })
   })
 

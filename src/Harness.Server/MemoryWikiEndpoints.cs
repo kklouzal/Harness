@@ -17,6 +17,50 @@ internal static class MemoryWikiEndpoints
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/page", GetByPathAsync);
         app.MapPost("/api/agents/{agentId:guid}/memory-wiki/curation/retry", RetryCurationAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/edits", ListEditsAsync);
+        app.MapPost("/api/agents/{agentId:guid}/memory-wiki/edits", QueueEditAsync);
+    }
+
+    internal sealed record EditRequest(string? Action, string? Content);
+
+    // The owner's own memory request from the Wiki view: the same explicit queue, bounds and
+    // curation as the agent's memory_edit tool. A 202 means queued, not curated.
+    private static async Task<IResult> QueueEditAsync(
+        Guid agentId,
+        EditRequest request,
+        MemoryEditQueue editQueue,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        if (!MemoryEditActionExtensions.TryParse(request.Action, out var action))
+            return Results.BadRequest(new { error = "Action must be 'remember', 'revise' or 'forget'." });
+        var content = request.Content?.Trim();
+        if (string.IsNullOrEmpty(content) || !TextBounds.IsPersistable(content)
+            || content.EnumerateRunes().Count() > MemoryTools.MaxContentLength)
+            return Results.BadRequest(new
+            {
+                error = $"Content must contain 1 to {MemoryTools.MaxContentLength} valid Unicode characters after trimming."
+            });
+        if (!await editQueue.AgentExistsAsync(currentIdentity.User.Id, agentId, cancellationToken))
+            return Results.NotFound(new { error = "Memory wiki not found." });
+        var queued = await editQueue.EnqueueAsync(currentIdentity.User.Id, agentId, action, content, cancellationToken);
+        return Results.Accepted(value: new
+        {
+            id = queued.Id,
+            action = action.ToContractValue(),
+            curationStatus = queued.CurationStatus,
+            searchableNow = action == MemoryEditAction.Remember
+        });
+    }
+
+    private static async Task<IResult> ListEditsAsync(
+        Guid agentId,
+        MemoryEditQueue editQueue,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var edits = await editQueue.ListExplicitRequestsAsync(currentIdentity.User.Id, agentId, cancellationToken);
+        return edits is null ? Results.NotFound(new { error = "Memory wiki not found." }) : Results.Ok(new { edits });
     }
 
     // Explicit, bounded recovery of terminal curation failures. A 200 means the
@@ -130,6 +174,12 @@ internal static class MemoryWikiEndpoints
             status.UnprocessableDreamMessages,
             messageAgeHours = (int)MemoryMaintenanceStore.DreamMessageAge.TotalHours,
             maintenanceTimeZone = maintenanceStore.TimeZoneName,
+            // The next local midnight, when the next daily Dreaming and consolidation cycle starts.
+            nextCycleAt = maintenanceStore.NextCycleAt,
+            // Queued Dream runs wait while the agent has this many uncurated write candidates.
+            status.DreamHeldForCuration,
+            status.QuarantinedIndexSources,
+            dreamCandidateHoldLimit = MemoryMaintenanceStore.DreamCandidateHoldLimit,
             consolidationAssuranceDays = (int)MemoryMaintenanceStore
                 .ConsolidationAssuranceInterval.TotalDays,
             consolidationTargetCatchUpDays = MemoryMaintenanceStore
@@ -151,7 +201,32 @@ internal static class MemoryWikiEndpoints
                 estimatedCatchUpDays,
                 throughputWarning
             },
-            transcripts = status.Transcripts,
+            transcripts = status.Transcripts.Select(transcript =>
+            {
+                var forecast = maintenanceStore.DreamForecast(transcript);
+                return new
+                {
+                    transcript.ConversationId,
+                    transcript.Title,
+                    transcript.BacklogMessages,
+                    transcript.OpenPages,
+                    transcript.StageOnePages,
+                    transcript.StageTwoPages,
+                    transcript.StageThreePages,
+                    transcript.NextEligibleAt,
+                    transcript.LastDreamedAt,
+                    transcript.ActiveStatus,
+                    transcript.NewMessages,
+                    transcript.NewMessagesEligibleAt,
+                    transcript.LastRunStatus,
+                    transcript.LastRunError,
+                    transcript.LastRunAt,
+                    // Why the conversation's next Dream run is when it is (MemoryDreamForecast).
+                    nextRunState = forecast.State,
+                    forecast.NextRunAt
+                };
+            }),
+            status.TranscriptsTruncated,
             dream = Routine("dream"),
             consolidation = Routine("consolidate")
         });

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeMemoryIndexStatus, memoryIndexPath, retryMemoryIndexJobs } from './memoryIndex.ts'
+import { decodeMemoryIndexStatus, memoryIndexFailureLabel, memoryIndexPath, retryMemoryIndexJobs } from './memoryIndex.ts'
 
 const sourceId = '11111111-1111-4111-8111-111111111111'
 const status = { pending: 2, running: 1, retrying: 1, quarantined: 1, maxAttempts: 8,
@@ -43,4 +43,18 @@ test('invalid selection never sends a request and an HTTP failure never claims a
   await assert.rejects(retryMemoryIndexJobs(request, 'agent-a', [sourceId], () => acknowledgements++), /Conflict/)
   assert.equal(calls, 1)
   assert.equal(acknowledgements, 0)
+})
+
+test('a failure names its conversation when the server sends it, whole or not at all, and its code reads in words', () => {
+  const context = { conversationId: '22222222-2222-4222-8222-222222222222', conversationTitle: 'Plan', role: 'user', messageCreatedAt: '2026-10-05T01:00:00Z' }
+  const current = { ...status, indexed: 1200, failures: [{ ...status.failures[0], ...context }] }
+  assert.equal(decodeMemoryIndexStatus(current), current)
+  for (const invalid of [{ ...current, indexed: -1 },
+    { ...current, failures: [{ ...current.failures[0], role: 'tool' }] },
+    { ...current, failures: [{ ...current.failures[0], messageCreatedAt: 'then' }] },
+    { ...current, failures: [{ ...status.failures[0], conversationTitle: 'Plan' }] }])
+    assert.throws(() => decodeMemoryIndexStatus(invalid), /Memory index/, JSON.stringify(invalid))
+  assert.equal(memoryIndexFailureLabel('dimension_mismatch'), 'the provider serves a different vector size than its record')
+  assert.equal(memoryIndexFailureLabel('http_503'), 'embedding provider answered HTTP 503')
+  assert.equal(memoryIndexFailureLabel('some_new_code'), 'some new code')
 })

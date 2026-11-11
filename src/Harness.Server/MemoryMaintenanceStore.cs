@@ -20,6 +20,11 @@ internal sealed partial class MemoryMaintenanceStore
     // A transcript message becomes Dream evidence once its turn has been complete this
     // long. Activity elsewhere in the conversation never defers it.
     internal static readonly TimeSpan DreamMessageAge = TimeSpan.FromHours(24);
+    // Dream production waits while the agent has this many uncurated write candidates
+    // (ClaimAsync); maintenance status reports the hold.
+    internal const int DreamCandidateHoldLimit = 100;
+    // Maintenance status lists at most this many conversations with Dream work.
+    internal const int MaxStatusTranscripts = 50;
     // Model-facing role is not human authorship. These tables are Core-owned
     // admission provenance; the transcript content/hash itself stays unchanged.
     private const string DreamOriginSql = """
@@ -72,6 +77,13 @@ internal sealed partial class MemoryMaintenanceStore
     // The start of the next local day after the instant: when a daily cycle that
     // last ran (or failed) at that instant is next due.
     internal DateTime NextDayStart(DateTime instantUtc) => LocalDays.NextDayStart(instantUtc, _clock.LocalTimeZone);
+
+    // What the scheduler will do with one conversation's Dream evidence (maintenance status).
+    internal MemoryDreamForecast.Forecast DreamForecast(DreamTranscriptStatus transcript) =>
+        MemoryDreamForecast.For(transcript, _clock.GetUtcNow().UtcDateTime, _clock.LocalTimeZone);
+
+    // The next local midnight: when the next daily Dreaming and consolidation cycle starts.
+    internal DateTime NextCycleAt => NextDayStart(_clock.GetUtcNow().UtcDateTime);
 
     internal string TimeZoneName => ServerTimeZoneName.Describe(_clock.LocalTimeZone, _clock.GetUtcNow().UtcDateTime);
 
@@ -306,7 +318,7 @@ internal sealed partial class MemoryMaintenanceStore
                   AND (queued.kind<>'dream' OR (
                       SELECT count(*) FROM memory_write_candidates pending
                       WHERE pending.owner_user_id=queued.owner_user_id AND pending.agent_id=queued.agent_id
-                        AND pending.status IN ('pending','processing')) < 100)
+                        AND pending.status IN ('pending','processing')) < @candidate_hold)
                   AND (queued.kind='dream' OR NOT EXISTS (
                       SELECT 1 FROM memory_write_candidates edit
                       WHERE edit.owner_user_id=queued.owner_user_id
@@ -363,6 +375,7 @@ internal sealed partial class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("consolidation_overdue", ConsolidationOverdueInterval);
+        command.Parameters.AddWithValue("candidate_hold", DreamCandidateHoldLimit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new MaintenanceRun(
@@ -1863,7 +1876,15 @@ internal sealed partial class MemoryMaintenanceStore
                  AND active.status IN ('pending','processing')),
               (SELECT count(DISTINCT receipt.source_message_id) FROM memory_dream_receipts receipt
                WHERE receipt.owner_user_id=@owner_user_id AND receipt.agent_id=@agent_id
-                 AND receipt.outcome='unprocessable');
+                 AND receipt.outcome='unprocessable'),
+              (SELECT count(*) FROM memory_write_candidates pending
+               WHERE pending.owner_user_id=@owner_user_id AND pending.agent_id=@agent_id
+                 AND pending.status IN ('pending','processing')) >= @candidate_hold,
+              (SELECT count(*) FROM memory_index_jobs job
+               JOIN messages message ON message.id=job.source_message_id
+               JOIN conversations conversation ON conversation.id=message.conversation_id
+               WHERE conversation.owner_user_id=@owner_user_id AND conversation.agent_id=@agent_id
+                 AND job.quarantined_at IS NOT NULL);
             SELECT DISTINCT ON (kind)
                    kind, conversation_id, status, cutoff_at, provider_calls, processed_count, skipped_count,
                    attempts, available_at, last_error, created_at, updated_at, completed_at,
@@ -1912,8 +1933,46 @@ internal sealed partial class MemoryMaintenanceStore
                WHERE active.owner_user_id=@owner_user_id
                  AND active.conversation_id=conversation.id
                  AND active.kind='dream' AND active.status IN ('pending','processing')
-               ORDER BY active.created_at DESC, active.id DESC LIMIT 1)
+               ORDER BY active.created_at DESC, active.id DESC LIMIT 1),
+              fresh.messages, fresh.first_complete_at + @message_age,
+              latest.status, latest.last_error, COALESCE(latest.completed_at, latest.updated_at),
+              schedule.last_assessment_at, schedule.last_failure_at
             FROM conversations conversation
+            -- Completed turns that no Dream page or first review holds yet: the evidence the
+            -- scheduler's message check finds, each eligible one message age after its turn.
+            LEFT JOIN LATERAL (
+                SELECT count(*) AS messages,
+                       min(GREATEST(message.created_at,
+                           COALESCE(source_run.completed_at, message.created_at))) AS first_complete_at
+                FROM messages message
+                LEFT JOIN runs source_run ON source_run.id=message.run_id
+                WHERE message.owner_user_id=@owner_user_id
+                  AND message.conversation_id=conversation.id
+                  AND message.role IN ('user','assistant')
+                  AND {TranscriptVisibility.MessageSql("message")}
+                  AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
+                  AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
+                      WHERE item.source_message_id=message.id)
+                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                      WHERE receipt.source_message_id=message.id AND receipt.stage=1)
+            ) fresh ON TRUE
+            LEFT JOIN LATERAL (
+                SELECT run.status, run.last_error, run.completed_at, run.updated_at
+                FROM memory_maintenance_runs run
+                WHERE run.owner_user_id=@owner_user_id AND run.conversation_id=conversation.id
+                  AND run.kind='dream'
+                ORDER BY run.created_at DESC, run.id DESC LIMIT 1
+            ) latest ON TRUE
+            -- The scheduler's daily gates (EnsureDueRunsAsync).
+            LEFT JOIN LATERAL (
+                SELECT max(previous.cutoff_at) FILTER (
+                         WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
+                       max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
+                         WHERE previous.status='failed') AS last_failure_at
+                FROM memory_maintenance_runs previous
+                WHERE previous.owner_user_id=@owner_user_id AND previous.conversation_id=conversation.id
+                  AND previous.kind='dream'
+            ) schedule ON TRUE
             WHERE conversation.owner_user_id=@owner_user_id
               AND conversation.agent_id=@agent_id
               AND (EXISTS (SELECT 1 FROM messages message
@@ -1935,7 +1994,7 @@ internal sealed partial class MemoryMaintenanceStore
                       AND active.conversation_id=conversation.id
                       AND active.kind='dream' AND active.status IN ('pending','processing')))
             ORDER BY conversation.title, conversation.id
-            LIMIT 50;
+            LIMIT @transcript_limit + 1;
             SELECT COALESCE(state.current_revision, 0),
                    COALESCE(state.last_consolidated_revision, 0),
                    state.last_full_sweep_at,
@@ -1983,6 +2042,9 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
         command.Parameters.AddWithValue("assurance_interval", ConsolidationAssuranceInterval);
+        command.Parameters.AddWithValue("message_age", DreamMessageAge);
+        command.Parameters.AddWithValue("candidate_hold", DreamCandidateHoldLimit);
+        command.Parameters.AddWithValue("transcript_limit", MaxStatusTranscripts);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return new MaintenanceStatus(
@@ -2000,6 +2062,8 @@ internal sealed partial class MemoryMaintenanceStore
         var stageThreePages = reader.GetInt64(8);
         var activeTranscripts = reader.GetInt64(9);
         var unprocessableMessages = reader.GetInt64(10);
+        var heldForCuration = reader.GetBoolean(11);
+        var quarantinedIndexSources = reader.GetInt64(12);
         await reader.NextResultAsync(cancellationToken);
         var runs = new List<MaintenanceRunStatus>();
         while (await reader.ReadAsync(cancellationToken))
@@ -2025,7 +2089,16 @@ internal sealed partial class MemoryMaintenanceStore
                 reader.GetInt64(3), reader.GetInt64(4), reader.GetInt64(5),
                 reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetDateTime(7),
                 reader.IsDBNull(8) ? null : reader.GetDateTime(8),
-                reader.IsDBNull(9) ? null : reader.GetString(9)));
+                reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.IsDBNull(10) ? 0 : reader.GetInt64(10),
+                reader.IsDBNull(11) ? null : reader.GetDateTime(11),
+                reader.IsDBNull(12) ? null : reader.GetString(12),
+                reader.IsDBNull(13) ? null : reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetDateTime(14),
+                reader.IsDBNull(15) ? null : reader.GetDateTime(15),
+                reader.IsDBNull(16) ? null : reader.GetDateTime(16)));
+        var transcriptsTruncated = transcripts.Count > MaxStatusTranscripts;
+        if (transcriptsTruncated) transcripts.RemoveAt(transcripts.Count - 1);
         await reader.NextResultAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
         var consolidation = new ConsolidationStatus(
@@ -2038,7 +2111,7 @@ internal sealed partial class MemoryMaintenanceStore
             true, pageCount, backlog, lastDreamSuccess, lastConsolidationSuccess,
             pendingPages, delayedPages, stageOnePages, stageTwoPages,
             stageThreePages, activeTranscripts, runs, transcripts, consolidation,
-            unprocessableMessages);
+            unprocessableMessages, heldForCuration, transcriptsTruncated, quarantinedIndexSources);
     }
 
     private static async Task<(int Inserted, int Unprocessable)> InsertReceiptsAsync(
@@ -2478,7 +2551,11 @@ internal sealed partial class MemoryMaintenanceStore
         IReadOnlyList<MaintenanceRunStatus> Runs,
         IReadOnlyList<DreamTranscriptStatus> Transcripts,
         ConsolidationStatus? Consolidation = null,
-        long UnprocessableDreamMessages = 0);
+        long UnprocessableDreamMessages = 0,
+        bool DreamHeldForCuration = false,
+        bool TranscriptsTruncated = false,
+        // Conversation-index sources that need explicit recovery (the memory index status lists them).
+        long QuarantinedIndexSources = 0);
     internal sealed record MaintenanceRunStatus(
         string Kind, Guid? ConversationId, string Status, DateTime CutoffAt, int ProviderCalls,
         int ProcessedCount, int SkippedCount, int Attempts, DateTime AvailableAt,
@@ -2489,7 +2566,12 @@ internal sealed partial class MemoryMaintenanceStore
     internal sealed record DreamTranscriptStatus(
         Guid ConversationId, string Title, long BacklogMessages, long OpenPages,
         long StageOnePages, long StageTwoPages, long StageThreePages,
-        DateTime? NextEligibleAt, DateTime? LastDreamedAt, string? ActiveStatus);
+        DateTime? NextEligibleAt, DateTime? LastDreamedAt, string? ActiveStatus,
+        // Completed turns not yet on a Dream page, and when the first of them is old enough.
+        long NewMessages = 0, DateTime? NewMessagesEligibleAt = null,
+        // The conversation's latest Dream run and the scheduler's daily gates.
+        string? LastRunStatus = null, string? LastRunError = null, DateTime? LastRunAt = null,
+        DateTime? LastAssessmentAt = null, DateTime? LastFailureAt = null);
     internal sealed record ConsolidationStatus(
         long CurrentRevision, long LastConsolidatedRevision,
         DateTime? LastFullSweepAt, long DirtyIndexPages, long PendingReviewPages,

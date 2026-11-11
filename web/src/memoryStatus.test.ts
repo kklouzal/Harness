@@ -1,0 +1,112 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+
+import type { MemoryMaintenanceStatus } from './appTypes.ts'
+import {
+  curationStateLabel, describeDreamBacklog, describeDreamWait, describeNextCycle, describeRoutine, memoryAttentionCount, memoryStatusSummary, relativeWhen,
+  sortDreamTranscripts,
+} from './memoryStatus.ts'
+
+type Transcript = MemoryMaintenanceStatus['transcripts'][number]
+const now = Date.parse('2026-11-10T18:00:00Z')
+const transcript = (overrides: Partial<Transcript>): Transcript => ({
+  conversationId: 'c', title: 'Plan', backlogMessages: 12, openPages: 0, stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0,
+  nextEligibleAt: null, lastDreamedAt: null, activeStatus: null, newMessages: 0, newMessagesEligibleAt: null, lastRunStatus: null,
+  lastRunError: null, lastRunAt: null, nextRunState: 'none', nextRunAt: null, ...overrides,
+})
+const routine = { status: 'succeeded' as const, cutoffAt: '2026-11-10T06:00:00Z', conversationId: null, providerCalls: 7, callLimit: null,
+  processedCount: 0, skippedCount: 0, targetRevision: null, targetPageCount: 0, databasePages: 0, databasePageLimit: null, candidateCount: 0,
+  ambiguousCount: 0, chunkCount: 0, consolidationComplete: false, embeddingUnavailable: false, attempts: 0, lastError: null,
+  completedAt: '2026-11-10T06:40:00Z', lastSucceededAt: '2026-11-10T06:40:00Z', nextDueAt: '2026-11-11T06:00:00Z' }
+const status = (overrides: Partial<MemoryMaintenanceStatus>): MemoryMaintenanceStatus => ({
+  pageCount: 87, dreamBacklog: 40, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0,
+  activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 24, consolidationAssuranceDays: 30,
+  consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 24, consolidationProgress: null, transcripts: [], dream: null,
+  consolidation: null, ...overrides,
+})
+
+test('relative times read in either direction and collapse under a minute', () => {
+  assert.equal(relativeWhen('2026-11-11T06:00:00Z', now), 'in 12 hours')
+  assert.equal(relativeWhen('2026-11-08T18:00:00Z', now), '2 days ago')
+  assert.equal(relativeWhen('2026-11-10T18:00:20Z', now), 'now')
+})
+
+test('a conversation\'s Dream wait says when it is next reviewed and why not sooner', () => {
+  const at = '2026-11-11T06:00:00Z'
+  const young = describeDreamWait(transcript({ nextRunState: 'message_age', nextRunAt: at, newMessages: 12, newMessagesEligibleAt: '2026-11-11T02:10:00Z' }), 24, now)!
+  assert.match(young.when, /\(in 12 hours\)$/)
+  assert.match(young.why, /^Its new messages are less than 24 hours old; the first is old enough at .+ and is reviewed at the midnight after\.$/)
+  assert.equal(young.tone, 'waiting')
+
+  assert.deepEqual(describeDreamWait(transcript({ nextRunState: 'running', activeStatus: 'processing' }), 24, now),
+    { when: 'Now', why: 'Being reviewed now.', tone: 'active' })
+  assert.equal(describeDreamWait(transcript({ nextRunState: 'queued', activeStatus: 'pending' }), 24, now)!.when, 'Queued')
+  assert.equal(describeDreamWait(transcript({ nextRunState: 'due' }), 24, now)!.when, 'Within a minute')
+
+  const failed = describeDreamWait(transcript({ nextRunState: 'after_failure', nextRunAt: at, lastRunStatus: 'failed', lastRunError: 'provider_timeout' }), 24, now)!
+  assert.equal(failed.tone, 'problem')
+  assert.equal(failed.why, 'The last review failed (provider timed out); it is tried again at the next midnight.')
+  // The stored category is never shown as a code.
+  assert.doesNotMatch(failed.why, /provider_timeout/)
+
+  assert.match(describeDreamWait(transcript({ nextRunState: 'next_stage', nextRunAt: at, openPages: 2, stageTwoPages: 2 }), 24, now)!.why, /^Review 2 of 3 /)
+  assert.match(describeDreamWait(transcript({ nextRunState: 'next_midnight', nextRunAt: at }), 6, now)!.why, /passed 6 hours after today/)
+  assert.equal(describeDreamWait(transcript({ nextRunState: 'none' }), 24, now)!.when, 'Not scheduled')
+  // An older server sends no forecast: the page falls back to what it has, not to a guess.
+  const { nextRunState: _state, ...older } = transcript({})
+  assert.equal(describeDreamWait(older as Transcript, 24, now), null)
+})
+
+test('a backlog says how much of it no review has seen', () => {
+  assert.equal(describeDreamBacklog(transcript({ backlogMessages: 706, newMessages: 0 })), '706 messages')
+  assert.equal(describeDreamBacklog(transcript({ backlogMessages: 88, newMessages: 3 })), '88 messages · 3 not yet reviewed')
+  assert.equal(describeDreamBacklog(transcript({ backlogMessages: 1, newMessages: 1 })), '1 message · none reviewed yet')
+})
+
+test('a routine\'s latest run reads as a sentence fragment with its failure in words', () => {
+  assert.equal(describeRoutine(null, now), 'Has not run yet.')
+  assert.match(describeRoutine(routine, now), /^Finished · .+ \(11 hours ago\) · 7 model calls$/)
+  assert.match(describeRoutine({ ...routine, status: 'failed', lastError: 'provider_timeout', providerCalls: 6, callLimit: 6 }, now),
+    /^Failed: provider timed out · .+ · 6 of 6 model calls$/)
+  assert.equal(describeRoutine({ ...routine, status: 'processing', completedAt: null, providerCalls: 1 }, now), 'Running now · 1 model call')
+})
+
+test('the next cycle names the server\'s zone, and is absent from an older server', () => {
+  assert.match(describeNextCycle(status({ nextCycleAt: '2026-11-11T06:00:00Z', maintenanceTimeZone: 'America/Chicago' }), now)!,
+    /\(in 12 hours\), midnight America\/Chicago time$/)
+  assert.equal(describeNextCycle(status({}), now), null)
+})
+
+test('the rail summary counts what needs the owner and otherwise says when Dreaming runs', () => {
+  const curation = { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 3, oldestReadyAt: null, nextRetryAt: null, state: 'idle',
+    completed: 0, applied: 0, alreadyRepresented: 0, notRetained: 0 }
+  const troubled = status({ curation, quarantinedIndexSources: 2, dream: { ...routine, status: 'failed' }, nextCycleAt: '2026-11-11T06:00:00Z' })
+  assert.equal(memoryAttentionCount(troubled), 6)
+  assert.equal(memoryStatusSummary(troubled, false, now), '6 items need attention · Dreaming in 12 hours')
+  assert.equal(memoryStatusSummary(status({ nextCycleAt: '2026-11-11T06:00:00Z' }), false, now), '87 pages · Dreaming in 12 hours')
+  assert.equal(memoryStatusSummary(status({}), false, now), '87 pages · 40 awaiting Dreaming')
+  assert.equal(memoryStatusSummary(null, true, now), 'Unavailable')
+  assert.equal(memoryStatusSummary(null, false, now), 'Loading…')
+  assert.equal(memoryAttentionCount(null), 0)
+})
+
+test('queue states are worded; an unknown state is shown without underscores', () => {
+  assert.equal(curationStateLabel('ordered_head_backoff'), 'Waiting to retry')
+  assert.equal(curationStateLabel('idle'), 'Nothing waiting')
+  assert.equal(curationStateLabel('some_new_state'), 'some new state')
+})
+
+test('conversations are listed by what happens to them first: at work, failed, then the soonest review', () => {
+  const listed = [
+    transcript({ title: 'A later', nextRunState: 'message_age', nextRunAt: '2026-11-12T06:00:00Z' }),
+    transcript({ title: 'B failed', nextRunState: 'after_failure', nextRunAt: '2026-11-11T06:00:00Z' }),
+    transcript({ title: 'C soon', nextRunState: 'next_stage', nextRunAt: '2026-11-11T06:00:00Z' }),
+    transcript({ title: 'D running', nextRunState: 'running' }),
+    transcript({ title: 'E idle', nextRunState: 'none' }),
+    transcript({ title: 'F queued', nextRunState: 'queued' }),
+  ]
+  assert.deepEqual(sortDreamTranscripts(listed).map((item) => item.title), ['D running', 'F queued', 'B failed', 'C soon', 'A later', 'E idle'])
+  // Without a forecast (an older server) the server's order stands.
+  const { nextRunState: _state, ...older } = transcript({ title: 'Z' })
+  assert.deepEqual(sortDreamTranscripts([older as Transcript, listed[0]!]).map((item) => item.title), ['Z', 'A later'])
+})

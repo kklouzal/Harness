@@ -1030,6 +1030,13 @@ public sealed partial class MemoryStorePostgreSqlTests
             Assert.Equal(1, status.Quarantined); var failure = Assert.Single(status.Failures);
             Assert.Equal(1, failure.Attempts); Assert.Equal(7049, failure.HistoricalAttempts); Assert.Equal("permanent", failure.FailureKind);
             Assert.Equal("http_400", failure.ErrorCode); Assert.DoesNotContain("private", failure.Error);
+            // The source is named for its owner by conversation, author and time, never by its text; nothing is searchable yet.
+            Assert.Equal((source, fixture.ConversationA, "user"), (failure.SourceMessageId, failure.ConversationId, failure.Role));
+            Assert.False(string.IsNullOrEmpty(failure.ConversationTitle));
+            Assert.InRange(failure.MessageCreatedAt, DateTime.UtcNow.AddMinutes(-10), DateTime.UtcNow.AddMinutes(1));
+            Assert.Equal(0, status.Indexed);
+            Assert.Equal(1, (await new MemoryMaintenanceStore(InstanceScope.ConnectionString!, TimeProvider.System)
+                .GetStatusAsync(fixture.OwnerA, fixture.AgentA)).QuarantinedIndexSources);
             Assert.Equal(MemoryStore.IndexRetryResult.NotFound, await store.RetryQuarantinedAsync(fixture.OwnerB, fixture.AgentA, [source]));
             Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source, pending]));
             Assert.Single((await store.GetIndexStatusAsync(fixture.OwnerA, fixture.AgentA))!.Failures);

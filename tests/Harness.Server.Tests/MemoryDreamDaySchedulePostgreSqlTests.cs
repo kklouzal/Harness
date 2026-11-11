@@ -143,6 +143,77 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
         }
 
+        // Maintenance status tells the owner when a conversation is next dreamed and why not sooner
+        // (MemoryDreamForecast). Its answer must be the run the scheduler then creates, at each step.
+        [PostgreSqlFact]
+        public async Task TheStatusForecastNamesTheRunTheSchedulerCreates()
+        {
+            var scope = await CreateScopeAsync("dream-day-forecast");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            async Task<(MemoryMaintenanceStore.DreamTranscriptStatus Transcript, MemoryDreamForecast.Forecast Forecast)> ForecastAsync(string now)
+            {
+                clock.Now = new DateTimeOffset(Utc(now));
+                var transcript = Assert.Single((await store.GetStatusAsync(scope.Owner, scope.Agent)).Transcripts);
+                return (transcript, store.DreamForecast(transcript));
+            }
+            try
+            {
+                // Written 6 March 15:00 CST: old enough at 7 March 15:00 CST, so dreamed at 8 March 00:00 CST.
+                await AddMessageAsync(scope, "2026-03-06T21:00:00Z");
+                var young = await ForecastAsync("2026-03-07T16:00:00Z");
+                Assert.Equal(1, young.Transcript.NewMessages);
+                Assert.Equal(Utc("2026-03-07T21:00:00Z"), young.Transcript.NewMessagesEligibleAt);
+                Assert.Equal(new(MemoryDreamForecast.MessageAge, Utc("2026-03-08T06:00:00Z")), young.Forecast);
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T16:00:00Z"));
+
+                // Old enough since the afternoon, but evidence is judged at the day's start.
+                Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-08T06:00:00Z")),
+                    (await ForecastAsync("2026-03-08T05:59:00Z")).Forecast);
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-08T05:59:00Z"));
+
+                // After midnight and before the scheduling scan: due; the scan creates the forecast run.
+                Assert.Equal(new(MemoryDreamForecast.Due, null), (await ForecastAsync("2026-03-08T06:00:10Z")).Forecast);
+                Assert.Equal([Utc("2026-03-08T06:00:00Z")], await PassAsync(scope, clock, store, "2026-03-08T06:00:30Z"));
+                Assert.Equal(new(MemoryDreamForecast.Queued, null), (await ForecastAsync("2026-03-08T06:01:00Z")).Forecast);
+
+                // A failure waits for the next local midnight, 23 hours later across the daylight-saving change.
+                await SettleAsync(scope, "failed", "2026-03-08T06:10:00Z");
+                var failed = await ForecastAsync("2026-03-08T12:00:00Z");
+                Assert.Equal("failed", failed.Transcript.LastRunStatus);
+                Assert.Equal(new(MemoryDreamForecast.AfterFailure, Utc("2026-03-09T05:00:00Z")), failed.Forecast);
+                Assert.Single(await PassAsync(scope, clock, store, "2026-03-09T04:59:00Z"));
+                Assert.Equal(Utc("2026-03-09T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-03-09T05:00:10Z"))[^1]);
+
+                // A succeeded run that left the message undreamed: it is assessed again at the next midnight.
+                await SettleAsync(scope, "succeeded", "2026-03-09T05:20:00Z");
+                Assert.Equal(new(MemoryDreamForecast.NextMidnight, Utc("2026-03-10T05:00:00Z")),
+                    (await ForecastAsync("2026-03-09T12:00:00Z")).Forecast);
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-03-10T04:59:00Z")).Count);
+                Assert.Equal(Utc("2026-03-10T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-03-10T05:00:10Z"))[^1]);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        // A reviewed page waits a night for its next review; a running run is reported as such.
+        [Fact]
+        public void TheForecastExplainsPagesAndActiveRuns()
+        {
+            var zone = TimeZoneInfo.FindSystemTimeZoneById("America/Chicago");
+            var now = Utc("2026-07-10T15:00:00Z");
+            MemoryMaintenanceStore.DreamTranscriptStatus Transcript(DateTime? pageAt, string? active = null, DateTime? assessed = null) =>
+                new(Guid.NewGuid(), "t", 3, pageAt is null ? 0 : 1, 0, pageAt is null ? 0 : 1, 0, pageAt, null, active,
+                    LastAssessmentAt: assessed);
+            // Stage one finished in the run cut off at 10 July 00:00 CDT: stage two is due at 11 July 00:00 CDT.
+            Assert.Equal(new(MemoryDreamForecast.NextStage, Utc("2026-07-11T05:00:00Z")),
+                MemoryDreamForecast.For(Transcript(Utc("2026-07-11T05:00:00Z"), assessed: Utc("2026-07-10T05:00:00Z")), now, zone));
+            // A page due at an odd time of day (the former rolling schedule) waits for the first midnight after it.
+            Assert.Equal(new(MemoryDreamForecast.NextStage, Utc("2026-07-11T05:00:00Z")),
+                MemoryDreamForecast.For(Transcript(Utc("2026-07-10T19:30:00Z")), now, zone));
+            Assert.Equal(new(MemoryDreamForecast.Running, null), MemoryDreamForecast.For(Transcript(now, "processing"), now, zone));
+            Assert.Equal(new(MemoryDreamForecast.None, null), MemoryDreamForecast.For(Transcript(null), now, zone));
+        }
+
         // A run still pending or processing at midnight holds that day's run until it finishes; then the
         // day's run follows at the next scan, cut off at that day's start, and only once.
         [PostgreSqlFact]

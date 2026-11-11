@@ -32,10 +32,13 @@ internal static class MemoryIndexEndpoints
 
 internal sealed partial class MemoryStore
 {
+    // The conversation, role and time identify the source to its owner; its text is never exposed.
     internal sealed record IndexFailure(Guid SourceMessageId, int Attempts, string FailureKind,
-        string ErrorCode, string Error, DateTime UpdatedAt, long HistoricalAttempts);
+        string ErrorCode, string Error, DateTime UpdatedAt, long HistoricalAttempts,
+        Guid ConversationId, string ConversationTitle, string Role, DateTime MessageCreatedAt);
+    // Indexed counts the agent's messages that conversation recall can currently find.
     internal sealed record IndexStatus(long Pending, long Running, long Retrying, long Quarantined,
-        int MaxAttempts, IReadOnlyList<IndexFailure> Failures);
+        int MaxAttempts, IReadOnlyList<IndexFailure> Failures, long Indexed);
     internal enum IndexRetryResult { Retried, NotFound, Conflict }
 
     internal async Task<IndexStatus?> GetIndexStatusAsync(Guid owner, Guid agent, CancellationToken token = default)
@@ -48,12 +51,14 @@ internal sealed partial class MemoryStore
             exists.Parameters.AddWithValue("agent", agent); exists.Parameters.AddWithValue("owner", owner);
             if (await exists.ExecuteScalarAsync(token) is null) return null;
         }
-        long pending, running, retrying, quarantined;
+        long pending, running, retrying, quarantined, indexed;
         await using (var counts = new NpgsqlCommand("""
             SELECT count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NULL AND job.failure_attempts=0),
                    count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NOT NULL),
                    count(*) FILTER(WHERE job.quarantined_at IS NULL AND job.locked_at IS NULL AND job.failure_attempts>0),
-                   count(*) FILTER(WHERE job.quarantined_at IS NOT NULL)
+                   count(*) FILTER(WHERE job.quarantined_at IS NOT NULL),
+                   (SELECT count(*) FROM agent_memories memory
+                    WHERE memory.owner_user_id=@owner AND memory.agent_id=@agent)
             FROM memory_index_jobs job JOIN messages message ON message.id=job.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
             WHERE conversation.owner_user_id=@owner AND conversation.agent_id=@agent;
@@ -61,11 +66,12 @@ internal sealed partial class MemoryStore
         {
             counts.Parameters.AddWithValue("owner", owner); counts.Parameters.AddWithValue("agent", agent);
             await using var reader = await counts.ExecuteReaderAsync(token); await reader.ReadAsync(token);
-            pending = reader.GetInt64(0); running = reader.GetInt64(1); retrying = reader.GetInt64(2); quarantined = reader.GetInt64(3);
+            pending = reader.GetInt64(0); running = reader.GetInt64(1); retrying = reader.GetInt64(2); quarantined = reader.GetInt64(3); indexed = reader.GetInt64(4);
         }
         var failures = new List<IndexFailure>();
         await using (var list = new NpgsqlCommand("""
-            SELECT job.source_message_id,job.failure_attempts,job.failure_kind,job.failure_code,job.last_error,job.updated_at,job.attempts
+            SELECT job.source_message_id,job.failure_attempts,job.failure_kind,job.failure_code,job.last_error,job.updated_at,job.attempts,
+                   conversation.id,conversation.title,message.role,message.created_at
             FROM memory_index_jobs job JOIN messages message ON message.id=job.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
             WHERE conversation.owner_user_id=@owner AND conversation.agent_id=@agent AND job.quarantined_at IS NOT NULL
@@ -74,10 +80,11 @@ internal sealed partial class MemoryStore
         {
             list.Parameters.AddWithValue("owner", owner); list.Parameters.AddWithValue("agent", agent);
             await using var reader = await list.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token)) failures.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5), reader.GetInt64(6)));
+            while (await reader.ReadAsync(token)) failures.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetString(3), reader.GetString(4), reader.GetDateTime(5), reader.GetInt64(6),
+                reader.GetGuid(7), reader.GetString(8), reader.GetString(9), reader.GetDateTime(10)));
         }
         await transaction.CommitAsync(token);
-        return new(pending, running, retrying, quarantined, MemoryIndexFailurePolicy.MaxAttempts, failures);
+        return new(pending, running, retrying, quarantined, MemoryIndexFailurePolicy.MaxAttempts, failures, indexed);
     }
 
     // The sorted row locks make validation and acknowledgement one all-or-none
