@@ -579,23 +579,24 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   // The conversation's pending question, answered or dismissed here when the subject allows it. The server names the one
   // pending question; it is read again whenever the latest run changes, which is when a question appears or is settled.
   const answers = subject.answers === true
-  const [question, setQuestion] = useState<{ pendingId: string | null; sentId: string | null; problem: string | null }>(
-    { pendingId: null, sentId: null, problem: null })
+  // readProblem and problem are separate: a later successful read clears a failed read's notice, never a failed send's.
+  const [question, setQuestion] = useState<{ pendingId: string | null; sentId: string | null; problem: string | null; readProblem: string | null }>(
+    { pendingId: null, sentId: null, problem: null, readProblem: null })
   const questionKey = answers ? `${latestRun?.id ?? ''}:${latestRun?.status ?? ''}:${attempt}` : null
   useEffect(() => {
     if (questionKey === null) return
     const controller = new AbortController()
     api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question`, { signal: controller.signal })
-      .then(value => setQuestion(current => ({ ...current, pendingId: decodePendingQuestionReceipt(value, conversationId)?.id ?? null })))
+      .then(value => setQuestion(current => ({ ...current, readProblem: null, pendingId: decodePendingQuestionReceipt(value, conversationId)?.id ?? null })))
       .catch((reason: unknown) => {
-        if (!controller.signal.aborted) setQuestion(current => ({ ...current, problem: failureText(reason, `The ${noun}’s pending question could not be read.`) }))
+        if (!controller.signal.aborted) setQuestion(current => ({ ...current, readProblem: failureText(reason, `The ${noun}’s pending question could not be read.`) }))
       })
     return () => controller.abort()
   }, [conversationId, noun, questionKey])
   // Stable while the question's state is: the memoized transcript is not rendered again for every streamed delta.
   const answerQuestion = useCallback((executionId: string, content: string) => {
     if (executionId !== question.pendingId || question.sentId === executionId) return false
-    setQuestion({ pendingId: executionId, sentId: executionId, problem: null })
+    setQuestion(current => ({ pendingId: executionId, sentId: executionId, problem: null, readProblem: current.readProblem }))
     api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/turns`,
       jsonRequest({ content, requestId: createRequestId(), answerToQuestionId: executionId }))
       .catch((reason: unknown) => setQuestion(current => current.sentId === executionId
@@ -604,7 +605,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   }, [conversationId, question.pendingId, question.sentId])
   const dismissQuestion = useCallback((executionId: string) => {
     api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
-      .then(() => setQuestion(current => current.pendingId === executionId ? { pendingId: null, sentId: null, problem: null } : current))
+      .then(() => setQuestion(current => current.pendingId === executionId ? { pendingId: null, sentId: null, problem: null, readProblem: null } : current))
       .catch((reason: unknown) => setQuestion(current => ({ ...current, problem: failureText(reason, 'The question could not be dismissed.') })))
   }, [conversationId])
   const sentQuestionIds = useMemo(() => question.sentId === null ? NO_IDS : new Set([question.sentId]), [question.sentId])
@@ -619,7 +620,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
     <SubagentBanner stop={stop} subject={subject} back={back} branch={details.branch ?? null} coding={coding} error={details.error} waiting={details.waiting} pausedFor={pausedRun?.providerWait
       ? `${pausedRun.providerName} ${pausedRun.providerWait.resuming ? 'answered, resuming' : 'not responding'}` : null} status={status}
       title={details.title} />
-    {question.problem && <div className="subagent-view-problem" role="alert"><p>{question.problem}</p></div>}
+    {(question.problem ?? question.readProblem) && <div className="subagent-view-problem" role="alert"><p>{question.problem ?? question.readProblem}</p></div>}
     {view.problem && <div className="subagent-view-problem" role="status">
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}

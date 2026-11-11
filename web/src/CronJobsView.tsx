@@ -256,6 +256,13 @@ export function CronJobsView({
   useEffect(() => {
     jobsRef.current = jobs
   }, [jobs])
+  // A run the user asked for (Run now), seen by the read after that request and not by a poll: the armed poll would keep
+  // its idle delay (up to a minute) while the row says a run is waiting or queued, so it is rearmed with the short one.
+  const pollRef = useRef<{ reschedule(): void } | null>(null)
+  const settling = jobs.some(cronJobIsSettling)
+  useEffect(() => {
+    if (settling) pollRef.current?.reschedule()
+  }, [settling])
 
   useLayoutEffect(() => {
     const agentId = agent?.id ?? null
@@ -324,7 +331,7 @@ export function CronJobsView({
         if (!controller.signal.aborted && isCurrent()) setLoading(false)
       }
     }
-    pollWhileVisible(refresh, () => cronPollDelay(jobsRef.current, Date.now()), controller.signal)
+    pollRef.current = pollWhileVisible(refresh, () => cronPollDelay(jobsRef.current, Date.now()), controller.signal)
     return () => {
       controller.abort()
       // Leaving this agent's jobs (another workspace, another agent): the unsaved draft waits for the return. An edit
