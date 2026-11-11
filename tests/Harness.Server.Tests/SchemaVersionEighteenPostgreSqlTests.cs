@@ -41,6 +41,15 @@ public sealed class SchemaVersionEighteenPostgreSqlTests
                  WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
                 FALSE)
         $body$;
+        -- Stored owner-discovery functions embed the one-shot retirement rule (CronJobStore.FinishedOneShotSql); its schema-18
+        -- part names the columns dropped below, so it is cut out of them (the schema-17 image's migration job rewrites them).
+        DO $restore_one_shot_rule$ DECLARE f record; BEGIN
+            FOR f IN SELECT p.oid FROM pg_proc p WHERE p.pronamespace = current_schema()::regnamespace
+                AND p.prosrc LIKE '%undelivered.delivery IS NULL%' LOOP
+                EXECUTE regexp_replace(pg_get_functiondef(f.oid),
+                    '\s+-- Its results reach their origin first.*?message\.status IN \(''queued'',''sending''\)\)', '', 'g');
+            END LOOP;
+        END $restore_one_shot_rule$;
         DROP INDEX channel_outbox_source_cron_run_idx;
         ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_source_check;
         ALTER TABLE channel_outbox DROP COLUMN source_cron_run_id;
@@ -114,6 +123,9 @@ public sealed class SchemaVersionEighteenPostgreSqlTests
               AND attname IN ('paused_at','local_time','weekdays','origin_conversation_id','origin_event_id','deliver_to_origin',
                   'delivery','delivery_detail','delivered_at','source_cron_run_id') AND NOT attisdropped
             """));
+        // No stored function still names a dropped column.
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM pg_proc WHERE pronamespace = current_schema()::regnamespace " +
+            "AND (prosrc LIKE '%deliver_to_origin%' OR prosrc LIKE '%source_cron_run_id%' OR prosrc LIKE '%undelivered.delivery%')"));
         Assert.True(await ScalarAsync<bool>(cs, "SELECT attnotnull FROM pg_attribute WHERE attrelid='channel_outbox'::regclass AND attname='source_event_id'"));
         await using (var connection = new Npgsql.NpgsqlConnection(cs))
         {

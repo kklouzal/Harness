@@ -1254,6 +1254,7 @@ try {
       return { status: 202, json: {} }
     }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (/^\/api\/conversations\/[^/]+\/pending-question$/.test(request.path)) return { json: { question: null } }
     if (/^\/api\/cron-jobs\/[^/]+\/runs$/.test(request.path)) return { json: { items: request.path.includes(cronRuns.jobs[4]?.id) ? cronRunList : [] } }
     if (request.method === 'POST' && /\/(pause|resume)$/.test(request.path)) {
       cronRuns.posts.push(request.path)
