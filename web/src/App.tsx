@@ -278,6 +278,8 @@ export function App({ session }: { session: AccountSession }) {
   // Each list has its own read generation; only Settings shows a loading state, for the shared catalog it manages.
   const providerLoadGenerationRef = useRef(0)
   const [sharedProvidersLoading, setSharedProvidersLoading] = useState(false)
+  // The latest read of the shared catalog failed: Settings then does not call the (unknown) list empty.
+  const [sharedProvidersReadFailed, setSharedProvidersReadFailed] = useState(false)
   const sharedProviderLoadGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
@@ -498,7 +500,8 @@ export function App({ session }: { session: AccountSession }) {
     providerPlugins, providerLoadGenerationRef: sharedProviderLoadGenerationRef, providerListPath: '/api/admin/providers',
     decodeProviderList: (value, plugins) => decodeSharedProviderCatalog(value, plugins),
     setProviders: (catalog) => { setSharedProviders(catalog.providers); setUnavailableDefaultRoles(catalog.unavailableDefaultRoles) },
-    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError, setSelectedSettingsProviderId, api,
+    selectableProviders: (catalog) => catalog.providers, setProvidersLoading: setSharedProvidersLoading, setProviderError,
+    setProvidersReadFailed: setSharedProvidersReadFailed, setSelectedSettingsProviderId, api,
   })
   const loadProviders = async (signal?: AbortSignal, plugins?: ProviderPluginDescriptor[]): Promise<boolean> => {
     const [visible, shared] = await Promise.all([
@@ -1188,6 +1191,7 @@ export function App({ session }: { session: AccountSession }) {
         attention={attentionNeeded}
         providerOutages={providerOutages}
         providerStatus={providerStatus}
+        providers={providers}
         setup={chatSetup}
         administrator={administrator}
         openSetup={openSetup}
@@ -1329,6 +1333,7 @@ export function App({ session }: { session: AccountSession }) {
           providerOutages={providerOutages}
           refreshProviderOutages={refreshProviderOutages}
           providersLoading={sharedProvidersLoading}
+          providersReadFailed={sharedProvidersReadFailed}
           ref={settingsRef}
           runtimeSettings={runtimeSettings}
           selectedSettingsProviderId={selectedSettingsProviderId}
