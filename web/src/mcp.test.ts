@@ -34,6 +34,9 @@ import {
   listedMcpTools,
   mcpDefaultTotals,
   mcpDefinitionDiff,
+  mcpSavedNotice,
+  mcpSavedTestOutcome,
+  mcpSaveFollowUp,
   mcpEffectiveCredentialAction,
   isMcpResourceTool,
   mcpCapabilityLabel,
@@ -328,8 +331,58 @@ test('status labels and tones cover every status', () => {
 })
 
 test('token estimates are shown approximately', () => {
-  assert.deepEqual([0, 1, 999, 1000, 3140, 12_345, 250_000].map(approximateTokens),
-    ['~0 tokens', '~1 token', '~999 tokens', '~1k tokens', '~3.1k tokens', '~12.3k tokens', '~250k tokens'])
+  // The same examples pin the /mcp command's formatter (McpUnitTests.TheMcpCommandShowsTokenEstimatesAsThePanelDoes).
+  assert.deepEqual([0, 1, 999, 1000, 1049, 1050, 1150, 1250, 3140, 12_345, 99_949, 99_950, 100_499, 100_500, 250_000].map(approximateTokens),
+    ['~0 tokens', '~1 token', '~999 tokens', '~1k tokens', '~1k tokens', '~1.1k tokens', '~1.2k tokens', '~1.3k tokens', '~3.1k tokens',
+      '~12.3k tokens', '~99.9k tokens', '~100k tokens', '~100k tokens', '~101k tokens', '~250k tokens'])
+})
+
+test('a decoding failure tells the person what happened and what to do, and keeps the field for diagnosis', () => {
+  assert.throws(() => readMcpServerList([server()]), (failure: unknown) => {
+    assert.ok(failure instanceof Error)
+    assert.equal(failure.message, 'The MCP data could not be read: the server’s answer was not in the expected form (body). '
+      + 'Reload the page; if it keeps happening, the web app and the server are different versions.')
+    assert.equal(failure.cause, 'body')
+    return true
+  })
+})
+
+test('a saved server is tested or led to its sign-in when its connection settings changed', () => {
+  const saved = readMcpServer(server())
+  const draft = mcpServerDraft(saved)
+  const oauthState = { signedIn: false, issuer: null, scope: null, expiresAt: null, redirectUri: 'https://harness.example.com/api/mcp/oauth/callback',
+    unavailableReason: null, pendingFlow: null, stepUpScope: null }
+  const signedOut = readMcpServer(server({ authKind: 'oauth', status: 'sign_in_required', oauth: oauthState }))
+  const signedIn = readMcpServer(server({ authKind: 'oauth', status: 'connected', oauth: { ...oauthState, signedIn: true } }))
+  // A new server: tested, or led to sign-in when it uses OAuth.
+  assert.equal(mcpSaveFollowUp(emptyMcpServerDraft(), null, saved), 'test')
+  assert.equal(mcpSaveFollowUp(emptyMcpServerDraft(), null, signedOut), 'sign-in')
+  // An edit: only when what the connection uses changed.
+  assert.equal(mcpSaveFollowUp(draft, saved, saved), null)
+  assert.equal(mcpSaveFollowUp(draft, saved, { ...saved, defaultEnabled: !saved.defaultEnabled, callTimeoutSeconds: 300, revision: saved.revision + 1 }), null)
+  for (const change of [{ url: 'https://other.example/mcp' }, { transport: 'sse' as const }, { allowPrivateNetwork: !saved.allowPrivateNetwork }])
+    assert.equal(mcpSaveFollowUp(draft, saved, { ...saved, ...change }), 'test', JSON.stringify(change))
+  assert.equal(mcpSaveFollowUp({ ...draft, credentialAction: 'replace', token: 'secret' }, saved, { ...saved, revision: saved.revision + 1 }), 'test')
+  assert.equal(mcpSaveFollowUp(mcpServerDraft(signedIn), signedIn, { ...signedOut, url: 'https://other.example/mcp' }), 'sign-in')
+  assert.equal(mcpSaveFollowUp(mcpServerDraft(signedIn), signedIn, { ...signedIn, transport: 'sse' }), 'test')
+
+  assert.equal(mcpSavedNotice(true, signedOut, 'sign-in'), 'github added. Sign in below to list its tools.')
+  assert.equal(mcpSavedNotice(false, signedOut, 'sign-in'), 'github: settings saved. Sign in below to use its tools.')
+  assert.equal(mcpSavedNotice(true, { ...signedOut, oauth: { ...signedOut.oauth!, redirectUri: null, unavailableReason: 'No callback.' } }, 'sign-in'),
+    'github added. Sign-in is unavailable; the Sign-in section below says why.')
+  assert.equal(mcpSavedNotice(false, saved, null), 'github: settings saved.')
+  assert.equal(mcpSavedNotice(true, saved, null), 'github added. Test the connection to list its tools.')
+
+  const result = (overrides: Record<string, unknown>, error: string | null = null) =>
+    readMcpConnectionResult({ server: server(overrides), tools: [tool()], error }, id(1))
+  assert.deepEqual(mcpSavedTestOutcome(true, result({ status: 'connected', lastError: null })),
+    { notice: 'github added. Connection test: connected, 1 tool listed.', error: null })
+  assert.deepEqual(mcpSavedTestOutcome(false, result({ status: 'connected', lastError: null })),
+    { notice: 'github: settings saved. Connection test: connected, 1 tool listed.', error: null })
+  assert.deepEqual(mcpSavedTestOutcome(true, result({ status: 'failed', lastError: 'Connection refused.' }, 'MCP server \'github\': Connection refused.')),
+    { notice: 'github added.', error: 'The connection test failed: Connection refused. Check the URL and authentication below, then test again.' })
+  assert.deepEqual(mcpSavedTestOutcome(false, result({ status: 'connected', lastError: null }, 'could not list its tools')),
+    { notice: 'github: settings saved.', error: 'could not list its tools' })
 })
 
 test('a definition diff marks removed and added lines and keeps the rest as context', () => {

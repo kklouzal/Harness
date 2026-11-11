@@ -66,7 +66,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
             text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
                 .Append(", ").Append(Label(server.Status)).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
                 .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
-                .Append(server.TokenEstimate > 0 ? $", ~{server.TokenEstimate} tokens" : "").Append('\n');
+                .Append(server.TokenEstimate > 0 ? $", {ApproximateTokens(server.TokenEstimate)}" : "").Append('\n');
         if (view.Locked) text.Append("Changes wait until the current work finishes.\n");
         return CommandResult.Completed("mcp_servers", text.ToString().TrimEnd());
     }
@@ -139,6 +139,19 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         return CommandResult.Completed("mcp_reconnected",
             $"MCP server '{config.Name}' is connected{(row is null ? "" : $" with {row.ToolCount} tools ({row.PendingCount} awaiting review)")}.",
             conversationChanged: true);
+    }
+
+    /// <summary>
+    /// A token estimate as the conversation's MCP panel shows it (web <c>approximateTokens</c> in mcp.ts: the same
+    /// whole-number rule, with the same examples in both test suites): the count below 1,000, then thousands with
+    /// one decimal (a ".0" dropped) below 100k and whole thousands from there, halves rounding up.
+    /// </summary>
+    internal static string ApproximateTokens(int tokens)
+    {
+        if (tokens < 1_000) return $"~{tokens} token{(tokens == 1 ? "" : "s")}";
+        if (tokens >= 100_000) return $"~{(tokens + 500L) / 1_000}k tokens";
+        var tenths = (tokens + 50) / 100;
+        return $"~{tenths / 10}{(tenths % 10 == 0 ? "" : $".{tenths % 10}")}k tokens";
     }
 
     // The API's status words (failed covers a retrying server), so /mcp and the panel agree.

@@ -117,9 +117,11 @@ export type McpAttachRequest = { serverId: string; uri: string } | { serverId: s
 
 // ---- Decoding (shared with mcpRegistry.ts and mcpElicitationAnswers.ts) ----
 
-// Each failure names the offending field so a contract mismatch is diagnosable.
+// The message is shown to the person as it is, so it says what happened and what to do; the offending field
+// stays in it (and as the cause) so a contract mismatch is diagnosable.
 export function fail(path: string): never {
-  throw new Error(`Invalid MCP response: ${path}.`)
+  throw new Error(`The MCP data could not be read: the server’s answer was not in the expected form (${path}). `
+    + 'Reload the page; if it keeps happening, the web app and the server are different versions.', { cause: path })
 }
 export const record = (value: unknown, path: string): Record<string, unknown> => isRecord(value) ? value : fail(path)
 export const flag = (value: unknown, path: string): boolean => typeof value === 'boolean' ? value : fail(path)
@@ -340,11 +342,17 @@ export function badRequestField(failure: unknown): string | null {
 
 // ---- Conversation header ----
 
-/** "~3.1k tokens": estimates are approximate, so they are shown at one significant decimal. */
+/**
+ * "~3.1k tokens": estimates are approximate, so they are shown as the count below 1,000, then as thousands with one
+ * decimal (a ".0" dropped) below 100k and as whole thousands from there, halves rounding up. Whole-number arithmetic,
+ * so the /mcp command's reply (McpCommands.ApproximateTokens) writes exactly the same text; both suites pin the
+ * same examples.
+ */
 export function approximateTokens(tokens: number): string {
   if (tokens < 1_000) return `~${tokens} token${tokens === 1 ? '' : 's'}`
-  const thousands = tokens / 1_000
-  return `~${thousands < 100 ? thousands.toFixed(1).replace(/\.0$/, '') : Math.round(thousands)}k tokens`
+  if (tokens >= 100_000) return `~${Math.floor((tokens + 500) / 1_000)}k tokens`
+  const tenths = Math.floor((tokens + 50) / 100)
+  return `~${Math.floor(tenths / 10)}${tenths % 10 === 0 ? '' : `.${tenths % 10}`}k tokens`
 }
 export const toolCount = (tools: number) => `${tools} tool${tools === 1 ? '' : 's'}`
 

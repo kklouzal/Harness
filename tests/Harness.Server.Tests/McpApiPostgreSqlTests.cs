@@ -313,6 +313,20 @@ public sealed class McpApiPostgreSqlTests
                 new { name = "mcp", arguments = (string?)null, requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
             Assert.Equal("mcp", listed.GetProperty("command").GetString());
             Assert.Contains("ref — on", listed.GetProperty("message").GetString(), StringComparison.Ordinal);
+            // Token estimates read as in the panel ("~3.1k tokens"), not as a raw count.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var estimate = new NpgsqlCommand("UPDATE mcp_server_tools SET token_estimate=1570 WHERE server_id=@server", connection);
+                estimate.Parameters.AddWithValue("server", id);
+                await estimate.ExecuteNonQueryAsync();
+            }
+            var enabledTools = (await SelectionAsync(existing.Id)).GetProperty("totals").GetProperty("enabledTools").GetInt32();
+            Assert.True(enabledTools > 0);
+            var relisted = (await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments = (string?)null, requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK)).GetProperty("message").GetString();
+            Assert.Contains($", {McpCommands.ApproximateTokens(1570 * enabledTools)}", relisted, StringComparison.Ordinal);
+            Assert.DoesNotContain($"~{1570 * enabledTools} tokens", relisted, StringComparison.Ordinal);
             var switched = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
                 new { name = "mcp", arguments = "tool ref other on", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
             Assert.Equal("mcp", switched.GetProperty("command").GetString());

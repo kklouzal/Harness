@@ -726,10 +726,13 @@ public sealed class McpMultiUserPostgreSqlTests
     public async Task ASignInBelongsToTheSessionAndConfigurationThatStartedItAndDemotionStopsIt()
     {
         var (admin, other) = (await AccountAsync("mcp-admin", AccountRoles.Administrator), await AccountAsync("mcp-admin-2", AccountRoles.Administrator));
+        var user = await AccountAsync("mcp-user", AccountRoles.User);
         await using var fixture = await Protected.StartAsync();
-        await using var factory = Host([admin, other]);
+        await using var factory = Host([admin, other, user]);
         using var adminClient = ClientOf(factory, admin);
         using var otherClient = ClientOf(factory, other);
+        using var userClient = ClientOf(factory, user);
+        using var signedOut = factory.CreateClient();
         var id = await ServerAsync(adminClient, fixture.Server.Url, authKind: "oauth");
         var store = factory.Services.GetRequiredService<McpStore>();
         var oauth = factory.Services.GetRequiredService<McpOAuthService>();
@@ -749,6 +752,33 @@ public sealed class McpMultiUserPostgreSqlTests
         var first = await StartAndBrowseAsync();
         Assert.Equal("sign_in_stale", (await RefusedAsync(new(admin.Id, Guid.NewGuid()), first)).Code);
         Assert.Equal("sign_in_stale", (await RefusedAsync(new(other.Id, session), first)).Code);
+        // The same through the callback the authorization server redirects to. Whatever browser arrives gets a page that
+        // says what happened and how to go on, never the API's JSON, and nothing of the authorization response.
+        foreach (var (browser, status, title, advice) in new[]
+        {
+            (signedOut, HttpStatusCode.Unauthorized, "Not signed in to Harness", "Otherwise sign in to Harness in this browser and start the sign-in again"),
+            (userClient, HttpStatusCode.Forbidden, "An Administrator must finish this sign-in", "Otherwise sign in to Harness as an Administrator in this browser"),
+            (otherClient, HttpStatusCode.Conflict, "Sign-in failed", "otherwise start the sign-in again"),
+        })
+        {
+            using var page = await browser.GetAsync($"{McpOAuthSettings.CallbackPath}?state={Uri.EscapeDataString(first.State)}&code={Uri.EscapeDataString(first.Code)}"
+                + (first.Issuer is null ? "" : $"&iss={Uri.EscapeDataString(first.Issuer)}"), Token);
+            var html = await page.Content.ReadAsStringAsync(Token);
+            Assert.True(page.StatusCode == status, $"{title}: {page.StatusCode} {html}");
+            Assert.Equal("text/html", page.Content.Headers.ContentType?.MediaType);
+            Assert.Contains($"<h1>{title}</h1>", html, StringComparison.Ordinal);
+            Assert.Contains("Paste the address instead", html, StringComparison.Ordinal);
+            Assert.Contains(advice, html, StringComparison.Ordinal);
+            Assert.DoesNotContain(first.State, html, StringComparison.Ordinal);
+            Assert.DoesNotContain(first.Code, html, StringComparison.Ordinal);
+            Assert.DoesNotContain("<script", html, StringComparison.OrdinalIgnoreCase);
+            Assert.True(page.Headers.CacheControl?.NoStore);
+            Assert.Equal("no-referrer", page.Headers.GetValues("Referrer-Policy").Single());
+            Assert.StartsWith("default-src 'none'", page.Headers.GetValues("Content-Security-Policy").Single(), StringComparison.Ordinal);
+        }
+        // Only the callback answers with a page: the API's own refusals stay JSON.
+        using (var api = await signedOut.GetAsync("/api/mcp/servers", Token))
+            Assert.Equal((HttpStatusCode.Unauthorized, "application/json"), (api.StatusCode, api.Content.Headers.ContentType?.MediaType));
         Assert.Null((await store.ReadOAuthAsync(id, Token))?.Credential.Tokens);
         Assert.Equal(0, fixture.Authorization.CodeExchanges);
         Assert.Equal(id, await oauth.CompleteAsync(initiator, id, first.State, first.Code, first.Issuer, null, null, Token));

@@ -262,6 +262,7 @@ async function route(state, request) {
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
     isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }])
+  if (p === '/api/provider-outages') return json([])
   if (p === '/api/admin/providers') return json({ providers: [{ id: providerId, name: 'Fixture provider', type: 'fixture', baseUrl: null, model: 'fixture-model',
     requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: {}, isDefaultChat: true,
     isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false,
@@ -538,6 +539,11 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation, force
   return { context, page, state, emitState, shot, overflow }
 }
 
+// In the viewport, without the document itself having been scrolled under the app frame.
+const inView = async (locator, what) => assert.deepEqual(await locator.evaluate(element => {
+  const box = element.getBoundingClientRect()
+  return [box.top >= 0 && box.bottom <= window.innerHeight, document.scrollingElement.scrollTop]
+}), [true, 0], `${what} is in view`)
 const secretFree = (state) => {
   for (const text of state.responses) assert.equal(text.includes(SECRET) || text.includes(HEADER_SECRET) || text.includes(CLIENT_SECRET), false,
     'a response echoed a credential')
@@ -697,7 +703,7 @@ try {
       // Two submissions before the busy state renders: one is saved, the other says why it did nothing.
       const puts = state.bodies.filter(item => item.method === 'PUT').length
       await form.locator('form').evaluate(element => { element.requestSubmit(); element.requestSubmit() })
-      await content.getByText('github: settings saved.').waitFor()
+      await content.getByText('github: settings saved.', { exact: true }).waitFor()
       await content.getByRole('alert').getByText('Another change to MCP servers is still in progress; try again when it finishes.').waitFor()
       assert.equal(state.bodies.filter(item => item.method === 'PUT').length, puts + 1)
       let put = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).at(-1).body
@@ -709,8 +715,11 @@ try {
       const token = form.getByLabel('New bearer token')
       assert.equal(await token.getAttribute('type'), 'password')
       await token.fill(SECRET)
+      // A changed credential is tested by the save itself; a change to a timeout (above) is not.
+      const tests = state.bodies.filter(item => item.path === `/api/mcp/servers/${github}/test`).length
       await form.getByRole('button', { name: 'Save changes' }).click()
-      await content.getByText('github: settings saved.').waitFor()
+      await content.getByText('github: settings saved. Connection test: connected, 3 tools listed.', { exact: true }).waitFor()
+      assert.equal(state.bodies.filter(item => item.path === `/api/mcp/servers/${github}/test`).length, tests + 1)
       put = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).at(-1).body
       assert.deepEqual(put.credential, { action: 'replace', token: SECRET })
       assert.equal(await form.getByRole('radio', { name: 'Keep it' }).isChecked(), true, 'the form returns to keep')
@@ -786,16 +795,10 @@ try {
       assert.equal(await form.locator('.mcp-header-row input[type="password"]').inputValue(), '', 'a submitted secret is cleared')
       await form.locator('.mcp-header-row input[type="password"]').fill(HEADER_SECRET)
       await form.getByLabel('URL').fill('http://10.0.0.8:8080/mcp')
+      // The new server is tested by the same click: its tools are listed without a second one.
+      const tests = state.bodies.filter(item => item.path.endsWith('/test')).length
       await form.getByRole('button', { name: 'Add server' }).click()
-      // Not reproduced (about 90 loaded runs with delayed frames and fetches) after one failure; if it recurs, say what the page showed.
-      await content.getByText('lan-wiki added. Test the connection to list its tools.').waitFor().catch(async error => {
-        const posts = state.bodies.filter(item => item.path === '/api/mcp/servers').map(item => ({ name: item.body?.name, url: item.body?.url,
-          headers: Object.keys(item.body?.credential?.headers ?? {}) }))
-        throw new Error(`${error.message} | posts ${JSON.stringify(posts)} | url ${await form.getByLabel('URL').inputValue().catch(() => 'gone')}`
-          + ` | field errors ${JSON.stringify(await form.locator('.field-error').allTextContents().catch(() => []))}`
-          + ` | messages ${JSON.stringify(await content.locator('[role="alert"], [role="status"]').allTextContents())}`
-          + ` | add disabled ${await form.getByRole('button', { name: 'Add server' }).isDisabled().catch(() => 'gone')}`)
-      })
+      await content.getByText('lan-wiki added. Connection test: connected, 1 tool listed.', { exact: true }).waitFor()
       const posted = state.bodies.filter(item => item.path === '/api/mcp/servers').at(-1).body
       assert.deepEqual(posted, { name: 'lan-wiki', url: 'http://10.0.0.8:8080/mcp', transport: 'sse', authKind: 'headers', allowPrivateNetwork: true,
         trustAnnotations: false, defaultEnabled: false, enabled: true, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768,
@@ -803,10 +806,31 @@ try {
       await content.getByRole('heading', { name: 'lan-wiki', level: 2 }).waitFor()
       await content.getByText('Stored headers: X-Api-Key.').waitFor()
       assert.equal(await page.locator('input[type="password"]').count(), 0)
-      await rail.getByRole('button', { name: /lan-wiki/ }).locator('.status-chip', { hasText: 'Not checked' }).waitFor()
-      await content.getByRole('region', { name: 'Connection', exact: true }).getByRole('button', { name: 'Test connection' }).click()
+      await rail.getByRole('button', { name: /lan-wiki/ }).locator('.status-chip', { hasText: 'Connected' }).waitFor()
       await row('fetch_page').waitFor()
+      assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/test')).slice(tests).map(item => [item.path, item.body]),
+        [[`/api/mcp/servers/${created}/test`, { expectedRevision: 1 }]])
+      await inView(content.getByText('lan-wiki added. Connection test: connected, 1 tool listed.', { exact: true }), 'the test’s outcome')
+      await shot('desktop-settings-added-and-tested')
       secretFree(state)
+    })
+    await check('a saved change to the URL is tested at once, and a failed test says why beside the confirmation', async () => {
+      await rail.getByRole('button', { name: /docs/ }).click()
+      await content.getByRole('heading', { name: 'docs', level: 2 }).waitFor()
+      const form = content.getByRole('region', { name: 'Server settings' })
+      const before = state.bodies.length
+      await form.getByLabel('URL').fill('https://docs.mcp.example.com/v2/mcp')
+      await form.getByRole('button', { name: 'Save changes' }).click()
+      await content.getByRole('alert').getByText('The connection test failed: Connection refused (docs.mcp.example.com:443). Check the URL and authentication below, then test again.', { exact: true }).waitFor()
+      await content.getByText('docs: settings saved.', { exact: true }).waitFor()
+      // One revision for the edit: one PUT, then the test with the revision it produced.
+      const sent = state.bodies.slice(before)
+      assert.deepEqual(sent.map(item => [item.method, item.path.split('/').at(-1)]), [['PUT', docs], ['POST', 'test']])
+      assert.equal(sent[1].body.expectedRevision, sent[0].body.expectedRevision + 1)
+      await inView(content.getByRole('alert').getByText(/The connection test failed/), 'why the test failed')
+      await shot('desktop-settings-saved-test-failed')
+      await rail.getByRole('button', { name: /lan-wiki/ }).click()
+      await content.getByRole('heading', { name: 'lan-wiki', level: 2 }).waitFor()
     })
     await check('deleting a server needs confirmation and sends its revision', async () => {
       const danger = content.getByRole('region', { name: 'Delete server' })
@@ -816,6 +840,24 @@ try {
       await content.getByText('lan-wiki deleted.').waitFor()
       assert.equal(await rail.getByRole('button', { name: /lan-wiki/ }).count(), 0)
       assert.ok(state.bodies.some(item => item.method === 'DELETE' && item.path === `/api/mcp/servers/${created}?expectedRevision=1`))
+    })
+    await check('a new OAuth server is not tested: the page leads to its Sign in', async () => {
+      await rail.getByRole('button', { name: /Add server/ }).click()
+      const form = content.getByRole('region', { name: 'New MCP server' })
+      await form.getByLabel('Name').fill('notion')
+      await form.getByLabel('URL').fill('https://mcp.notion.example/mcp')
+      await form.getByLabel('Method').selectOption('oauth')
+      const before = state.bodies.length
+      await form.getByRole('button', { name: 'Add server' }).click()
+      await content.getByText('notion added. Sign in below to list its tools.', { exact: true }).waitFor()
+      const signIn = content.getByRole('region', { name: 'Sign-in', exact: true }).getByRole('button', { name: 'Sign in', exact: true })
+      await page.waitForFunction(() => document.activeElement?.textContent === 'Sign in', null, { timeout: 5000 })
+        .catch(() => assert.fail('focus moves to Sign in'))
+      assert.equal(await signIn.evaluate(element => element === document.activeElement), true)
+      await inView(signIn, 'Sign in')
+      // Nothing was contacted: no test, and no sign-in before the Administrator asks for it.
+      assert.deepEqual(state.bodies.slice(before).map(item => [item.method, item.path]), [['POST', '/api/mcp/servers']])
+      await shot('desktop-settings-added-oauth')
     })
     await check('settings: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1058,7 +1100,7 @@ try {
       await clientId.fill('harness-client')
       await clientSecret.fill(CLIENT_SECRET)
       await form.getByRole('button', { name: 'Save changes' }).click()
-      await content.getByText('linear: settings saved.').waitFor()
+      await content.getByText('linear: settings saved. Sign in below to use its tools.', { exact: true }).waitFor()
       let put = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${linear}`).at(-1).body
       assert.deepEqual(put.credential, { action: 'replace', clientId: 'harness-client', clientSecret: CLIENT_SECRET })
       assert.equal(put.authKind, 'oauth')

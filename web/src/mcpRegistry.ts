@@ -345,6 +345,37 @@ export function mcpConnectionOutcome(kind: 'test' | 'refresh', result: McpConnec
   return { notice: `${server.name}: ${kind === 'test' ? `connected, ${tools}` : `tool list refreshed, ${tools}`}.${disabled}`, error: null }
 }
 
+/**
+ * What follows a saved server without another click: `test` after a new server or a change to what the connection
+ * uses (URL, transport, authentication, credential, private-network allowance), `sign-in` when that leaves an oauth
+ * server signed out, nothing after any other change. The follow-up reads; the save stays the edit's one revision.
+ */
+export function mcpSaveFollowUp(draft: McpServerDraft, saved: McpServer | null, result: McpServer): 'test' | 'sign-in' | null {
+  const connectionChanged = saved === null || result.url !== saved.url || result.transport !== saved.transport
+    || result.authKind !== saved.authKind || result.allowPrivateNetwork !== saved.allowPrivateNetwork
+    || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
+  if (!connectionChanged) return null
+  return result.oauth !== null && !result.oauth.signedIn ? 'sign-in' : 'test'
+}
+
+/** The notice for a saved server. A following test replaces it with `mcpSavedTestOutcome` when it ends. */
+export function mcpSavedNotice(created: boolean, server: McpServer, followUp: 'test' | 'sign-in' | null): string {
+  const saved = created ? `${server.name} added.` : `${server.name}: settings saved.`
+  if (followUp === 'test') return saved
+  if (followUp === 'sign-in') return server.oauth?.redirectUri == null ? `${saved} Sign-in is unavailable; the Sign-in section below says why.`
+    : `${saved} Sign in below to ${created ? 'list' : 'use'} its tools.`
+  return created ? `${saved} Test the connection to list its tools.` : saved
+}
+
+/** The outcome of the test that follows a save: the save is confirmed either way, and a failed test says why. */
+export function mcpSavedTestOutcome(created: boolean, result: McpConnectionResult): { notice: string; error: string | null } {
+  const { server } = result
+  const saved = created ? `${server.name} added.` : `${server.name}: settings saved.`
+  const outcome = mcpConnectionOutcome('test', result)
+  if (outcome.notice !== null) return { notice: `${saved} Connection test: ${outcome.notice.slice(server.name.length + 2)}`, error: null }
+  return { notice: saved, error: outcome.error ?? `The connection test failed${server.lastError ? `: ${server.lastError}` : '.'} Check the URL and authentication below, then test again.` }
+}
+
 /** `POST .../oauth/start`. All three flow fields are set together; null means the server connected without a browser step. */
 export type McpOAuthStartResult = { authorizationUrl: string | null; flowId: string | null; expiresAt: string | null; server: McpServer }
 
