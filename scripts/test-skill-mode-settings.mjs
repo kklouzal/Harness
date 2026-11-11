@@ -56,7 +56,7 @@ try {
   await page.getByText('Skill mode saved.', { exact: true }).waitFor()
   assert.equal(await select.inputValue(), 'active')
   assert.deepEqual(writes, [{ mode: 'active' }])
-  await page.getByText('Active mode does not activate existing shadow skills', { exact: false }).waitFor()
+  await page.getByText('Skills learned in Shadow stay unused until you activate each one', { exact: false }).waitFor()
   failPut = true
   await select.selectOption('disabled')
   await page.getByRole('alert').filter({ hasText: 'Controlled save failure' }).waitFor()

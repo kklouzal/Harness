@@ -978,6 +978,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         JsonSerializer.Deserialize<SkillLearningState>(reader.GetString(8))!, reader.GetString(9));
 }
 
-internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Stale, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure);
+internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Stale, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure)
+{
+    /// <summary>Whether the owner has a selected, enabled provider the learner can use; set by the status endpoint.</summary>
+    public bool? LearningProviderReady { get; init; }
+}
 
 internal sealed record SkillLearningSelection(SkillLearningJob? Job, bool MadeProgress);

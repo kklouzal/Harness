@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import {
   SKILL_LIBRARY_PATH, libraryListPath, librarySkillPath, decodeSkillPage,
   decodeSkillDetail, decodeSkillMode, decodeMiningStatus, canActivateSkill, emptySkillPageMessage,
+  describeMiningFailure, describeSkillRetention, skillStatusMeaning, skillTextSegments,
 } from './skillLibrary.ts'
 import { workspaceViewIds, workspaceViews, renderWorkspaceView, type WorkspaceViewRenderers } from './viewArchitecture.ts'
 
@@ -31,6 +32,10 @@ test('library paths need no agent and use bounded identities', () => {
   assert.equal(SKILL_LIBRARY_PATH, '/api/skills')
   assert.equal(libraryListPath(), '/api/skills')
   assert.equal(libraryListPath(id), `/api/skills?after=${id}`)
+  assert.equal(libraryListPath(null, { status: 'shadow', query: '' }), '/api/skills?status=shadow')
+  assert.equal(libraryListPath(id, { status: 'retired', query: '  100% & more  ' }), `/api/skills?after=${id}&status=retired&query=100%25+%26+more`)
+  assert.equal(libraryListPath(null, { status: null, query: '   ' }), '/api/skills')
+  assert.throws(() => libraryListPath(null, { status: null, query: 'a'.repeat(161) }))
   assert.equal(librarySkillPath(id), `/api/skills/${id}`)
   assert.equal(librarySkillPath(id, 'activate'), `/api/skills/${id}/activate`)
   assert.equal(librarySkillPath(id, 'retire'), `/api/skills/${id}/retire`)
@@ -91,14 +96,14 @@ test('global mining counters remain bounded numeric data with unavailable usage 
 })
 
 
-test('every page row advances in canonical UUID order, including a final page', () => {
+test('a page lists by title, so it may not repeat a skill or return its own cursor', () => {
+  // Title order is the server's; identities need not ascend.
+  const descending = { skills: [{ ...skill, id: other }, skill], hasMore: false, nextCursor: null }
+  assert.equal(decodeSkillPage(descending, null), descending)
   for (const hasMore of [false, true]) {
-    for (const rows of [[skill], [{ ...skill, id: other }, skill], [skill, { ...skill, id: other }]]) {
-      // A row at/before the cursor is invalid even when the response claims this is the end.
-      assert.throws(() => decodeSkillPage({ skills: rows, hasMore, nextCursor: hasMore ? rows.at(-1)!.id : null }, id))
-    }
-    assert.throws(() => decodeSkillPage({ skills: [{ ...skill, id: other }, skill], hasMore,
-      nextCursor: hasMore ? id : null }, null))
+    assert.throws(() => decodeSkillPage({ skills: [skill], hasMore, nextCursor: hasMore ? id : null }, id))
+    assert.throws(() => decodeSkillPage({ skills: [{ ...skill, id: other }, skill], hasMore, nextCursor: hasMore ? id : null }, id))
+    assert.throws(() => decodeSkillPage({ skills: [skill, { ...skill, id: other }, skill], hasMore, nextCursor: hasMore ? id : null }, null))
   }
   const final = { skills: [{ ...skill, id: other }], hasMore: false, nextCursor: null }
   assert.equal(decodeSkillPage(final, id), final)
@@ -114,9 +119,76 @@ test('UUID spelling cannot conceal duplicates or repeated cursors', () => {
   assert.throws(() => decodeSkillPage({ skills: [], hasMore: false, nextCursor: null }, 'not-a-uuid'))
 })
 
+test('summaries, lifecycle times and library counts are optional but never malformed', () => {
+  const rich = { ...skill, summary: 'Check archive members.', lastUsedAt: null, revisedAt: '2026-11-01T10:00:00Z', expiresAt: '2027-03-01T10:00:00Z' }
+  const page = { skills: [rich], hasMore: false, nextCursor: null, counts: { active: 2, shadow: 1, retired: 0 } }
+  assert.equal(decodeSkillPage(page, null), page)
+  assert.equal(decodeSkillPage({ ...page, skills: [{ ...rich, lastUsedAt: '2026-11-02T10:00:00Z' }] }, null).skills[0]!.lastUsedAt, '2026-11-02T10:00:00Z')
+  for (const patch of [{ summary: 3 }, { lastUsedAt: 'yesterday' }, { revisedAt: null }, { expiresAt: 12 }])
+    assert.throws(() => decodeSkillPage({ ...page, skills: [{ ...rich, ...patch }] }, null))
+  for (const counts of [null, {}, { active: 1, shadow: 1 }, { active: -1, shadow: 0, retired: 0 }, { active: '1', shadow: 0, retired: 0 }])
+    assert.throws(() => decodeSkillPage({ ...page, counts }, null))
+})
+
+test('a skill document is shown by its parts only when every part is well formed', () => {
+  const document = { title: 'T', summary: 'S', useWhen: 'U', requires: [], procedure: ['Run `tar -tf a.tar`.'], avoid: [], verify: ['Compare.'], capabilityRequirements: [] }
+  assert.deepEqual(decodeSkillDetail({ ...detail, document }, id).document, document)
+  assert.equal(decodeSkillDetail({ ...detail, document: null }, id).body, detail.body)
+  for (const patch of [{ summary: 1 }, { procedure: 'one' }, { verify: [1] }, { avoid: Array.from({ length: 25 }, () => 'x') }, { requires: undefined }])
+    assert.throws(() => decodeSkillDetail({ ...detail, document: { ...document, ...patch } }, id))
+  assert.throws(() => decodeSkillDetail({ ...detail, document: 'text' }, id))
+})
+
+test('skill text shows code spans as code and leaves everything else literal', () => {
+  assert.deepEqual(skillTextSegments('Run `rm *.tmp` then *check* `ls`.'), [
+    { text: 'Run ', code: false }, { text: 'rm *.tmp', code: true }, { text: ' then *check* ', code: false }, { text: 'ls', code: true }, { text: '.', code: false }])
+  assert.deepEqual(skillTextSegments('No code, a lone ` tick'), [{ text: 'No code, a lone ` tick', code: false }])
+  assert.deepEqual(skillTextSegments('`only`'), [{ text: 'only', code: true }])
+  assert.deepEqual(skillTextSegments('a `b\nc` d'), [{ text: 'a `b\nc` d', code: false }])
+  assert.deepEqual(skillTextSegments(''), [])
+})
+
+test('a status says what agents receive under the current mode', () => {
+  assert.match(skillStatusMeaning('active', 'active'), /can receive/)
+  for (const mode of ['disabled', 'shadow'] as const) assert.match(skillStatusMeaning('active', mode), /no agent receives skills/)
+  assert.match(skillStatusMeaning('shadow', 'active'), /until you activate it/)
+  assert.match(skillStatusMeaning('retired', 'active'), /no longer/)
+})
+
+test('retention says when a skill is removed and what renews it', () => {
+  const now = Date.parse('2026-11-10T00:00:00Z')
+  const format = (time: number) => new Date(time).toISOString().slice(0, 10)
+  assert.equal(describeSkillRetention({ status: 'active' }, now, format), null)
+  assert.deepEqual(describeSkillRetention({ status: 'active', expiresAt: '2027-03-01T00:00:00Z' }, now, format),
+    { text: 'Removed automatically after 2027-03-01 unless an agent uses it first', soon: false })
+  assert.deepEqual(describeSkillRetention({ status: 'shadow', expiresAt: '2026-11-20T00:00:00Z' }, now, format),
+    { text: 'Removed automatically after 2026-11-20 unless you activate it first', soon: true })
+  assert.deepEqual(describeSkillRetention({ status: 'retired', expiresAt: '2026-11-24T00:00:01Z' }, now, format),
+    { text: 'Removed automatically after 2026-11-24', soon: false })
+  assert.deepEqual(describeSkillRetention({ status: 'retired', expiresAt: '2026-11-09T00:00:00Z' }, now, format),
+    { text: 'Due for automatic removal', soon: true })
+})
+
+test('mining failures are described in words, with the missing provider told apart from an outage', () => {
+  assert.match(describeMiningFailure('provider_unavailable')!.summary, /No usable skill-learning provider is selected/)
+  assert.deepEqual(describeMiningFailure('provider_unavailable; stage=review; reason=transient_status'),
+    { summary: 'The learning provider was temporarily unavailable.', stage: 'reviewing the procedure' })
+  assert.equal(describeMiningFailure('provider_timeout')!.stage, null)
+  assert.equal(describeMiningFailure('invalid_response:provider_protocol')!.summary, 'The learning provider returned a response that did not match the required format.')
+  assert.equal(describeMiningFailure('capacity_unavailable; stage=discovery; reason=prompt_bytes')!.stage, 'finding routines')
+  assert.equal(describeMiningFailure('attempts_exhausted')!.summary, 'Learning stopped after three attempts on the same conversation.')
+  assert.equal(describeMiningFailure('Controlled capacity hold'), null)
+  const status = { pending: 0, completed: 0, failed: 0, stale: 0, calls: 0, promptTokens: null, completionTokens: null, unknownUsageCalls: 0 }
+  assert.equal(decodeMiningStatus({ ...status, learningProviderReady: false }).learningProviderReady, false)
+  assert.equal(decodeMiningStatus(status).learningProviderReady, undefined)
+  assert.throws(() => decodeMiningStatus({ ...status, learningProviderReady: 'no' }))
+})
+
 test('exhausting a later page does not declare the whole library empty', () => {
   assert.equal(emptySkillPageMessage(null), 'No learned skills in your library yet.')
   assert.equal(emptySkillPageMessage(id), 'No skills remain on this page. Return to the first page or refresh the library.')
+  assert.equal(emptySkillPageMessage(null, false, true), 'No skills match this search or filter.')
+  assert.equal(emptySkillPageMessage(id, false, true), 'No skills remain on this page. Return to the first page or refresh the library.')
 })
 
 test('confirmed deletion plus failed refresh does not fabricate an authoritative empty library', () => {
@@ -124,6 +196,6 @@ test('confirmed deletion plus failed refresh does not fabricate an authoritative
     assert.equal(emptySkillPageMessage(cursor, true), 'No skills are shown. Refresh the library to verify the remaining entries.')
   const view = readFileSync(new URL('./SkillLibraryView.tsx', import.meta.url), 'utf8')
   assert.match(view, /setRefreshNeeded\(true\)[\s\S]*setSkills\(items => items\.filter/)
-  assert.match(view, /setAfter\(cursor\); setDetail\(null\); setRefreshNeeded\(false\)/)
-  assert.match(view, /emptySkillPageMessage\(after, refreshNeeded\)/)
+  assert.match(view, /setAfter\(cursor\); setFilter\(pageFilter\); setDetail\(null\); setRefreshNeeded\(false\)/)
+  assert.match(view, /emptySkillPageMessage\(after, refreshNeeded, filtered\)/)
 })

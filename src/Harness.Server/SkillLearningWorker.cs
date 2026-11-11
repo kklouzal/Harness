@@ -193,10 +193,7 @@ internal sealed class SkillLearningWorker(
                 return true;
             }
             var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, authority);
-            if (provider is null || !provider.Enabled
-                || !adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
-                || !adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
-                || !adapters.TryResolveCapability<IProviderFunctionSubmissionCapability>(provider.Type, out _))
+            if (provider is null || !CanLearnWith(provider, adapters))
             {
                 await store.FailAsync(job, "provider_unavailable", false, token);
                 return true;
@@ -367,6 +364,12 @@ internal sealed class SkillLearningWorker(
     // Durable categories carry fixed codes only. Adapter metadata/count failures occur before
     // generation and are environmental: they use the bounded attempt retry instead of the
     // permanent hold reserved for worker-owned capacity bounds and semantic rejections.
+    /// <summary>The provider is enabled and offers exact prompt metrics, text completion and private function submission.</summary>
+    internal static bool CanLearnWith(ProviderConfig provider, ProviderAdapterCatalog adapters) => provider.Enabled
+        && adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
+        && adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
+        && adapters.TryResolveCapability<IProviderFunctionSubmissionCapability>(provider.Type, out _);
+
     internal static (string Category, bool Retry) Classify(Exception exception, string stage) => exception switch
     {
         SkillLearningResponseException response => (response.Diagnostic(stage), false),

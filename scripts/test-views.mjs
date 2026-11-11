@@ -1194,7 +1194,7 @@ try {
     page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })
     await page.getByText('Fixture procedure', { exact: true }).waitFor()
     await check('a mining failure code is described in words with the code kept available', async () => {
-      await page.getByText('Last mining failure: The learning provider returned a response that did not match the required format. Stage: review.', { exact: true }).waitFor()
+      await page.getByText('Last failure: The learning provider returned a response that did not match the required format. It happened while reviewing the procedure.', { exact: true }).waitFor()
       await page.getByText('Diagnostic code', { exact: true }).click()
       await page.getByText('invalid_response:invalid_schema; stage=review; path=$; reason=missing_field', { exact: true }).waitFor()
     })
@@ -1218,8 +1218,8 @@ try {
       skillState.mineResponse = 1
       await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm mining', exact: true }).click()
-      await page.getByText('1 conversation scope queued for mining. Refresh to check progress.', { exact: true }).waitFor()
-      await page.getByText(/Usage unavailable for 1 call\./).waitFor()
+      await page.getByText('1 past conversation queued for mining. Progress shows below.', { exact: true }).waitFor()
+      await page.getByText('1 provider call · usage not reported for 1 call', { exact: true }).waitFor()
     })
     await check('deletion confirms inline: focus stays, the warning is announced, and double-click, Escape and Cancel never delete', async () => {
       const remove = page.getByRole('button', { name: 'Delete Fixture procedure', exact: true })
@@ -1239,22 +1239,22 @@ try {
       assert.deepEqual(dialogs, [])
     })
     await check('skill actions are named for their skill and keep the visible text first', async () => {
-      for (const name of ['Delete Fixture procedure', 'Retire Fixture procedure']) {
+      for (const name of ['Read Fixture procedure', 'Delete Fixture procedure', 'Retire Fixture procedure']) {
         const button = page.getByRole('button', { name, exact: true })
         assert.equal(await button.count(), 1)
         assert.ok(name.startsWith((await button.textContent()).trim()))
       }
     })
     await check('an open skill can be hidden without another read', async () => {
-      await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+      await page.getByRole('button', { name: 'Read Fixture procedure', exact: true }).click()
       await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).waitFor()
-      await page.getByText(/validation: evidence reviewed\./).waitFor()
+      await page.getByText(/Checked against the conversations it was learned from/).waitFor()
       const reads = requests.filter((request) => request.path === `/api/skills/${skillId}`).length
-      const hide = page.getByRole('button', { name: 'Hide skill', exact: true })
+      const hide = page.getByRole('button', { name: 'Hide Fixture procedure', exact: true })
       assert.equal(await hide.getAttribute('aria-expanded'), 'true')
       await hide.click()
       assert.equal(await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).count(), 0)
-      assert.equal(await page.getByRole('button', { name: 'Read skill', exact: true }).getAttribute('aria-expanded'), 'false')
+      assert.equal(await page.getByRole('button', { name: 'Read Fixture procedure', exact: true }).getAttribute('aria-expanded'), 'false')
       assert.equal(requests.filter((request) => request.path === `/api/skills/${skillId}`).length, reads)
     })
     await check('a mutation on a later page re-reads that page instead of returning to the first', async () => {
@@ -1264,7 +1264,8 @@ try {
       assert.equal(requests.some((request) => request.path.endsWith('/retire')), false)
       await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
       await page.getByText('Skill retired from future selection across all your agents.', { exact: true }).waitFor()
-      await page.getByText('Revision 1 · retired · Learned by a removed agent', { exact: true }).waitFor()
+      await page.getByText('Learned by a removed agent · revision 1', { exact: true }).waitFor()
+      assert.equal(await page.locator('.skill-library-title .tone-badge').innerText(), 'Retired')
       await page.getByText('Retired by you.', { exact: true }).waitFor()
       assert.equal(await page.getByText('Fixture procedure', { exact: true }).count(), 0)
       assert.equal(requests.filter((request) => request.path === '/api/skills').at(-1).search, '?after=' + skillId)
