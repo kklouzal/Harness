@@ -2,6 +2,7 @@
 // sooner, what the nightly routines and the request queue are doing, and how much needs the
 // owner's attention. Pure functions over the maintenance and index status; the page renders them.
 import type { DreamRunState, MemoryMaintenanceStatus } from './appTypes.ts'
+import { formatDateTime } from './dateTime.ts'
 import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 
 type Transcript = MemoryMaintenanceStatus['transcripts'][number]
@@ -11,7 +12,7 @@ const plural = (count: number, one: string, many = `${one}s`) => `${count.toLoca
 
 /** A date and time in the viewer's locale and zone, without seconds. */
 export function formatWhen(iso: string): string {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  return formatDateTime(iso)
 }
 
 const relativeUnits: readonly [Intl.RelativeTimeFormatUnit, number][] = [['day', 86_400_000], ['hour', 3_600_000], ['minute', 60_000]]

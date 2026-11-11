@@ -78,13 +78,13 @@ test('the Runtime status says when a mode that observes has no usable observer, 
   for (const mode of ['shadow', 'active', 'activeCanary'] as const) {
     const missing = goalLedgerDeploymentSummary({ ...none, mode })
     assert.equal(missing.blocked, true, mode)
-    assert.equal(missing.provider, 'Observation cannot run: no goal-ledger provider is selected. To select one, open a provider under Connections and choose “Set goal ledger”.')
+    assert.equal(missing.provider, 'Observation cannot run: no goal-ledger provider is selected. To select one, choose one under Connections → Default providers.')
     const ineligible = goalLedgerDeploymentSummary({ ...deployment, mode, providerEligible: false })
     assert.equal(ineligible.blocked, true, mode)
     assert.match(ineligible.provider, /^Observation cannot run: Observer is disabled or cannot observe goals\./)
   }
   const off = goalLedgerDeploymentSummary({ ...none, mode: 'disabled' })
   assert.equal(off.blocked, false)
-  assert.match(off.provider, /^No goal-ledger provider is selected\. Before turning observation on, open a provider/)
+  assert.match(off.provider, /^No goal-ledger provider is selected\. Before turning observation on, choose one under Connections → Default providers\.$/)
   assert.doesNotMatch(off.description + goalLedgerDeploymentSummary({ ...deployment, mode: 'shadow' }).description, /projection|boundar/)
 })

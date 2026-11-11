@@ -1,4 +1,5 @@
 import { createElement, useEffect, useRef, useState, type ChangeEvent, type ReactNode } from 'react'
+import { formatDateTime } from './dateTime.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { describeGoalRevision, goalRevisionsPath, loadGoalRevisions, type GoalRevision } from './goalRevisions.ts'
 import { goalHistoryPath, goalHistoryStates, loadGoalHistoryPage, type GoalHistoryPage, type GoalHistoryState } from './goalHistory.ts'
@@ -119,7 +120,7 @@ function GoalChanges({ conversationId, scopeId, goalId, label }: {
     createElement('button', { type: 'button', onClick: () => void load(revisions ? next : null) }, 'Retry')) : null,
   revisions ? createElement('ol', null, revisions.map((revision, index) =>
     createElement('li', { key: revision.revision },
-      createElement('time', { dateTime: revision.changedAt }, new Date(revision.changedAt).toLocaleString()),
+      createElement('time', { dateTime: revision.changedAt }, formatDateTime(revision.changedAt)),
       createElement('ul', null, describeGoalRevision(revisions[index - 1] ?? null, revision).map((change, changeIndex) =>
         createElement('li', { key: changeIndex }, change)))))) : null,
   busy ? createElement('p', { role: 'status' }, 'Loading changes…') : null,

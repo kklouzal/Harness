@@ -77,7 +77,7 @@ export function goalLedgerDeploymentSummary(status: GoalLedgerDeploymentStatus):
         ? `Shadow for ordinary conversations; active for ${plural(status.canaryConversationCount, 'conversation')} and ${plural(status.canaryOwnerCount, 'owner')}.`
         : 'Goals are observed and each agent receives its current goal guidance. A failed observation is shown in its conversation and keeps the goals already recorded.'
   const blocked = status.mode !== 'disabled' && !status.providerEligible
-  const choose = 'open a provider under Connections and choose “Set goal ledger”'
+  const choose = 'choose one under Connections → Default providers'
   const provider = status.providerEligible
     ? `Observed by ${status.providerName}${status.providerModel ? ` · ${status.providerModel}` : ''}.`
     : status.providerConfigured

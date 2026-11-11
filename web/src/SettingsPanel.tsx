@@ -763,7 +763,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
   )
 }
 
-const storageTime = (time: number) => new Date(time).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+const storageTime = (time: number) => formatDateTime(time)
 
 function StorageGovernanceCard({ settings }: { settings: SettingsController }) {
   const { storageError, storageLoading, storageStatus, loadStorageStatus } = settings
