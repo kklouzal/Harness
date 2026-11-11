@@ -2,7 +2,7 @@ import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttri
 import { api, ApiError, failureText, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
-  codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
+  codingConversationBody, codingPaths, decodeCodingConversationCreated, decodeDeletionCheck, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
   type CodingCheckpoint, type CodingConversationCreated, type CodingConversationRow, type CodingProject, type ProjectCreated, type ProjectDraft,
@@ -1072,7 +1072,18 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     setDeleting(true)
     const removed: CodingConversationRow[] = []
     let refusal: string | null = null
-    for (const row of rows) {
+    // All or nothing from the user's view: what would keep the project (a channel binding that targets it) is asked
+    // first, so no conversation is deleted for a project that then stays.
+    if (rows.length > 0) {
+      setProgress('Checking that the project can be deleted…')
+      try {
+        const blocker = decodeDeletionCheck(await api<unknown>(codingPaths.projectDeletion(project.id)))
+        if (blocker !== null) refusal = `${blocker} Nothing was deleted.`
+      } catch (failure) {
+        refusal = `${failureText(failure, 'Whether the project can be deleted could not be checked.')} Nothing was deleted.`
+      }
+    }
+    for (const row of refusal === null ? rows : []) {
       setProgress(`Deleting conversation ${removed.length + 1} of ${rows.length}…`)
       try { await api<void>(`/api/conversations/${encodeURIComponent(row.conversationId)}`, { method: 'DELETE' }) } catch (failure) {
         // Already deleted elsewhere (another tab, a channel): gone is what was asked for.
@@ -1110,9 +1121,8 @@ function DeleteProject({ project, conversations, reloadConversations, conversati
     {count > 0 && <p><strong>This also deletes {count === 1 ? 'the project’s conversation' : `the project’s ${count} conversations`}:</strong>{' '}
       {count === 1 ? 'its transcript, its branch and worktree with any work that was not merged or pushed, and its checkpoints.'
         : 'their transcripts, their branches and worktrees with any work that was not merged or pushed, and their checkpoints.'}
-      {' '}A conversation that is still working is not deleted: the deletion stops there and names it. Its open terminals are closed. If a
-      Cloak channel binding targets this project, remove the project from that binding first, or the project is kept after its
-      conversations are gone.</p>}
+      {' '}A conversation that is still working is not deleted: the deletion stops there and names it. Its open terminals are closed. While a
+      Cloak channel binding targets this project nothing is deleted: remove the project from that binding first.</p>}
     {conversations?.status === 'loading' && <p role="status">Reading the project’s conversations…</p>}
     {conversations?.status === 'failed' && <PaneError message={conversations.error} retry={reloadConversations} />}
     {error && <p className="error" role="alert">{error}</p>}

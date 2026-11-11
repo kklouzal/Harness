@@ -143,6 +143,7 @@ public sealed class EndpointClassificationTests
         "GET /api/projects",
         "GET /api/projects/{projectId}",
         "GET /api/projects/{projectId}/conversations",
+        "GET /api/projects/{projectId}/deletion",
         "GET /api/projects/{projectId}/file",
         "GET /api/projects/{projectId}/files",
         "GET /api/projects/{projectId}/storage",

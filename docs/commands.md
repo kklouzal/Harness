@@ -24,7 +24,7 @@ In a coding conversation (not its subagent transcripts), including one created b
 | `/plan [cancel]` | Plan mode; refused while a turn is active or a subagent is still working; with running background commands or open Build-mode terminals it needs `cancel`, which cancels the commands and closes the terminals. |
 | `/build` | Build mode. |
 | `/undo` | Undoes the newest committed turn still in the conversation: rewinds files and conversation to the state before it (files only when only the branch creation precedes it). Repeated, it steps back one turn each time (refused at the first committed turn, where `/redo` returns what was undone); turns an earlier rewind hid are never its target. |
-| `/redo` | Redoes the last rewind until the next message. |
+| `/redo` | Redoes the last rewind until the next message. Rewinds redo newest first: after two `/undo`, one `/redo` returns the last undone turn (the earlier undo stays in effect, files and transcript alike) and a second returns everything. |
 | `/checkpoints` | The ten newest checkpoints. |
 | `/diff` | A stat summary of the branch against its base. |
 

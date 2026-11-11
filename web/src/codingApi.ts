@@ -912,6 +912,12 @@ export type StorageReport = {
   warnings: CodingDiagnostic[]
 }
 
+/** GET /api/projects/{id}/deletion: what keeps the project whatever happens to its conversations, or null. */
+export function decodeDeletionCheck(value: unknown): string | null {
+  if (!isRecord(value) || !(value.blocker === null || isText(value.blocker, 2000))) invalid('The deletion check')
+  return value.blocker as string | null
+}
+
 export function decodeStorageReport(value: unknown): StorageReport {
   const label = 'The storage report'
   if (!isRecord(value) || !optionalTimestamp(value.measuredAt) || typeof value.refreshRequested !== 'boolean'
@@ -1391,6 +1397,7 @@ const sourceQuery = (source: FileSource) =>
 export const codingPaths = {
   projects: '/api/projects',
   project: (projectId: string) => `/api/projects/${segment(projectId)}`,
+  projectDeletion: (projectId: string) => `/api/projects/${segment(projectId)}/deletion`,
   conversations: (projectId: string) => `/api/projects/${segment(projectId)}/conversations`,
   files: (projectId: string, path: string, source: FileSource) =>
     `/api/projects/${segment(projectId)}/files?path=${segment(path)}&${sourceQuery(source)}`,

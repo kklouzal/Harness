@@ -3,7 +3,7 @@ import test from 'node:test'
 import { MAX_TERMINAL_INPUT_BYTES } from './codingApi.ts'
 import {
   MAX_TERMINAL_PENDING_BYTES, TERMINAL_FOCUS_ESCAPE_MILLISECONDS, TerminalInputQueue, terminalBinaryBytes, terminalStatusText,
-  terminalTabLeavesFocus, terminalTextBytes,
+  TERMINAL_GONE_AFTER_REFUSALS, terminalStreamGone, terminalTabLeavesFocus, terminalTextBytes,
 } from './codingTerminal.ts'
 
 test('queued input leaves in typing order, in batches no larger than one request', () => {
@@ -52,4 +52,13 @@ test('the status line says whether the worktree is writable and why a terminal e
   assert.equal(terminalStatusText('ended', false, { status: 'timed_out', exitCode: null }), 'Closed: terminals last at most one hour')
   assert.equal(terminalStatusText('ended', false, { status: 'terminated', exitCode: null }), 'Terminal closed')
   assert.equal(terminalStatusText('reconnecting', false, null), 'Reconnecting…')
+})
+
+test('a terminal is taken as gone at once on a lost cursor, and on "not found" only when it repeats', () => {
+  assert.equal(terminalStreamGone(409, 1), true)
+  assert.equal(terminalStreamGone(400, 1), true)
+  // Right after a server restart the session may not be held again yet: a few refusals keep reconnecting.
+  for (let refusals = 1; refusals < TERMINAL_GONE_AFTER_REFUSALS; refusals += 1) assert.equal(terminalStreamGone(404, refusals), false, String(refusals))
+  assert.equal(terminalStreamGone(404, TERMINAL_GONE_AFTER_REFUSALS), true)
+  assert.equal(terminalStreamGone(410, TERMINAL_GONE_AFTER_REFUSALS), true)
 })

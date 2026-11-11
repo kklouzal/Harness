@@ -89,11 +89,15 @@ internal static class ProjectImport
     }
 
     private static void CopyDirectory(WorkspaceFileSystem.DirectoryHandle source,
-        WorkspaceFileSystem.DirectoryHandle destination, int depth, CopyState state, bool harnessRoot = false)
+        WorkspaceFileSystem.DirectoryHandle destination, int depth, CopyState state, bool harnessRoot = false,
+        IReadOnlySet<string>? reincluded = null)
     {
         if (depth > MaximumDepth)
             throw new ImportException($"The import source is nested deeper than {MaximumDepth} directories.");
-        foreach (var name in source.EnumerateEntryNames().Order(StringComparer.Ordinal).ToArray())
+        var names = source.EnumerateEntryNames().Order(StringComparer.Ordinal).ToArray();
+        // A .gitignore applies to its directory and everything below it.
+        if (Array.BinarySearch(names, ".gitignore", StringComparer.Ordinal) >= 0) reincluded = Reincluded(source, reincluded);
+        foreach (var name in names)
         {
             state.CancellationToken.ThrowIfCancellationRequested();
             if (++state.Entries > MaximumEntries)
@@ -117,7 +121,7 @@ internal static class ProjectImport
                 case WorkspaceFileSystem.EntryKind.Directory:
                     // Dependency and cache trees the repository's default excludes keep out of every commit are never
                     // part of the project: copying them only spent the bounds (and refused workspaces for them).
-                    if (DefaultExcludedDirectories.Contains(name) && !Reincluded(source, name))
+                    if (DefaultExcludedDirectories.Contains(name) && reincluded?.Contains(name) != true)
                     {
                         state.Runtime++;
                         break;
@@ -126,7 +130,7 @@ internal static class ProjectImport
                     using (var target = destination.EnsureDirectory(name, "import"))
                     {
                         state.Directories++;
-                        CopyDirectory(child, target, depth + 1, state, harnessRoot: depth == 0 && name == ".harness");
+                        CopyDirectory(child, target, depth + 1, state, harnessRoot: depth == 0 && name == ".harness", reincluded);
                     }
                     break;
                 case WorkspaceFileSystem.EntryKind.RegularFile:
@@ -150,16 +154,18 @@ internal static class ProjectImport
     private static readonly HashSet<string> DefaultExcludedDirectories = GitEngine.DefaultExcludedPatterns
         .Where(pattern => pattern.EndsWith('/')).Select(pattern => pattern[..^1]).ToHashSet(StringComparer.Ordinal);
 
-    // A .gitignore outranks the default excludes: a "!" line naming the directory beside it (vendored dependencies)
-    // keeps it in the project, so it is copied.
-    private static bool Reincluded(WorkspaceFileSystem.DirectoryHandle directory, string name)
+    // A .gitignore outranks the default excludes: a "!" line naming one of those directories (vendored dependencies)
+    // keeps it in the project, in the .gitignore's directory and below, so it is copied there. Returns the names
+    // included again by this directory's file together with the inherited ones.
+    private static IReadOnlySet<string>? Reincluded(WorkspaceFileSystem.DirectoryHandle directory, IReadOnlySet<string>? inherited)
     {
-        if (directory.Inspect(".gitignore").Kind != WorkspaceFileSystem.EntryKind.RegularFile) return false;
+        if (directory.Inspect(".gitignore").Kind != WorkspaceFileSystem.EntryKind.RegularFile) return inherited;
         using var input = directory.OpenFileForRead(".gitignore");
         using var reader = new StreamReader(input);
         var buffer = new char[64 * 1024];
-        var text = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length));
-        return text.Split('\n').Any(line => line.StartsWith('!') && line.Contains(name, StringComparison.Ordinal));
+        var negations = new string(buffer, 0, reader.ReadBlock(buffer, 0, buffer.Length)).Split('\n').Where(line => line.StartsWith('!')).ToArray();
+        var named = DefaultExcludedDirectories.Where(name => negations.Any(line => line.Contains(name, StringComparison.Ordinal))).ToArray();
+        return named.Length == 0 ? inherited : new HashSet<string>(inherited is null ? named : named.Concat(inherited), StringComparer.Ordinal);
     }
 
     private static void CopyFile(WorkspaceFileSystem.DirectoryHandle source, WorkspaceFileSystem.DirectoryHandle destination,

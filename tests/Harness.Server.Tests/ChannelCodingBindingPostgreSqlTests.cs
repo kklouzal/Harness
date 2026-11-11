@@ -386,6 +386,12 @@ public sealed class ChannelCodingBindingPostgreSqlTests
             Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
             Assert.Contains("channel binding(s) (Service chat)", await refused.Content.ReadAsStringAsync(Token), StringComparison.Ordinal);
         }
+        // The pre-check names the same blocker, so a client deletes no conversation for a project that would stay.
+        using (var check = await fixture.Client.GetAsync($"/api/projects/{project}/deletion", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, check.StatusCode);
+            Assert.Contains("channel binding(s) (Service chat)", await check.Content.ReadAsStringAsync(Token), StringComparison.Ordinal);
+        }
 
         // An update that keeps the project keeps the conversation; omitted attachDiff keeps its value.
         body["expectedRevision"] = binding.GetProperty("revision").GetInt64();
