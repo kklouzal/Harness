@@ -35,7 +35,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         await McpTestServices.RemoveServerAsync(fixture.ConnectionString, name!);
         var row = await store.CreateServerAsync(fixture.UserId, new(name, reference.Url.AbsoluteUri, null, null, true, false, false,
             null, callTimeoutSeconds, null, null), TestContext.Current.CancellationToken);
-        await connections.TestAsync(row.Config, TestContext.Current.CancellationToken);
+        await connections.TestAsync(row.Config, Guid.Empty, TestContext.Current.CancellationToken);
         return (store, connections, (await store.GetConfigAsync(row.Config.Id, TestContext.Current.CancellationToken))!);
     }
 
@@ -82,7 +82,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var selections = new McpSelectionStore(store);
                 // Queued work locks the selection, like model selection.
                 Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(fixture.UserId,
-                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], _ => (McpStatus.Unknown, null),
+                    fixture.ConversationId, [new(server.Id, true, [new("echo", true)])], (_, _) => (McpStatus.Unknown, null),
                     TestContext.Current.CancellationToken))).Code);
                 await EnableAsync(fixture, server.Id, "echo", "slow");
 
@@ -194,7 +194,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
                 // A definition change approved mid-run, and a selection change: the run keeps its catalogue.
                 reference.Tools = [McpReferenceServer.Tool("echo", description: "Changed description.")];
-                var refreshed = await connections.RefreshAsync(server, token);
+                var refreshed = await connections.RefreshAsync(server, Guid.Empty, token);
                 Assert.Equal(1, refreshed.Changed);
                 var pendingSha = (await store.ListToolsAsync(server.Id, token))!.Single(tool => tool.Name == "echo").PendingSha256!;
                 await store.ApproveToolAsync(server.Id, "echo", pendingSha, token);

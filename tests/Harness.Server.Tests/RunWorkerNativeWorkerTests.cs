@@ -67,7 +67,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
                 await DatabaseInitializer.MigrateAsync(configuration);
                 var store = new DenyRuleStore(configuration);
-                var rule = await store.CreateAsync(fixture.UserId, new(DenyRuleScope.Agent, null, fixture.AgentId,
+                var rule = await store.CreateAsync(fixture.UserId, administrator: false, new(DenyRuleScope.Agent, null, fixture.AgentId,
                     new(DenyRuleKind.Path, DenyRuleEffect.Deny, PathAccess.Read, "secrets/**", "Vault copies only."), true, null),
                     TestContext.Current.CancellationToken);
                 Assert.Equal(DenyRuleMutationStatus.Succeeded, rule.Status);

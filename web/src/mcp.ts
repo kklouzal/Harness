@@ -52,6 +52,10 @@ export const MCP_COMPLETION_DEBOUNCE_MILLISECONDS = 250
 /** Suggestions shown at once. */
 export const MCP_MAX_SUGGESTIONS = 10
 
+/** Whose credential a server's connections carry: one for everyone, or each account's own. */
+export const mcpCredentialModes = ['shared', 'per_account'] as const
+export type McpCredentialMode = typeof mcpCredentialModes[number]
+
 /** What the server advertised at its last connection. */
 export type McpCapabilities = { prompts: boolean; resources: boolean; completions: boolean }
 
@@ -76,6 +80,10 @@ export type McpConversationServer = {
   enabled: boolean
   capabilities: McpCapabilities | null
   offerPrompts: boolean
+  credentialMode: McpCredentialMode
+  /** On a per-account server: this account has entered its own credential (false: none of the server's tools is
+   * offered to its runs until it does, in Account → MCP servers). Null on a shared server. */
+  ownCredential: boolean | null
   tools: McpConversationTool[]
 }
 export type McpConversationSelection = {
@@ -210,6 +218,10 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
     if (!Array.isArray(s.tools)) fail(`${path}.tools`)
     const tools = s.tools.map((tool, position) => readConversationTool(tool, `${path}.tools[${position}]`))
     if (new Set(tools.map(tool => tool.name)).size !== tools.length) fail(`${path}.tools (duplicate name)`)
+    const credentialMode = isOneOf(mcpCredentialModes, s.credentialMode) ? s.credentialMode : fail(`${path}.credentialMode`)
+    // A boolean exactly for a per-account server.
+    if ((credentialMode === 'per_account') !== (typeof s.ownCredential === 'boolean') || (credentialMode === 'shared' && s.ownCredential !== null))
+      fail(`${path}.ownCredential`)
     return {
       serverId: pattern(s.serverId, UUID_PATTERN, `${path}.serverId`),
       name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
@@ -218,6 +230,8 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
       enabled: flag(s.enabled, `${path}.enabled`),
       capabilities: capabilities(s.capabilities, `${path}.capabilities`),
       offerPrompts: flag(s.offerPrompts, `${path}.offerPrompts`),
+      credentialMode,
+      ownCredential: credentialMode === 'per_account' ? s.ownCredential as boolean : null,
       tools,
     }
   })
@@ -330,6 +344,10 @@ export const mcpPaths = {
   oauthStart: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/start`,
   oauthComplete: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/complete`,
   oauthSignOut: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/sign-out`,
+  accountCredentials: '/api/account/mcp-credentials',
+  accountCredential: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}`,
+  accountOAuthStart: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}/oauth/start`,
+  accountOAuthComplete: (id: string) => `/api/account/mcp-credentials/${encodeURIComponent(id)}/oauth/complete`,
   elicitation: (conversationId: string, elicitationId: string) =>
     `/api/conversations/${encodeURIComponent(conversationId)}/mcp/elicitations/${encodeURIComponent(elicitationId)}`,
 }
@@ -362,6 +380,8 @@ export function mcpHeaderSummary(selection: McpConversationSelection): string {
   if (selection.totals.enabledTools === 0) return 'Off'
   return `${toolCount(selection.totals.enabledTools)} · ${approximateTokens(selection.totals.tokenEstimate)}`
 }
+/** A per-account server this account has not entered its own credential for: its tools are not offered to this account's runs. */
+export const mcpNeedsOwnCredential = (server: McpConversationServer) => server.credentialMode === 'per_account' && server.ownCredential === false
 /** An enabled server that cannot serve its tools right now. */
 export const mcpServerNeedsAttention = (server: McpConversationServer) =>
   server.enabled && (server.status === 'failed' || server.status === 'sign_in_required' || server.status === 'disabled')

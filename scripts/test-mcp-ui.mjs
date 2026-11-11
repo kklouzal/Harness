@@ -29,12 +29,13 @@ if (screenshots) await fs.mkdir(screenshots, { recursive: true })
 const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const stamp = (minutes) => new Date(Date.UTC(2026, 9, 26, 9, minutes)).toISOString()
 const agentA = uuid(1), chat = uuid(11), busy = uuid(12), runBusy = uuid(41)
-const github = uuid(201), docs = uuid(202), created = uuid(203), linear = uuid(204), jira = uuid(205)
+const github = uuid(201), docs = uuid(202), created = uuid(203), linear = uuid(204), jira = uuid(205), tickets = uuid(206), desk = uuid(207)
 const toolRunning = uuid(301), formRequest = uuid(311), urlRequest = uuid(312), refusedRequest = uuid(313), declinedRequest = uuid(314),
   cancelledRequest = uuid(315), expiredRequest = uuid(316)
 const providerId = uuid(62)
 const sha = (c) => c.repeat(64)
 const SECRET = 'fixture-secret-token-7f3a', HEADER_SECRET = 'fixture-header-value-91c2', CLIENT_SECRET = 'fixture-client-secret-5d0e'
+const OWN_SECRET = 'fixture-own-token-c41b'
 const AUTHORIZATION_URL = 'https://auth.linear.example/oauth/authorize?client_id=harness&state=fixture-state&code_challenge=abc'
 const REDIRECT_URI = 'https://harness.example.com/api/mcp/oauth/callback'
 // The sections run concurrently (scripts/smoke-pool-fixture.mjs), each with its own context and fixture state.
@@ -47,7 +48,7 @@ const mcpServer = (id, name, overrides = {}) => ({ id, name, url: `https://${nam
   credential: { configured: false, headerNames: [] }, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, enabled: true,
   connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768, status: null, lastError: null, lastCheckedAt: null,
   oauth: null, protocolEra: null, serverInfo: null, instructions: null, offerPrompts: true, capabilities: null, promptCount: 0, resources: null,
-  revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
+  credentialMode: 'shared', accountCredentials: null, revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
 const signedOut = (overrides = {}) => ({ signedIn: false, issuer: null, scope: null, expiresAt: null, redirectUri: REDIRECT_URI, unavailableReason: null,
   pendingFlow: null, stepUpScope: null, ...overrides })
 const oauthServer = (id, name, overrides = {}) => mcpServer(id, name, { authKind: 'oauth', status: 'sign_in_required',
@@ -58,6 +59,25 @@ const withOAuthServers = (state) => {
     oauthServer(jira, 'jira', { oauth: signedOut({ redirectUri: null, unavailableReason: 'Set Harness’s public address in Settings → HTTPS to enable sign-in.' }) }))
   state.tools[linear] = []; state.tools[jira] = []
   state.selections[chat][linear] = { enabled: true, tools: {} }
+}
+/** Per-account servers (docs/mcp.md#per-account-credentials): `tickets` takes each account's own token, `desk` each account's own sign-in. */
+const withPerAccountServers = (state) => {
+  state.servers.push(mcpServer(tickets, 'tickets', { authKind: 'bearer', credentialMode: 'per_account', accountCredentials: { count: 2, own: false }, status: 'connected',
+    lastCheckedAt: stamp(6) }),
+  mcpServer(desk, 'desk', { authKind: 'oauth', credentialMode: 'per_account', accountCredentials: { count: 0, own: false }, oauth: signedOut() }))
+  state.tools[tickets] = [mcpTool('list_tickets', { harnessName: 'tickets__list_tickets', tokenEstimate: 520 })]
+  state.tools[desk] = []
+  state.selections[chat][tickets] = { enabled: true, tools: { list_tickets: true } }
+}
+/** The signed-in account's own credential state for a per-account server, as `/api/account/mcp-credentials` returns it. */
+function accountServer(state, item) {
+  const own = state.own[item.id] ?? null
+  return { serverId: item.id, name: item.name, authKind: item.authKind, enabled: item.enabled,
+    credential: { configured: own !== null, headerNames: own?.headerNames ?? [], updatedAt: own?.updatedAt ?? null },
+    oauth: item.authKind !== 'oauth' ? null : { signedIn: own !== null, issuer: own ? 'https://auth.desk.example' : null, scope: own ? 'tickets:read' : null,
+      expiresAt: own ? '2026-10-26T10:40:00.000Z' : null, unavailableReason: null, pendingFlow: state.ownPending[item.id] ?? null, stepUpScope: null },
+    status: own === null ? 'sign_in_required' : null,
+    lastError: own === null ? `MCP server '${item.name}' needs your own ${item.authKind === 'oauth' ? 'sign-in' : 'credential'} (Account → MCP servers).` : null }
 }
 /** The fixture's authorization server: the pending sign-in finishes once the page has re-read the server this many times. */
 function settleSignIn(state) {
@@ -96,6 +116,8 @@ function fixture() {
       [docs]: [mcpTool('lookup', { harnessName: 'docs__lookup', tokenEstimate: 640 })],
     },
     secrets: {},
+    // The signed-in account's own credentials for per-account servers (serverId -> { headerNames, updatedAt }) and pending sign-ins.
+    own: {}, ownPending: {}, ownSignInReads: 0,
     // conversation -> serverId -> { enabled, tools: name -> enabled }
     selections: {
       [chat]: { [github]: { enabled: true, tools: { search_issues: true, create_issue: true } }, [docs]: { enabled: false, tools: { lookup: true } } },
@@ -177,11 +199,15 @@ function selectionView(state, conversationId) {
   const selected = state.selections[conversationId] ?? {}
   const servers = state.servers.map(item => {
     const row = selected[item.id] ?? { enabled: false, tools: {} }
-    return { serverId: item.id, name: item.name, status: item.status, lastError: item.lastError, enabled: row.enabled,
+    const perAccount = item.credentialMode === 'per_account', own = state.own[item.id] !== undefined
+    return { serverId: item.id, name: item.name, enabled: row.enabled,
+      status: perAccount ? (own ? null : 'sign_in_required') : item.status,
+      lastError: perAccount ? (own ? null : `MCP server '${item.name}' needs your own ${item.authKind === 'oauth' ? 'sign-in' : 'credential'} (Account → MCP servers).`) : item.lastError,
+      credentialMode: item.credentialMode, ownCredential: perAccount ? own : null,
       capabilities: item.capabilities, offerPrompts: item.offerPrompts,
       tools: (state.tools[item.id] ?? []).filter(tool => tool.removedAt === null).map(tool => conversationTool(state, item.id, tool, row.tools[tool.name] ?? false)) }
   })
-  const effective = servers.filter(item => item.enabled).flatMap(item => item.tools.filter(tool => tool.enabled && tool.unavailableReason === null))
+  const effective = servers.filter(item => item.enabled && item.ownCredential !== false).flatMap(item => item.tools.filter(tool => tool.enabled && tool.unavailableReason === null))
   return { readOnly: false, servers, totals: { enabledTools: effective.length, tokenEstimate: effective.reduce((sum, tool) => sum + tool.tokenEstimate, 0) } }
 }
 
@@ -304,11 +330,48 @@ async function route(state, request) {
       oauth: request.authKind === 'oauth' ? signedOut() : null, status: request.authKind === 'oauth' ? 'sign_in_required' : null,
       credential: credentialView(request) ?? { configured: false, headerNames: [] }, allowPrivateNetwork: request.allowPrivateNetwork,
       trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled, offerPrompts: request.offerPrompts,
+      credentialMode: request.credentialMode, accountCredentials: request.credentialMode === 'per_account' ? { count: 0, own: false } : null,
       connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes })
     state.servers.push(value)
     state.tools[created] = []
     state.prompts[created] = []
     return json(value, 201)
+  }
+  // An account's own credential for a per-account server (every role).
+  if (p === '/api/account/mcp-credentials' && method === 'GET') {
+    if (state.ownSignInReads > 0 && --state.ownSignInReads === 0)
+      for (const id of Object.keys(state.ownPending)) { delete state.ownPending[id]; state.own[id] = { headerNames: [], updatedAt: stamp(42) } }
+    return json({ servers: state.servers.filter(item => item.credentialMode === 'per_account').map(item => accountServer(state, item)) })
+  }
+  const ownMatch = /^\/api\/account\/mcp-credentials\/([^/]+)(?:\/(.+))?$/.exec(p)
+  if (ownMatch) {
+    const [, id, tail] = ownMatch
+    const current = state.servers.find(item => item.id === id && item.credentialMode === 'per_account')
+    if (!current) return json({ error: 'No MCP server with per-account credentials has this id.', code: 'server_not_found' }, 404)
+    if (!tail && method === 'PUT') {
+      const request = body()
+      if (typeof request.token === 'string' && request.token.includes('refused'))
+        return json({ error: 'A bearer server needs a token of printable ASCII characters without spaces.', code: 'invalid_request', field: 'token' }, 400)
+      state.own[id] = { headerNames: request.headers ? Object.keys(request.headers) : [], updatedAt: stamp(41) }
+      return json({ server: accountServer(state, current) })
+    }
+    if (!tail && method === 'DELETE') {
+      state.bodies.push({ method, path: p, body: null })
+      delete state.own[id]; delete state.ownPending[id]
+      return { status: 204 }
+    }
+    if (tail === 'oauth/start' && method === 'POST') {
+      body()
+      state.ownPending[id] = { flowId: uuid(950), expiresAt: new Date(Date.now() + 10 * 60_000).toISOString() }
+      return json({ authorizationUrl: AUTHORIZATION_URL, flowId: uuid(950), expiresAt: state.ownPending[id].expiresAt, server: accountServer(state, current) })
+    }
+    if (tail === 'oauth/complete' && method === 'POST') {
+      const request = body()
+      if (!URL.canParse(request.callbackUrl) || !new URL(request.callbackUrl).searchParams.get('code'))
+        return json({ error: 'Paste the whole address, including its code and state.', field: 'callbackUrl' }, 400)
+      delete state.ownPending[id]; state.own[id] = { headerNames: [], updatedAt: stamp(42) }
+      return json({ server: accountServer(state, current) })
+    }
   }
   const serverMatch = /^\/api\/mcp\/servers\/([^/]+)(?:\/(.+))?$/.exec(p)
   if (serverMatch) {
@@ -320,14 +383,23 @@ async function route(state, request) {
       const request = body()
       if (request.expectedRevision !== current.revision) return json({ error: 'The server changed since it was read.', code: 'revision_conflict' }, 409)
       if (request.credential.action === 'replace') state.secrets[id] = request.credential
+      // A per-account server takes no shared static credential; changing the mode deletes the other mode's credentials.
+      if (request.credentialMode === 'per_account' && request.authKind !== 'oauth' && request.credential.action !== 'keep')
+        return json({ error: 'A per-account server takes no shared credential.', code: 'invalid_request', field: 'credential.action' }, 400)
+      const modeChanged = request.credentialMode !== current.credentialMode
+      if (modeChanged) delete state.own[id]
       // Replacing or removing an oauth client signs out; leaving oauth drops its state.
       const oauth = request.authKind !== 'oauth' ? null : current.oauth === null || request.credential.action !== 'keep' ? signedOut() : current.oauth
       if (oauth?.signedIn === false) Object.assign(current, { status: 'sign_in_required' })
       Object.assign(current, { oauth, url: request.url, transport: request.transport, authKind: request.authKind,
         allowPrivateNetwork: request.allowPrivateNetwork, trustAnnotations: request.trustAnnotations, defaultEnabled: request.defaultEnabled, enabled: request.enabled,
         offerPrompts: request.offerPrompts, connectTimeoutSeconds: request.connectTimeoutSeconds, callTimeoutSeconds: request.callTimeoutSeconds, resultModelBytes: request.resultModelBytes,
-        credential: request.credential.action === 'remove' ? { configured: false, headerNames: [] } : credentialView(request) ?? current.credential,
+        credential: request.credential.action === 'remove' || (request.credentialMode === 'per_account' && request.authKind !== 'oauth')
+          ? { configured: false, headerNames: [] } : credentialView(request) ?? current.credential,
+        credentialMode: request.credentialMode,
+        accountCredentials: request.credentialMode !== 'per_account' ? null : modeChanged ? { count: 0, own: false } : current.accountCredentials,
         revision: current.revision + 1, updatedAt: stamp(30) })
+      if (modeChanged) Object.assign(current, { status: null, lastError: null })
       // A server that is off reads `disabled`; its error is the last discovery failure, or null.
       if (!current.enabled) Object.assign(current, { status: 'disabled', lastError: null })
       else if (current.status === 'disabled') Object.assign(current, { status: null, lastError: null })
@@ -484,6 +556,10 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
+/** The form's Credential control (a segmented control of pressed buttons): one mode's button. */
+const credentialMode = (form, label) => form.getByRole('group', { name: 'Credential' }).getByRole('button', { name: label })
+const pressed = async (button) => await button.getAttribute('aria-pressed') === 'true'
+const SHARED = 'Shared (one for everyone)', PER_ACCOUNT = 'Per account (each person signs in)'
 const settingsNavigation = { view: 'settings', agentId: agentA, conversationId: chat, settingsSection: 'mcp', settingsRegistry: 'mcp', chatMode: 'conversation' }
 const chatNavigation = { view: 'chat', agentId: agentA, conversationId: chat, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
 
@@ -545,7 +621,7 @@ const inView = async (locator, what) => assert.deepEqual(await locator.evaluate(
   return [box.top >= 0 && box.bottom <= window.innerHeight, document.scrollingElement.scrollTop]
 }), [true, 0], `${what} is in view`)
 const secretFree = (state) => {
-  for (const text of state.responses) assert.equal(text.includes(SECRET) || text.includes(HEADER_SECRET) || text.includes(CLIENT_SECRET), false,
+  for (const text of state.responses) assert.equal(text.includes(SECRET) || text.includes(HEADER_SECRET) || text.includes(CLIENT_SECRET) || text.includes(OWN_SECRET), false,
     'a response echoed a credential')
 }
 
@@ -1379,6 +1455,152 @@ try {
       await page.locator('.tool-progress').waitFor({ state: 'detached' })
     })
     await check('elicitations and progress: no external, unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
+  // 2c. Per-account credentials (docs/mcp.md#per-account-credentials): the mode in Settings, with what a switch deletes said before saving.
+  sections.add(async () => {
+    const { context, page, state, shot } = await open({ navigation: settingsNavigation, setup: withPerAccountServers })
+    const frame = page.locator('[data-view="settings"]'), rail = frame.locator('.workspace-rail'), content = frame.locator('.workspace-content')
+    await check('a per-account server shows its mode, how many accounts signed in (never who) and that tests use the Administrator’s own credential', async () => {
+      await rail.getByRole('button', { name: /tickets/ }).click()
+      const section = content.getByRole('region', { name: 'Per-account credentials' })
+      await section.getByTestId('mcp-account-count').getByText('2 accounts have entered a credential').waitFor()
+      await section.getByText('Who has is not shown here.').waitFor()
+      await section.getByText('You have not entered a credential for your own account yet, so Test connection and Refresh tools cannot list this server’s tools.').waitFor()
+      await content.getByRole('region', { name: 'Connection' }).getByText(/a test or refresh connects once with\s+your own\s+credential/).waitFor()
+      const form = content.getByRole('region', { name: 'Server settings' })
+      assert.equal(await pressed(credentialMode(form, PER_ACCOUNT)), true)
+      await form.getByText('No credential is entered here: each account enters its own token under Account → MCP servers.').waitFor()
+      assert.equal(await form.getByLabel(/earer token/).count(), 0, 'no shared token field on a per-account server')
+      assert.equal(await content.getByRole('region', { name: 'Sign-in', exact: true }).count(), 0)
+      await shot('desktop-settings-per-account')
+    })
+    await check('switching to shared says it deletes each account’s credential, asks for the shared one and saves the mode in the one edit', async () => {
+      const form = content.getByRole('region', { name: 'Server settings' })
+      await credentialMode(form, SHARED).click()
+      await form.locator('.mcp-mode-change-note').getByText('Saving deletes the credential each of the 2 accounts entered for this server and closes every account’s connection. Every account then uses the one shared credential you enter here.').waitFor()
+      await form.getByRole('button', { name: 'Save changes' }).click()
+      await form.getByText('Enter the bearer token.').waitFor()
+      await form.getByLabel('Bearer token').fill(SECRET)
+      await form.getByRole('button', { name: 'Save changes' }).click()
+      await content.getByRole('region', { name: 'Per-account credentials' }).waitFor({ state: 'detached' })
+      const sent = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${tickets}`).at(-1).body
+      assert.deepEqual([sent.credentialMode, sent.credential, sent.expectedRevision], ['shared', { action: 'replace', token: SECRET }, 1])
+      assert.equal(await pressed(credentialMode(form, SHARED)), true)
+    })
+    await check('switching a shared server to per account says it deletes the stored credential, hides its field and leads to Account', async () => {
+      await rail.getByRole('button', { name: /github/ }).click()
+      const form = content.getByRole('region', { name: 'Server settings' })
+      await credentialMode(form, PER_ACCOUNT).click()
+      await form.locator('.mcp-mode-change-note').getByText(/^Saving deletes the stored shared credential and closes every account’s connection to this server\. From then on each account uses only the credential it enters for itself in Account → MCP servers/).waitFor()
+      assert.equal(await form.getByRole('radio', { name: 'Keep it' }).count(), 0, 'the stored-credential choices are gone')
+      await shot('desktop-settings-mode-switch')
+      await form.getByRole('button', { name: 'Save changes' }).click()
+      const section = content.getByRole('region', { name: 'Per-account credentials' })
+      await section.getByTestId('mcp-account-count').getByText('0 accounts have entered a credential').waitFor()
+      const sent = state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/mcp/servers/${github}`).at(-1).body
+      assert.deepEqual([sent.credentialMode, sent.credential], ['per_account', { action: 'keep' }])
+      await page.getByText(/github: settings saved\. Each account now enters its own credential in Account → MCP servers\./).waitFor()
+      // No test follows: the Administrator has not entered their own credential.
+      assert.equal(state.bodies.some(item => item.path === `/api/mcp/servers/${github}/test`), false)
+      await section.getByRole('button', { name: 'Enter your credential under Account → MCP servers' }).click()
+      await page.locator('[data-view="account"]').getByRole('region', { name: 'Your MCP sign-ins' }).getByRole('listitem').filter({ hasText: 'github' }).waitFor()
+    })
+    await check('a new server offers the mode only with a method, and None returns it to shared', async () => {
+      await page.goBack()
+      await rail.getByRole('button', { name: /Add server/ }).click()
+      const form = content.getByRole('region', { name: 'New MCP server' })
+      assert.equal(await credentialMode(form, PER_ACCOUNT).count(), 0)
+      await form.getByLabel('Method').selectOption('oauth')
+      await credentialMode(form, PER_ACCOUNT).click()
+      await form.getByText(/Each account signs in under Account → MCP servers, and its agents use only that\./).waitFor()
+      await form.getByLabel('Method').selectOption('none')
+      await form.getByLabel('Method').selectOption('bearer')
+      assert.equal(await pressed(credentialMode(form, SHARED)), true)
+    })
+    await check('per-account settings: no credential echoed, no unexpected requests or page errors', () => { secretFree(state); assert.deepEqual(state.errors, []) })
+    await context.close()
+  })
+
+  // 2d. Per-account credentials for a User: the conversation says the server needs the account's own sign-in and leads to
+  // Account → MCP servers, where the account enters, replaces and removes its own token and signs in for itself.
+  for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) sections.add(async () => {
+    const size = viewport.width === 1440 ? 'desktop' : `phone-${viewport.width}`
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport, navigation: chatNavigation, role: 'User', setup: withPerAccountServers })
+    await page.locator('#messages-title', { hasText: 'Triage parser issues' }).waitFor()
+    await emitState(chat)
+    const control = page.locator('.conversation-mcp-button'), dialog = page.getByRole('dialog', { name: 'MCP tools' })
+    const account = page.locator('[data-view="account"]'), panel = account.getByRole('region', { name: 'Your MCP sign-ins' })
+    const own = (name) => panel.getByRole('listitem').filter({ has: page.locator('.mcp-account-heading strong', { hasText: new RegExp(`^${name}$`) }) })
+    await check(`${size}: the conversation names a server that needs the account’s own sign-in, offers none of its tools and leads to Account`, async () => {
+      await control.getByText('Needs your sign-in').waitFor()
+      assert.equal(await control.getAttribute('title'), 'An enabled MCP server needs your own sign-in (Account → MCP servers)')
+      await control.click()
+      await loaded(dialog)
+      const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'tickets' })
+      await row.locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
+      await row.getByText('Not offered yet · 1 of 1 tool checked').waitFor()
+      await row.getByText(/everyone signs in for themselves, and your agents use only yours\. Until you have entered it, none of its tools is offered to your agents/).waitFor()
+      assert.equal(await row.getByRole('button', { name: /^Sign in to tickets$/ }).count(), 0, 'no Administrator sign-in for a per-account server')
+      // Only github's two tools count: tickets' checked tool is not offered.
+      await dialog.locator('.mcp-dialog-total').getByText('2 tools').waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`${size}-chat-panel-needs-own-sign-in`)
+      await row.getByRole('button', { name: 'Open Account → MCP servers to sign in to tickets' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await own('tickets').locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
+      await own('desk').locator('.status-chip', { hasText: 'Needs your sign-in' }).waitFor()
+      assert.equal(new URL(page.url()).hash, '#/account')
+      assert.equal(await account.getByRole('button', { name: /MCP servers/ }).getAttribute('aria-current'), 'true')
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`${size}-account-mcp-empty`)
+    })
+    await check(`${size}: the account enters its own token (write-only), replaces it and removes it after confirmation`, async () => {
+      const row = own('tickets')
+      await row.getByRole('button', { name: 'Save token' }).click()
+      await row.getByText('Enter your token.').waitFor()
+      await row.getByLabel('Your token').fill('refused token')
+      await row.getByRole('button', { name: 'Save token' }).click()
+      await row.getByText('A bearer server needs a token of printable ASCII characters without spaces.').waitFor()
+      await row.getByLabel('Your token').fill(OWN_SECRET)
+      await row.getByRole('button', { name: 'Save token' }).click()
+      await row.getByText('Your token for tickets is saved. Your agents use it from their next call.').waitFor()
+      await row.locator('.status-chip', { hasText: 'Credential saved' }).waitFor()
+      assert.deepEqual(state.bodies.filter(item => item.method === 'PUT' && item.path === `/api/account/mcp-credentials/${tickets}`).at(-1).body, { token: OWN_SECRET })
+      assert.equal(await row.locator('input').count(), 0, 'the saved token is not shown or prefilled')
+      await row.getByRole('button', { name: 'Replace your token for tickets' }).click()
+      assert.equal(await row.getByLabel('New token').inputValue(), '')
+      await row.getByRole('button', { name: 'Cancel' }).click()
+      await shot(`${size}-account-mcp-saved`)
+      await row.getByRole('button', { name: 'Remove your credential for tickets' }).click()
+      await row.getByText(/Remove your token for tickets\? Its tools are then not offered to your agents until you enter it again\. Nobody else is affected\./).waitFor()
+      await row.getByRole('button', { name: 'Confirm removing your token for tickets' }).click()
+      await row.locator('.status-chip', { hasText: 'Needs your credential' }).waitFor()
+      assert.ok(state.bodies.some(item => item.method === 'DELETE' && item.path === `/api/account/mcp-credentials/${tickets}`))
+    })
+    await check(`${size}: the account signs in for itself: the authorization page opens in a new tab and the panel waits for the result`, async () => {
+      const row = own('desk')
+      await row.getByRole('button', { name: 'Sign in to desk' }).click()
+      await row.getByText('Waiting for sign-in in the other tab.').waitFor()
+      assert.deepEqual(await page.evaluate(() => window.__opened), [{ url: AUTHORIZATION_URL, target: '_blank', features: 'noopener,noreferrer' }])
+      assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/oauth/start')).map(item => [item.path, item.body]),
+        [[`/api/account/mcp-credentials/${desk}/oauth/start`, {}]])
+      await row.getByRole('button', { name: 'Paste the address instead' }).click()
+      await row.getByLabel('Address after sign-in').waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`${size}-account-mcp-waiting`)
+      state.ownSignInReads = 2
+      await row.getByText('Signed in to desk.').waitFor({ timeout: 15_000 })
+      await row.locator('.status-chip', { hasText: 'Signed in' }).waitFor()
+      await row.getByText(/Signed in at/).locator('code', { hasText: 'https://auth.desk.example' }).waitFor()
+      await row.getByRole('button', { name: 'Sign out of desk' }).waitFor()
+    })
+    await check(`${size} per-account: a User requests nothing administrative, no credential is echoed, no page errors`, () => {
+      assert.deepEqual(state.requests.filter(item => item.path.startsWith('/api/mcp/')), [])
+      secretFree(state)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   })
 

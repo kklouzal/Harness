@@ -17,11 +17,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-    // What a connection or a call needs (McpServerConfig): no counts, no JSON. ReadConfig reads ordinals 0-14.
+    // What a connection or a call needs (McpServerConfig): no counts, no JSON. ReadConfig reads ordinals 0-15.
     private const string ConfigColumns = """
         s.id, s.enabled, s.name, s.url, s.transport, s.auth_kind, s.allow_private_network, s.trust_annotations,
         s.default_enabled, s.connect_timeout_seconds, s.call_timeout_seconds, s.result_model_bytes, s.protocol_era, s.revision,
-        s.credential_generation
+        s.credential_generation, s.credential_mode='per_account'
         """;
 
     private const string ServerColumns = ConfigColumns + """
@@ -35,7 +35,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         s.offer_prompts, s.capabilities::text,
         (SELECT count(*)::int FROM mcp_server_prompts p WHERE p.server_id=s.id AND p.removed_at IS NULL),
         s.resource_count, s.resource_template_count, s.resource_counts_complete,
-        c.oauth_issuer, c.oauth_scope, c.oauth_expires_at, s.retired_at IS NOT NULL
+        c.oauth_issuer, c.oauth_scope, c.oauth_expires_at, s.retired_at IS NOT NULL,
+        CASE WHEN s.credential_mode='per_account' THEN harness_mcp_account_credential_count(s.id) ELSE 0 END
         """;
 
     // The credential of the server's kind: 'oauth' for oauth servers, otherwise 'static'.
@@ -123,21 +124,22 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private static McpServerConfig ReadConfig(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(2), new Uri(reader.GetString(3)),
         reader.GetString(4), reader.GetString(5), reader.GetBoolean(6), reader.GetBoolean(7), reader.GetBoolean(8),
         reader.GetInt32(9), reader.GetInt32(10), reader.GetInt32(11), reader.IsDBNull(12) ? null : reader.GetString(12),
-        reader.GetInt64(13), reader.GetInt64(14), reader.GetBoolean(1));
+        reader.GetInt64(13), reader.GetInt64(14), reader.GetBoolean(1), reader.GetBoolean(15));
 
     private static McpServerRow ReadServer(NpgsqlDataReader reader)
     {
         var config = ReadConfig(reader);
-        JsonElement? info = reader.IsDBNull(15) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(15));
-        return new(config, info, reader.IsDBNull(16) ? null : reader.GetString(16), reader.GetString(17),
-            reader.IsDBNull(18) ? null : reader.GetString(18), reader.IsDBNull(19) ? null : reader.GetDateTime(19),
-            reader.GetDateTime(20), reader.GetDateTime(21),
-            new(reader.GetBoolean(22), reader.GetFieldValue<string[]>(23), reader.GetBoolean(24),
-                reader.IsDBNull(34) ? null : reader.GetString(34), reader.IsDBNull(35) ? null : reader.GetString(35),
-                reader.IsDBNull(36) ? null : reader.GetDateTime(36)),
-            reader.GetInt32(25), reader.GetInt32(26), reader.GetInt32(27), reader.GetBoolean(28),
-            McpServerFeatures.FromJson(reader.IsDBNull(29) ? null : reader.GetString(29)), reader.GetInt32(30),
-            reader.IsDBNull(31) ? null : new(reader.GetInt32(31), reader.GetInt32(32), reader.GetBoolean(33)), reader.GetBoolean(37));
+        JsonElement? info = reader.IsDBNull(16) ? null : JsonSerializer.Deserialize<JsonElement>(reader.GetString(16));
+        return new(config, info, reader.IsDBNull(17) ? null : reader.GetString(17), reader.GetString(18),
+            reader.IsDBNull(19) ? null : reader.GetString(19), reader.IsDBNull(20) ? null : reader.GetDateTime(20),
+            reader.GetDateTime(21), reader.GetDateTime(22),
+            new(reader.GetBoolean(23), reader.GetFieldValue<string[]>(24), reader.GetBoolean(25),
+                reader.IsDBNull(35) ? null : reader.GetString(35), reader.IsDBNull(36) ? null : reader.GetString(36),
+                reader.IsDBNull(37) ? null : reader.GetDateTime(37)),
+            reader.GetInt32(26), reader.GetInt32(27), reader.GetInt32(28), reader.GetBoolean(29),
+            McpServerFeatures.FromJson(reader.IsDBNull(30) ? null : reader.GetString(30)), reader.GetInt32(31),
+            reader.IsDBNull(32) ? null : new(reader.GetInt32(32), reader.GetInt32(33), reader.GetBoolean(34)), reader.GetBoolean(38),
+            reader.GetInt32(39));
     }
 
     /// <param name="createdBy">Attribution only; the row outlives this account (spec 9.4).</param>
@@ -156,8 +158,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO mcp_servers(id, created_by_user_id, name, url, transport, auth_kind, allow_private_network, trust_annotations,
-                default_enabled, enabled, connect_timeout_seconds, call_timeout_seconds, result_model_bytes, offer_prompts)
-            VALUES(@id, @created_by, @name, @url, @transport, @auth, @private, @trust, @default, @enabled, @connect, @call, @result, @prompts)
+                default_enabled, enabled, connect_timeout_seconds, call_timeout_seconds, result_model_bytes, offer_prompts, credential_mode)
+            VALUES(@id, @created_by, @name, @url, @transport, @auth, @private, @trust, @default, @enabled, @connect, @call, @result, @prompts, @mode)
             ON CONFLICT (name) WHERE retired_at IS NULL DO NOTHING
             """, connection, transaction))
         {
@@ -167,12 +169,19 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             if (await insert.ExecuteNonQueryAsync(token) == 0)
                 throw new McpException("name_conflict", $"An MCP server named '{settings.Name}' already exists.");
         }
-        await ApplyCredentialAsync(connection, transaction, id, settings.AuthKind, input.Credential, token);
+        await ApplyCredentialAsync(connection, transaction, id, settings.AuthKind, settings.PerAccount, input.Credential, token);
         var row = (await GetServerAsync(connection, transaction, id, token))!;
         await transaction.CommitAsync(token);
         return row;
     }
 
+    /// <summary>
+    /// One edit, one revision. Changing whose credential the server uses is part of it (docs/mcp.md#per-account-credentials):
+    /// to per-account, the shared static credential and the shared sign-in are deleted (a pre-registered OAuth client
+    /// stays: it identifies Harness, not a person); to shared, every account's own credential is deleted. While the
+    /// server is per-account, a new address, authentication kind or OAuth client deletes them too: a personal credential
+    /// is only ever sent where, and as what, its owner entered it for.
+    /// </summary>
     /// <returns>The updated server, or null when it does not exist.</returns>
     internal async Task<McpServerRow?> UpdateServerAsync(Guid id, long expectedRevision, McpServerInput input, CancellationToken token)
     {
@@ -193,14 +202,17 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         var settings = Validate(input, current);
         // Tokens are issued for the server's URL (the RFC 8707 resource): a new URL needs a new sign-in.
         var signsOut = settings.AuthKind == McpAuthKinds.OAuth && settings.Url != current.Config.Url;
-        var credentialChanges = signsOut || settings.AuthKind != current.Config.AuthKind || (input.Credential?.Action ?? "keep") != "keep";
+        var modeChanges = settings.PerAccount != current.Config.PerAccount;
+        var credentialChanges = signsOut || modeChanges || settings.AuthKind != current.Config.AuthKind
+            || (input.Credential?.Action ?? "keep") != "keep" || settings.PerAccount && settings.Url != current.Config.Url;
         await using (var update = new NpgsqlCommand("""
             UPDATE mcp_servers SET url=@url, transport=@transport, auth_kind=@auth, allow_private_network=@private,
                 trust_annotations=@trust, default_enabled=@default, enabled=@enabled, connect_timeout_seconds=@connect,
-                call_timeout_seconds=@call, result_model_bytes=@result, offer_prompts=@prompts, revision=revision+1,
+                call_timeout_seconds=@call, result_model_bytes=@result, offer_prompts=@prompts, credential_mode=@mode, revision=revision+1,
                 credential_generation=credential_generation + CASE WHEN @credential_changes THEN 1 ELSE 0 END,
                 updated_at=clock_timestamp(),
-                last_status=CASE WHEN url<>@url OR auth_kind<>@auth OR transport<>@transport THEN 'unknown' ELSE last_status END,
+                last_status=CASE WHEN url<>@url OR auth_kind<>@auth OR transport<>@transport OR credential_mode<>@mode THEN 'unknown' ELSE last_status END,
+                last_error=CASE WHEN credential_mode<>@mode THEN NULL ELSE last_error END,
                 protocol_era=CASE WHEN url<>@url OR transport<>@transport THEN NULL ELSE protocol_era END
             WHERE id=@id
             """, connection, transaction))
@@ -210,8 +222,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             AddSettings(update, settings);
             await update.ExecuteNonQueryAsync(token);
         }
-        await ApplyCredentialAsync(connection, transaction, id, settings.AuthKind, input.Credential, token);
-        if (signsOut) await ReplaceOAuthTokensAsync(connection, transaction, id, null, null, token);
+        await ApplyCredentialAsync(connection, transaction, id, settings.AuthKind, settings.PerAccount, input.Credential, token);
+        // To per-account, the shared sign-in goes with the shared static credential (deleted above); the client stays.
+        if (signsOut || modeChanges && settings.PerAccount && settings.AuthKind == McpAuthKinds.OAuth)
+            await ReplaceOAuthTokensAsync(connection, transaction, id, null, null, token);
+        if (current.Config.PerAccount && credentialChanges) await ClearAccountCredentialsAsync(connection, transaction, id, token);
         var row = (await GetServerAsync(connection, transaction, id, token))!;
         await transaction.CommitAsync(token);
         return row;
@@ -239,12 +254,14 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         await using var retire = new NpgsqlCommand($"""
             DELETE FROM mcp_credentials WHERE server_id=@id;
+            SELECT harness_mcp_clear_account_credentials(@id);
             DELETE FROM mcp_oauth_flows WHERE server_id=@id;
             UPDATE mcp_server_tools SET removed_at=COALESCE(removed_at, clock_timestamp()), default_enabled=FALSE,
                 pending_definition=NULL, pending_sha256=NULL
             WHERE server_id=@id;
             UPDATE mcp_server_prompts SET removed_at=COALESCE(removed_at, clock_timestamp()) WHERE server_id=@id;
             UPDATE mcp_servers SET retired_at=clock_timestamp(), enabled=FALSE, default_enabled=FALSE, url='{RetiredUrl}', auth_kind='none',
+                credential_mode='shared',
                 allow_private_network=FALSE, trust_annotations=FALSE, server_info=NULL, instructions=NULL, protocol_era=NULL,
                 last_status='unknown', last_error=NULL, last_checked_at=NULL, capabilities=NULL, resource_count=NULL,
                 resource_template_count=NULL, resource_counts_complete=FALSE, revision=revision+1,
@@ -262,7 +279,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     private sealed record ServerSettings(string Name, Uri Url, string Transport, string AuthKind, bool AllowPrivateNetwork,
         bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds, int ResultModelBytes,
-        bool OfferPrompts, bool Enabled);
+        bool OfferPrompts, bool Enabled, bool PerAccount);
 
     private static ServerSettings Validate(McpServerInput input, McpServerRow? currentRow)
     {
@@ -283,9 +300,14 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (connect is < 1 or > 300) throw Invalid("connectTimeoutSeconds", "connectTimeoutSeconds must be 1-300.");
         if (call is < 1 or > 900) throw Invalid("callTimeoutSeconds", "callTimeoutSeconds must be 1-900.");
         if (result is < 1024 or > 262_144) throw Invalid("resultModelBytes", "resultModelBytes must be 1024-262144.");
+        var mode = input.CredentialMode ?? (current?.PerAccount == true ? McpCredentialModes.PerAccount : McpCredentialModes.Shared);
+        if (!McpCredentialModes.All.Contains(mode)) throw Invalid("credentialMode", "credentialMode must be shared or per_account.");
+        if (mode == McpCredentialModes.PerAccount && auth == McpAuthKinds.None)
+            throw Invalid("credentialMode", "A per-account server needs authKind headers, bearer or oauth: with authKind none there is no credential for an account to enter.");
         return new(name, url, transport, auth, allowPrivate, input.TrustAnnotations ?? current?.TrustAnnotations ?? false,
             input.DefaultEnabled ?? current?.DefaultEnabled ?? false, connect, call, result,
-            input.OfferPrompts ?? currentRow?.OfferPrompts ?? true, input.Enabled ?? current?.Enabled ?? true);
+            input.OfferPrompts ?? currentRow?.OfferPrompts ?? true, input.Enabled ?? current?.Enabled ?? true,
+            mode == McpCredentialModes.PerAccount);
     }
 
     /// <summary>https anywhere; plain http only with the private-network allowance (the guard then admits only private addresses).</summary>
@@ -315,6 +337,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         command.Parameters.AddWithValue("result", settings.ResultModelBytes);
         command.Parameters.AddWithValue("prompts", settings.OfferPrompts);
         command.Parameters.AddWithValue("enabled", settings.Enabled);
+        command.Parameters.AddWithValue("mode", settings.PerAccount ? McpCredentialModes.PerAccount : McpCredentialModes.Shared);
     }
 
     // One writer of instance-wide registry facts at a time: the server limit and the name indexes span every server.
@@ -331,7 +354,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private static string CredentialData(Guid serverId, string kind) => $"harness:mcp-credential:v1:{serverId:D}:{kind}";
 
     private async Task ApplyCredentialAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid serverId,
-        string authKind, McpCredentialInput? input, CancellationToken token)
+        string authKind, bool perAccount, McpCredentialInput? input, CancellationToken token)
     {
         var action = input?.Action ?? "keep";
         if (action is not ("keep" or "replace" or "remove"))
@@ -357,29 +380,23 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             await DeleteCredentialAsync(connection, transaction, serverId, "static", token);
             return;
         }
+        // A per-account server holds no shared static credential, so none can ever stand in for an account's own.
+        if (perAccount)
+        {
+            if (action != "keep")
+                throw McpException.InvalidField("credential.action",
+                    "A per-account server takes no shared credential: each account enters its own in Account → MCP servers.");
+            await DeleteCredentialAsync(connection, transaction, serverId, "static", token);
+            return;
+        }
         if (action == "remove")
         {
             await DeleteCredentialAsync(connection, transaction, serverId, "static", token);
             return;
         }
         if (action == "keep") return;
-        var headers = input!.Headers ?? new Dictionary<string, string>();
-        if (McpStaticCredential.ValidateHeaders(headers) is { } error) throw McpException.InvalidField("credential.headers", error);
-        if (authKind == McpAuthKinds.Bearer)
-        {
-            if (!McpStaticCredential.ValidToken(input.Token))
-                throw McpException.InvalidField("credential.token",
-                    $"A bearer server needs a token of 1-{McpStaticCredential.MaxTokenLength} printable ASCII characters without spaces.");
-            if (headers.Keys.Any(name => name.Equals("authorization", StringComparison.OrdinalIgnoreCase)))
-                throw McpException.InvalidField("credential.headers", "A bearer server sends its token as the Authorization header; do not add another.");
-        }
-        else
-        {
-            if (input.Token is not null) throw McpException.InvalidField("credential.token", "Use authKind bearer for a token.");
-            if (headers.Count == 0) throw McpException.InvalidField("credential.headers", "authKind headers needs at least one header.");
-        }
-        var credential = new McpStaticCredential(new Dictionary<string, string>(headers, StringComparer.Ordinal), input.Token);
-        var ciphertext = Encrypt(serverId, "static", credential.Serialize(),
+        var credential = ValidateStatic(authKind, input!.Headers, input.Token, "credential.");
+        var ciphertext = Encrypt(CredentialData(serverId, "static"), credential.Serialize(),
             () => McpException.InvalidField("credential", "The credential is too large."));
         await using var upsert = new NpgsqlCommand("""
             INSERT INTO mcp_credentials(server_id, kind, ciphertext, header_names, has_token)
@@ -392,6 +409,28 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         upsert.Parameters.AddWithValue("names", credential.Headers.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray());
         upsert.Parameters.AddWithValue("token", credential.Token is not null);
         await upsert.ExecuteNonQueryAsync(token);
+    }
+
+    // A static credential's rules, for the shared one and for an account's own; fields are named under prefix.
+    private static McpStaticCredential ValidateStatic(string authKind, IReadOnlyDictionary<string, string>? supplied, string? token,
+        string prefix)
+    {
+        var headers = supplied ?? new Dictionary<string, string>();
+        if (McpStaticCredential.ValidateHeaders(headers) is { } error) throw McpException.InvalidField(prefix + "headers", error);
+        if (authKind == McpAuthKinds.Bearer)
+        {
+            if (!McpStaticCredential.ValidToken(token))
+                throw McpException.InvalidField(prefix + "token",
+                    $"A bearer server needs a token of 1-{McpStaticCredential.MaxTokenLength} printable ASCII characters without spaces.");
+            if (headers.Keys.Any(name => name.Equals("authorization", StringComparison.OrdinalIgnoreCase)))
+                throw McpException.InvalidField(prefix + "headers", "A bearer server sends its token as the Authorization header; do not add another.");
+        }
+        else
+        {
+            if (token is not null) throw McpException.InvalidField(prefix + "token", "Use authKind bearer for a token.");
+            if (headers.Count == 0) throw McpException.InvalidField(prefix + "headers", "authKind headers needs at least one header.");
+        }
+        return new McpStaticCredential(new Dictionary<string, string>(headers, StringComparer.Ordinal), token);
     }
 
     private static async Task DeleteCredentialAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid serverId,
@@ -435,7 +474,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             await DeleteCredentialAsync(connection, transaction, serverId, "oauth", token);
             return;
         }
-        var ciphertext = Encrypt(serverId, "oauth", credential.Serialize(),
+        var ciphertext = Encrypt(CredentialData(serverId, "oauth"), credential.Serialize(),
             () => new McpException("invalid_credential", "The OAuth credential is too large to store."));
         await using var upsert = new NpgsqlCommand("""
             INSERT INTO mcp_credentials(server_id, kind, ciphertext, has_token, oauth_client, oauth_issuer, oauth_scope,
@@ -461,8 +500,10 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <summary>A server's OAuth credential with its version (the stored ciphertext) and generation, or null when none is stored.</summary>
     internal sealed record OAuthSnapshot(McpOAuthCredential Credential, byte[] Version, long Generation);
 
-    public async Task<OAuthSnapshot?> ReadOAuthAsync(Guid serverId, CancellationToken token)
+    /// <param name="owner">The account whose own sign-in is read (a per-account server), or null for the shared credential.</param>
+    public async Task<OAuthSnapshot?> ReadOAuthAsync(Guid serverId, Guid? owner, CancellationToken token)
     {
+        if (owner is { } account) return await ReadAccountOAuthAsync(serverId, account, token);
         byte[] ciphertext;
         long generation;
         await using (var connection = await SystemDb.OpenAsync(connectionString, token))
@@ -479,7 +520,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         return new(DecryptOAuth(serverId, ciphertext), ciphertext, generation);
     }
 
-    private McpOAuthCredential DecryptOAuth(Guid serverId, byte[] ciphertext) => Decrypt(serverId, "oauth", ciphertext,
+    private McpOAuthCredential DecryptOAuth(Guid serverId, byte[] ciphertext) => Decrypt(CredentialData(serverId, "oauth"), ciphertext,
         "The saved OAuth credential was encrypted with a different credential key. An Administrator can sign in again (and re-enter a pre-registered client) in Settings → MCP servers.",
         "The saved OAuth credential could not be decrypted. An Administrator can sign in again in Settings → MCP servers.", McpOAuthCredential.Deserialize);
 
@@ -492,23 +533,23 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         : McpText.Line($"MCP credentials cannot be saved or used. {reason?.TrimEnd('.')}. See docs/configuration.md.", 500);
 
     // The plaintext is zeroed once encrypted; a credential over the stored bound is refused with tooLarge.
-    private byte[] Encrypt(Guid serverId, string kind, byte[] plaintext, Func<McpException> tooLarge)
+    private byte[] Encrypt(string data, byte[] plaintext, Func<McpException> tooLarge)
     {
         try
         {
             if (CredentialStorageUnavailable() is { } unavailable) throw new McpException("credential_storage_unavailable", unavailable);
             if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes) throw tooLarge();
-            return protector.Protect(plaintext, CredentialData(serverId, kind));
+            return protector.Protect(plaintext, data);
         }
         catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
     // A key change or damaged ciphertext is an invalid credential an Administrator re-enters; the plaintext is zeroed after reading.
-    private T Decrypt<T>(Guid serverId, string kind, byte[] ciphertext, string keyChanged, string unreadable, Func<byte[], T> read)
+    private T Decrypt<T>(string data, byte[] ciphertext, string keyChanged, string unreadable, Func<byte[], T> read)
     {
         byte[] plaintext;
-        try { plaintext = protector.Unprotect(ciphertext, CredentialData(serverId, kind), McpStaticCredential.MaxPlaintextBytes); }
+        try { plaintext = protector.Unprotect(ciphertext, data, McpStaticCredential.MaxPlaintextBytes); }
         catch (CredentialProtectionException failure) when (failure.Failure != CredentialProtectionFailure.Unavailable)
         {
             throw new McpException("invalid_credential", failure.Failure == CredentialProtectionFailure.KeyChanged ? keyChanged : unreadable);
@@ -524,9 +565,10 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <paramref name="expected"/>, still that version: two owners' connections cannot both store a rotation, and
     /// a refresh that outlives a sign-in cannot overwrite it. The generation does not advance. False when it changed.
     /// </summary>
-    public async Task<bool> ReplaceOAuthTokensAsync(Guid serverId, long generation, byte[]? expected, McpOAuthTokens? tokens,
+    public async Task<bool> ReplaceOAuthTokensAsync(Guid serverId, Guid? owner, long generation, byte[]? expected, McpOAuthTokens? tokens,
         CancellationToken token)
     {
+        if (owner is { } account) return await ReplaceAccountOAuthTokensAsync(serverId, account, generation, expected, tokens, token);
         await using var connection = await SystemDb.OpenAsync(connectionString, token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         if (await LockOAuthServerAsync(connection, transaction, serverId, token) is not { } server || server.Generation != generation) return false;
@@ -540,9 +582,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// configuration and generation the sign-in started under and <paramref name="initiator"/> is still an active
     /// Administrator (spec 9.3). Null when any of that changed, and nothing is stored.
     /// </summary>
-    public async Task<long?> InstallSignInAsync(Guid serverId, long revision, long generation, Guid initiator, McpOAuthTokens tokens,
+    public async Task<long?> InstallSignInAsync(Guid serverId, Guid? owner, long revision, long generation, Guid initiator, McpOAuthTokens tokens,
         CancellationToken token)
     {
+        if (owner is { } account)
+            return account == initiator ? await InstallAccountSignInAsync(serverId, account, revision, generation, tokens, token) : null;
         await using var connection = await SystemDb.OpenAsync(connectionString, token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         await using (var authority = new NpgsqlCommand(
@@ -579,13 +623,14 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         await transaction.CommitAsync(token);
     }
 
-    // The configuration a token write depends on, held still until commit; null unless a present oauth server.
+    // The configuration a token write depends on, held still until commit; null unless a present oauth server with a
+    // shared credential (a per-account server stores no shared tokens).
     // Credential writes all come through here or an update holding the row, so a generation read here is current.
     private static async Task<(long Revision, long Generation)?> LockOAuthServerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid serverId, CancellationToken token)
     {
         await using var server = new NpgsqlCommand(
-            "SELECT revision, credential_generation FROM mcp_servers WHERE id=@server AND auth_kind='oauth' AND retired_at IS NULL FOR NO KEY UPDATE",
+            "SELECT revision, credential_generation FROM mcp_servers WHERE id=@server AND auth_kind='oauth' AND credential_mode='shared' AND retired_at IS NULL FOR NO KEY UPDATE",
             connection, transaction);
         server.Parameters.AddWithValue("server", serverId);
         await using var reader = await server.ExecuteReaderAsync(token);
@@ -620,7 +665,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             "SELECT ciphertext FROM mcp_credentials WHERE server_id=@server AND kind='static'", connection);
         command.Parameters.AddWithValue("server", serverId);
         return await command.ExecuteScalarAsync(token) is byte[] ciphertext
-            ? Decrypt(serverId, "static", ciphertext,
+            ? Decrypt(CredentialData(serverId, "static"), ciphertext,
                 "The saved MCP credential was encrypted with a different credential key. An Administrator can enter it again in Settings → MCP servers.",
                 "The saved MCP credential could not be decrypted. An Administrator can enter it again in Settings → MCP servers.", McpStaticCredential.Deserialize)
             : null;
@@ -628,6 +673,266 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     private static McpException StorageUnavailable(CredentialProtectionException failure) => new("credential_storage_unavailable",
         $"MCP credential storage is unavailable: {failure.Detail} See docs/configuration.md.");
+
+    // --- Per-account credentials (docs/mcp.md#per-account-credentials) ----------------------
+    // Every statement here runs in the account's own transaction, so row-level security holds each to its own rows.
+
+    private static string AccountCredentialData(Guid serverId, Guid owner, string kind) =>
+        $"harness:mcp-account-credential:v1:{serverId:D}:{owner:D}:{kind}";
+
+    private const string AccountKeyChanged =
+        "Your saved credential for this MCP server was encrypted with a different credential key. Enter it again in Account → MCP servers.";
+    private const string AccountUnreadable =
+        "Your saved credential for this MCP server could not be decrypted. Enter it again in Account → MCP servers.";
+
+    private const string AccountSummaryColumns = "server_id, kind, header_names, has_token, oauth_issuer, oauth_scope, oauth_expires_at, updated_at";
+
+    private static McpAccountCredentialSummary ReadAccountSummary(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(1),
+        reader.GetFieldValue<string[]>(2), reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+        reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6), reader.GetDateTime(7));
+
+    /// <summary>The account's own credentials by server: presence and display facts, never a value.</summary>
+    internal async Task<IReadOnlyDictionary<Guid, McpAccountCredentialSummary>> ListAccountCredentialsAsync(Guid owner, CancellationToken token)
+    {
+        await using var ownerDb = await ScopeAsync(owner, token);
+        return await ListAccountCredentialsAsync(ownerDb.Connection, ownerDb.Transaction, owner, token);
+    }
+
+    internal static async Task<IReadOnlyDictionary<Guid, McpAccountCredentialSummary>> ListAccountCredentialsAsync(NpgsqlConnection connection,
+        NpgsqlTransaction? transaction, Guid owner, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand(
+            $"SELECT {AccountSummaryColumns} FROM mcp_account_credentials WHERE owner_user_id=@owner", connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        var credentials = new Dictionary<Guid, McpAccountCredentialSummary>();
+        while (await reader.ReadAsync(token)) credentials[reader.GetGuid(0)] = ReadAccountSummary(reader);
+        return credentials;
+    }
+
+    // The present per-account server an account's credential write depends on, held still until commit (a server edit
+    // takes the row exclusively and then clears the credentials); null when it is absent, removed or shared.
+    private static async Task<(string Name, string AuthKind, long Revision)?> LockAccountServerAsync(OwnerTransaction ownerDb, Guid serverId,
+        CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT name, auth_kind, revision FROM mcp_servers
+            WHERE id=@server AND credential_mode='per_account' AND retired_at IS NULL FOR SHARE
+            """, ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("server", serverId);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token) ? (reader.GetString(0), reader.GetString(1), reader.GetInt64(2)) : null;
+    }
+
+    private static McpException NotPerAccount() =>
+        new("server_not_found", "No MCP server with per-account credentials has this id.");
+
+    /// <summary>Saves the account's own static credential (headers or bearer token) for a per-account server, replacing any before it.</summary>
+    internal async Task<McpAccountCredentialSummary> SaveAccountCredentialAsync(Guid owner, Guid serverId,
+        IReadOnlyDictionary<string, string>? headers, string? bearer, CancellationToken token)
+    {
+        await using var ownerDb = await BeginAsync(owner, token);
+        var server = await LockAccountServerAsync(ownerDb, serverId, token) ?? throw NotPerAccount();
+        if (server.AuthKind == McpAuthKinds.OAuth)
+            throw new McpException("not_static", $"MCP server '{server.Name}' uses OAuth: sign in instead of entering a token.");
+        var credential = ValidateStatic(server.AuthKind, headers, bearer, "");
+        var ciphertext = Encrypt(AccountCredentialData(serverId, owner, "static"), credential.Serialize(),
+            () => McpException.InvalidField("headers", "The credential is too large."));
+        await using var upsert = new NpgsqlCommand($"""
+            INSERT INTO mcp_account_credentials(server_id, owner_user_id, kind, ciphertext, header_names, has_token)
+            VALUES(@server, @owner, 'static', @ciphertext, @names, @token)
+            ON CONFLICT (server_id, owner_user_id) DO UPDATE SET kind='static', ciphertext=EXCLUDED.ciphertext,
+                header_names=EXCLUDED.header_names, has_token=EXCLUDED.has_token, oauth_issuer=NULL, oauth_scope=NULL,
+                oauth_expires_at=NULL, generation=nextval('mcp_account_credential_generations'), updated_at=clock_timestamp()
+            RETURNING {AccountSummaryColumns}
+            """, ownerDb.Connection, ownerDb.Transaction);
+        upsert.Parameters.AddWithValue("server", serverId);
+        upsert.Parameters.AddWithValue("owner", owner);
+        upsert.Parameters.AddWithValue("ciphertext", ciphertext);
+        upsert.Parameters.AddWithValue("names", credential.Headers.Keys.Order(StringComparer.OrdinalIgnoreCase).ToArray());
+        upsert.Parameters.AddWithValue("token", credential.Token is not null);
+        McpAccountCredentialSummary saved;
+        await using (var reader = await upsert.ExecuteReaderAsync(token))
+        {
+            await reader.ReadAsync(token);
+            saved = ReadAccountSummary(reader);
+        }
+        await ownerDb.CommitAsync(token);
+        return saved;
+    }
+
+    /// <summary>Removes the account's own credential or sign-in for a server. False when it had none.</summary>
+    internal async Task<bool> RemoveAccountCredentialAsync(Guid owner, Guid serverId, CancellationToken token)
+    {
+        await using var ownerDb = await BeginAsync(owner, token);
+        await using var command = new NpgsqlCommand(
+            "DELETE FROM mcp_account_credentials WHERE server_id=@server AND owner_user_id=@owner", ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("server", serverId);
+        command.Parameters.AddWithValue("owner", owner);
+        var removed = await command.ExecuteNonQueryAsync(token) > 0;
+        await ownerDb.CommitAsync(token);
+        return removed;
+    }
+
+    /// <summary>The account's own decrypted static credential for a per-account server, or null when it has entered none.</summary>
+    internal async Task<McpStaticCredential?> ReadAccountCredentialAsync(Guid serverId, Guid owner, CancellationToken token)
+    {
+        byte[]? ciphertext;
+        await using (var ownerDb = await ScopeAsync(owner, token))
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT a.ciphertext FROM mcp_account_credentials a
+                JOIN mcp_servers s ON s.id=a.server_id AND s.credential_mode='per_account' AND s.retired_at IS NULL
+                WHERE a.server_id=@server AND a.owner_user_id=@owner AND a.kind='static'
+                """, ownerDb.Connection, ownerDb.Transaction);
+            command.Parameters.AddWithValue("server", serverId);
+            command.Parameters.AddWithValue("owner", owner);
+            ciphertext = await command.ExecuteScalarAsync(token) as byte[];
+        }
+        return ciphertext is null ? null
+            : Decrypt(AccountCredentialData(serverId, owner, "static"), ciphertext, AccountKeyChanged, AccountUnreadable, McpStaticCredential.Deserialize);
+    }
+
+    /// <summary>The generation of the account's own credential for a server; 0 when it has none.</summary>
+    internal async Task<long> AccountGenerationAsync(Guid serverId, Guid owner, CancellationToken token)
+    {
+        await using var ownerDb = await ScopeAsync(owner, token);
+        return await AccountGenerationAsync(ownerDb, serverId, owner, lockRow: false, token);
+    }
+
+    private static async Task<long> AccountGenerationAsync(OwnerTransaction ownerDb, Guid serverId, Guid owner, bool lockRow,
+        CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand(
+            $"SELECT generation FROM mcp_account_credentials WHERE server_id=@server AND owner_user_id=@owner{(lockRow ? " FOR UPDATE" : "")}",
+            ownerDb.Connection, ownerDb.Transaction);
+        command.Parameters.AddWithValue("server", serverId);
+        command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(token) as long? ?? 0;
+    }
+
+    // A per-account OAuth server: the instance's pre-registered client (it identifies Harness, not a person) with the
+    // account's own tokens. The version and generation are the account row's; an account that has not signed in reads
+    // as generation 0 with no tokens. Tokens left in the shared row are never read.
+    private async Task<OAuthSnapshot?> ReadAccountOAuthAsync(Guid serverId, Guid owner, CancellationToken token)
+    {
+        byte[]? shared, own;
+        long generation;
+        await using (var ownerDb = await ScopeAsync(owner, token))
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT c.ciphertext, a.ciphertext, COALESCE(a.generation, 0)
+                FROM mcp_servers s
+                LEFT JOIN mcp_credentials c ON c.server_id=s.id AND c.kind='oauth'
+                LEFT JOIN mcp_account_credentials a ON a.server_id=s.id AND a.owner_user_id=@owner AND a.kind='oauth'
+                WHERE s.id=@server AND s.credential_mode='per_account' AND s.auth_kind='oauth' AND s.retired_at IS NULL
+                """, ownerDb.Connection, ownerDb.Transaction);
+            command.Parameters.AddWithValue("server", serverId);
+            command.Parameters.AddWithValue("owner", owner);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return null;
+            shared = reader.IsDBNull(0) ? null : reader.GetFieldValue<byte[]>(0);
+            own = reader.IsDBNull(1) ? null : reader.GetFieldValue<byte[]>(1);
+            generation = reader.GetInt64(2);
+        }
+        var client = shared is null ? null : DecryptOAuth(serverId, shared).Client;
+        var tokens = own is null ? null : DecryptAccountOAuth(serverId, owner, own).Tokens;
+        return client is null && tokens is null ? null : new(new(client, tokens), own ?? [], generation);
+    }
+
+    private McpOAuthCredential DecryptAccountOAuth(Guid serverId, Guid owner, byte[] ciphertext) =>
+        Decrypt(AccountCredentialData(serverId, owner, "oauth"), ciphertext, AccountKeyChanged, AccountUnreadable, McpOAuthCredential.Deserialize);
+
+    // A refresh's result or an invalidation (null) of the account's own tokens: only while they are still this
+    // generation and, with expected, this version. The generation does not advance.
+    private async Task<bool> ReplaceAccountOAuthTokensAsync(Guid serverId, Guid owner, long generation, byte[]? expected,
+        McpOAuthTokens? tokens, CancellationToken token)
+    {
+        await using var ownerDb = await BeginAsync(owner, token);
+        if (await LockAccountServerAsync(ownerDb, serverId, token) is not { AuthKind: McpAuthKinds.OAuth }) return false;
+        byte[]? current = null;
+        long stored = 0;
+        await using (var read = new NpgsqlCommand("""
+            SELECT ciphertext, generation FROM mcp_account_credentials
+            WHERE server_id=@server AND owner_user_id=@owner AND kind='oauth' FOR UPDATE
+            """, ownerDb.Connection, ownerDb.Transaction))
+        {
+            read.Parameters.AddWithValue("server", serverId);
+            read.Parameters.AddWithValue("owner", owner);
+            await using var reader = await read.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token)) (current, stored) = (reader.GetFieldValue<byte[]>(0), reader.GetInt64(1));
+        }
+        if (current is null || stored != generation) return false;
+        if (expected is not null && !CryptographicOperations.FixedTimeEquals(current, expected)) return false;
+        await WriteAccountOAuthAsync(ownerDb, serverId, owner, tokens, advance: false, token);
+        await ownerDb.CommitAsync(token);
+        return true;
+    }
+
+    // A completed browser sign-in of the account itself: its tokens start that account's next generation, only while the
+    // account is active, the server is still the per-account configuration the sign-in started under, and the
+    // account's credential is still the generation it started from. Null when any of that changed.
+    private async Task<long?> InstallAccountSignInAsync(Guid serverId, Guid owner, long revision, long generation, McpOAuthTokens tokens,
+        CancellationToken token)
+    {
+        await using var ownerDb = await BeginAsync(owner, token);
+        await using (var authority = new NpgsqlCommand("SELECT 1 FROM users WHERE id=@user AND state='active' FOR SHARE",
+            ownerDb.Connection, ownerDb.Transaction))
+        {
+            authority.Parameters.AddWithValue("user", owner);
+            if (await authority.ExecuteScalarAsync(token) is null) return null;
+        }
+        if (await LockAccountServerAsync(ownerDb, serverId, token) is not { AuthKind: McpAuthKinds.OAuth } server || server.Revision != revision)
+            return null;
+        if (await AccountGenerationAsync(ownerDb, serverId, owner, lockRow: true, token) != generation) return null;
+        var next = await WriteAccountOAuthAsync(ownerDb, serverId, owner, tokens, advance: true, token);
+        await ownerDb.CommitAsync(token);
+        return next;
+    }
+
+    // Tokens with the client registration they were issued to; without tokens the row goes (an account's row exists
+    // exactly while it has a usable credential, which is what offers the server's tools to its runs).
+    private async Task<long?> WriteAccountOAuthAsync(OwnerTransaction ownerDb, Guid serverId, Guid owner, McpOAuthTokens? tokens,
+        bool advance, CancellationToken token)
+    {
+        if (tokens is null)
+        {
+            await using var delete = new NpgsqlCommand(
+                "DELETE FROM mcp_account_credentials WHERE server_id=@server AND owner_user_id=@owner", ownerDb.Connection, ownerDb.Transaction);
+            delete.Parameters.AddWithValue("server", serverId);
+            delete.Parameters.AddWithValue("owner", owner);
+            await delete.ExecuteNonQueryAsync(token);
+            return null;
+        }
+        var ciphertext = Encrypt(AccountCredentialData(serverId, owner, "oauth"), new McpOAuthCredential(null, tokens).Serialize(),
+            () => new McpException("invalid_credential", "The OAuth credential is too large to store."));
+        await using var upsert = new NpgsqlCommand($$"""
+            INSERT INTO mcp_account_credentials(server_id, owner_user_id, kind, ciphertext, has_token, oauth_issuer, oauth_scope, oauth_expires_at)
+            VALUES(@server, @owner, 'oauth', @ciphertext, TRUE, @issuer, @scope, @expires)
+            ON CONFLICT (server_id, owner_user_id) DO UPDATE SET kind='oauth', ciphertext=EXCLUDED.ciphertext, header_names='{}',
+                has_token=TRUE, oauth_issuer=EXCLUDED.oauth_issuer, oauth_scope=EXCLUDED.oauth_scope,
+                oauth_expires_at=EXCLUDED.oauth_expires_at, updated_at=clock_timestamp()
+                {{(advance ? ", generation=nextval('mcp_account_credential_generations')" : "")}}
+            RETURNING generation
+            """, ownerDb.Connection, ownerDb.Transaction);
+        upsert.Parameters.AddWithValue("server", serverId);
+        upsert.Parameters.AddWithValue("owner", owner);
+        upsert.Parameters.AddWithValue("ciphertext", ciphertext);
+        upsert.Parameters.Add("issuer", NpgsqlDbType.Text).Value =
+            tokens.AuthorizationServer is { Length: > 0 and <= 2048 } issuer ? issuer : DBNull.Value;
+        upsert.Parameters.Add("scope", NpgsqlDbType.Text).Value = tokens.Scope is { Length: > 0 } scope ? TextBounds.Ellipsize(scope, 4096) : DBNull.Value;
+        upsert.Parameters.Add("expires", NpgsqlDbType.TimestampTz).Value = tokens.ExpiresAt is { } expires ? expires.UtcDateTime : DBNull.Value;
+        return (long)(await upsert.ExecuteScalarAsync(token))!;
+    }
+
+    // Every account's credential for a server, on the instance connection (no owner has rights on another's rows).
+    private static async Task ClearAccountCredentialsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid serverId,
+        CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("SELECT harness_mcp_clear_account_credentials(@server)", connection, transaction);
+        command.Parameters.AddWithValue("server", serverId);
+        await command.ExecuteNonQueryAsync(token);
+    }
 
     // --- Connection state ----------------------------------------------------------------
 
@@ -1264,6 +1569,6 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         command.Parameters.AddWithValue("tool", toolName);
         await using var reader = await command.ExecuteReaderAsync(token);
         return await reader.ReadAsync(token)
-            ? new(ReadConfig(reader), toolName, reader.GetBoolean(15), reader.GetBoolean(16), reader.GetString(17)) : null;
+            ? new(ReadConfig(reader), toolName, reader.GetBoolean(16), reader.GetBoolean(17), reader.GetString(18)) : null;
     }
 }

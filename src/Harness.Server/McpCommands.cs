@@ -53,7 +53,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     }
 
     private async Task<McpSelectionStore.View> ViewAsync(CommandRoute route, CancellationToken token) =>
-        await Selections.GetAsync(route.OwnerUserId, route.ConversationId, row => Connections.ConsumerStatus(row, route.OwnerUserId), token)
+        await Selections.GetAsync(route.OwnerUserId, route.ConversationId, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
         ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> ListAsync(CommandRoute route, CancellationToken token)
@@ -110,7 +110,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
     }
 
     private async Task UpdateAsync(CommandRoute route, IReadOnlyList<McpSelectionStore.ServerChange> changes, CancellationToken token) =>
-        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, row => Connections.ConsumerStatus(row, route.OwnerUserId), token)
+        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes, (row, own) => Connections.ConsumerStatus(row, route.OwnerUserId, own), token)
             ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
 
     private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CancellationToken token)

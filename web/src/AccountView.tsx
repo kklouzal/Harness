@@ -15,6 +15,9 @@ import {
 import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
+import { McpAccountPanel } from './McpAccountPanel.tsx'
+import { useAccountMcpServersRequest } from './mcpAccountLink.ts'
+import { RulesSettings } from './RulesSettings.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { rememberFocus } from './focusRestore.ts'
@@ -24,6 +27,8 @@ const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
   { id: 'sessions', label: 'Sessions', detail: 'Where you are signed in' },
   { id: 'providers', label: 'Providers', detail: 'Your Codex and Claude Code' },
+  { id: 'mcp', label: 'MCP servers', detail: 'Your own sign-ins and tokens' },
+  { id: 'rules', label: 'Rules', detail: 'Guardrails for your agents' },
   { id: 'notifications', label: 'Notifications', detail: 'Desktop notifications' },
   { id: 'usage', label: 'Usage', detail: 'What your work stores' },
   { id: 'feedback', label: 'Feedback', detail: 'What you sent and its status' },
@@ -37,16 +42,19 @@ export function AccountView({ active }: { active: boolean }) {
   // Providers mounts at its first opening and then stays, hidden like the view, until the session ends.
   const [providersMounted, setProvidersMounted] = useState(false)
   const shown = accountPanels.find((item) => item.id === panel)!
+  // An Administrator's rules, the Global ones included, are in Settings → Rules: one editor in one place.
+  const panels = accountPanels.filter((item) => item.id !== 'rules' || session.user.role !== 'Administrator')
   const select = (id: AccountPanelId) => {
     setPanel(id)
     if (id === 'providers') setProvidersMounted(true)
   }
   const showing = (id: AccountPanelId) => active && panel === id
+  useAccountMcpServersRequest(() => setPanel('mcp'))
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />
       <div className={workspaceClasses.list}>
-        {accountPanels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => select(item.id)} type="button">
+        {panels.map((item) => <button aria-current={panel === item.id ? 'true' : undefined} className={workspaceClasses.row} key={item.id} onClick={() => select(item.id)} type="button">
           <span><strong>{item.label}</strong><small>{item.detail}</small></span>
         </button>)}
       </div>
@@ -57,6 +65,8 @@ export function AccountView({ active }: { active: boolean }) {
         {showing('profile') && <ProfilePanel />}
         {showing('sessions') && <SessionsPanel />}
         {providersMounted && <div className="retained-panel" hidden={!showing('providers')}><ProvidersPanel active={showing('providers')} /></div>}
+        {showing('mcp') && <McpAccountPanel />}
+        {showing('rules') && <RulesSettings />}
         {showing('notifications') && <DesktopNotificationsCard />}
         {showing('usage') && <UsagePanel />}
         {showing('feedback') && <MyFeedbackPanel />}

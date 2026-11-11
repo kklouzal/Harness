@@ -11,7 +11,9 @@ import {
   emptyMcpServerDraft,
   isMcpResourceTool,
   listedMcpTools,
+  mcpAccountCredentialsLostNote,
   mcpAuthNeedsSecret,
+  mcpCredentialModeChangeNote,
   mcpCapabilityLabel,
   mcpConnectionOutcome,
   mcpDefaultTotals,
@@ -51,6 +53,7 @@ import {
   type McpTool,
 } from './mcpRegistry.ts'
 import { KeyboardScrollable } from './messageBody.ts'
+import { openAccountMcpServers } from './mcpAccountLink.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -394,7 +397,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       onSave={draft => saveServer(draft, null)} saved={null} />}
     {selected && <>
       <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
-      {selected.oauth && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
+      {selected.accountCredentials && <McpPerAccountSection accounts={selected.accountCredentials} server={selected} />}
+      {selected.oauth && selected.credentialMode === 'shared' && <McpOAuthSection busy={busy} flow={flow} lead={leadToSignIn === selected.id} oauth={selected.oauth}
         onLed={() => setLeadToSignIn(null)} onPaste={() => setPasting(selected.id)}
         onSignIn={() => void signIn(selected)} onSignOut={() => void signOut(selected)} server={selected} />}
       {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
@@ -457,6 +461,8 @@ function McpServerStatus({ server, busy, onConnect }: {
       </>} />
     {(busy === 'test' || busy === 'refresh') && <p className="muted" role="status">{busy === 'test' ? 'Connecting and listing tools…' : 'Listing tools…'}</p>}
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
+    {server.accountCredentials && <p className="muted mcp-own-credential-note">This server uses per-account credentials, so a test or refresh connects once with
+      <strong> your own</strong> {server.authKind === 'oauth' ? 'sign-in' : 'credential'} and closes again{server.accountCredentials.own ? '.' : '; you have not entered it yet (Account → MCP servers).'}</p>}
     {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
       {server.authKind === 'oauth' ? ' Sign in under Sign-in below.' : ' Check its credential below.'}</p>}
     {server.status === 'disabled' && <>
@@ -478,6 +484,23 @@ function McpServerStatus({ server, busy, onConnect }: {
       <summary>Server instructions <small>third-party text, given to the model as untrusted</small></summary>
       <KeyboardScrollable as="pre" className="mcp-code" label={`${server.name} instructions`}>{server.instructions}</KeyboardScrollable>
     </details>}
+  </section>
+}
+
+/** A per-account server: what the mode means, how many accounts have entered a credential (never who), and the way to one's own. */
+function McpPerAccountSection({ server, accounts }: { server: McpServer; accounts: { count: number; own: boolean } }) {
+  const noun = server.authKind === 'oauth' ? 'signed in' : 'entered a credential'
+  return <section aria-labelledby="mcp-per-account-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader title="Per-account credentials" titleId="mcp-per-account-title"
+      description="Each account uses only its own credential on this server; Harness stores no shared one, and nobody’s is used for anyone else."
+      meta={<span className="status-chip" data-testid="mcp-account-count">{accounts.count === 1 ? '1 account has' : `${accounts.count} accounts have`} {noun}</span>} />
+    <p className="muted">Every account {server.authKind === 'oauth' ? 'signs in' : 'enters its credential'} under <strong>Account → MCP servers</strong>. Until an
+      account has, the server shows it as needing its sign-in and its tools are not offered to that account’s agents. Who has is not shown here.</p>
+    <p className={accounts.own ? 'muted' : 'storage-warning'}>{accounts.own
+      ? `You have ${noun} for your own account; Test connection and Refresh tools use it.`
+      : `You have not ${noun} for your own account yet, so Test connection and Refresh tools cannot list this server’s tools.`}</p>
+    <div className="settings-actions"><button className="secondary-button" type="button" onClick={openAccountMcpServers}>
+      {accounts.own ? 'Open Account → MCP servers' : `${server.authKind === 'oauth' ? 'Sign in' : 'Enter your credential'} under Account → MCP servers`}</button></div>
   </section>
 }
 
@@ -739,6 +762,9 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
     if (submitted) setErrors(validateMcpServerDraft(next, base))
   }
   const action = mcpEffectiveCredentialAction(draft, base)
+  const perAccount = draft.credentialMode === 'per_account'
+  const modeNote = mcpCredentialModeChangeNote(draft, base)
+  const lostNote = mcpAccountCredentialsLostNote(draft, base)
   const storedForKind = base !== null && base.credential.configured && base.authKind === draft.authKind
   const field = (name: McpServerField) => `${id}-${name}`
 
@@ -798,13 +824,26 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
         <legend>Authentication</legend>
         <Field error={errors.authKind} id={field('authKind')} label="Method" help={draft.authKind === 'none'
           ? `Requests carry no credential.${base?.credential.configured ? ' Saving removes the stored credential.' : ''}` : undefined}>
-          {props => <select {...props} value={draft.authKind} onChange={event => set({ authKind: event.target.value as McpAuthKind })}>
+          {props => <select {...props} value={draft.authKind} onChange={event => set({ authKind: event.target.value as McpAuthKind,
+            // Without a method there is no credential for an account to enter.
+            ...(event.target.value === 'none' ? { credentialMode: 'shared' as const } : {}) })}>
             <option value="none">None</option>
             <option value="headers">Static headers</option>
             <option value="bearer">Bearer token</option>
             <option value="oauth">OAuth sign-in</option>
           </select>}
         </Field>
+        {draft.authKind !== 'none' && <div className="mcp-field mcp-credential-mode">
+          <span id={`${id}-mode-label`}>Credential</span>
+          <SegmentedControl className="mcp-transport" label="Credential" disabled={busy} value={draft.credentialMode}
+            onChange={credentialMode => set({ credentialMode })}
+            options={[{ value: 'shared', label: 'Shared (one for everyone)' }, { value: 'per_account', label: 'Per account (each person signs in)' }]} />
+          <small>{perAccount
+            ? `Each account ${draft.authKind === 'oauth' ? 'signs in' : 'enters its own credential'} under Account → MCP servers, and its agents use only that. For a service with per-person data, such as a ticket system or a mailbox.`
+            : 'Every account’s agents act with the one credential you enter here. Choose Per account for a service where each person has their own data.'}</small>
+          {modeNote && <p className="storage-warning mcp-mode-change-note" role="note">{modeNote}</p>}
+          {lostNote && <p className="storage-warning mcp-mode-change-note" role="note">{lostNote}</p>}
+        </div>}
         {draft.authKind === 'oauth' && <fieldset aria-describedby={[errors.credential ? `${field('credential')}-error` : null, `${id}-client-help`].filter(Boolean).join(' ')}
           className="mcp-headers mcp-oauth-client">
           <legend>Pre-registered client (optional)</legend>
@@ -830,7 +869,9 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
             encrypted, never shown again, logged or given to the model. Saving a new client signs you out; sign in again afterwards.
             {!storedForKind && base?.credential.configured ? ' Saving removes the stored credential of the previous method.' : ''}</small>
         </fieldset>}
-        {mcpAuthNeedsSecret(draft.authKind) && <>
+        {mcpAuthNeedsSecret(draft.authKind) && perAccount && <p className="muted mcp-per-account-static">No credential is entered here: each account enters its own
+          {draft.authKind === 'bearer' ? ' token' : ' headers'} under Account → MCP servers.</p>}
+        {mcpAuthNeedsSecret(draft.authKind) && !perAccount && <>
           {storedForKind && <StoredCredentialActions id={id} value={draft.credentialAction} onChange={credentialAction => set({ credentialAction })}
             summary={<>{draft.authKind === 'bearer' ? 'A bearer token is stored.' : `Stored headers: ${base!.credential.headerNames.join(', ')}.`}
               {' '}Values are write-only and never shown.</>}>

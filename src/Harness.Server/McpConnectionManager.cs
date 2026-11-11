@@ -17,6 +17,10 @@ using System.Text.Json;
 /// <see cref="McpOAuthTokenCache"/>, one refresh per credential generation); when it needs a browser
 /// sign-in the session stops and reports <c>sign_in_required</c> until an Administrator's
 /// <see cref="SignInAsync"/> installs a new generation (docs/mcp.md#oauth).
+/// A per-account server (docs/mcp.md#per-account-credentials) has no shared credential and so no discovery session: an
+/// owner's session carries only that owner's own credential, an owner without one is told to sign in and the server is
+/// not contacted, and an Administrator's Test or Refresh lists it once over a connection made with that Administrator's
+/// own credential and closed afterwards. No path here reads another account's credential or a shared one for it.
 /// </summary>
 internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory factory, TimeProvider clock,
     ILogger<McpConnectionManager> logger, McpOAuthSettings oauthSettings, McpOAuthRefreshGates refreshGates) : IAsyncDisposable
@@ -79,7 +83,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             var (state, failure) = live is not null && live.State != McpStatus.Unknown ? (live.State, live.Error) : (row.LastStatus, row.LastError);
             return (McpStatus.Disabled, state is McpStatus.Error or McpStatus.Failed or McpStatus.NeedsAuth ? failure : null);
         }
-        if (server.AuthKind == McpAuthKinds.OAuth)
+        if (server.AuthKind == McpAuthKinds.OAuth && !server.PerAccount)
         {
             if (!row.Credential.HasToken)
                 return (McpStatus.NeedsAuth, live is { State: McpStatus.NeedsAuth, Error: { } reason } ? reason : SignInPrompt(server));
@@ -93,11 +97,19 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// What one consuming owner sees: its own session when it has one. Otherwise the shared state in words,
     /// without the administrative status text (it can name the server's address), and never another owner's.
     /// </summary>
-    internal (string Status, string? Error) ConsumerStatus(McpServerRow row, Guid owner)
+    /// <param name="hasOwnCredential">On a per-account server: whether this owner has entered its own credential or signed in.</param>
+    internal (string Status, string? Error) ConsumerStatus(McpServerRow row, Guid owner, bool hasOwnCredential = false)
     {
         var server = row.Config;
         if (!server.Enabled) return (McpStatus.Disabled, Unavailable(row));
         var live = Live(owner, server);
+        if (server.PerAccount)
+        {
+            // Only this owner's own facts: the instance's last status comes from some Administrator's credential.
+            if (!hasOwnCredential) return (McpStatus.NeedsAuth, SignInPrompt(server));
+            if (live?.StepUpScope is { } needed) return (McpStatus.NeedsAuth, StepUpPrompt(server, needed));
+            return live is not null && live.State != McpStatus.Unknown ? (live.State, live.Error) : (McpStatus.Unknown, null);
+        }
         if (server.AuthKind == McpAuthKinds.OAuth)
         {
             if (!row.Credential.HasToken) return (McpStatus.NeedsAuth, SignInPrompt(server));
@@ -111,15 +123,17 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         ? $"An Administrator removed MCP server '{row.Config.Name}'."
         : $"An Administrator disabled MCP server '{row.Config.Name}'.";
 
-    private static string SignInPrompt(McpServerConfig server) =>
-        $"MCP server '{server.Name}' needs an Administrator to sign in (Settings → MCP servers).";
+    internal static string SignInPrompt(McpServerConfig server) => server.PerAccount
+        ? $"MCP server '{server.Name}' needs your own {(server.AuthKind == McpAuthKinds.OAuth ? "sign-in" : "credential")} (Account → MCP servers)."
+        : $"MCP server '{server.Name}' needs an Administrator to sign in (Settings → MCP servers).";
 
     private static string StepUpPrompt(McpServerConfig server, string scope) =>
-        $"MCP server '{server.Name}' needs additional permission ({TextBounds.BoundDiagnostic(scope, 300)}). An Administrator can sign in again in Settings → MCP servers to grant it.";
+        $"MCP server '{server.Name}' needs additional permission ({TextBounds.BoundDiagnostic(scope, 300)}). "
+        + (server.PerAccount ? "Sign in again in Account → MCP servers to grant it." : "An Administrator can sign in again in Settings → MCP servers to grant it.");
 
     /// <summary>The scope a step-up sign-in must add: what discovery or this viewer's own session was refused for.</summary>
     internal string? StepUpScope(McpServerConfig server, Guid viewer) =>
-        Live(null, server)?.StepUpScope ?? Live(viewer, server)?.StepUpScope;
+        (server.PerAccount ? null : Live(null, server)?.StepUpScope) ?? Live(viewer, server)?.StepUpScope;
 
     /// <summary>An open session for this configuration (with its entry), connecting when needed.</summary>
     /// <param name="consumer">The consuming owner, or null for the discovery session.</param>
@@ -131,6 +145,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         // An Administrator may test a server before enabling it; no owner can use one that is off.
         if (consumer is not null && !server.Enabled)
             throw new McpException("server_disabled", $"An Administrator disabled MCP server '{server.Name}'.");
+        // A per-account server has no credential that belongs to nobody, so it has no discovery session.
+        if (consumer is null && server.PerAccount)
+            throw new McpException("needs_auth", $"MCP server '{server.Name}' uses per-account credentials: it has no shared connection.");
         var entry = entries.GetOrAdd((consumer, server.Id), key => new Entry(key.Consumer));
         await entry.Gate.WaitAsync(token);
         if (entry.Abandoned)
@@ -167,21 +184,29 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             else Reset(entry, server);
             entry.State = McpStatus.Connecting;
             var contacted = false;
+            // Whether a credential was there to present: a refusal then means it was not accepted, not that none was entered.
+            var presented = false;
             try
             {
-                entry.Credential = server.AuthKind is McpAuthKinds.Headers or McpAuthKinds.Bearer
-                    ? await store.ReadCredentialAsync(server.Id, token) : null;
+                // The one place a consuming session's credential is chosen: on a per-account server only the consumer's own.
+                var account = server.PerAccount ? consumer : null;
+                entry.Credential = server.AuthKind is not (McpAuthKinds.Headers or McpAuthKinds.Bearer) ? null
+                    : account is { } self ? await store.ReadAccountCredentialAsync(server.Id, self, token)
+                    : await store.ReadCredentialAsync(server.Id, token);
                 entry.Secrets = SecretsOf(entry, server, entry.Credential?.Secrets());
+                presented = entry.Credential is not null;
                 if (server.AuthKind is McpAuthKinds.Headers or McpAuthKinds.Bearer && entry.Credential is null)
-                    throw new McpException("invalid_credential",
-                        $"MCP server '{server.Name}' uses {server.AuthKind} authentication but has no saved credential. An Administrator can add it in Settings → MCP servers.");
+                    throw account is not null ? new McpSignInRequiredException(null, stepUp: false)
+                        : new McpException("invalid_credential",
+                            $"MCP server '{server.Name}' uses {server.AuthKind} authentication but has no saved credential. An Administrator can add it in Settings → MCP servers.");
                 McpOAuthOptions? oauth = null;
                 if (server.AuthKind == McpAuthKinds.OAuth)
                 {
-                    var stored = (await store.ReadOAuthAsync(server.Id, token))?.Credential;
+                    var stored = (await store.ReadOAuthAsync(server.Id, account, token))?.Credential;
                     if (stored?.Tokens is null) throw new McpSignInRequiredException(null, stepUp: false);
+                    presented = true;
                     entry.Secrets = SecretsOf(entry, server, stored.Secrets());
-                    oauth = await OAuthOptionsAsync(server, entry, stored.Client, token);
+                    oauth = await OAuthOptionsAsync(server, entry, stored.Client, account, token);
                 }
                 // The credential belongs to this revision only if the server did not change meanwhile
                 // (a change replaces both in one transaction): never send one revision's credential to another's URL.
@@ -204,7 +229,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 // Not a connection failure: no backoff, no attempts until an Administrator signs in.
                 await CloseAsync(entry);
                 entry.State = McpStatus.NeedsAuth;
-                entry.Error = McpFailure.SignInRequired(failure)!.StepUp || entry.Secrets.Count > 0
+                entry.Error = McpFailure.SignInRequired(failure)!.StepUp || presented
                     ? SignInNotAccepted(server) : SignInPrompt(server);
                 await RecordAsync(server, entry);
                 throw new McpException("needs_auth", entry.Error);
@@ -270,7 +295,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         if (entry.Consumer is null)
             await store.RecordConnectionAsync(server.Id, server.Revision, McpStatus.Connected, null,
                 session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: approve, token, session.Features);
-        else QueueDiscovery(server);
+        else if (!server.PerAccount) QueueDiscovery(server);
     }
 
     // A consuming session is what shows the server is in use: discovery opens beside it, once per configuration.
@@ -367,12 +392,15 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     // A stored-token connection: it refreshes through the cache and never opens a browser. When the
     // SDK needs one, the expired tokens it could not refresh are invalidated and the connect (or,
     // on an established connection, the call: a step-up) stops with McpSignInRequiredException.
-    private async Task<McpOAuthOptions> OAuthOptionsAsync(McpServerConfig server, Entry entry, McpOAuthClient? client,
+    private async Task<McpOAuthOptions> OAuthOptionsAsync(McpServerConfig server, Entry entry, McpOAuthClient? client, Guid? account,
         CancellationToken token)
     {
         var (redirect, unavailable) = await oauthSettings.RedirectAsync(token);
         if (redirect is null) throw new McpException("needs_auth", $"MCP server '{server.Name}': {unavailable}");
-        var tokens = new McpOAuthTokenCache(store, refreshGates, server.Id, server.CredentialGeneration);
+        // An account's own tokens are cached for the generation of that account's credential, not the server's.
+        var tokens = account is { } owner
+            ? new McpOAuthTokenCache(store, refreshGates, server.Id, await store.AccountGenerationAsync(server.Id, owner, token), owner: owner)
+            : new McpOAuthTokenCache(store, refreshGates, server.Id, server.CredentialGeneration);
         entry.Tokens?.Dispose();
         entry.Tokens = tokens;
         return new McpOAuthOptions(redirect, client, oauthSettings.ClientMetadataUrl, tokens, NoBrowser(entry, tokens), scopes => scopes);
@@ -396,14 +424,24 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// tokens advances the credential generation, so every owner's session of the old one closes here. Existing
     /// sessions keep serving calls meanwhile. Scopes a step-up asked for are added.
     /// </summary>
-    /// <param name="initiator">The Administrator whose sign-in this is; the tokens are stored only while they still are one.</param>
+    /// <remarks>
+    /// On a per-account server the sign-in is the initiator's own: its tokens are stored as that account's credential
+    /// (<paramref name="generation"/> is the generation of the one it replaces), the connection becomes that account's
+    /// own session, and no listing is published and no other session is touched.
+    /// </remarks>
+    /// <param name="initiator">The Administrator whose sign-in this is; the tokens are stored only while they still are one.
+    /// On a per-account server: the account signing in for itself, of any role, while it is active.</param>
     internal async Task SignInAsync(McpServerConfig server, Guid initiator,
-        Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> authorize, Uri redirect, CancellationToken token)
+        Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> authorize, Uri redirect, CancellationToken token,
+        long? generation = null)
     {
-        var entry = entries.GetOrAdd((null, server.Id), key => new Entry(key.Consumer));
-        var stored = (await store.ReadOAuthAsync(server.Id, token))?.Credential;
+        Guid? account = server.PerAccount ? initiator : null;
+        var entry = entries.GetOrAdd((account, server.Id), key => new Entry(key.Consumer));
+        var stored = (await store.ReadOAuthAsync(server.Id, account, token))?.Credential;
         var stepUp = StepUpScope(server, initiator);
-        var tokens = new McpOAuthTokenCache(store, refreshGates, server.Id, server.CredentialGeneration, new(server.Revision, initiator));
+        var tokens = new McpOAuthTokenCache(store, refreshGates, server.Id,
+            account is null ? server.CredentialGeneration : generation ?? await store.AccountGenerationAsync(server.Id, initiator, token),
+            new(server.Revision, initiator), account);
         // The browser step belongs to the sign-in; once installed, the connection never opens one.
         Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>>? installed = null;
         var oauth = new McpOAuthOptions(redirect, stored?.Client, oauthSettings.ClientMetadataUrl, tokens,
@@ -415,7 +453,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         try
         {
             var pinned = server.ProtocolEra is { } era && era != "2026-07-28" ? era : null;
-            session = await factory.ConnectAsync(new(server, null, pinned, ChangeHandler(server, null), oauth,
+            session = await factory.ConnectAsync(new(server, null, pinned, ChangeHandler(server, account), oauth,
                 McpOAuthSettings.FlowLifetime + TimeSpan.FromSeconds(server.ConnectTimeoutSeconds)), token);
         }
         catch (Exception failure)
@@ -444,14 +482,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             if (entry.Abandoned || await store.GetConfigAsync(server.Id, token) is not { } current || current.Revision != server.Revision
                 || current.CredentialGeneration < server.CredentialGeneration)
                 throw new McpException("revision_conflict", $"MCP server '{server.Name}' changed during sign-in. Sign in again.");
+            // As for every consuming session: none opens behind an account's settlement.
+            if (account is { } owner && !await AccountDirectory.IsActiveAsync(store.ConnectionString, owner, token))
+                throw new McpException("account_inactive", "This account can no longer use MCP servers.");
             await CloseAsync(entry);
             Reset(entry, current);
             entry.Credential = null;
-            entry.Secrets = (await store.ReadOAuthAsync(server.Id, token))?.Credential.Secrets().ToArray() ?? [];
+            entry.Secrets = SecretsOf(entry, current, (await store.ReadOAuthAsync(server.Id, account, token))?.Credential.Secrets());
             entry.Tokens = tokens;
             entry.StepUpScope = null;
             Volatile.Write(ref installed, NoBrowser(entry, tokens));
-            try { await InstallAsync(current, entry, session, approve: true, token); }
+            // The shared sign-in is an Administrator's discovery; an account's own publishes nothing.
+            try { await InstallAsync(current, entry, session, approve: account is null, token); }
             catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested)
             {
                 entry.Error = Describe(current, failure, Redactions(entry));
@@ -469,7 +511,8 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             throw;
         }
         finally { entry.Gate.Release(); }
-        await InvalidateAsync(server.Id, consumersOnly: true);
+        // The shared credential's new generation closes every owner's sessions; an account's own sign-in replaced only its own.
+        if (account is null) await InvalidateAsync(server.Id, consumersOnly: true);
     }
 
     private static void Reset(Entry entry, McpServerConfig server)
@@ -510,9 +553,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             McpException owned => owned.Message,
             GuardedConnectionException guarded => Guarded(server, guarded),
             _ when GuardedConnectionException.Find(failure) is { } guarded => Guarded(server, guarded),
-            _ when McpFailure.IsUnauthorized(failure) => server.AuthKind == McpAuthKinds.OAuth
-                ? "the server refused the request as unauthorized (HTTP 401/403). An Administrator can sign in again."
-                : "the server refused the request as unauthorized (HTTP 401/403). An Administrator can check the saved credential.",
+            _ when McpFailure.IsUnauthorized(failure) => "the server refused the request as unauthorized (HTTP 401/403). " + (server.PerAccount
+                ? server.AuthKind == McpAuthKinds.OAuth ? "Sign in again in Account → MCP servers." : "Check your credential in Account → MCP servers."
+                : server.AuthKind == McpAuthKinds.OAuth ? "An Administrator can sign in again." : "An Administrator can check the saved credential."),
             McpHttp.RefusedException refused => refused.Message,
             _ when failure.InnerException is McpHttp.RefusedException refused => refused.Message,
             OperationCanceledException or TimeoutException => $"no response within {server.ConnectTimeoutSeconds} s.",
@@ -536,8 +579,10 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// An Administrator's Refresh: re-lists the server's tools, prompts and resource counts on the discovery
     /// session and publishes them. No consuming owner's session is involved.
     /// </summary>
-    internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, CancellationToken token)
+    /// <param name="administrator">The Administrator asking: on a per-account server the listing is read with their own credential.</param>
+    internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, Guid administrator, CancellationToken token)
     {
+        if (server.PerAccount) return await DiscoverWithOwnCredentialAsync(server, administrator, token);
         var (session, entry) = await AcquireAsync(server, null, token, approve: true);
         try
         {
@@ -555,7 +600,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
 
     // Only the discovery session acts on a list-change notification; an owner's session takes none (and so opens no listen stream).
     private Func<ValueTask>? ChangeHandler(McpServerConfig server, Guid? consumer) =>
-        consumer is null ? () => QueueRefresh(server) : null;
+        consumer is null && !server.PerAccount ? () => QueueRefresh(server) : null;
 
     private ValueTask QueueRefresh(McpServerConfig server)
     {
@@ -708,8 +753,73 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// An Administrator's Test: clears the discovery session's backoff and failed state and opens it now,
     /// publishing its listing as it is installed.
     /// </summary>
-    internal async Task TestAsync(McpServerConfig server, CancellationToken token) =>
-        await AcquireAsync(server, null, token, force: true, approve: true);
+    /// <param name="administrator">The Administrator asking: on a per-account server the test uses their own credential.</param>
+    internal async Task TestAsync(McpServerConfig server, Guid administrator, CancellationToken token)
+    {
+        if (server.PerAccount) await DiscoverWithOwnCredentialAsync(server, administrator, token);
+        else await AcquireAsync(server, null, token, force: true, approve: true);
+    }
+
+    /// <summary>
+    /// An Administrator's Test or Refresh of a per-account server: one connection made with that Administrator's own
+    /// credential, which lists and publishes the server's tools, prompts and counts and then closes. There is no
+    /// standing discovery session, because no credential belongs to nobody; an Administrator who has not entered their
+    /// own is told to, and the server is not contacted. The outcome is the instance's status.
+    /// </summary>
+    private async Task<McpStore.ReconcileOutcome> DiscoverWithOwnCredentialAsync(McpServerConfig server, Guid administrator, CancellationToken token)
+    {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed) != 0, this);
+        // Outside the table: nothing else can reach this connection or its credential. Its diagnostics are an Administrator's.
+        var entry = new Entry(null);
+        Reset(entry, server);
+        var contacted = false;
+        try
+        {
+            if (!await AccountDirectory.IsActiveAsync(store.ConnectionString, administrator, token))
+                throw new McpException("account_inactive", "This account can no longer use MCP servers.");
+            McpOAuthOptions? oauth = null;
+            if (server.AuthKind == McpAuthKinds.OAuth)
+            {
+                var stored = (await store.ReadOAuthAsync(server.Id, administrator, token))?.Credential;
+                if (stored?.Tokens is null) throw OwnCredentialNeeded(server);
+                entry.Secrets = stored.Secrets().ToArray();
+                oauth = await OAuthOptionsAsync(server, entry, stored.Client, administrator, token);
+            }
+            else
+            {
+                entry.Credential = await store.ReadAccountCredentialAsync(server.Id, administrator, token) ?? throw OwnCredentialNeeded(server);
+                entry.Secrets = entry.Credential.Secrets().ToArray();
+            }
+            if (await store.GetConfigAsync(server.Id, token) is not { } current || current.Revision != server.Revision
+                || current.CredentialGeneration != server.CredentialGeneration)
+                throw RevisionConflict(server);
+            contacted = true;
+            var session = await ConnectAsync(server, entry, oauth, null, token, probe: true);
+            try
+            {
+                using var listing = ListingDeadline(server, token);
+                var tools = await session.ListToolsAsync(listing.Token);
+                var outcome = await store.ReconcileToolsAsync(server.Id, server.Revision, tools, listing.Token, session.Features);
+                await DiscoverAsync(server, session, listing.Token);
+                await store.RecordConnectionAsync(server.Id, server.Revision, McpStatus.Connected, null,
+                    session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: true, token, session.Features);
+                return outcome;
+            }
+            finally { await DisposeQuietlyAsync(session); }
+        }
+        catch (Exception failure) when (contacted && failure is not McpException { Code: "revision_conflict" }
+            && (failure is not OperationCanceledException || !token.IsCancellationRequested))
+        {
+            var message = McpFailure.SignInRequired(failure) is not null ? SignInNotAccepted(server) : Describe(server, failure, Redactions(entry));
+            await RecordStatusAsync(server, McpStatus.Error, message);
+            throw failure as McpException ?? new McpException("connect_failed", $"MCP server '{server.Name}': {message}");
+        }
+        finally { Interlocked.Exchange(ref entry.Tokens, null)?.Dispose(); }
+    }
+
+    private static McpException OwnCredentialNeeded(McpServerConfig server) => new("needs_auth",
+        $"MCP server '{server.Name}' uses per-account credentials, so it is tested with your own: "
+        + $"{(server.AuthKind == McpAuthKinds.OAuth ? "sign in" : "enter your credential")} in Account → MCP servers first.");
 
     /// <summary>
     /// A consuming owner's own recovery (<c>/mcp reconnect</c>): clears only its session's backoff and failed state
@@ -737,6 +847,12 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     {
         foreach (var key in entries.Keys.Where(key => key.Consumer == owner).ToArray()) await AbandonAsync(key);
     }
+
+    /// <summary>
+    /// Ends one owner's session with one server, after that owner's own credential for it was entered, replaced, removed
+    /// or signed out (a per-account server): the next use connects with what is stored now, or is told to sign in.
+    /// </summary>
+    internal Task CloseOwnerServerAsync(Guid owner, Guid serverId) => AbandonAsync((owner, serverId));
 
     private async Task AbandonAsync((Guid? Consumer, Guid Server) key)
     {
@@ -767,8 +883,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         finally { entry.Gate.Release(); }
     }
 
-    private static string SignInNotAccepted(McpServerConfig server) =>
-        $"MCP server '{server.Name}' did not accept the saved sign-in. An Administrator can sign in again in Settings → MCP servers.";
+    private static string SignInNotAccepted(McpServerConfig server) => server.PerAccount
+        ? $"MCP server '{server.Name}' did not accept your saved {(server.AuthKind == McpAuthKinds.OAuth ? "sign-in" : "credential")}. Enter it again in Account → MCP servers."
+        : $"MCP server '{server.Name}' did not accept the saved sign-in. An Administrator can sign in again in Settings → MCP servers.";
 
     private async Task DropAsync(Entry entry, IMcpSession session)
     {

@@ -38,7 +38,7 @@ public sealed partial class SubagentStoreTests
                      + (SELECT count(*) FROM mcp_conversation_tools WHERE conversation_id=@child)
                 """, ("child", child.Conversation)));
                 var selections = new McpSelectionStore(store);
-                var view = (await selections.GetAsync(owner, child.Conversation, _ => (McpStatus.Unknown, null), f.Token))!;
+                var view = (await selections.GetAsync(owner, child.Conversation, (_, _) => (McpStatus.Unknown, null), f.Token))!;
                 Assert.True(view.ReadOnly);
                 Assert.Equal(f.Parent.ConversationId, view.InheritedFrom);
                 // The registry is the instance's: other tests' servers may appear beside this one.
@@ -46,10 +46,10 @@ public sealed partial class SubagentStoreTests
                 Assert.True(entry.Enabled);
                 Assert.True(Assert.Single(entry.Tools).Enabled);
                 Assert.Equal("inherited_selection", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
-                    child.Conversation, [new(id, false, null)], _ => (McpStatus.Unknown, null), f.Token))).Code);
+                    child.Conversation, [new(id, false, null)], (_, _) => (McpStatus.Unknown, null), f.Token))).Code);
                 // The parent is locked while it or its child has work.
                 Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
-                    f.Parent.ConversationId, [new(id, false, null)], _ => (McpStatus.Unknown, null), f.Token))).Code);
+                    f.Parent.ConversationId, [new(id, false, null)], (_, _) => (McpStatus.Unknown, null), f.Token))).Code);
                 var snapshot = (string)(await f.Scalar("SELECT harness_mcp_run_tools(@owner, @child)::text", ("child", child.Conversation)))!;
                 Assert.Equal("subagent-ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
             }
