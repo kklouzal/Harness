@@ -42,3 +42,20 @@ export function focusableByScript(element: HTMLElement | null): HTMLElement | nu
   if (element && !element.hasAttribute('tabindex')) element.tabIndex = -1
   return element
 }
+
+/**
+ * For a press that opens a modal dialog from a control that is hidden by the time the dialog closes: at phone width a
+ * rail row's press also shows the content pane. The dialog gives focus back to its opener, which then cannot take it.
+ * Call in the press handler: once the dialog has closed with focus nowhere, focus goes to the pane switch of the
+ * control's workspace frame, where it goes after any other rail choice.
+ */
+export function keepFocusAfterDialog(): void {
+  const frame = document.activeElement?.closest<HTMLElement>('.workspace-frame') ?? null
+  if (!frame) return
+  // After the render that opens the dialog.
+  requestAnimationFrame(() => {
+    document.querySelector<HTMLDialogElement>('dialog[open]')?.addEventListener('close', () => requestAnimationFrame(() => {
+      if (document.activeElement === null || document.activeElement === document.body) frame.querySelector<HTMLElement>(':scope > .workspace-pane-switch button')?.focus()
+    }), { once: true })
+  })
+}

@@ -17,7 +17,7 @@ import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { keepFocusInSection, rememberFocus } from './focusRestore.ts'
+import { keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 import { formatDateTime } from './dateTime.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
@@ -42,8 +42,16 @@ export function AccountView({ active }: { active: boolean }) {
   const unsaved = useRef(new Set<string>())
   const setUnsaved = useCallback((form: string, dirty: boolean) => { if (dirty) unsaved.current.add(form); else unsaved.current.delete(form) }, [])
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  // The question ends with the visit it was asked in. This view stays mounted while another is shown (browser Back
+  // leaves it with the dialog open), and a modal dialog left open in it would keep the whole page inert.
+  const [asking, setAsking] = useState(false)
+  if (asking && !active) setAsking(false)
   const select = (id: AccountPanelId) => {
     if (id === panel) return
+    if (unsaved.current.size > 0) {
+      keepFocusAfterDialog()
+      setAsking(true)
+    }
     confirmDiscard(unsaved.current.size > 0, () => {
       unsaved.current.clear()
       setPanel(id)
@@ -71,7 +79,7 @@ export function AccountView({ active }: { active: boolean }) {
         {showing('feedback') && <MyFeedbackPanel />}
       </WorkspaceBody>
     </WorkspaceContent>
-    {discardDialog}
+    {asking && active && discardDialog}
   </WorkspaceFrame>
 }
 

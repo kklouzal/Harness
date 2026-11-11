@@ -79,7 +79,7 @@ export function AccountsSettings({ request = api }: { request?: typeof api }) {
         {accounts.map((account) => <li key={account.id}>
           {'removed' in account
             ? <RemovedAccountRow account={account} />
-            : <AccountRow account={account} onChanged={() => void load()} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />}
+            : <AccountRow account={account} onChanged={load} onInvitation={(issued) => setInvitation({ ...issued, username: account.username })} request={request} />}
         </li>)}
       </ul>}
     </section>
@@ -170,7 +170,7 @@ function RemovedAccountRow({ account }: { account: RemovedAccount }) {
 
 function AccountRow({ account, onChanged, onInvitation, request }: {
   account: ManagedAccount
-  onChanged: () => void
+  onChanged: () => Promise<void>
   onInvitation: (issued: IssuedInvitation) => void
   request: typeof api
 }) {
@@ -188,7 +188,9 @@ function AccountRow({ account, onChanged, onInvitation, request }: {
     setNotice(null)
     try {
       await work()
-      onChanged()
+      // The reread list may remove the button that acted (Delete account, Disable): the row stays busy until it is
+      // shown, so focus is not handed back to a button that is about to go.
+      await onChanged()
     } catch (failure) {
       setError(failureText(failure, fallback))
     } finally {

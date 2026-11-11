@@ -185,7 +185,7 @@ async function open(browser, origin, width, height, s) {
       conversations: { count: 0, items: [] }, bindings: { count: 0, items: [] }, cronJobs: { count: 0, items: [] } })
     // Device protections: the details pane reads the device's approved folders (scripts/test-device-confirmations.mjs edits them).
     if (/^\/api\/devices\/[^/]+\/approved-folders$/.test(pathname) && method === 'GET') return json({ deviceId: pathname.split('/')[3], os: 'linux', home: '/home/me',
-      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64 })
+      folders: [{ path: '/home/me/Harness', createdBy: 'default', createdAt: stamp }], defaults: ['/home/me/Harness', '/tmp', '/var/tmp'], maxFolders: 64, revision: 1 })
     if (pathname.startsWith('/api/devices/') && method === 'DELETE') {
       const id = pathname.split('/').at(-1)
       s.list = { devices: s.list.devices.filter((row) => row.id !== id), pending: s.list.pending.filter((row) => row.deviceId !== id) }

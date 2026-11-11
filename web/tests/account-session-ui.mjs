@@ -207,6 +207,7 @@ async function handle(server, route, labels) {
   if (pathname === '/api/devices') return reply({ devices: [], pending: [] })
   if (pathname === '/api/devices/ssh') return reply({ available: true, unavailableReason: null, keys: [], hosts: [] })
   // Administrator routes below.
+  if (pathname === '/api/admin/accounts' && method === 'GET' && server.listDelay) await new Promise((resolve) => setTimeout(resolve, server.listDelay))
   if (pathname === '/api/admin/accounts' && method === 'GET') return reply([{ ...managedRow({ id: accounts.alice.id, username: 'alice', displayName: 'Alice Example', role: 'Administrator', state: 'active', activatedAt: stamp }) }, ...server.managed, ...(server.removed ?? [])])
   if (pathname === '/api/admin/accounts' && method === 'POST') {
     if (server.freshRequired && !server.fresh) return reply({ error: 'Confirm your password to continue.', code: 'fresh_authentication_required' }, 403)
@@ -706,11 +707,16 @@ try {
     const note = row.getByText('Delete account removes everything this account owns, for good.', { exact: true })
     await note.waitFor()
     const deletes = () => server.log.filter((entry) => entry.method === 'DELETE' && entry.pathname === '/api/admin/accounts/dddddddd-0000-4000-8000-000000000001').length
+    // The reread list arrives after the deletion's answer, as over a network.
+    server.listDelay = 200
     await row.getByRole('button', { name: 'Delete carol' }).click()
     await row.getByRole('button', { name: 'Confirm delete' }).click()
     assert.equal(await waitFor(deletes), 1)
     // A deleting account offers no second deletion, so the note goes with the button.
     await note.waitFor({ state: 'detached' })
+    server.listDelay = 0
+    // The button that acted is gone: focus is on the row, not handed back to the button and lost with it.
+    await focusOn(first, 'carol')
     assert.equal(await row.getByRole('button', { name: 'Delete carol' }).count(), 0)
     // Nor anything else the server refuses for a deleting account: sessions, role, allowlist, remote roots.
     assert.equal(await row.getByRole('button').count(), 0)
@@ -821,6 +827,39 @@ try {
     await sessions.click()
     await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
     assert.equal(await discard.count(), 0, 'An untouched panel is not asked about')
+    await first.getByRole('button', { name: /^Profile/ }).click()
+    // The view stays mounted while another is shown: a question left open in it would keep the whole page inert.
+    await first.getByLabel('Display name').fill('Alice Draft')
+    await sessions.focus()
+    await first.keyboard.press('Enter')
+    await discard.waitFor()
+    await first.evaluate(() => { location.hash = '#/devices' })
+    await discard.waitFor({ state: 'detached' })
+    await first.getByRole('button', { name: /^Add device/ }).first().focus()
+    await focusOn(first, 'Add device')
+    await first.evaluate(() => { location.hash = '#/account' })
+    await first.getByLabel('Display name').waitFor()
+    assert.equal(await discard.count(), 0, 'The question does not come back with the view')
+    // At phone width the rail row that asked is hidden once the dialog closes: focus goes to the pane switch, as after any rail choice.
+    await first.setViewportSize({ width: 390, height: 844 })
+    const paneSwitch = first.locator('.workspace-frame[data-view="account"] > .workspace-pane-switch button')
+    const onPaneSwitch = () => first.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null).catch(() => assert.fail('Focus should be on the pane switch'))
+    await first.getByLabel('Display name').fill('Alice Draft')
+    for (const leave of ['Escape', 'Discard']) {
+      await paneSwitch.focus()
+      await first.keyboard.press('Enter')
+      // The rail takes focus on its current row a frame after it is shown.
+      await first.waitForFunction(() => document.activeElement?.closest('.workspace-rail') !== null)
+      await sessions.focus()
+      await first.keyboard.press('Enter')
+      await discard.waitFor()
+      if (leave === 'Discard') await discard.getByRole('button', { name: 'Discard', exact: true }).focus()
+      await first.keyboard.press(leave === 'Discard' ? 'Enter' : 'Escape')
+      await discard.waitFor({ state: 'detached' })
+      await onPaneSwitch()
+    }
+    await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
+    await first.setViewportSize({ width: 1400, height: 900 })
     await first.getByRole('button', { name: /^Profile/ }).click()
   })
 

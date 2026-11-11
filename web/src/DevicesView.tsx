@@ -57,7 +57,7 @@ import { pollWhileVisible } from './visiblePolling.ts'
 import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 import { SshContent, SshRail, sshPaneTitle, useSshInventory, type SshPane } from './SshViews.tsx'
 import { formatDateTime } from './dateTime.ts'
-import { focusableByScript, keepFocusInSection, rememberFocus } from './focusRestore.ts'
+import { focusableByScript, keepFocusAfterDialog, keepFocusInSection, rememberFocus } from './focusRestore.ts'
 
 type Pane = { kind: 'list' } | { kind: 'add' } | { kind: 'device'; id: string } | SshPane
 
@@ -88,7 +88,10 @@ export function DevicesView({ openHttpsSettings, openConversation, request = api
   const sshDirty = useRef(false)
   const setSshDirty = useCallback((dirty: boolean) => { sshDirty.current = dirty }, [])
   const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
-  const setPane = (next: Pane) => confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
+  const setPane = (next: Pane) => {
+    if (sshDirty.current) keepFocusAfterDialog()
+    confirmDiscard(sshDirty.current, () => { sshDirty.current = false; setPaneNow(next) })
+  }
   const [removing, setRemoving] = useState<string | null>(null)
   const paneRef = useRef(pane)
   paneRef.current = pane
