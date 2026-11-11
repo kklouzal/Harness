@@ -2436,8 +2436,15 @@ internal static class FeatureEndpoints
         Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion, AssistantDeltaBroadcaster deltaBroadcaster,
         UserNotificationBroadcaster notificationBroadcaster, CodingTerminalService terminals,
-        CancellationToken cancellationToken)
+        ConversationTurnQueueService turnQueue, RunCancellationCoordinator cancellationCoordinator,
+        CancellationToken cancellationToken, bool discardQueue = false)
     {
+        // Stop alone cannot make a conversation with queued messages idle (the next one follows the stopped run), so
+        // its deletion stops the run and discards the queue first, in one commit. The deletion itself then runs as
+        // for any idle conversation; when it is refused (the stopped run's cleanup is not confirmed yet), the stop
+        // and the discard stand and the same request finishes it.
+        if (discardQueue)
+            await turnQueue.StopAndDiscardAsync(currentIdentity.User.Id, conversationId, cancellationCoordinator, cancellationToken);
         IResult? refusal = null;
         var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
             async (lease, commit, token) =>

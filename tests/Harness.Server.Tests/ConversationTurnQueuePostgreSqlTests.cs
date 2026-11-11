@@ -479,6 +479,61 @@ public sealed class ConversationTurnQueuePostgreSqlTests
         Assert.False((await fixture.LiveStateAsync(other.Id)).TryGetProperty("queuedTurns", out _));
     }
 
+    // Stop alone cannot make a conversation with queued messages idle (the next one follows the stopped run), so its
+    // deletion takes the queue along: DELETE …?discardQueue=true stops the run and discards what waits behind it in one
+    // commit, then deletes as usual.
+    [PostgreSqlFact]
+    public async Task DeletingAConversationWithQueuedMessagesStopsItsRunAndDiscardsTheQueueInOneCommit()
+    {
+        await using var fixture = await Fixture.CreateAsync("queue-delete-discard");
+        var (client, cs, conversation) = (fixture.Client, fixture.ConnectionString, fixture.Conversation);
+        var working = await fixture.StartRunAsync("Work");
+        await EnqueueAsync(client, conversation.Id, "Never sent", "busy-2");
+        await EnqueueAsync(client, conversation.Id, "Never sent either", "busy-3");
+        // Without the choice an active run refuses, as before, and the queue is untouched.
+        using (var refused = await client.DeleteAsync($"/api/conversations/{conversation.Id}"))
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal(2L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id AND delivery_status='pending'", conversation.Id));
+        using (var deleted = await client.DeleteAsync($"/api/conversations/{conversation.Id}?discardQueue=true"))
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM conversations WHERE id=@id", conversation.Id));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE id=@id", working));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id", conversation.Id));
+
+        // The choice changes nothing for a run with no queue: it keeps running and the conversation stays.
+        var alone = await PostgresTestSupport.CreateConversation(client);
+        var only = (await EnqueueAsync(client, alone.Id, "Work", "alone-1")).GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+        using (var refused = await client.DeleteAsync($"/api/conversations/{alone.Id}?discardQueue=true"))
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal("queued", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", only));
+
+        // When the deletion itself is then refused (here a background job of the conversation is still running), the
+        // stop and the discard stand: the run is stopped, nothing follows it (not the queue, not undelivered
+        // steering), and the conversation is kept for the next Delete.
+        var kept = await PostgresTestSupport.CreateConversation(client);
+        var stopped = (await EnqueueAsync(client, kept.Id, "Work", "kept-1")).GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+        await EnqueueAsync(client, kept.Id, "Discarded", "kept-2");
+        await ExecuteAsync(cs, """
+            INSERT INTO run_steering_requests(id,owner_user_id,conversation_id,run_id,request_id,content,disposition,delivery_status)
+            SELECT gen_random_uuid(),owner_user_id,conversation_id,id,'kept-steer','Steering not delivered','boundary','pending' FROM runs WHERE id=@run;
+            WITH call AS (
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,provider_call_id,command,status,
+                    stdout,stderr,exit_code,requested_at,started_at,completed_at)
+                SELECT gen_random_uuid(),r.owner_user_id,c.agent_id,r.conversation_id,r.id,1,1,'background-call','sleep 600','succeeded',
+                    '','',0,clock_timestamp(),clock_timestamp(),clock_timestamp()
+                FROM runs r JOIN conversations c ON c.id=r.conversation_id WHERE r.id=@run
+                RETURNING id, owner_user_id, agent_id, conversation_id, run_id)
+            INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,tool_execution_id,command,steer_on_complete,status,started_at)
+            SELECT gen_random_uuid(),owner_user_id,agent_id,conversation_id,run_id,id,'sleep 600',FALSE,'running',clock_timestamp() FROM call;
+            """, ("run", stopped));
+        using (var refused = await client.DeleteAsync($"/api/conversations/{kept.Id}?discardQueue=true"))
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", stopped));
+        Assert.Equal(1L, await ScalarAsync<long>(cs, "SELECT count(*) FROM runs WHERE conversation_id=@id", kept.Id));
+        Assert.Equal(0L, await ScalarAsync<long>(cs, "SELECT count(*) FROM run_steering_requests WHERE conversation_id=@id AND delivery_status='pending'", kept.Id));
+        Assert.False((await fixture.LiveStateAsync(kept.Id)).TryGetProperty("queuedTurns", out _));
+    }
+
     private static async Task<JsonElement> EnqueueAsync(HttpClient client, Guid conversationId, string content, string requestId, params Guid[] attachmentIds)
     {
         using var response = await client.PostAsJsonAsync($"/api/conversations/{conversationId}/queue", new { content, requestId, attachmentIds });

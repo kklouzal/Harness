@@ -65,6 +65,8 @@ type ConversationDeletionPolicy = {
   agentMutationInFlight: boolean
   deletionInProgress: boolean
   localQueuedTurnCount: number
+  /** Messages the server holds behind the active run (serverQueue.ts). */
+  serverQueuedTurnCount: number
 }
 
 const emptySummary = (): LocalUnsentWorkSummary => ({
@@ -76,12 +78,24 @@ const emptySummary = (): LocalUnsentWorkSummary => ({
   pendingFileBytes: 0,
 })
 
+/**
+ * A working conversation is stopped before it is deleted. With messages queued on the server Stop cannot make it idle
+ * (the next message follows the stopped run), so its deletion is offered and takes the run and the queue along
+ * (DELETE …?discardQueue=true; the confirmation says so: conversationQueueDeletionNote).
+ */
 export function canDeleteConversation(policy: ConversationDeletionPolicy): boolean {
   return Boolean(policy.selectedAgentId && policy.selectedConversationId)
-    && !policy.activeRun
+    && (!policy.activeRun || policy.serverQueuedTurnCount > 0)
     && !policy.conversationMutationInFlight
     && !policy.agentMutationInFlight
     && !policy.deletionInProgress
+}
+
+/** What the deletion confirmation adds for a conversation with messages queued on the server; empty for none. */
+export function conversationQueueDeletionNote(serverQueuedTurnCount: number): string {
+  if (serverQueuedTurnCount <= 0) return ''
+  return ` The work in progress will be stopped and ${serverQueuedTurnCount === 1
+    ? 'its 1 queued message' : `its ${serverQueuedTurnCount} queued messages`} discarded without being sent.`
 }
 
 function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[], pendingAttachments: PendingAttachmentWork | null): LocalUnsentWorkSummary {

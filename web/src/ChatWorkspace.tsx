@@ -73,6 +73,7 @@ import {
 import { SlashCommandNotice } from './SlashCommandMenu.tsx'
 import {
   canDeleteConversation,
+  conversationQueueDeletionNote,
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
   summarizeConversationUnsentWork,
@@ -917,6 +918,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     agentMutationInFlight: selectedAgentMutating,
     deletionInProgress: deletingConversationId === selectedConversationId,
     localQueuedTurnCount: queuedTurns.length,
+    serverQueuedTurnCount: serverQueuedTurns.length,
   })
   const selectedConversationUnsentWork = selectedConversationId
     ? summarizeConversationUnsentWork(composerSession, selectedConversationId, pendingUploadView)
@@ -924,7 +926,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationDeletionLabel = selectedConversation ? `Delete conversation ${selectedConversation.title}` : undefined
   // Read when arming: the local unsent work changes with every keystroke, and the rail must not.
   const conversationDeletionMessage = useStableCallback(() => selectedConversation
-    ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${
+    ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${conversationQueueDeletionNote(serverQueuedTurns.length)}${
         selectedConversationUnsentWork?.conversationCount
           ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
           : ''
@@ -2081,7 +2083,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       agentMutationInFlight: selectedAgentId ? agentMutationsRef.current.has(selectedAgentId) : false,
       deletionInProgress: deletingConversationId === selectedConversationId,
       localQueuedTurnCount: queuedTurns.length,
+      serverQueuedTurnCount: serverQueuedTurns.length,
     })) return
+    // Messages queued on the server go with the conversation, as the confirmation said: the server stops the run and
+    // discards them in one commit before it deletes (docs/api.md, "The message queue").
+    const discardQueue = serverQueuedTurns.length > 0
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
     if (!agentId || !conversationId) return
@@ -2092,7 +2098,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setDeletingConversationId(conversationId)
     setChannelError('mutation', null)
     try {
-      await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
+      await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}${discardQueue ? '?discardQueue=true' : ''}`, { method: 'DELETE' })
       forgetDeletedConversations([{ agentId, conversationId }])
       if (codingProjectId) codingProjects.reloadConversations(codingProjectId)
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)

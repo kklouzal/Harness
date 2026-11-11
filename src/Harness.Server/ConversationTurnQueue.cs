@@ -273,6 +273,61 @@ internal sealed class ConversationTurnQueueService(
                 : new TurnQueueOutcome(TurnQueueStatus.Gone);
         }, cancellationToken);
 
+    /// <summary>
+    /// For the deletion of a conversation that has messages waiting (DELETE /api/conversations/{id}?discardQueue=true):
+    /// stops its active run and discards everything pending behind it (the queued messages, and steering not yet
+    /// delivered) in one commit under the run's row lock, so that run's end sends nothing and the conversation is idle.
+    /// False, with nothing changed, when no message is queued: an active run alone refuses deletion as before. The
+    /// files the discarded messages held are staged files of the conversation again until it is deleted.
+    /// </summary>
+    internal async Task<bool> StopAndDiscardAsync(Guid ownerUserId, Guid conversationId,
+        RunCancellationCoordinator cancellationCoordinator, CancellationToken cancellationToken)
+    {
+        Guid runId;
+        RunCancellationMutation cancellation;
+        await using (var ownerDb = await OwnerDb.BeginAsync(_connectionString, ownerUserId, cancellationToken))
+        {
+            var connection = ownerDb.Connection;
+            var transaction = ownerDb.Transaction;
+            await using (var hold = new NpgsqlCommand("""
+                SELECT id FROM runs
+                WHERE conversation_id=@conversation AND owner_user_id=@owner AND status IN ('queued','running')
+                FOR UPDATE;
+                """, connection, transaction))
+            {
+                hold.Parameters.AddWithValue("conversation", conversationId);
+                hold.Parameters.AddWithValue("owner", ownerUserId);
+                if (await hold.ExecuteScalarAsync(cancellationToken) is not Guid active) return false;
+                runId = active;
+            }
+            // Under the lock: rows still pending on this run are exactly what its end would send.
+            await using (var discard = new NpgsqlCommand("""
+                WITH discarded AS (
+                    DELETE FROM run_steering_requests
+                    WHERE run_id=@run AND delivery_status='pending' AND disposition IN ('queued','boundary')
+                      AND EXISTS (SELECT 1 FROM run_steering_requests waiting
+                          WHERE waiting.run_id=@run AND waiting.disposition='queued' AND waiting.delivery_status='pending')
+                    RETURNING 1)
+                SELECT count(*) FROM discarded;
+                """, connection, transaction))
+            {
+                discard.Parameters.AddWithValue("run", runId);
+                if ((long)(await discard.ExecuteScalarAsync(cancellationToken))! == 0) return false;
+            }
+            // The user's Stop, as POST /api/runs/{id}/cancel records it.
+            if (await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction, ownerUserId, runId,
+                    cancellationToken, suppressAutonomousWakes: true) is not { } cancelled)
+                return false;
+            cancellation = cancelled;
+            await SubagentStore.MarkUserStoppedAsync(connection, transaction, ownerUserId, runId, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+        }
+        if (cancellation.StartedAt is not null) cancellationCoordinator.Cancel(runId);
+        broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        broadcaster.Complete(ownerUserId, conversationId, runId);
+        return true;
+    }
+
     // Runs a change of one waiting entry under its run's row lock. The terminal transition holds that lock until its
     // commit, which sends the entry or moves it to the next run: the change then finds it gone or looks again.
     private async Task<TurnQueueOutcome> ChangeAsync(Guid ownerUserId, Guid conversationId, Guid entryId,

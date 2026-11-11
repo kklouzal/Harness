@@ -3505,6 +3505,28 @@ try {
       assert.deepEqual(mutations(second).at(-1), `DELETE queue/${stale}`)
       assert.deepEqual([...first.state.errors, ...second.state.errors], [])
     })
+
+    await check('a conversation with queued messages can be deleted: the confirmation says what is discarded and the request takes the queue along', async () => {
+      // Working with nothing queued (both tabs read the emptied queue): Stop comes first, as before.
+      await server.publish()
+      await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
+      await first.page.getByText('Manage selected', { exact: true }).click()
+      const remove = first.page.getByRole('button', { name: 'Delete conversation Alpha conversation', exact: true })
+      assert.equal(await remove.isDisabled(), true)
+      // With a queued message Stop would only send it, so the deletion is offered and says what goes with it.
+      await first.page.locator('#message').fill('Never sent')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(first).filter({ hasText: '1. Never sent' }).waitFor()
+      await remove.click()
+      await first.page.getByText('Delete conversation Alpha conversation? This cannot be undone. The work in progress will be stopped and its 1 queued message discarded without being sent.').waitFor()
+      await first.page.route((url) => url.pathname === `/api/conversations/${alpha}`,
+        (route, request) => request.method() === 'DELETE' ? route.fulfill({ status: 204 }) : route.fallback())
+      const deleting = first.page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === `/api/conversations/${alpha}`)
+      await first.page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      assert.equal(new URL((await deleting).url()).search, '?discardQueue=true')
+      await first.page.locator('#messages-title').filter({ hasText: 'Alpha conversation' }).waitFor({ state: 'detached' })
+      assert.deepEqual(first.state.errors, [])
+    })
     runs[alpha].pop()
     await first.context.close()
     await second.context.close()
