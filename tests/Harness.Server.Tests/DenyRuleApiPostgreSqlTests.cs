@@ -251,6 +251,204 @@ public sealed class DenyRuleApiPostgreSqlTests
         }
     }
 
+    private static async Task<Guid> InsertProjectAsync(string cs, Guid owner, string name)
+    {
+        var project = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var insert = new NpgsqlCommand(
+            "INSERT INTO projects(id, owner_user_id, name, default_branch, state, main_commit) " +
+            "VALUES (@id, @owner, @name, 'main', 'ready', repeat('a', 40));", connection);
+        insert.Parameters.AddWithValue("id", project);
+        insert.Parameters.AddWithValue("owner", owner);
+        insert.Parameters.AddWithValue("name", name);
+        await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        return project;
+    }
+
+    // Account → Rules: a User-role account reads the Global rules that bind it, manages rules for its own agents and
+    // projects, and tests against them; Global rules stay an Administrator's, refused with 403 and the reason.
+    [PostgreSqlFact]
+    public async Task AUserReadsGlobalRulesAndManagesOnlyItsOwnAgentAndProjectRules()
+    {
+        var cs = InstanceScope.ConnectionString!;
+        var token = TestContext.Current.CancellationToken;
+        var (admin, adminFactory, adminClient, adminWorkspace) = await StartAsync("rules-role-admin");
+        var account = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(cs, $"rules-role-user-{Guid.NewGuid():N}", "Rules user"));
+        var user = new CurrentUser(account.Id, "rules-user", AccountRoles.User);
+        var userWorkspace = Path.Combine(Path.GetTempPath(), "harness-tests", $"rules-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(userWorkspace);
+        var userFactory = new DatabaseApplicationFactory(cs, user, userWorkspace);
+        var userClient = userFactory.CreateClient();
+        static async Task AssertAdministratorRequired(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            var body = await Json(response);
+            Assert.Equal("administrator_required", body.GetProperty("code").GetString());
+            Assert.Contains("only an Administrator", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        try
+        {
+            using var userAgentResponse = await userClient.PostAsJsonAsync("/api/agents", new { name = "Mine", systemPrompt = "Help." }, token);
+            var userAgent = (await Json(userAgentResponse)).GetProperty("id").GetGuid();
+            using var adminAgentResponse = await adminClient.PostAsJsonAsync("/api/agents", new { name = "Theirs", systemPrompt = "Help." }, token);
+            var adminAgent = (await Json(adminAgentResponse)).GetProperty("id").GetGuid();
+            var userProject = await InsertProjectAsync(cs, user.Id, "User project");
+            var adminProject = await InsertProjectAsync(cs, admin.Id, "Administrator project");
+            using var adminRuleResponse = await adminClient.PostAsJsonAsync("/api/rules",
+                new { scope = "agent", agentId = adminAgent, kind = "tool", effect = "deny", pattern = "web_search" }, token);
+            var adminRule = (await Json(adminRuleResponse)).GetProperty("id").GetGuid();
+
+            // The list: the Global rules (read-only for this caller) and nothing of another account.
+            using (var list = await userClient.GetAsync("/api/rules", token))
+            {
+                Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+                var body = await Json(list);
+                Assert.False(body.GetProperty("canEditGlobal").GetBoolean());
+                var rules = body.GetProperty("rules").EnumerateArray().ToArray();
+                Assert.Equal(DenyRuleDefaults.Global.Select(rule => rule.Key), rules.Select(rule => rule.GetProperty("defaultKey").GetString()));
+                Assert.All(rules, rule => Assert.Equal("global", rule.GetProperty("scope").GetString()));
+            }
+            using (var list = await adminClient.GetAsync("/api/rules", token))
+                Assert.True((await Json(list)).GetProperty("canEditGlobal").GetBoolean());
+            var forcePush = (await Json(await userClient.GetAsync("/api/rules", token))).GetProperty("rules").EnumerateArray()
+                .Single(rule => rule.GetProperty("defaultKey").GetString() == "force-push").GetProperty("id").GetGuid();
+
+            // Its own agent and project: create, update, move between them, delete.
+            using var created = await userClient.PostAsJsonAsync("/api/rules",
+                new { scope = "agent", agentId = userAgent, kind = "shell", effect = "deny", pattern = "npm publish *", note = "Ask first." }, token);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            var own = (await Json(created)).GetProperty("id").GetGuid();
+            using (var updated = await userClient.PutAsJsonAsync($"/api/rules/{own}",
+                new { scope = "project", projectId = userProject, kind = "shell", effect = "deny", pattern = "npm publish *", enabled = false, expectedRevision = 1 }, token))
+            {
+                Assert.Equal(HttpStatusCode.OK, updated.StatusCode);
+                var body = await Json(updated);
+                Assert.Equal("project", body.GetProperty("scope").GetString());
+                Assert.Equal(2, body.GetProperty("revision").GetInt64());
+            }
+            using (var projectRule = await userClient.PostAsJsonAsync("/api/rules",
+                new { scope = "project", projectId = userProject, kind = "path", effect = "deny", access = "write", pattern = "deploy/**" }, token))
+                Assert.Equal(HttpStatusCode.Created, projectRule.StatusCode);
+
+            // Global rules: no create, no change, no move into or out of the scope, no delete; each says why.
+            using (var global = await userClient.PostAsJsonAsync("/api/rules", new { scope = "global", kind = "tool", effect = "deny", pattern = "exec" }, token))
+                await AssertAdministratorRequired(global);
+            using (var edit = await userClient.PutAsJsonAsync($"/api/rules/{forcePush}",
+                new { scope = "global", kind = "shell", effect = "deny", pattern = "git push *", enabled = false, expectedRevision = 1 }, token))
+                await AssertAdministratorRequired(edit);
+            using (var take = await userClient.PutAsJsonAsync($"/api/rules/{forcePush}",
+                new { scope = "agent", agentId = userAgent, kind = "shell", effect = "allow", pattern = "git push *", expectedRevision = 1 }, token))
+                await AssertAdministratorRequired(take);
+            using (var promote = await userClient.PutAsJsonAsync($"/api/rules/{own}",
+                new { scope = "global", kind = "shell", effect = "deny", pattern = "npm publish *", expectedRevision = 2 }, token))
+                await AssertAdministratorRequired(promote);
+            using (var delete = await userClient.DeleteAsync($"/api/rules/{forcePush}?expectedRevision=1", token))
+                await AssertAdministratorRequired(delete);
+            using (var afterRefusals = await adminClient.GetAsync("/api/rules", token))
+            {
+                var global = (await Json(afterRefusals)).GetProperty("rules").EnumerateArray()
+                    .Where(rule => rule.GetProperty("scope").GetString() == "global").ToArray();
+                Assert.Equal(DenyRuleDefaults.Global.Count, global.Length);
+                Assert.All(global, rule => Assert.Equal(1, rule.GetProperty("revision").GetInt64()));
+                Assert.All(global, rule => Assert.True(rule.GetProperty("enabled").GetBoolean()));
+            }
+
+            // Another account's agent, project and rule read as absent, with a body that says so.
+            using (var foreignAgent = await userClient.PostAsJsonAsync("/api/rules",
+                new { scope = "agent", agentId = adminAgent, kind = "tool", effect = "deny", pattern = "exec" }, token))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, foreignAgent.StatusCode);
+                Assert.Contains("agent", (await Json(foreignAgent)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using (var foreignProject = await userClient.PostAsJsonAsync("/api/rules",
+                new { scope = "project", projectId = adminProject, kind = "tool", effect = "deny", pattern = "exec" }, token))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, foreignProject.StatusCode);
+                Assert.Contains("No project of yours", (await Json(foreignProject)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using (var foreignRule = await userClient.PutAsJsonAsync($"/api/rules/{adminRule}",
+                new { scope = "agent", agentId = userAgent, kind = "tool", effect = "deny", pattern = "exec", expectedRevision = 1 }, token))
+            {
+                Assert.Equal(HttpStatusCode.NotFound, foreignRule.StatusCode);
+                Assert.Contains("no longer exists", (await Json(foreignRule)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using (var foreignDelete = await userClient.DeleteAsync($"/api/rules/{adminRule}", token))
+                Assert.Equal(HttpStatusCode.NotFound, foreignDelete.StatusCode);
+
+            // Evaluation: the Global rules and the caller's own apply; another account's agent is absent.
+            using (var forced = await userClient.PostAsJsonAsync("/api/rules/evaluate", new { agentId = userAgent, command = "git push --force origin main" }, token))
+            {
+                Assert.Equal(HttpStatusCode.OK, forced.StatusCode);
+                var body = await Json(forced);
+                Assert.False(body.GetProperty("allowed").GetBoolean());
+                Assert.Equal("global", body.GetProperty("denials")[0].GetProperty("scope").GetString());
+            }
+            using (var ownPath = await userClient.PostAsJsonAsync("/api/rules/evaluate",
+                new { agentId = userAgent, projectId = userProject, path = "deploy/site.yaml", access = "write" }, token))
+            {
+                var body = await Json(ownPath);
+                Assert.False(body.GetProperty("allowed").GetBoolean());
+                Assert.Equal("project", body.GetProperty("denials")[0].GetProperty("scope").GetString());
+            }
+            // The Administrator's agent rule denies web_search for that agent only: it never reaches this account.
+            using (var tool = await userClient.PostAsJsonAsync("/api/rules/evaluate", new { agentId = userAgent, tool = "web_search" }, token))
+                Assert.True((await Json(tool)).GetProperty("allowed").GetBoolean());
+            using (var foreign = await userClient.PostAsJsonAsync("/api/rules/evaluate", new { agentId = adminAgent, tool = "web_search" }, token))
+                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+
+            // The limit counts each registry apart: an account at its limit leaves the Global allowance alone, and
+            // a full Global registry leaves every account's own allowance alone.
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var fill = new NpgsqlCommand("""
+                    INSERT INTO deny_rules (id, owner_user_id, scope, agent_id, kind, effect, pattern, note, position)
+                    SELECT gen_random_uuid(), @owner, 'agent', @agent, 'tool', 'deny', 'exec', 'limit fixture', n
+                    FROM generate_series(1, @count) n;
+                    """, connection);
+                fill.Parameters.AddWithValue("owner", user.Id);
+                fill.Parameters.AddWithValue("agent", userAgent);
+                fill.Parameters.AddWithValue("count", DenyRuleStore.MaxRulesPerOwner - 2);
+                await fill.ExecuteNonQueryAsync(token);
+            }
+            using (var full = await userClient.PostAsJsonAsync("/api/rules",
+                new { scope = "agent", agentId = userAgent, kind = "tool", effect = "deny", pattern = "exec" }, token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, full.StatusCode);
+                Assert.Contains("At most", (await Json(full)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            using var adminGlobal = await adminClient.PostAsJsonAsync("/api/rules", new { scope = "global", kind = "tool", effect = "deny", pattern = "exec_interactive" }, token);
+            Assert.Equal(HttpStatusCode.Created, adminGlobal.StatusCode);
+            var adminGlobalId = (await Json(adminGlobal)).GetProperty("id").GetGuid();
+            using (var adminOwn = await adminClient.PostAsJsonAsync("/api/rules",
+                new { scope = "agent", agentId = adminAgent, kind = "tool", effect = "deny", pattern = "exec" }, token))
+                Assert.Equal(HttpStatusCode.Created, adminOwn.StatusCode);
+
+            // The Administrator is unchanged: it edits and deletes Global rules, and the User sees the result.
+            using (var adminEdit = await adminClient.PutAsJsonAsync($"/api/rules/{adminGlobalId}",
+                new { scope = "global", kind = "tool", effect = "deny", pattern = "exec_interactive", note = "No terminals.", expectedRevision = 1 }, token))
+                Assert.Equal(HttpStatusCode.OK, adminEdit.StatusCode);
+            using (var seen = await userClient.GetAsync("/api/rules", token))
+                Assert.Contains((await Json(seen)).GetProperty("rules").EnumerateArray(),
+                    rule => rule.GetProperty("id").GetGuid() == adminGlobalId && rule.GetProperty("note").GetString() == "No terminals.");
+            using (var adminDelete = await adminClient.DeleteAsync($"/api/rules/{adminGlobalId}?expectedRevision=2", token))
+                Assert.Equal(HttpStatusCode.NoContent, adminDelete.StatusCode);
+            using (var ownDelete = await userClient.DeleteAsync($"/api/rules/{own}?expectedRevision=2", token))
+                Assert.Equal(HttpStatusCode.NoContent, ownDelete.StatusCode);
+        }
+        finally
+        {
+            userClient.Dispose();
+            adminClient.Dispose();
+            await userFactory.DisposeAsync();
+            await adminFactory.DisposeAsync();
+            await PostgresTestSupport.DeleteUsers(cs, admin.Id, user.Id);
+            Directory.Delete(userWorkspace, recursive: true);
+            Directory.Delete(adminWorkspace, recursive: true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task EvaluationExplainsDecisionsWithoutRunningAnything()
     {
