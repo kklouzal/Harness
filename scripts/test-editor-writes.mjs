@@ -361,6 +361,8 @@ async function runScenario(index, name, view, body, configure = () => {}) {
     return json({ error: 'Unexpected fixture route.' }, 404)
   })
   await installSessionRoutes(page)
+  // No conversation here waits on a timer (pendingWake.ts).
+  await page.route('**/api/conversations/*/pending-wake', (route) => route.fulfill({ json: { wake: null } }))
   const holdNext = () => { const pending = ownedGate(); state.nextWrite = pending; return pending }
   const submit = async button => {
     const dispatched = page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname))

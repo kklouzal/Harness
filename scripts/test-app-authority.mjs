@@ -239,6 +239,8 @@ try {
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
   await installSessionRoutes(page)
+  // No conversation here waits on a timer (pendingWake.ts).
+  await page.route('**/api/conversations/*/pending-wake', (route) => route.fulfill({ json: { wake: null } }))
   await page.goto(origin)
   const context = page.locator('.composer-status-text')
   await context.filter({ hasText: 'snapshot 100' }).waitFor()
