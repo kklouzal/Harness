@@ -15,7 +15,7 @@ In a [multi-user channel](channels.md#multi-user-channels) (the binding's conver
 
 The owner can queue the same three requests without the agent: **Memory Wiki → Memory status → Send a request**, or **Correct or forget something on this page** under any Wiki page (the request then starts with the page's title and path, so the curator routes it there). They enter the explicit queue `memory_edit` writes to, with its bounds, order and curation (`POST /api/agents/{agentId}/memory-wiki/edits`); nothing edits a page directly. **Recent requests** lists the agent's newest 30 explicit requests, the agent's and the owner's alike, with what became of each (waiting, curating, applied, already in the Wiki, not kept, failed) and the pages an outcome names; the curator's free-text reason and error diagnostics are not shown.
 
-Failed `memory_search`/`memory_get`/`memory_list` calls say that nothing changed; only a failed `memory_edit` warns that a write may have happened and should be checked with `memory_get`.
+Failed `memory_search`/`memory_get`/`memory_list` calls say that nothing changed; only a failed `memory_edit` warns that a write may have happened and should be checked with `memory_get`. Where the conversation has no `memory_get` (a multi-user channel without memory lookups, or a binding that switched it off), the failure and the `revise`/`forget` receipts say that memory cannot be read back from there instead of naming it.
 
 An explicit remember is durably saved and immediately eligible for lexical recall and direct retrieval. Bounded ranking does not guarantee inclusion in every search; use the acknowledged ID to verify that save. Revisions and forgetting require asynchronous curation, so a queued acknowledgement is not a completed mutation.
 
