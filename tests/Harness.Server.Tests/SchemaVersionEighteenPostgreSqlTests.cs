@@ -31,6 +31,16 @@ public sealed class SchemaVersionEighteenPostgreSqlTests
             RETURN NEW;
         END
         $lineage$;
+        CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
+            RETURNS boolean LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_bindings b
+                 WHERE b.conversation_id=p_conversation AND b.owner_user_id=p_owner),
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_binding_subconversations sc
+                 INNER JOIN channel_bindings b ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
+                 WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
+                FALSE)
+        $body$;
         DROP INDEX channel_outbox_source_cron_run_idx;
         ALTER TABLE channel_outbox DROP CONSTRAINT channel_outbox_source_check;
         ALTER TABLE channel_outbox DROP COLUMN source_cron_run_id;

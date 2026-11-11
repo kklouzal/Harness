@@ -39,8 +39,8 @@ public sealed class CronDeliveryPostgreSqlTests
             var run = (await Store.ProcessOneAsync(Owner, DateTime.UtcNow, token)).QueuedRunId!.Value;
             await ExecuteAsync(Cs, """
                 INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-                SELECT gen_random_uuid(),owner_user_id,conversation_id,id,1,'assistant',@reply FROM runs WHERE id=@run AND @reply IS NOT NULL;
-                UPDATE runs SET status=@status, error=@error, started_at=created_at, completed_at=clock_timestamp() WHERE id=@run;
+                SELECT gen_random_uuid(),owner_user_id,conversation_id,id,1,'assistant',@reply::text FROM runs WHERE id=@run AND @reply::text IS NOT NULL;
+                UPDATE runs SET status=@status, error=@error::text, started_at=created_at, completed_at=clock_timestamp() WHERE id=@run;
                 """, ("run", run), ("reply", (object?)reply ?? DBNull.Value), ("status", status), ("error", (object?)error ?? DBNull.Value));
             if (tool is not null)
                 await ExecuteAsync(Cs, """
@@ -241,13 +241,36 @@ public sealed class CronDeliveryPostgreSqlTests
             var failed = (await f.Store.GetAsync(f.Owner, job.Id, token))!.LastRun!;
             Assert.Equal(("unavailable", "The channel message was not sent: The reply was older than the reply age limit."), (failed.Delivery, failed.DeliveryDetail));
 
+            // The channel takes one scheduled message every five minutes: a result that ends sooner waits, and when a newer
+            // one of the same job is waiting too, only the newest is posted.
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET status='sent' WHERE source_cron_run_id=@run", ("run", first));
+            var early = await f.RunAsync(nested.Id, "succeeded", "Still green.");
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            var newest = await f.RunAsync(nested.Id, "succeeded", "Red since 14:02.");
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("nothing", (await f.DecisionAsync(early)).Delivery);
+            Assert.StartsWith("A newer result of this job was posted instead", (await f.DecisionAsync(early)).Detail, StringComparison.Ordinal);
+            Assert.Equal(CronDelivery.Outcome.Deferred, await f.DeliverAsync());
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE source_cron_run_id=@run", ("run", first));
+            Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
+            Assert.Equal("delivered", (await f.DecisionAsync(newest)).Delivery);
+            Assert.Equal(2L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_outbox SET created_at=created_at - interval '6 minutes' WHERE owner_user_id=@owner", ("owner", f.Owner));
+
+            // A job that posts to a multi-user channel without memory lookups cannot look memory up either.
+            Assert.False(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@binding", ("binding", binding));
+            Assert.True(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+            await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET allow_memory_lookups=TRUE WHERE id=@binding", ("binding", binding));
+            Assert.False(await ScalarAsync<bool>(f.Cs, "SELECT harness_memory_lookups_blocked(@owner, @conversation)", ("owner", f.Owner), ("conversation", nested.ConversationId)));
+
             // A disabled binding, and one pointed at another channel, end delivery; the job says so before it runs.
             await ExecuteAsync(f.Cs, "UPDATE channel_bindings SET enabled=FALSE WHERE id=@binding", ("binding", binding));
             Assert.Equal(new CronOrigin("channel", "Build room", false), (await f.Store.GetAsync(f.Owner, nested.Id, token))!.Origin);
             var unreachable = await f.RunAsync(nested.Id, "succeeded", "Green again.");
             Assert.Equal(CronDelivery.Outcome.Decided, await f.DeliverAsync());
             Assert.Equal(("unavailable", "The channel that created this job is disabled, removed or bound elsewhere."), await f.DecisionAsync(unreachable));
-            Assert.Equal(1L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
+            Assert.Equal(2L, await ScalarAsync<long>(f.Cs, "SELECT count(*) FROM channel_outbox WHERE owner_user_id=@owner", ("owner", f.Owner)));
 
             // Created in a voice session: results are never spoken.
             var voiceRun = Guid.NewGuid();
@@ -271,7 +294,6 @@ public sealed class CronDeliveryPostgreSqlTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(f.Cs, f.Owner);
-            await ExecuteAsync(f.Cs, "DELETE FROM channel_accounts WHERE id=@account", ("account", account));
         }
     }
 

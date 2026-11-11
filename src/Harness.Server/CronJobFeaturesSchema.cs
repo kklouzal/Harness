@@ -19,7 +19,7 @@ internal static class CronJobFeaturesSchema
         DO $cron$ BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cron_jobs_calendar_check' AND conrelid = 'cron_jobs'::regclass) THEN
                 ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_calendar_check CHECK (
-                    (local_time IS NULL AND weekdays IS NULL) OR (local_time IS NOT NULL AND weekdays BETWEEN 1 AND 127));
+                    (local_time IS NULL AND weekdays IS NULL) OR (local_time IS NOT NULL AND weekdays IS NOT NULL AND weekdays BETWEEN 1 AND 127));
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'cron_jobs_origin_conversation_fkey' AND conrelid = 'cron_jobs'::regclass) THEN
                 ALTER TABLE cron_jobs ADD CONSTRAINT cron_jobs_origin_conversation_fkey
@@ -93,5 +93,23 @@ internal static class CronJobFeaturesSchema
             RETURN NEW;
         END
         $lineage$;
+
+        -- Memory lookups in multi-user channels (schema 12): a job that posts its results to a multi-user binding without
+        -- memory lookups cannot retrieve memory either, or the owner's saved facts would reach the channel through it. Its
+        -- runs take the exclusion at claim like the binding's own runs (harness_run_tool_exclusions).
+        CREATE OR REPLACE FUNCTION harness_memory_lookups_blocked(p_owner uuid, p_conversation uuid)
+            RETURNS boolean LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_bindings b
+                 WHERE b.conversation_id=p_conversation AND b.owner_user_id=p_owner),
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM channel_binding_subconversations sc
+                 INNER JOIN channel_bindings b ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
+                 WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
+                (SELECT b.multi_user AND NOT b.allow_memory_lookups FROM cron_jobs j
+                 INNER JOIN channel_inbound_events e ON e.id=j.origin_event_id AND e.owner_user_id=j.owner_user_id
+                 INNER JOIN channel_bindings b ON b.id=e.binding_id AND b.owner_user_id=j.owner_user_id
+                 WHERE j.conversation_id=p_conversation AND j.owner_user_id=p_owner AND j.deliver_to_origin),
+                FALSE)
+        $body$;
         """;
 }
