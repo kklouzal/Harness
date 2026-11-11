@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 20;
+    internal const int SchemaVersion = 21;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3831,6 +3831,12 @@ internal sealed class DatabaseInitializer(
         // Schema 20: a sync or milestone checkpoint may have no run (CodingSchema.RunlessCheckpointsSql), after schema 19's step.
         await using (var runlessCheckpoints = new NpgsqlCommand(CodingSchema.RunlessCheckpointsSql, connection, transaction))
             await runlessCheckpoints.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 21, one step after schema 20's: a conversation's creation time and the conversation list notices
+        // (ConversationDirectory.SchemaSql), the message text index (ConversationMessageSearch.SchemaSql), and the
+        // server-side message queue (RunSteeringStore.QueueSchemaSql).
+        await using (var schemaTwentyOne = new NpgsqlCommand(
+            ConversationDirectory.SchemaSql + ConversationMessageSearch.SchemaSql + RunSteeringStore.QueueSchemaSql, connection, transaction))
+            await schemaTwentyOne.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

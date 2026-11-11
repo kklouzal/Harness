@@ -26,7 +26,7 @@ try {
   const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
   page.setDefaultTimeout(15000)
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  const errors = [], counts = [], steering = [], httpsWrites = [], compactionRequests = []
+  const errors = [], counts = [], steering = [], queued = [], httpsWrites = [], compactionRequests = []
   page.on('pageerror', error => errors.push(error.message))
   // Exercise authority even if an independently owned transport ignores abort.
   await page.addInitScript(installFetchEventStreams)
@@ -167,6 +167,13 @@ try {
       return route.fulfill({ json: { contextMaximum: 8192, currentPromptTokens: storedCount, promptTokens: storedCount + candidate, candidateMessageTokens: candidate, availableTokens: 8192 - storedCount - candidate } })
     }
     if (pathname === '/api/runs/run-b/steer') { assert.ok(codexPlugin.capabilityNames.includes('runSteering')); steering.push(request.postDataJSON()); return route.fulfill({ json: { disposition: 'unknown' } }) }
+    // A message sent during a run waits in the server's queue (the live state of this fixture does not list it).
+    if (pathname === `/api/conversations/${conversationId}/queue`) {
+      const body = request.postDataJSON()
+      queued.push(body)
+      return route.fulfill({ status: 202, json: { disposition: 'queued', entry: { id: '5a000000-0000-4000-8000-000000000001', requestId: body.requestId,
+        runId: currentRunId, content: body.content, attachments: [], createdAt: stamp } } })
+    }
     if (pathname === `/api/conversations/${conversationId}/turns`) { turnCount++; return route.fulfill({ status: 409, json: { error: 'Unexpected automatic replay', code: 'run_active' } }) }
     if (pathname === '/api/providers/model-catalog') {
       catalogBodies.push(request.postDataJSON())
@@ -296,6 +303,9 @@ try {
   await page.getByRole('button', { name: 'Steer active run with first queued turn' }).click()
   await page.locator('.queued-turn-phase').filter({ hasText: 'Failed' }).waitFor()
   assert.equal(steering.length, 1)
+  // The steering request is the queued message itself: its text under its request ID, which the server turns into steering.
+  assert.deepEqual(steering[0], { content: 'one ambiguous steering request', requestId: queued[0].requestId })
+  assert.equal(queued.length, 1)
   runStatus = 'succeeded'; await emit(); await page.waitForTimeout(750)
   assert.equal(turnCount, 0)
   assert.equal(steering.length, 1)

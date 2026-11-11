@@ -17,7 +17,7 @@ public sealed class ConversationReadModelsTests
     {
         var id = Guid.NewGuid(); var owner = Guid.NewGuid(); var conversation = Guid.NewGuid(); var provider = Guid.NewGuid();
         object?[] row = [id, owner, conversation, "succeeded", Created, Created, null, "error",
-            31L, 7L, 38L, 12L, null, null, provider, "Provider", "model", null, "goal warning", "step_limit"];
+            31L, 7L, 38L, 12L, null, null, provider, "Provider", "model", null, "goal warning", "step_limit", false];
         WithRow(Enumerable.Repeat<object?>("unused prefix", offset).Concat(row).ToArray(), reader =>
         {
             var result = global::RunResponse.Read(reader, offset);
@@ -36,6 +36,17 @@ public sealed class ConversationReadModelsTests
             Fields(result, "id", "ownerUserId", "conversationId", "status", "createdAt", "startedAt", "completedAt", "error",
                 "promptTokens", "completionTokens", "totalTokens", "cachedPromptTokens", "cacheWritePromptTokens", "providerMetrics",
                 "providerId", "providerName", "providerModel", "providerReasoningEffort", "goalLedgerError", "stopReason");
+            Assert.False(result.Wake);
+        });
+        // The wake flag is the column after the run's own; it is written only for a turn Harness started.
+        row[^1] = true;
+        WithRow(Enumerable.Repeat<object?>("unused prefix", offset).Concat(row).ToArray(), reader =>
+        {
+            var result = global::RunResponse.Read(reader, offset);
+            Assert.True(result.Wake);
+            using var wire = JsonDocument.Parse(JsonSerializer.Serialize(result, WebJson));
+            Assert.True(wire.RootElement.EnumerateObject().Last().Value.GetBoolean());
+            Assert.Equal("wake", wire.RootElement.EnumerateObject().Last().Name);
         });
     }
 
@@ -51,7 +62,7 @@ public sealed class ConversationReadModelsTests
                 DerivedInputTokensPerSecond: 200, DerivedOutputTokensPerSecond: 20);
         var stored = ProviderTelemetryContract.SerializeMetrics(metrics);
         WithRow([Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "succeeded", Created, Created, Created,
-            null, 100000L, 90000L, 190000L, 50000L, null, stored, Guid.NewGuid(), "Provider", "model", null, null, null], reader =>
+            null, 100000L, 90000L, 190000L, 50000L, null, stored, Guid.NewGuid(), "Provider", "model", null, null, null, false], reader =>
         {
             var result = global::RunResponse.Read(reader);
             Assert.Equal(metrics, result.ProviderMetrics);

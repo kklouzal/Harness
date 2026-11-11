@@ -36,6 +36,8 @@ type ChatLiveTailProps = {
   pausedRun: Run | null
   /** The conversation's agent, which labels the streaming response; null shows the role. */
   assistantName: string | null
+  /** The server's clock minus this page's (serverClock.ts), null while unknown: a paused run's times count against it. */
+  serverClockOffset: number | null
 }
 
 /** Live activity rendered after the durable transcript. Each streaming delta
@@ -44,6 +46,7 @@ type ChatLiveTailProps = {
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
   completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, pausedRun, assistantName,
+  serverClockOffset,
 }: ChatLiveTailProps) {
   return <>
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
@@ -61,7 +64,7 @@ export const ChatLiveTail = memo(function ChatLiveTail({
       <CompactionBubble compaction={latestFailedCompaction} />
     )}
     <MaintenanceNotices failures={maintenanceFailures} />
-    {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} wait={pausedRun.providerWait} />}
+    {pausedRun?.providerWait && <ProviderWaitNotice providerName={pausedRun.providerName} serverClockOffset={serverClockOffset} wait={pausedRun.providerWait} />}
     {providerActivity !== null && (
       <article className="provider-activity" aria-label="Assistant working" role="status">
         <div className="message-header"><strong>Assistant working…</strong></div>

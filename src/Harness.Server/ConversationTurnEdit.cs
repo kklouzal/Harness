@@ -119,7 +119,7 @@ internal sealed class ConversationTurnEditService(
 
         Task<ConversationTurnAdmissionOutcome> AdmitWithinAsync(NpgsqlConnection admitting, NpgsqlTransaction within, PendingConversationRewind? rewind) =>
             admission.AdmitInTransactionAsync(admitting, within, ownerUserId, conversationId, content, requestId, [],
-                cancellationToken, editRewind: rewind);
+                cancellationToken, editRewind: rewind, editedTurn: true);
 
         async Task<T> ScalarAsync<T>(string sql, Action<NpgsqlCommand> bind)
         {

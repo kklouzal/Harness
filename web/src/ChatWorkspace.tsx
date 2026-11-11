@@ -35,7 +35,6 @@ import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploa
 import {
   appendQueuedTurn,
   queuedTurnPreview,
-  removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
   transitionQueuedTurn,
@@ -147,6 +146,7 @@ import type {
   ConversationState,
   ExecutionScopes,
   Message,
+  PendingSteering,
   ReasoningMessage,
   Run,
   ToolExecution,
@@ -163,6 +163,8 @@ import {
   decodeConversationToolExecutions,
   decodePendingQuestionReceipt,
   decodeRunsProviderMetrics,
+  decodeQueueDeletion,
+  decodeServerQueuedTurn,
   decodeStagedAttachments,
   decodeSteerRunResponse,
   initialConversationLoad,
@@ -181,6 +183,9 @@ import {
   type RequestGuard,
 } from './appState.ts'
 import { TurnTimer } from './TurnTimer.tsx'
+import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
+import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
+import { QUEUE_ENTRY_GONE, composeQueueList, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
@@ -205,6 +210,8 @@ import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
+const EMPTY_SERVER_QUEUE: { conversationId: string | null; entries: ServerQueuedTurn[] } = { conversationId: null, entries: [] }
+const EMPTY_SERVER_QUEUE_BUSY: ReadonlyMap<string, string> = new Map()
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const EMPTY_PARKED_BRANCHES: readonly ParkedBranch[] = []
@@ -232,6 +239,12 @@ export type ChatWorkspaceHandle = {
   setContextEstimate(value: null): void
   /** Called only for a successful complete directory receipt, never empty UI state. */
   confirmConversationDirectory(agentId: string, conversations: readonly { id: string }[]): void
+  /** Conversations of the listed agent that were deleted elsewhere (another tab or device, a command): they leave
+   * the list with their drafts, and when the shown one is among them the chat moves on as after its own Delete. */
+  conversationsDeletedElsewhere(agentId: string, conversationIds: readonly string[]): void
+  /** Coding conversations of these projects were created, renamed or deleted elsewhere: a project whose own
+   * conversation list is loaded reads it again. */
+  projectConversationsChangedElsewhere(projectIds: readonly string[]): void
   discardPendingAttachments(conversationId: string): void
   /** The rail's New button: an untitled conversation of the selected agent (the "Go to" action). */
   newConversation(): void
@@ -442,9 +455,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
-  // A steering message Harness accepted for the active run's next tool step.
-  // Shown only while that run is still the active one.
-  const [pendingSteering, setPendingSteering] = useState<{ runId: string; preview: string } | null>(null)
+  // Steering Harness accepted for the active run's next tool step, shown only while that run is still the active
+  // one. The conversation's live state lists it (so a reload and other tabs show it too); the local copy only bridges
+  // from an accepted request to the next live state (pendingSteering.ts).
+  const [pendingSteering, setPendingSteering] = useState<LocalPendingSteering | null>(null)
+  const [listedPendingSteering, setListedPendingSteering] = useState<PendingSteering | null>(null)
+  // The conversation's queue as the server holds it (serverQueue.ts): the live state lists it, and an accepted
+  // request's entry is added here until the next state does. `conversationId` is the conversation it was read for.
+  const [serverQueue, setServerQueue] = useState(EMPTY_SERVER_QUEUE)
+  const serverQueueRef = useRef(serverQueue)
+  serverQueueRef.current = serverQueue
+  // Entries with a change (Saving, Deleting) on its way to the server: their actions wait for the answer.
+  const [serverQueueBusy, setServerQueueBusy] = useState(EMPTY_SERVER_QUEUE_BUSY)
+  // The server's clock minus this page's, from the conversation stream (serverClock.ts); it is the page's, not one
+  // conversation's, so it is kept across conversations.
+  const [serverClockOffset, setServerClockOffset] = useState<number | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
   // Slash commands: listings shared by the composer menu and submission, the
   // conversations with a command submission in flight, and the latest result.
@@ -569,6 +594,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
   const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
+  // The phone sheet that holds the selection controls: opening moves focus into it, closing returns it to the button.
+  const [conversationSettingsOpen, setConversationSettingsOpen] = useState(false)
+  const conversationSettingsRef = useRef<HTMLDivElement>(null)
+  const conversationSettingsToggleRef = useRef<HTMLButtonElement>(null)
+  const closeConversationSettings = () => {
+    setConversationSettingsOpen(false)
+    conversationSettingsToggleRef.current?.focus()
+  }
+  useEffect(() => {
+    if (conversationSettingsOpen) conversationSettingsRef.current?.querySelector<HTMLElement>('select:not(:disabled), button')?.focus()
+  }, [conversationSettingsOpen])
+  useEffect(() => setConversationSettingsOpen(false), [selectedConversationId])
   // Why the Thinking menu offers nothing, said in the menu and its tooltip.
   const thinkingUnavailableLabel = conversationModelCatalogLoading ? 'Loading…'
     : !selectedConversationModel ? 'Unavailable (model not in the catalog)' : 'Provider default (no levels reported)'
@@ -600,6 +637,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
   // A run paused for its provider keeps showing the reply received before the disconnect (liveOrKeptPartial).
   const pausedRun = activeRun?.providerWait ? activeRun : null
+  const steeringNotice = pendingSteeringNotice(listedPendingSteering, pendingSteering, activeRun?.id ?? null, pausedRun !== null)
   const visiblePartialAssistant = liveOrKeptPartial(partialAssistant, visiblePartialText(partialAssistant, messages, runs),
     pausedRun?.id ?? null, pausedRun?.providerWait?.partialContent ?? null)
   const reasoningRunMessages = useMemo(
@@ -624,10 +662,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive, providerProgress: visibleProviderProgress,
     otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
       || Boolean(activeToolExecution) || Boolean(pendingCompaction) || pausedRun !== null })
-  const queuedTurns = selectedConversationId
+  // What this tab still holds itself (composerQueue.ts): sent from here, and kept across a reload.
+  const localQueuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
-  if (selectedConversationId && liveConversationId !== selectedConversationId && (active || queuedTurns.length > 0))
+  const serverQueuedTurns = selectedConversationId !== null && serverQueue.conversationId === selectedConversationId
+    ? serverQueue.entries : EMPTY_SERVER_QUEUE.entries
+  const editingServerEntryId = editingQueuedTurn?.conversationId === selectedConversationId
+    ? editingQueuedTurn.original.serverEntryId ?? null : null
+  // The composer's list: the server's entries, then this tab's.
+  const queuedTurns = useMemo(
+    () => composeQueueList(serverQueuedTurns, localQueuedTurns, editingServerEntryId, serverQueueBusy),
+    [serverQueuedTurns, localQueuedTurns, editingServerEntryId, serverQueueBusy])
+  if (selectedConversationId && liveConversationId !== selectedConversationId && (active || localQueuedTurns.length > 0))
     setLiveConversationId(selectedConversationId)
   const conversationLoadEnabled = selectedConversationId !== null && liveConversationId === selectedConversationId
   const conversationObserved = selectedConversationId !== null && settledConversationId === selectedConversationId
@@ -776,8 +823,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       pendingQuestionExecutionId),
     [earlierQuestion, pendingQuestionExecutionId, toolExecutions],
   )
-  const queuedQuestionIds = useMemo(() => new Set(queuedTurns.flatMap((turn) =>
-    turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [queuedTurns])
+  const queuedQuestionIds = useMemo(() => new Set(localQueuedTurns.flatMap((turn) =>
+    turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [localQueuedTurns])
   // Answered here a moment ago: the pending-question list is refreshed after the notification round trip, and until
   // then would offer the same card for a second answer, which the server refuses as stale.
   const [answeredQuestionIds, setAnsweredQuestionIds] = useState<ReadonlySet<string>>(() => new Set())
@@ -839,7 +886,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conciseLatestRunStatus = latestRun
     ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
     : null
-  const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
+  const failedQueuedTurn = localQueuedTurns[0]?.phase === 'failed' ? localQueuedTurns[0] : null
   const contextStatus = composerContextStatus(
     contextEstimate,
     contextEstimateDurableIsCurrent,
@@ -886,10 +933,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useEffect(() => {
     if (!editingQueuedTurn) return
+    const entryId = editingQueuedTurn.original.serverEntryId
+    if (entryId) {
+      // The entry was sent, steered or deleted (here or elsewhere) while it was being edited: the text in the message
+      // box is an ordinary draft again. Decided only from a queue read for that conversation.
+      if (serverQueue.conversationId !== editingQueuedTurn.conversationId
+          || serverQueue.entries.some((entry) => entry.id === entryId)) return
+      setEditingQueuedTurn(null)
+      setChannelError('mutation', `${QUEUE_ENTRY_GONE} Your text is still in the message box.`,
+        { conversationId: editingQueuedTurn.conversationId })
+      return
+    }
     const current = queuedTurnsByConversation[editingQueuedTurn.conversationId]
       ?.find((turn) => turn.id === editingQueuedTurn.original.id)
     if (!current || current.phase !== 'editing') setEditingQueuedTurn(null)
-  }, [editingQueuedTurn, queuedTurnsByConversation])
+  }, [editingQueuedTurn, queuedTurnsByConversation, serverQueue])
 
   const transcriptRows = useMemo(() => prepareTranscript(
     messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions,
@@ -1094,6 +1152,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // receipt, execution contexts and staged uploads wait for them).
     setSettledConversationId(null)
     setMaintenanceFailures([])
+    setListedPendingSteering(null)
+    setServerQueue(EMPTY_SERVER_QUEUE)
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -1207,6 +1267,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
+      setListedPendingSteering(snapshot.pendingSteering ?? null)
+      setPendingSteering(null)
+      setServerQueue((current) => current.conversationId === conversationId && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
+        ? current : { conversationId, entries: snapshot.queuedTurns ?? [] })
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -1379,6 +1443,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       sessionEventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('server-time', (event) => {
+          const now = decodeServerTime((event as MessageEvent).data)
+          if (now !== null) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
+        })
         events.addEventListener('conversation-history-invalidated', (event) => {
           let value: unknown
           try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
@@ -2314,9 +2382,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
-  /** Files this tab's queued messages of the conversation hold: staged on the server, not yet sent. */
+  /** Files the conversation's queued messages hold (the server's and this tab's): staged on the server, not yet sent. */
   const queuedAttachmentCount = (conversationId: string) =>
     (composerSessionRef.current.queues[conversationId] ?? []).reduce((count, turn) => count + (turn.attachmentIds?.length ?? 0), 0)
+    + (serverQueueRef.current.conversationId === conversationId ? serverQueuedAttachmentCount(serverQueueRef.current.entries) : 0)
 
   function resumeAttachmentBatch() {
     const batch = pendingAttachmentBatchRef.current
@@ -2485,6 +2554,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const edited = composerSubmission(content, commandCatalog.latest(conversationId), 0)
       if (edited.kind === 'command') {
         setChannelError('mutation', `/${edited.invocation.name} is a command, and commands are not queued. Cancel the edit and run it from an empty message box, or change the text.`, { conversationId })
+        return
+      }
+      if (editedQueuedTurn.serverEntryId) {
+        void saveServerQueuedTurn(conversationId, editedQueuedTurn.serverEntryId, content)
         return
       }
       setQueuedTurnsByConversation((current) => ({
@@ -2677,8 +2750,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
 
   useEffect(() => dispatchQueuedHead({
-    selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns,
+    selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns: localQueuedTurns,
     pendingCompaction: Boolean(pendingCompaction) || manualCompacting,
+    onQueued: applyServerQueuedTurn,
     onQuestionAnswered: (questionId) => {
       setAnsweredQuestionIds((current) => new Set(current).add(questionId))
       invalidateAttention()
@@ -2686,7 +2760,74 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
     setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
     setToolCallStarts, setProviderProgress, setChannelError,
-  }), [activeRun, latestRun, loadingMessages, conversationObserved, queuedTurns, runs, selectedConversationId, Boolean(pendingCompaction) || manualCompacting])
+  }), [activeRun, latestRun, loadingMessages, conversationObserved, localQueuedTurns, runs, selectedConversationId, Boolean(pendingCompaction) || manualCompacting])
+
+  /** An entry the server accepted or changed, shown until the next live state lists it. */
+  function applyServerQueuedTurn(conversationId: string, entry: ServerQueuedTurn) {
+    setServerQueue((current) => current.conversationId === conversationId
+      ? { conversationId, entries: withServerEntry(current.entries, entry) } : current)
+  }
+
+  const dropServerQueuedTurn = (conversationId: string, matches: (entry: ServerQueuedTurn) => boolean) =>
+    setServerQueue((current) => current.conversationId === conversationId && current.entries.some(matches)
+      ? { conversationId, entries: current.entries.filter((entry) => !matches(entry)) } : current)
+
+  const setServerQueuedTurnBusy = (entryId: string, label: string | null) => setServerQueueBusy((current) => {
+    const next = new Map(current)
+    if (label === null) next.delete(entryId)
+    else next.set(entryId, label)
+    return next.size === 0 ? EMPTY_SERVER_QUEUE_BUSY : next
+  })
+
+  const serverQueuePath = (conversationId: string, entryId: string) =>
+    `/api/conversations/${encodeURIComponent(conversationId)}/queue/${encodeURIComponent(entryId)}`
+
+  /** Saves an edited entry in place on the server: its position stays. An entry already sent is not changed. */
+  async function saveServerQueuedTurn(conversationId: string, entryId: string, content: string) {
+    if (serverQueueBusy.has(entryId)) return
+    setServerQueuedTurnBusy(entryId, 'Saving')
+    try {
+      const entry = decodeServerQueuedTurn(await api<unknown>(serverQueuePath(conversationId, entryId), jsonRequest({ content }, 'PUT')))
+      applyServerQueuedTurn(conversationId, entry)
+      setComposerDrafts((current) => composerDraft(current, conversationId) === content
+        ? setComposerDraft(current, conversationId, '') : current)
+      setEditingQueuedTurn((current) => current?.original.serverEntryId === entryId ? null : current)
+      setChannelError('mutation', null)
+    } catch (reason) {
+      const gone = reason instanceof ApiError && reason.status === 404
+      if (gone) {
+        dropServerQueuedTurn(conversationId, (entry) => entry.id === entryId)
+        setEditingQueuedTurn((current) => current?.original.serverEntryId === entryId ? null : current)
+      }
+      setChannelError('mutation', gone ? `${QUEUE_ENTRY_GONE} Your text is still in the message box.`
+        : reason instanceof Error ? reason.message : 'The queued message could not be changed.', { conversationId })
+    } finally {
+      setServerQueuedTurnBusy(entryId, null)
+    }
+  }
+
+  /** Removes an entry from the server's queue, then the staged files it held. */
+  async function deleteServerQueuedTurn(conversationId: string, entryId: string) {
+    if (serverQueueBusy.has(entryId)) return
+    if (editingQueuedTurn?.conversationId === conversationId && editingQueuedTurn.original.serverEntryId === entryId) {
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+      setEditingQueuedTurn(null)
+    }
+    setServerQueuedTurnBusy(entryId, 'Deleting')
+    try {
+      const released = decodeQueueDeletion(await api<unknown>(serverQueuePath(conversationId, entryId), { method: 'DELETE' }))
+      dropServerQueuedTurn(conversationId, (entry) => entry.id === entryId)
+      removeQueuedAttachments(conversationId, released)
+      setChannelError('mutation', null)
+    } catch (reason) {
+      const gone = reason instanceof ApiError && reason.status === 404
+      if (gone) dropServerQueuedTurn(conversationId, (entry) => entry.id === entryId)
+      setChannelError('mutation', gone ? QUEUE_ENTRY_GONE
+        : reason instanceof Error ? reason.message : 'The queued message could not be deleted.', { conversationId })
+    } finally {
+      setServerQueuedTurnBusy(entryId, null)
+    }
+  }
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
@@ -2716,6 +2857,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!selectedConversationId) return
     const conversationId = selectedConversationId
     if (queuedHeadDispatching(conversationId, turnId)) return
+    const listed = queuedTurns.find((turn) => turn.id === turnId)
+    if (listed?.serverEntryId) {
+      void deleteServerQueuedTurn(conversationId, listed.serverEntryId)
+      return
+    }
     const discarded = (queuedTurnsByConversation[conversationId] ?? [])
       .find((turn) => turn.id === turnId)
     if (editingQueuedTurn?.conversationId === conversationId
@@ -2733,9 +2879,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       return { ...current, [conversationId]: remaining }
     })
-    const discardedAttachmentIds = discarded?.attachmentIds ?? []
-    if (discardedAttachmentIds.length > 0) void Promise.allSettled(
-      discardedAttachmentIds.map((attachmentId) => api<void>(
+    removeQueuedAttachments(conversationId, discarded?.attachmentIds ?? [])
+  }
+
+  /** Removes the staged files of a queued message that was deleted. */
+  function removeQueuedAttachments(conversationId: string, attachmentIds: string[]) {
+    if (attachmentIds.length > 0) void Promise.allSettled(
+      attachmentIds.map((attachmentId) => api<void>(
         `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
         { method: 'DELETE' },
       )),
@@ -2812,7 +2962,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function beginQueuedTurnEdit(turn: QueuedTurn) {
     const conversationId = selectedConversationId
-    if (!conversationId || turn.phase === 'dispatching' || queuedHeadDispatching(conversationId, turn.id)) return
+    if (!conversationId || turn.phase === 'dispatching' || turn.busyLabel || queuedHeadDispatching(conversationId, turn.id)) return
     if (turn.steerRunId) {
       setChannelError(
         'mutation',
@@ -2838,7 +2988,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return
     }
     setEditingQueuedTurn({ conversationId, original: turn })
-    setQueuedTurnsByConversation((current) => ({
+    // A server entry is marked as being edited in the composed list only; this tab's own turn keeps the phase.
+    if (!turn.serverEntryId) setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: updateQueuedTurn(
         current[conversationId] ?? [], turn.id,
@@ -2852,7 +3003,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   function cancelQueuedTurnEdit() {
     if (!editingQueuedTurn) return
     const { conversationId, original } = editingQueuedTurn
-    setQueuedTurnsByConversation((current) => ({
+    if (!original.serverEntryId) setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: updateQueuedTurn(
         current[conversationId] ?? [], original.id,
@@ -2868,7 +3019,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const turn = queuedTurns[0]
     const run = activeRun
     if (!conversationId || !run || run.status !== 'running' || !turn
-        || turn.phase === 'dispatching' || turn.phase === 'editing'
+        || turn.phase === 'dispatching' || turn.phase === 'editing' || turn.busyLabel
         || turn.steerRunId || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0
         || steeringQueuedTurnId) return
     void steerQueuedTurn(turn, run.id)
@@ -2880,14 +3031,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         || turn.phase === 'dispatching' || turn.phase === 'editing'
         || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
     setSteeringQueuedTurnId(turn.id)
-    setQueuedTurnsByConversation((current) => ({
-      ...current,
-      [conversationId]: updateQueuedTurn(
-        current[conversationId] ?? [], turn.id,
-        (item) => transitionQueuedTurn(
-          item, 'dispatching', undefined, undefined, runId),
-      ),
-    }))
+    // A server entry is steered through a copy this tab holds under the entry's request ID (it stands in for the
+    // entry in the list, at the entry's place): the server turns that very entry into the steering request, and the
+    // copy carries the attempt's outcome, a reload included, exactly as for a message this tab held itself. It joins
+    // this tab's queue at the end, behind a send that may be in flight.
+    setQueuedTurnsByConversation((current) => {
+      const queue = current[conversationId] ?? []
+      const held = queue.some((item) => item.id === turn.id) ? queue
+        : [...queue, { id: turn.id, content: turn.content, phase: 'pending' as const }]
+      return {
+        ...current,
+        [conversationId]: updateQueuedTurn(held, turn.id,
+          (item) => transitionQueuedTurn(item, 'dispatching', undefined, undefined, runId)),
+      }
+    })
     try {
       const result = decodeSteerRunResponse(await api<unknown>(
         `/api/runs/${encodeURIComponent(runId)}/steer`,
@@ -2899,10 +3056,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (result.disposition !== 'restart') {
         setPendingSteering(result.disposition === 'pending'
           ? { runId, preview: queuedTurnPreview(turn.content, 80) } : null)
+        dropServerQueuedTurn(conversationId, (entry) => entry.requestId === turn.id)
         setQueuedTurnsByConversation((current) => ({
           ...current,
-          [conversationId]: removeDispatchedHead(
-            current[conversationId] ?? [], turn.id),
+          [conversationId]: (current[conversationId] ?? []).filter((item) => item.id !== turn.id),
         }))
         try {
           // The steered run's messages and any newer: the run is the active one, inside the held window.
@@ -3158,6 +3315,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setHasOlderHistory(false)
     olderHistoryRef.current = null
     setMaintenanceFailures([])
+    setListedPendingSteering(null)
+    setServerQueue(EMPTY_SERVER_QUEUE)
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -3181,6 +3340,22 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const batch = pendingAttachmentBatchRef.current
     if (batch?.agentId === agentId && !items.some(item => item.id === batch.conversationId)) discardAttachmentBatch()
   })
+  const stableProjectConversationsChangedElsewhere = useStableCallback((projectIds: readonly string[]) => {
+    for (const projectId of projectIds)
+      if (codingProjects.conversations[projectId]) codingProjects.reloadConversations(projectId)
+  })
+  const stableConversationsDeletedElsewhere = useStableCallback((agentId: string, ids: readonly string[]) => {
+    if (selectedAgentIdRef.current !== agentId) return
+    const shown = selectedConversationIdRef.current
+    // The neighbour is chosen among the conversations that remain.
+    const next = shown !== null && ids.includes(shown)
+      ? adjacentConversationIdAfterDelete(conversations.filter((item) => item.id === shown || !ids.includes(item.id)), shown)
+      : undefined
+    const projects = new Set(conversations.flatMap((item) => item.projectId !== null && ids.includes(item.id) ? [item.projectId] : []))
+    forgetDeletedConversations(ids.map((conversationId) => ({ agentId, conversationId })))
+    if (next !== undefined) showAfterDeletedConversation(next)
+    stableProjectConversationsChangedElsewhere([...projects])
+  })
   const stableDiscardPendingAttachments = useStableCallback((conversationId: string) => {
     if (pendingAttachmentBatchRef.current?.conversationId === conversationId) discardAttachmentBatch()
   })
@@ -3189,12 +3364,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     reloadConversation: stableReloadConversation,
     resetConversationState: stableResetConversationState,
     confirmConversationDirectory: stableConfirmConversationDirectory,
+    conversationsDeletedElsewhere: stableConversationsDeletedElsewhere,
+    projectConversationsChangedElsewhere: stableProjectConversationsChangedElsewhere,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
     showSubagent: (parentConversationId: string, conversationId: string) =>
       setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
     newConversation: stableCreateQuickConversation,
-  }), [stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
+  }), [stableCreateQuickConversation, stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableConversationsDeletedElsewhere, stableProjectConversationsChangedElsewhere, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -3508,12 +3685,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           title={<span className="conversation-title-with-timer">
             <span>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
-              && <TurnTimer key={timerRun.id} run={timerRun} />}
+              && <TurnTimer key={timerRun.id} run={timerRun} serverClockOffset={serverClockOffset} />}
           </span>}
           titleId="messages-title"
           meta={selectedChannelConversation && <span className="channel-conversation-note">{channelConversationNote(selectedChannelConversation)}{' '}
             <button className="link-button" onClick={() => selectView('channel-bindings')} type="button">Channel Bindings</button></span>}
           actions={selectedConversation ? (<>
+            {/* Narrow screens: the four selection controls sit in a sheet behind this one button (styles.css); on wider
+                screens the button is hidden and the wrapper below lays its controls out in the toolbar as before. */}
+            <button aria-controls="conversation-settings" aria-expanded={conversationSettingsOpen} aria-haspopup="dialog"
+              className="conversation-settings-toggle" onClick={() => setConversationSettingsOpen(true)} ref={conversationSettingsToggleRef}
+              title="Provider, model, thinking and node of this conversation" type="button">
+              <Icon name="sliders" /><span>{selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}</span>
+            </button>
+            {conversationSettingsOpen && <div aria-hidden="true" className="conversation-settings-backdrop" onClick={closeConversationSettings} />}
+            <div aria-label="Conversation settings" className="conversation-settings" data-open={conversationSettingsOpen || undefined}
+              id="conversation-settings" onKeyDown={(event) => { if (event.key === 'Escape' && conversationSettingsOpen) { event.stopPropagation(); closeConversationSettings() } }}
+              // Tabbing out of the sheet closes it: it is not modal, and nothing behind it should take focus while it is open.
+              onBlur={(event) => { if (conversationSettingsOpen && event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setConversationSettingsOpen(false) }}
+              ref={conversationSettingsRef} role="group">
+            <div className="conversation-settings-heading"><strong>Conversation settings</strong>
+              <button onClick={closeConversationSettings} type="button">Done</button></div>
             <label className="conversation-selection-field" htmlFor="conversation-provider">
               <span>Provider</span>
               <select
@@ -3579,6 +3771,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               </select>
             </label>
             <ConversationNodeField locked={conversationSelectionLocked} state={conversationNode} />
+            </div>
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
               locked={Boolean(activeRun) || queuedTurns.length > 0} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button"
@@ -3690,6 +3883,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               pausedRun={pausedRun}
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
+              serverClockOffset={serverClockOffset}
               toolCallStarts={visibleToolCallStarts}
             />
             <JumpToLatest following={chatHistory.following} jump={chatHistory.forceBottom} />
@@ -3701,11 +3895,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
-        {selectedConversation && pendingSteering && activeRun?.id === pendingSteering.runId && (
-          <p className="provider-switch-note" role="status">
-            Steering “{pendingSteering.preview}” reaches this run {pausedRun ? 'at its next tool step after the provider answers again' : 'after its current tool step'}; if the run finishes first, it becomes the next turn.
-          </p>
-        )}
+        {selectedConversation && steeringNotice && <p className="provider-switch-note" role="status">{steeringNotice}</p>}
         {selectedConversation && earlierQuestion && <div className="earlier-question">
           <UserQuestionCard
             action={buildQuestionAction}

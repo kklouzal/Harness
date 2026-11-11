@@ -13,7 +13,7 @@ namespace Harness.Server.Tests;
 /// </summary>
 public sealed class SchemaVersionTwentyPostgreSqlTests
 {
-    internal const string RestoreSchemaNineteenSql = """
+    internal const string RestoreSchemaNineteenSql = SchemaVersionTwentyOnePostgreSqlTests.RestoreSchemaTwentySql + """
         UPDATE harness_schema_version SET version = 19;
         DELETE FROM coding_checkpoints WHERE run_id IS NULL AND kind IN ('sync', 'milestone');
         ALTER TABLE coding_checkpoints DROP CONSTRAINT coding_checkpoints_run_check;

@@ -1,0 +1,107 @@
+using System.Text;
+using Npgsql;
+
+// Search in message text for the owner's own conversations (the rail's search box and the "Go to" palette). This is the
+// account searching what it wrote and was told in the web app: it is not a model memory lookup, reads no memory index
+// and is offered to no agent, so the multi-user memory rule (docs/memory.md) does not apply to it.
+//
+// Index: GIN over to_tsvector('simple', content) (messages_content_search_idx, schema version 18). Measured on 150,000
+// synthetic messages (average 1,554 characters, 253 MB of table) in the local test PostgreSQL:
+//   no index, ILIKE '%text%'      0.9-1.05 s per query (parallel sequential scan)
+//   pg_trgm GIN                   index 239 MB (94 % of the table), built in 76 s; a rare substring 0.3 ms, but a
+//                                 common short one falls back to the sequential scan (0.92 s)
+//   full-text GIN ('simple')      index 53 MB (21 %), built in 46 s; a rare word 0.07 ms, two words 5 ms, a word that
+//                                 77 % of all messages contain 77 ms; ts_headline for the 20 returned rows adds ~10 ms
+// So words (with a prefix match on each, which is how people type a search) rather than arbitrary substrings.
+// 'simple' keeps every word as written (no language stemming or stop words): messages mix languages, code and names.
+internal static class ConversationMessageSearch
+{
+    internal const int MaxQueryLength = 100;
+    internal const int MaxResults = 50;
+    internal const int MaxTerms = 8;
+
+    internal const string SchemaSql = """
+        CREATE INDEX IF NOT EXISTS messages_content_search_idx
+            ON messages USING gin (to_tsvector('simple', content));
+        """;
+
+    internal const string DownSql = "DROP INDEX IF EXISTS messages_content_search_idx;";
+
+    internal sealed record Hit(
+        Guid ConversationId, Guid AgentId, string AgentName, string Title, Guid? ProjectId,
+        Guid MessageId, string Role, DateTime CreatedAt, string Snippet);
+
+    /// <summary>
+    /// The to_tsquery('simple') text for what the user typed: each word (letters and digits; anything else separates)
+    /// as a quoted prefix term, all required. Null when the text holds no word. Only letters and digits reach the query
+    /// text, so nothing the user types is tsquery syntax.
+    /// </summary>
+    internal static string? PrefixQuery(string text)
+    {
+        var terms = new List<string>();
+        var word = new StringBuilder();
+        void Flush()
+        {
+            if (word.Length > 0 && terms.Count < MaxTerms) terms.Add($"'{word.ToString().ToLowerInvariant()}':*");
+            word.Clear();
+        }
+        foreach (var rune in text.EnumerateRunes())
+        {
+            if (Rune.IsLetterOrDigit(rune)) word.Append(rune.ToString());
+            else Flush();
+        }
+        Flush();
+        return terms.Count == 0 ? null : string.Join(" & ", terms);
+    }
+
+    internal static void MapConversationMessageSearch(this WebApplication app) =>
+        app.MapGet("/api/conversations/message-search", async (
+            string? q, int? limit, IConfiguration configuration, CurrentIdentity identity, CancellationToken token) =>
+        {
+            var text = q?.Trim() ?? string.Empty;
+            if (text.Length is 0 or > MaxQueryLength || !TextBounds.IsPersistable(text))
+                return Results.BadRequest(new { error = $"q must contain 1 to {MaxQueryLength} characters." });
+            if (limit is < 1 or > MaxResults)
+                return Results.BadRequest(new { error = $"limit must be between 1 and {MaxResults}." });
+            // Punctuation only: nothing to look for, which is an empty result rather than an error.
+            if (PrefixQuery(text) is not { } query) return Results.Ok(Array.Empty<Hit>());
+            // The newest matching messages first (found through the index, then ordered), their snippets only for the
+            // rows returned. The same conversations the rails list (no cron-job conversations, no subagent children),
+            // and nothing a rewind hid.
+            const string sql = """
+                WITH query AS (SELECT to_tsquery('simple', @query) AS terms),
+                found AS (
+                    SELECT m.id, m.conversation_id, m.role, m.created_at, m.content
+                    FROM messages m, query
+                    WHERE m.owner_user_id=@owner
+                      AND to_tsvector('simple', m.content) @@ query.terms
+                      AND m.transcript_hidden_by IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=m.run_id AND r.transcript_hidden_by IS NOT NULL)
+                      AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=m.conversation_id)
+                      AND NOT EXISTS (SELECT 1 FROM team_members t WHERE t.conversation_id=m.conversation_id)
+                    ORDER BY m.created_at DESC, m.id
+                    LIMIT @limit)
+                SELECT c.id, c.agent_id, a.name, c.title, cc.project_id, found.id, found.role, found.created_at,
+                       ts_headline('simple', left(found.content, 20000), query.terms,
+                           'MaxWords=24, MinWords=8, MaxFragments=1, StartSel="", StopSel=""')
+                FROM found
+                CROSS JOIN query
+                INNER JOIN conversations c ON c.id=found.conversation_id AND c.owner_user_id=@owner
+                INNER JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+                LEFT JOIN coding_conversations cc ON cc.conversation_id=c.id
+                ORDER BY found.created_at DESC, found.id;
+                """;
+            var hits = new List<Hit>();
+            await using var ownerDb = await OwnerDb.ScopeAsync(configuration.GetConnectionString("Postgres")!, identity.User.Id, token);
+            await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+            command.Parameters.AddWithValue("owner", identity.User.Id);
+            command.Parameters.AddWithValue("query", query);
+            command.Parameters.AddWithValue("limit", limit ?? 20);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+                hits.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5), reader.GetString(6), reader.GetDateTime(7),
+                    string.Join(' ', reader.GetString(8).Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))));
+            return Results.Ok(hits);
+        });
+}

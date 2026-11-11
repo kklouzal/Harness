@@ -1193,6 +1193,12 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .skill-library-progress dd { margin: 0.125rem 0 0; color: var(--color-text); font-size: var(--text-md); font-weight: 600; font-variant-numeric: tabular-nums; }
 
 /* Chat-only transcript, run, queue, and composer behavior. */
+/* The wrapper of the selection controls is transparent to the toolbar layout except on narrow screens, where it is a
+   sheet opened by .conversation-settings-toggle (see the 720px block). */
+.conversation-settings { display: contents; }
+.conversation-settings-toggle, .conversation-settings-heading, .conversation-settings-backdrop { display: none; }
+.conversation-settings-toggle { align-items: center; justify-content: center; gap: 0.375rem; min-width: 0; height: 2rem; min-height: 0; padding: 0 0.625rem; font-size: var(--text-xs); }
+.conversation-settings-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-selection-field { display: inline-flex; align-items: center; min-width: 0; height: 2rem; gap: 0; margin: 0; padding-left: 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-control); color: var(--color-muted); background: var(--color-surface); font-size: var(--text-2xs); font-weight: 550; letter-spacing: 0.02em; transition: border-color var(--duration) ease; }
 .conversation-selection-field:hover { border-color: var(--color-border-hover); }
 .conversation-selection-field:focus-within { border-color: var(--color-accent-strong); }
@@ -1248,7 +1254,13 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages, .message-form { padding-inline: max(var(--space-4), (100% - var(--transcript-max-width)) / 2); }
 .conversation-search { display: flex; flex: none; flex-direction: column; gap: var(--space-1); margin: var(--space-2) var(--space-3) 0; }
 .conversation-search input { width: 100%; min-width: 0; min-height: 2rem; font-size: var(--text-sm); }
+.conversation-search .context-label { margin: var(--space-1) 0 0; }
+.conversation-search-snippet { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; color: var(--color-text-soft); }
 .conversation-search .workspace-list { flex: none; max-height: 40dvh; margin: 0; padding: 0; overflow-y: auto; }
+.tool-result-summary { margin: var(--space-2) 0; font-size: var(--text-sm); }
+.tool-result-summary p { margin: 0 0 var(--space-1); }
+.tool-result-summary ul { margin: 0 0 var(--space-2); padding-left: 1.25rem; }
+.tool-result-summary li { overflow-wrap: anywhere; }
 .attachment-image-link { display: inline-block; max-width: 100%; line-height: 0; cursor: zoom-in; }
 .rail-new-conversation { display: flex; flex: none; align-items: center; justify-content: center; gap: 0.375rem; min-height: 2rem; margin: var(--space-2) var(--space-3) 0; padding: 0 var(--space-3); font-size: var(--text-sm); }
 .rail-new-conversation svg { width: 0.875rem; height: 0.875rem; }
@@ -1587,6 +1599,7 @@ ul.device-confirmation-reason { padding-left: var(--space-5); }
 .generated-audio { margin: 0.5rem 0; }
 .staged-attachments .attachment-image, .staged-attachments .attachment-video { max-height: 12rem; }
 .message-form > .attachment-error { order: 6; margin: var(--space-2) var(--space-4) 0; color: var(--color-danger); font-size: var(--text-xs); }
+.message-form > .queue-explanation { order: 7; margin: var(--space-2) var(--space-4) 0; color: var(--color-muted); font-size: var(--text-xs); line-height: 1.5; }
 .message-form > .queued-turn-list { order: 7; }
 .queued-turn-list { max-height: 8rem; margin-top: var(--space-2); padding: 0; overflow-y: auto; list-style: none; border: 1px solid var(--color-border); border-radius: var(--radius-control); background: var(--color-frame); }
 .queued-turn-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: var(--space-2); padding: 0.375rem var(--space-2) 0.375rem var(--space-3); border-top: 1px solid var(--color-divider); }
@@ -2370,14 +2383,20 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .workspace-body { padding: var(--space-3); }
   .workspace-surface { padding: var(--space-3) var(--space-4); }
   [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .conversation-selection-field { padding-left: 0; }
-  .conversation-selection-field > span { display: none; }
-  .conversation-selection-field select { width: 100%; padding-left: 0.625rem; }
-  /* Stop sits beside Node instead of taking a row of its own (a phone had no room left for the transcript while a run
-     worked); the MCP control keeps its full row below them. */
+  /* One button stands for the provider, model, thinking and node controls, which open as a bottom sheet with their
+     labels; Stop sits beside it, and the MCP control keeps its full row below. Two header rows instead of four. */
+  [data-view="chat"] .conversation-settings-toggle { display: inline-flex; grid-column: span 2; }
+  [data-view="chat"] .conversation-settings-toggle:only-of-type, [data-view="chat"] .workspace-toolbar:not(:has(> .run-button)) > .conversation-settings-toggle { grid-column: 1 / -1; }
+  [data-view="chat"] .conversation-settings { display: none; }
+  [data-view="chat"] .conversation-settings[data-open] { position: fixed; z-index: 41; right: 0; bottom: 0; left: 0; display: grid; gap: var(--space-3); max-height: 85dvh; padding: var(--space-4) var(--space-4) max(var(--space-4), env(safe-area-inset-bottom)); overflow-y: auto; border-top: 1px solid var(--color-border-strong); border-radius: 1rem 1rem 0 0; background: var(--color-surface-raised); box-shadow: 0 -12px 40px rgb(0 0 0 / 0.5); }
+  [data-view="chat"] .conversation-settings-backdrop { position: fixed; z-index: 40; inset: 0; display: block; background: rgb(0 0 0 / 0.5); }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-settings-heading { display: flex; align-items: center; justify-content: space-between; }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field { display: grid; grid-template-columns: 6rem minmax(0, 1fr); align-items: center; height: auto; min-height: 2.75rem; padding-left: var(--space-3); }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field > span { display: inline; }
+  [data-view="chat"] .conversation-settings[data-open] .conversation-selection-field select { width: 100%; max-width: none; min-height: 2.75rem; font-size: var(--text-sm); }
   [data-view="chat"] .conversation-mcp-button { order: 1; grid-column: 1 / -1; }
   .conversation-mcp-button { max-width: none; justify-content: center; }
-  [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar > .run-button { min-width: 0; grid-column: span 2; }
+  [data-view="chat"] .workspace-content > .workspace-header > .workspace-toolbar > .run-button { min-width: 0; }
   /* The disabled selects already show that the selection is locked. */
   [data-view="chat"] .provider-switch-note.selection-locked { display: none; }
   .queued-turn-list { max-height: 5.75rem; }

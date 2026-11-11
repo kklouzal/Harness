@@ -932,7 +932,8 @@ try {
     await check('a coding conversation header carries the MCP control beside Provider, Model and Thinking', async () => {
       const control = page.locator('.conversation-mcp-button')
       await control.getByText('1 tool · ~900 tokens').waitFor()
-      assert.equal(await control.evaluate(element => element.previousElementSibling?.getAttribute('for')), 'conversation-thinking')
+      // The control follows the selection controls (which share a wrapper), Thinking last among them.
+      assert.equal(await control.evaluate(element => [...element.previousElementSibling.querySelectorAll('label')].at(-1)?.getAttribute('for')), 'conversation-thinking')
     })
     await check('a project is cloned from GitHub with a write-only token', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()

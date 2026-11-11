@@ -14,6 +14,7 @@ import {
 } from './appState.ts'
 import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { ChatLiveTail } from './ChatLiveTail.tsx'
+import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { liveOrKeptPartial } from './providerWait.ts'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
@@ -271,6 +272,8 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
   active: boolean
 }) {
   const [child, setChild] = useState<ChildState>(emptyChild)
+  // The server's clock minus this page's, from this transcript's stream (serverClock.ts): a paused run's times count against it.
+  const [serverClockOffset, setServerClockOffset] = useState<number | null>(null)
   // The committed rows, read by the stream's membership check and history reads (as ChatWorkspace's conversationRowsRef).
   const childRef = useRef(child)
   useLayoutEffect(() => { childRef.current = child }, [child])
@@ -463,6 +466,10 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           else setView(current => current.problem ? current : { loading: false, problem: null })
         })
         events.addEventListener('conversation-history-invalidated', () => { if (!stopped) void readHistory() })
+        events.addEventListener('server-time', (event) => {
+          const now = decodeServerTime((event as MessageEvent).data)
+          if (now !== null && !stopped) setServerClockOffset((current) => nextServerClockOffset(current, now, Date.now()))
+        })
         const delta = (event: Event, reset: boolean) => {
           const parsed = parse(event)
           if (stopped) return
@@ -672,6 +679,7 @@ export function SubagentTranscript({ showInjections, conversationId, details, co
           pausedRun={pausedRun}
           pendingCompaction={pendingCompaction}
           providerActivity={providerActivity}
+          serverClockOffset={serverClockOffset}
           toolCallStarts={visibleToolCallStarts}
         />
         <JumpToLatest following={history.following} jump={history.forceBottom} />

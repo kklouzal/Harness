@@ -109,6 +109,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           tool={questionTool}
         />
       ) : <TranscriptMessage assistantName={assistantName} inlineClips={inlineClips} message={message} usage={usage}
+        notice={harnessNoticeLabel(message, message.runId === null ? null : runsById.get(message.runId))}
         onEdit={editTurn && isEditableTurnMessage(message) && message.content.length <= COMPOSER_MAX_LENGTH ? editTurn : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
@@ -202,8 +203,11 @@ function CronHistoryLink({ jobId }: { jobId: string }) {
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks, inlineClips, notice }: {
   message: Message
+  /** Set when this is the opening message of a turn Harness started itself (transcript.ts harnessNoticeLabel): the
+   * message is labelled as Harness's notice, not something the user typed, and offers no Edit. */
+  notice: string | null
   /** Tool calls whose clip the transcript shows at the call: left out of this message's files. */
   inlineClips: ReadonlySet<string>
   usage: string | null
@@ -214,9 +218,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   // A wake turn's input carries the reports of the subagents it resumes the parent for.
   const reports = useMemo(() => subagentLinks && message.role === 'user' ? subagentReportIds(message.content) : [],
     [message.content, message.role, subagentLinks])
-  // A wake turn's input is Harness's own notice, not something the user typed: labelled as such, without Edit.
-  const notice = harnessNoticeLabel(message)
-  const cronJobId = cronResultJobId(message)
+  // A delivered cron result (a notice of a wake run, never a person's text that happens to open the same way) links to its job.
+  const cronJobId = notice ? cronResultJobId(message) : null
   const attachments = useMemo(() => (message.attachments ?? []).filter((attachment) =>
     !attachment.sourceToolExecutionId || !inlineClips.has(attachment.sourceToolExecutionId)), [message.attachments, inlineClips])
   return (
@@ -260,7 +263,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
-  && previous.inlineClips === next.inlineClips
+  && previous.notice === next.notice && previous.inlineClips === next.inlineClips
   && previous.onEdit === next.onEdit && previous.subagentLinks === next.subagentLinks
   && renderedMessageEqual(previous.message, next.message))
 

@@ -888,7 +888,8 @@ try {
     const control = page.locator('.conversation-mcp-button')
     await check('the header shows the conversation’s MCP summary beside Provider, Model and Thinking', async () => {
       await control.getByText('2 tools · ~3.1k tokens').waitFor()
-      const order = await page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar > *')
+      // The selection controls sit in a wrapper (a sheet on narrow screens, transparent to the layout here).
+      const order = await page.locator('[data-view="chat"] .workspace-content > .workspace-header .workspace-toolbar :is(.conversation-selection-field, .conversation-mcp-button)')
         .evaluateAll(items => items.map(item => item.querySelector('span')?.textContent ?? item.textContent))
       assert.deepEqual(order.slice(0, 4), ['Provider', 'Model', 'Thinking', 'MCP'])
       assert.equal(await control.textContent(), 'MCP 2 tools · ~3.1k tokens')

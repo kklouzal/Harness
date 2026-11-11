@@ -66,10 +66,17 @@ internal sealed record RunResponse(
     string? GoalLedgerError,
     // Why Harness ended the run early, beyond its status: "step_limit" or null.
     string? StopReason,
+    // True for a turn Harness started itself (a timer, a background job's notice, a subagent's report: ConversationWakes),
+    // whose opening user message Harness wrote; omitted for every other run.
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Wake = false,
     // Set while the run is paused for its provider (docs/providers.md#provider-outages); omitted otherwise.
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] RunProviderWait? ProviderWait = null)
 {
-    // The run's pause, as one JSON column read after the run columns (column offset + 20) by the readers that show it.
+    /// <summary>The wake flag of the run row aliased <paramref name="alias"/>: column offset + 20 of every run reader.
+    /// A wake turn is known by its request ID (ConversationWakes writes <c>wake:…</c>; ContextInjections reads the same).</summary>
+    internal static string WakeSql(string alias) => $"COALESCE({alias}.request_id LIKE 'wake:%', FALSE)";
+
+    // The run's pause, as one JSON column read after the wake flag (column offset + 21) by the readers that show it.
     internal const string ProviderWaitSql = """
         CASE WHEN runs.provider_wait_since IS NULL THEN NULL ELSE jsonb_build_object(
             'since', runs.provider_wait_since,
@@ -102,8 +109,9 @@ internal sealed record RunResponse(
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
         reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
         reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19),
-        reader.FieldCount > offset + 20 && !reader.IsDBNull(offset + 20)
-            ? JsonSerializer.Deserialize<RunProviderWait>(reader.GetString(offset + 20), RunProviderWait.Json) : null);
+        reader.GetBoolean(offset + 20),
+        reader.FieldCount > offset + 21 && !reader.IsDBNull(offset + 21)
+            ? JsonSerializer.Deserialize<RunProviderWait>(reader.GetString(offset + 21), RunProviderWait.Json) : null);
 }
 
 // What the web shows for a paused run: the provider's outage (start, next attempt, failure; absent once it recovered and

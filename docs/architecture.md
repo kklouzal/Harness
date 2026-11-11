@@ -36,7 +36,7 @@ Providers, provider defaults, deny rules and deny-rule seed markers hold both sh
 | Component | Responsibility |
 |---|---|
 | `src/Harness.Server` | ASP.NET Core API, PostgreSQL stores, run/tool orchestration, provider/channel contracts, background maintenance, and SSE. |
-| `web` | React client, local drafts/unsent queue, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
+| `web` | React client, local drafts and not-yet-accepted sends, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
 | PostgreSQL with `vector` | Authoritative users, agents, scope/history, providers, runs, tools, attachments, goals, skills, memory, queues, and operational records. |
 | `harness-companion-proxy`, device router | NGINX terminating device TLS with optional client certificates; device identity, certificates through cert-manager, sessions and call correlation; a separate root rotator job ([Native companion](companion.md)). |
 | `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, per-root filesystem confinement (agent workspace or coding worktree policy), sandboxed local git, and runtime cleanup; also the language servers and formatters of installed [language packs](language-packs.md), launched under the same per-root confinement from the read-only tools volume. |
@@ -76,7 +76,7 @@ Source ordering, semantic goal revision, observation progress, and process-local
 
 The supported deployment has one server runtime. Database guards and process-local execution-settlement ownership complement one another: terminal database status does not alone prove that callbacks or child processes have finished. Cleanup uncertainty leaves the affected conversation quarantined rather than authorizing overlapping new effects.
 
-Writers signal process-local workers and open conversation streams after their commit. Runs cancelled by the skill-withdrawal trigger are the exception: the writer whose edit corrected a learned skill's evidence cannot know which runs that cancelled, so the trigger sends a PostgreSQL notification, delivered at that commit, on which `RunCancellationListener` stops each run and refreshes its conversation as an explicit cancellation does.
+Writers signal process-local workers and open conversation streams after their commit. Runs cancelled by the skill-withdrawal trigger are the exception: the writer whose edit corrected a learned skill's evidence cannot know which runs that cancelled, so the trigger sends a PostgreSQL notification, delivered at that commit, on which `RunCancellationListener` stops each run and refreshes its conversation as an explicit cancellation does. The conversation list is the other: a conversation is created, retitled, moved to another model or deleted by many writers (the web, commands, channels, provider retirement, cascades), so row triggers on `conversations` send a notification (identifiers only) and `ConversationDirectoryListener` passes it to the owner's notification stream as `conversations-changed` ([API](api.md)); a page keeps the list it shows in step without reloading it.
 
 ## Context, memory, and skills
 
@@ -93,7 +93,7 @@ Core-managed goal/status/skill projections do not become new user messages merel
 
 ## Delivery and observability
 
-Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts and unsent queue rows remain local until admission.
+Transient fan-out is bounded and process-local. Slow or reconnected clients must reconcile against canonical snapshots; token usage, deltas, sequence identity, and response completion are not interchangeable. Browser drafts remain local. A message sent while a run is active is held by the server ([the message queue](api.md#the-message-queue)) and sent when that run ends; a tab keeps only what the server has not accepted yet (a failed request, an answer bound to a question, a context choice).
 
 Health exposes server/database/runtime readiness separately from provider capabilities. Stored context estimates, provider-reported occupancy, cumulative token usage, and cached-token counts each have their own units and scope. A cache hit does not remove occupied context. Historical deployment logs describe their recorded revision, not the working tree in this package.
 

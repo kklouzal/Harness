@@ -1,4 +1,5 @@
 import { useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { useFocusHandoffOnUnmount } from './cardFocus.ts'
 import { remainingText, useNow } from './answerDeadline.ts'
 import { ApiError, failureText, jsonRequest } from './appApi.ts'
 import {
@@ -49,6 +50,8 @@ export function McpElicitationCard({ elicitation }: { elicitation: McpElicitatio
   const [requestError, setRequestError] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
   const card = useRef<HTMLElement>(null)
+  // Settled, the card leaves the transcript: focus it held goes to the next waiting card or the message box.
+  useFocusHandoffOnUnmount(card)
   useEffect(() => {
     const controller = new AbortController()
     lifetime.current = controller

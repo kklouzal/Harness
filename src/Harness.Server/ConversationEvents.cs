@@ -126,6 +126,7 @@ internal static class ConversationEvents
 
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
             await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
+            await WriteServerTimeAsync(context.Response, snapshot.ServerTime, cancellationToken);
 
             heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             var lastResetRunId = Guid.Empty;
@@ -224,6 +225,7 @@ internal static class ConversationEvents
                             context.Response, currentSerialized, baselineIds.Next(), cancellationToken);
                         serialized = currentSerialized;
                     }
+                    await WriteServerTimeAsync(context.Response, current.ServerTime, cancellationToken);
                     // Publish the window first, then invalidate history: the canonical
                     // reads start after this durable view rather than racing its delivery.
                     // Partial windows cannot attest older simultaneous edits/deletions.
@@ -427,6 +429,11 @@ internal static class ConversationEvents
         }
     }
 
+    // The clock the state's timestamps were written by, so a page whose own clock is off still shows a turn's
+    // elapsed time and a provider wait's countdown correctly (docs/api.md "server-time").
+    private static Task WriteServerTimeAsync(HttpResponse response, DateTime serverTime, CancellationToken cancellationToken) =>
+        WriteEventAsync(response, "server-time", JsonSerializer.SerializeToUtf8Bytes(new { now = serverTime }, JsonOptions), cancellationToken);
+
     private static async Task WriteStateEventAsync(
         HttpResponse response,
         ReadOnlyMemory<byte> serialized,
@@ -551,7 +558,7 @@ internal static class ConversationEvents
             {{(liveWindow ? $"WHERE input_bytes <= {MaxWindowContentBytes}" : "")}}
             """;
         var sql = $$"""
-            SELECT agent_id FROM conversations
+            SELECT agent_id, clock_timestamp() FROM conversations
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
             SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens, rewound,
@@ -582,6 +589,7 @@ internal static class ConversationEvents
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason,
+                   {{RunResponse.WakeSql("runs")}},
                    {{RunResponse.ProviderWaitSql}}
             FROM runs
             WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND (
@@ -788,6 +796,7 @@ internal static class ConversationEvents
             return null;
         }
         var agentId = reader.GetGuid(0);
+        var serverTime = reader.GetDateTime(1);
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -873,6 +882,8 @@ internal static class ConversationEvents
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var deviceConfirmations = await DeviceConfirmationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var pendingSteering = await RunSteeringStore.ReadPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var queuedTurns = await ConversationTurnQueueService.ReadAsync(connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -910,7 +921,10 @@ internal static class ConversationEvents
             Subagents: subagents,
             McpElicitations: elicitations.Count == 0 ? null : elicitations,
             DeviceConfirmations: deviceConfirmations.Count == 0 ? null : deviceConfirmations,
+            PendingSteering: pendingSteering,
+            QueuedTurns: queuedTurns.Count == 0 ? null : queuedTurns,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
+            ServerTime: serverTime,
             Coverage: coverage);
     }
 
@@ -973,8 +987,18 @@ internal static class ConversationEvents
         // Pending device calls waiting for the owner's confirmation (DeviceConfirmationService); omitted when none is pending.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         IReadOnlyList<DeviceConfirmationService.View>? DeviceConfirmations,
+        // Steering accepted for the active run and not yet delivered (RunSteeringStore.ReadPendingAsync); omitted when none waits.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        RunSteeringStore.PendingSteering? PendingSteering,
+        // Messages waiting for the active run to end, in the order they will be sent (ConversationTurnQueueService); omitted when none waits.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        IReadOnlyList<QueuedTurnView>? QueuedTurns,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
+        // The database clock when this state was read, the clock of every timestamp in it. Sent beside the state as
+        // the server-time event, never inside it: an unchanged state must stay byte-equal so it is not sent again.
+        [property: System.Text.Json.Serialization.JsonIgnore]
+        DateTime ServerTime,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         LiveCoverage? Coverage);
 
