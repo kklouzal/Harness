@@ -57,8 +57,8 @@ public sealed class ManualConversationCompactionServiceTests
             release.TrySetResult();
             var deadline = DateTime.UtcNow + Deadline;
             while (service.State(owner, conversation).Running && DateTime.UtcNow < deadline) await Task.Delay(10);
-            // Status and reason only: the measurement details stay with the compaction rows.
-            Assert.Equal(new ManualCompactionState(false, new("not_needed", "Usage is below the automatic maintenance threshold.")),
+            // Status, reason and the usage figures (a channel's /compact says them); the rest stays with the compaction rows.
+            Assert.Equal(new ManualCompactionState(false, new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: 12)),
                 service.State(owner, conversation));
             // Another account, or another conversation, sees nothing.
             Assert.Equal(new ManualCompactionState(false, null), service.State(Guid.NewGuid(), conversation));
