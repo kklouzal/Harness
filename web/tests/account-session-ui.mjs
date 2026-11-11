@@ -24,6 +24,8 @@ const agentOf = (account) => `${account.id.slice(0, 8)}-0000-4000-8000-000000000
 const conversationOf = (account) => `${account.id.slice(0, 8)}-0000-4000-8000-000000000002`
 const providerId = '33333333-3333-4333-8333-333333333333'
 const attachmentId = '55555555-5555-4555-8555-555555555555'
+const pushSubscriptionId = '12121212-1212-4121-8121-121212121212'
+const pushPublicKey = 'BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U'
 // Routes a User has no business calling (spec 7.1, 18), whichever view or controller would be the caller.
 const administrative = /^\/api\/(settings|https(?!\/ca-certificate)|goal-ledger|channel-|command-templates|rules|language-packs|web-search|mcp\/servers|admin\/)/
 
@@ -40,6 +42,8 @@ function createServer() {
     recoveryEmail: null,
     mail: { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null },
     mailTests: [],
+    // Web Push: unconfigured unless a check turns it on; `tests` counts test pushes asked of the fixture.
+    push: { available: false, tests: 0 },
     log: [],
     bootstrapHttps: null,
     pendingAntiforgeryFailure: false,
@@ -70,6 +74,7 @@ function createServer() {
         sessionContext: this.context,
         antiforgeryToken: this.token,
         emailRecovery: this.emailRecovery,
+        ...(account === null && this.setupRequired ? { setupRequired: true } : {}),
       }
     },
   }
@@ -182,7 +187,12 @@ async function handle(server, route, labels) {
   if (pathname === '/api/admin/providers') return reply({ providers: [], unavailableDefaultRoles: [] })
   if (pathname === '/api/health/live') return reply({ status: 'live' })
   if (pathname === '/api/health/ready') return reply({ status: 'ready', database: 'ready' })
-  if (pathname === '/api/push/configuration') return reply({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
+  if (pathname === '/api/push/configuration') return reply({ available: server.push.available, publicKey: server.push.available ? pushPublicKey : null, reminderSeconds: 900, secureContextRequired: true })
+  if (pathname === '/api/push/subscriptions' && method === 'POST') return reply({ id: pushSubscriptionId })
+  // The first test push is accepted; by the next, the push service has forgotten the subscription and the server removed it.
+  if (pathname === `/api/push/subscriptions/${pushSubscriptionId}/test`) return (server.push.tests += 1) === 1 ? empty()
+    : reply({ error: 'This browser’s notification subscription has expired. Enable desktop notifications again.', code: 'subscription_expired' }, 410)
+  if (pathname === `/api/push/subscriptions/${pushSubscriptionId}` && method === 'DELETE') return empty()
   if (pathname === '/api/notifications/state/v2') return reply(attentionPage(url))
   if (pathname === '/api/me') return reply({ id: server.account.id, username: server.account.username, displayName: server.account.displayName, role: server.account.role, recoveryEmailConfirmed: server.recoveryEmail !== null, recoveryEmail: server.recoveryEmail })
   if (pathname === '/api/account/profile') {
@@ -235,7 +245,8 @@ async function handle(server, route, labels) {
     server.managed = server.managed.map((row) => ({ ...row, state: pathname.endsWith('/disable') ? 'disabled' : 'active' }))
     return empty()
   }
-  if (pathname === '/api/admin/audit') return reply(server.audit ?? [])
+  // One page: nothing is older than what a first read returned.
+  if (pathname === '/api/admin/audit') return reply(url.searchParams.has('before') ? [] : server.audit ?? [])
   if (pathname === '/api/admin/mail-settings/test') {
     server.mailTests.push(request.postDataJSON().to)
     // The first test meets a server that refuses the sign-in; the next is accepted.
@@ -249,6 +260,10 @@ async function handle(server, route, labels) {
       server.mail = { configured: true, host: body.host, port: body.port, username: body.username, hasPassword: body.password !== null, fromAddress: body.fromAddress }
       return empty()
     }
+    if (method === 'DELETE') {
+      server.mail = { configured: false, host: null, port: null, username: null, hasPassword: false, fromAddress: null }
+      return empty()
+    }
     return reply(server.mail)
   }
   if (pathname === '/api/settings') return reply({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
@@ -259,6 +274,52 @@ async function handle(server, route, labels) {
 }
 
 const app = await webAppBuild('harness-account-session-'), { output } = app
+/**
+ * An init script standing in for the browser's push stack, as far as web/src/notifications.ts reads it: an active
+ * service-worker registration, a push manager whose subscription lasts across reloads, and a permission the first
+ * request grants. Headless Chromium has no push service, so the real one cannot subscribe.
+ */
+function pushStandIn() {
+  const stored = '__fixture-push-key'
+  const bytes = (text) => Uint8Array.from(atob(text), (character) => character.charCodeAt(0))
+  const subscription = (key) => ({
+    endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null,
+    options: { userVisibleOnly: true, applicationServerKey: bytes(key).buffer },
+    toJSON: () => ({ endpoint: 'https://push.fixture.invalid/endpoint-1', expirationTime: null, keys: { p256dh: 'fixture-p256dh', auth: 'fixture-auth' } }),
+    unsubscribe: async () => { localStorage.removeItem(stored); return true },
+  })
+  const registration = {
+    scope: `${location.origin}/`, installing: null, waiting: null,
+    active: { state: 'activated', scriptURL: `${location.origin}/service-worker.js` },
+    addEventListener() {}, removeEventListener() {},
+    update: async () => undefined, unregister: async () => true, getNotifications: async () => [],
+    pushManager: {
+      getSubscription: async () => { const key = localStorage.getItem(stored); return key ? subscription(key) : null },
+      subscribe: async ({ applicationServerKey }) => {
+        const key = btoa(String.fromCharCode(...new Uint8Array(applicationServerKey.buffer ?? applicationServerKey)))
+        localStorage.setItem(stored, key)
+        return subscription(key)
+      },
+    },
+  }
+  const container = {
+    controller: null, ready: Promise.resolve(registration),
+    register: async () => registration, getRegistration: async () => registration, getRegistrations: async () => [registration],
+    addEventListener() {}, removeEventListener() {},
+  }
+  Object.defineProperty(Navigator.prototype, 'serviceWorker', { configurable: true, get: () => container })
+  let permission = 'default'
+  Object.defineProperty(Notification, 'permission', { configurable: true, get: () => permission })
+  Notification.requestPermission = async () => { permission = 'granted'; return permission }
+}
+
+/** Keyboard focus settles on the control with this accessible text (its label, or its own text), never on <body>. */
+const focusOn = (page, name) => page.waitForFunction((text) => {
+  const element = document.activeElement
+  if (!element || element === document.body) return false
+  return [element.getAttribute('aria-label'), element.labels?.[0]?.textContent, element.textContent].some((value) => value?.trim().startsWith(text))
+}, name).catch(() => assert.fail(`Focus should be on “${name}”`))
+
 let browser, previewServer
 const server = createServer()
 const pageErrors = []
@@ -344,6 +405,13 @@ try {
     await first.getByRole('button', { name: 'Back to sign in' }).click()
     assert.equal(await first.getByLabel('Username').inputValue(), 'someone')
     server.emailRecovery = false
+    await first.reload()
+    // An instance nobody has bootstrapped says how the first Administrator is made, instead of a sign-in nobody can pass.
+    server.setupRequired = true
+    await first.reload()
+    await first.getByText('This Harness has no accounts yet.', { exact: false }).waitFor()
+    assert.equal(await first.getByText('Forgot your password?', { exact: false }).count(), 0)
+    server.setupRequired = false
     await first.reload()
     // Without mail there is no self-service way back, and the page says who can help instead of offering nothing.
     await first.getByText('Forgot your password? Ask the person who operates this Harness for a recovery link.').waitFor()
@@ -533,9 +601,11 @@ try {
     await row.getByLabel('Network allowlist').fill('0.0.0.0/0')
     await row.getByRole('button', { name: 'Save allowlist' }).click()
     await row.getByRole('alert').filter({ hasText: 'not 0.0.0.0/0' }).waitFor()
+    await focusOn(first, 'Save allowlist')
     await row.getByLabel('Network allowlist').fill('192.168.20.7/24\n')
     await row.getByRole('button', { name: 'Save allowlist' }).click()
     await row.getByText('Network allowlist saved.').waitFor()
+    await focusOn(first, 'Network allowlist')
     assert.deepEqual(JSON.parse(server.log.filter((entry) => entry.pathname.endsWith('/network-allowlist')).at(-1).body), { ranges: ['192.168.20.7/24'] })
     // The form then shows what the server stored, and has nothing left to save.
     await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.value === '192.168.20.0/24'))
@@ -555,6 +625,7 @@ try {
     await roots.fill('nas.lan')
     await row.getByRole('button', { name: 'Save remote roots' }).click()
     await row.getByRole('alert').filter({ hasText: 'Line 1: write server:/export/path' }).waitFor()
+    await focusOn(first, 'Remote roots')
     assert.equal(puts().length, 0, 'A malformed line is refused before any request')
     await roots.fill('shared.lan:/exports')
     await row.getByRole('button', { name: 'Save remote roots' }).click()
@@ -562,6 +633,7 @@ try {
     await roots.fill('NAS.lan:/exports/carol\n//files.lan/projects/carol')
     await row.getByRole('button', { name: 'Save remote roots' }).click()
     await row.getByText('Remote roots saved.').waitFor()
+    await focusOn(first, 'Remote roots')
     assert.deepEqual(JSON.parse(puts().at(-1).body), { roots: [
       { kind: 'nfs', server: 'NAS.lan', export: '/exports/carol' }, { kind: 'smb', server: 'files.lan', share: 'projects', subdirectory: 'carol' }] })
     assert.equal(await roots.inputValue(), 'nas.lan:/exports/carol\n//files.lan/projects/carol')
@@ -578,6 +650,8 @@ try {
     assert.equal(await first.getByRole('textbox', { name: 'Activation link for carol' }).inputValue(), 'https://harness.example/#/activate/second-capability')
     await first.waitForFunction(() => [...document.querySelectorAll('.accounts-row textarea')].some((area) => area.value === '10.0.0.0/8'))
     await first.getByRole('button', { name: 'I have sent it' }).click()
+    // The link panel is gone: focus goes to the row of the account it was for.
+    await focusOn(first, 'carol')
     await row.getByRole('button', { name: 'Revoke invitation for carol' }).click()
     await row.getByRole('button', { name: 'Confirm revoke invitation' }).click()
     assert.equal((await waitFor(() => sent('/invitation').filter((entry) => entry.method === 'DELETE').length)), 1)
@@ -610,6 +684,12 @@ try {
     await mail.getByRole('button', { name: 'Send test message' }).click()
     await mail.getByText('The mail server accepted a test message for alice@example.test.').waitFor()
     assert.deepEqual(server.mailTests, ['alice@example.test', 'alice@example.test'])
+    // Removing the settings takes the Remove button and the test form away: focus goes to the form's first field.
+    await mail.getByRole('button', { name: 'Remove' }).click()
+    await mail.getByRole('button', { name: 'Confirm remove' }).click()
+    await mail.getByText('Mail settings removed.').waitFor()
+    await focusOn(first, 'SMTP host')
+    assert.equal(await mail.getByLabel('Send a test message to').count(), 0)
     // An active account's row says whether its owner can recover alone.
     await active.getByText('No recovery email confirmed: a forgotten password needs the deployment operator.').waitFor()
     // And its summary says when it last signed in, or that the audit holds no sign-in.
@@ -678,6 +758,14 @@ try {
     // The filters narrow the list on the server: each choice rereads from the newest event with its query.
     const audit = first.locator('.accounts-audit')
     const queries = () => server.log.filter((entry) => entry.pathname === '/api/admin/audit').map((entry) => entry.search)
+    // A full page offers older events; the last page takes that button away, and focus goes to the list's summary.
+    server.audit = Array.from({ length: 100 }, (_, index) => ({ ...server.audit[0], id: 200 - index, targetUserId: null }))
+    await audit.locator('select').first().selectOption('account')
+    await audit.getByRole('button', { name: 'Show older events' }).focus()
+    await first.keyboard.press('Enter')
+    assert.equal(await waitFor(() => Number(queries().at(-1) === '?limit=100&before=101&area=account')), 1, queries().join(' '))
+    await audit.getByRole('button', { name: 'Show older events' }).waitFor({ state: 'detached' })
+    await focusOn(first, 'Audit')
     await audit.locator('select').first().selectOption('session')
     assert.equal(await waitFor(() => Number(queries().at(-1) === '?limit=100&area=session')), 1, queries().join(' '))
     await audit.locator('select').nth(1).selectOption({ label: 'alice' })
@@ -700,11 +788,46 @@ try {
     assert.equal(puts(), before + 1, 'The refused mutation is not replayed')
     await first.getByRole('button', { name: 'Save name' }).click()
     await first.getByText('Display name saved.').waitFor()
+    // Save name has nothing left to save and is disabled: focus goes to the form's field, not to the top of the page.
+    await focusOn(first, 'Display name')
     assert.equal(server.log.filter((entry) => entry.pathname === '/api/account/profile').at(-1).antiforgery, server.token)
     assert.equal(await first.locator('.status-list').getByText('Alice Renamed').count(), 1, 'The shell follows without a remount')
   })
 
+  await check('Account asks before another panel discards a typed display name, by keyboard, and asks nothing once it is saved or untouched', async () => {
+    const discard = first.locator('dialog[open]').filter({ hasText: 'Discard unsaved changes?' })
+    const sessions = first.getByRole('button', { name: /^Sessions/ })
+    // The name saved by the last check is not a change any more.
+    await sessions.click()
+    await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
+    assert.equal(await discard.count(), 0, 'A saved name is not asked about')
+    await first.getByRole('button', { name: /^Profile/ }).click()
+    await first.getByLabel('Display name').fill('Alice Draft')
+    await sessions.focus()
+    await first.keyboard.press('Enter')
+    await discard.waitFor()
+    await focusOn(first, 'Keep editing')
+    await first.keyboard.press('Escape')
+    await discard.waitFor({ state: 'detached' })
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Draft', 'Escape keeps the panel and what was typed')
+    await focusOn(first, 'Sessions')
+    await first.keyboard.press('Enter')
+    await discard.getByRole('button', { name: 'Discard', exact: true }).focus()
+    await first.keyboard.press('Enter')
+    await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
+    await focusOn(first, 'Sessions')
+    await first.getByRole('button', { name: /^Profile/ }).click()
+    assert.equal(await first.getByLabel('Display name').inputValue(), 'Alice Renamed')
+    await sessions.click()
+    await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
+    assert.equal(await discard.count(), 0, 'An untouched panel is not asked about')
+    await first.getByRole('button', { name: /^Profile/ }).click()
+  })
+
   await check('the Account page lists own sessions and shows no runtime panel before its route exists', async () => {
+    // Without email recovery the Profile panel says so, and who can help.
+    await first.getByRole('button', { name: /^Profile and security/ }).click()
+    await first.getByText('This Harness has no email recovery.', { exact: false }).waitFor()
     await first.getByRole('button', { name: /^Sessions/ }).click()
     await first.getByRole('heading', { name: 'Active sessions' }).waitFor()
     await first.getByText('This browser').waitFor()
@@ -731,6 +854,47 @@ try {
     assert.ok(requested.includes('/api/account/providers'))
     assert.deepEqual(requested.filter((path) => /authentication|refresh|\/models|\/status/.test(path)), [])
     await first.getByRole('button', { name: /^Sessions/ }).click()
+  })
+
+  await check('desktop notifications by keyboard: Enable offers a test push, an accepted test says so, an expired subscription returns the card to not enabled, and focus stays on a control', async () => {
+    server.push.available = true
+    const page = await tab(context, 'push')
+    await page.addInitScript(pushStandIn)
+    await page.goto(origin + '/#/account')
+    await page.getByRole('button', { name: /^Notifications/ }).click()
+    const card = page.getByRole('region', { name: 'Desktop notifications' })
+    const press = async (control, key = 'Enter') => { await control.focus(); await page.keyboard.press(key) }
+    for (const [width, height] of [[1400, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height })
+      server.push.tests = 0
+      await card.getByText('Optional browser notifications').waitFor()
+      assert.equal(await card.getByRole('button', { name: 'Send test notification' }).count(), 0, 'No test is offered before notifications are enabled')
+      await press(card.getByRole('button', { name: 'Enable desktop notifications' }))
+      await card.getByText('Enabled in this browser').waitFor()
+      // Enable is replaced by the two actions of an enabled browser: focus goes to the first.
+      await focusOn(page, 'Send test notification')
+      await page.keyboard.press('Enter')
+      await card.getByRole('status').filter({ hasText: 'A test notification was sent to this browser.' }).waitFor()
+      await focusOn(page, 'Send test notification')
+      // A preference saves at once, and the checkbox keeps focus across the save that disables it.
+      await press(card.getByLabel('A turn completes'), 'Space')
+      await card.getByText('Notification preferences saved.').waitFor()
+      await focusOn(page, 'A turn completes')
+      await press(card.getByRole('button', { name: 'Send test notification' }))
+      await card.getByRole('status').filter({ hasText: 'notification subscription has expired' }).waitFor()
+      await card.getByText('Optional browser notifications').waitFor()
+      assert.equal(await card.getByRole('button', { name: 'Send test notification' }).count(), 0, 'An expired subscription is no longer enabled')
+      await focusOn(page, 'Enable desktop notifications')
+    }
+    assert.deepEqual(server.log.filter((entry) => entry.pathname === `/api/push/subscriptions/${pushSubscriptionId}/test`).map((entry) => [entry.method, entry.status]), [['POST', 204], ['POST', 410], ['POST', 204], ['POST', 410]])
+    // Disable takes both actions away again.
+    await page.keyboard.press('Enter')
+    await card.getByText('Enabled in this browser').waitFor()
+    await press(card.getByRole('button', { name: 'Disable desktop notifications' }))
+    await card.getByText('Desktop notifications disabled for this browser.').waitFor()
+    await focusOn(page, 'Enable desktop notifications')
+    server.push.available = false
+    await page.close()
   })
 
   await check('a 401 tears the session down to Login with an explanation', async () => {
@@ -785,6 +949,8 @@ try {
     await link.getByLabel('Repeat it').fill('bob-long-enough-password-1')
     await link.getByRole('button', { name: 'Activate account' }).click()
     await link.getByText('Your password is set. Sign in with it. Your username is bob.').waitFor()
+    // The form is gone: keyboard focus is on what remains, not at the top of the page.
+    await focusOn(link, 'Continue to Harness')
     await link.getByRole('button', { name: 'Continue to Harness' }).click()
     await link.getByRole('heading', { name: 'Sign in' }).waitFor()
     assert.equal(await link.getByLabel('Username').inputValue(), 'bob')
