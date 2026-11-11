@@ -8,8 +8,9 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 
     /// <summary>
     /// One <c>GET v1/models</c> with the provider's credential. The OpenAI speech API has no health route and many
-    /// speech servers have no model list, so any HTTP answer counts as reachable except 401 and 403, which say the
-    /// credential is wrong. The model and, for speech, the voice are checked only by the first real request.
+    /// speech servers have no model list, so an HTTP answer counts as reachable (404 included) except 401 and 403, which
+    /// say the credential is wrong, and 5xx, which is a server responding with an error (what provider calls count as
+    /// down). The model and, for speech, the voice are checked only by the first real request.
     /// <see cref="ProviderHealthStatus.Detail"/> is fixed wording and the HTTP status only.
     /// </summary>
     internal async Task<ProviderHealthStatus> GetHealthAsync(ProviderConfig provider, CancellationToken cancellationToken)
@@ -26,7 +27,11 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
                 ? new(ProviderHealthState.Unavailable,
                     $"The server answered GET /v1/models with HTTP {(int)response.StatusCode}. It requires authentication: " +
                     $"check the provider's credential in {GenerationProviderFailures.Settings}.")
-                : new(ProviderHealthState.Reachable);
+                : (int)response.StatusCode >= 500
+                    ? new(ProviderHealthState.Unavailable,
+                        $"The server answered GET /v1/models with HTTP {(int)response.StatusCode}: it is responding with an error. " +
+                        "It may be starting or overloaded; check the server.")
+                    : new(ProviderHealthState.Reachable);
         }
         catch (ProviderCredentialUnavailableException unusable)
         {

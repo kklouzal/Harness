@@ -562,8 +562,8 @@ public sealed class OpenAiSpeechProviderAdapterTests
         var tts = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice");
         var token = TestContext.Current.CancellationToken;
 
-        // Many speech servers have no model list: 404, like any other answer, shows a server at this address.
-        foreach (var status in new[] { HttpStatusCode.OK, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed, HttpStatusCode.InternalServerError })
+        // Many speech servers have no model list: 404, like any other answer below 500, shows a working server at this address.
+        foreach (var status in new[] { HttpStatusCode.OK, HttpStatusCode.NotFound, HttpStatusCode.MethodNotAllowed })
         {
             var requests = new List<(HttpMethod Method, string Uri)>();
             var handler = new StubHandler(request =>
@@ -575,6 +575,12 @@ public sealed class OpenAiSpeechProviderAdapterTests
             Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Reachable), await TextToSpeech(handler).GetHealthAsync(tts, token));
             Assert.Equal([(HttpMethod.Get, "https://speech.invalid/root/v1/models"), (HttpMethod.Get, "https://speech.invalid/root/v1/models")], requests);
         }
+
+        // A 5xx is a server responding with an error, not a reachable service: unavailable, with the status as the reason.
+        foreach (var status in new[] { HttpStatusCode.InternalServerError, HttpStatusCode.BadGateway, HttpStatusCode.ServiceUnavailable })
+            Assert.Equal(new ProviderHealthStatus(ProviderHealthState.Unavailable,
+                    $"The server answered GET /v1/models with HTTP {(int)status}: it is responding with an error. It may be starting or overloaded; check the server."),
+                await SpeechToText(new StubHandler(_ => Task.FromResult(Json(status, "sensitive body")))).GetHealthAsync(stt, token));
 
         foreach (var status in new[] { HttpStatusCode.Unauthorized, HttpStatusCode.Forbidden })
         {
