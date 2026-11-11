@@ -96,6 +96,11 @@ internal sealed class RunSteeringService(
             restartOnly = reader.GetBoolean(4);
         }
 
+        // A queue that was held when this run began joins it here (under the run's row lock), so the request finds
+        // the queued message it names instead of adding a second copy of it as steering.
+        if (runStatus is "queued" or "running" && !restartOnly)
+            await ConversationTurnQueueService.AdoptWaitingAsync(connection, transaction, conversationId, runId, cancellationToken);
+
         const string replaySql = """
             SELECT content, disposition, delivery_status, promoted_run_id, cardinality(attachment_ids)
             FROM run_steering_requests
@@ -121,8 +126,8 @@ internal sealed class RunSteeringService(
                     return new(RunSteeringRequestStatus.QueuedWithFiles, conversationId);
             }
         }
-        // A waiting queued message (found under the run lock, so its run is active) is accepted like a new request,
-        // by changing its row instead of inserting one.
+        // A waiting queued message (found under the run lock) is accepted like a new request, by changing its row
+        // instead of inserting one. On an ended run (its queue is held) it stays as it is: the run is terminal below.
         var queued = replayDisposition == "queued";
         if (queued) replayDisposition = null;
 

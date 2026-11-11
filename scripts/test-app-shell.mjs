@@ -110,10 +110,11 @@ const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: age
 // the pages of a section as one server is shared by tabs and devices: every change is published to all of them.
 function queueFixture(conversationId, activeRun) {
   const pages = new Set()
-  const fixture = { entries: [], runs: [], messages: [], posts: [], files: new Map() }
+  const fixture = { entries: [], runs: [], messages: [], posts: [], files: new Map(), hold: null }
   fixture.snapshot = () => snapshot(conversationId, {
     runs: [...runs[conversationId].filter((listed) => !fixture.runs.some((changed) => changed.id === listed.id)), ...fixture.runs],
-    messages: [...messages[conversationId], ...fixture.messages], ...(fixture.entries.length ? { queuedTurns: fixture.entries } : {}) })
+    messages: [...messages[conversationId], ...fixture.messages], ...(fixture.entries.length ? { queuedTurns: fixture.entries } : {}),
+    ...(fixture.entries.length && fixture.hold ? { queueHold: fixture.hold } : {}) })
   fixture.publish = () => Promise.all([...pages].map((page) => page.evaluate(({ id, data }) => window.__emit(id, 'conversation-state', data),
     { id: conversationId, data: fixture.snapshot() })))
   // The run ends with no client involved: the first message becomes the next turn, the others wait behind it.
@@ -126,6 +127,13 @@ function queueFixture(conversationId, activeRun) {
     fixture.entries = waiting.map((entry) => ({ ...entry, runId: next.id }))
     await fixture.publish()
     return next
+  }
+  // The working run ends and the queue is held (`hold`: 'question' or 'stopped'), or (null) that run works again.
+  fixture.setHold = async (hold) => {
+    fixture.hold = hold
+    fixture.runs = fixture.runs.map((listed, index) => index < fixture.runs.length - 1 ? listed
+      : hold ? { ...listed, status: 'succeeded', completedAt: stamp(90) } : { ...listed, status: 'running', completedAt: null })
+    await fixture.publish()
   }
   fixture.attach = (page, state) => {
     pages.add(page)
@@ -3503,6 +3511,42 @@ try {
       await second.page.getByText('That queued message is no longer waiting: it was already sent, steered or deleted.').first().waitFor()
       await second.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
       assert.deepEqual(mutations(second).at(-1), `DELETE queue/${stale}`)
+      assert.deepEqual([...first.state.errors, ...second.state.errors], [])
+    })
+
+    await check('a queue held for the agent\'s question says it waits for the answer, and one left behind a stopped run says what sends it', async () => {
+      await server.publish()
+      await first.page.waitForFunction(() => document.querySelectorAll('.queued-turn-list li').length === 0)
+      await first.page.locator('#message').fill('Written before the question')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(second).filter({ hasText: '1. Written before the question' }).waitFor()
+      const turns = first.requested(/\/turns$/).length + second.requested(/\/turns$/).length
+      // The run ends with a question: the server keeps the queue, and both tabs say why nothing is sent.
+      await server.setHold('question')
+      for (const tab of [first, second]) {
+        await tab.page.locator('.queue-explanation').filter({ hasText: 'Queued messages wait for your answer' }).waitFor()
+        assert.match(await tab.page.locator('.queue-explanation').textContent(), /Answer or dismiss the question, and they are sent in order, each as its own turn\.$/)
+        assert.deepEqual(await rowTexts(tab), ['1. Written before the question'])
+        // Nothing is working, so there is nothing to steer; the entry can still be edited or deleted.
+        assert.equal(await tab.page.locator('.queue-steer').count(), 0)
+        assert.equal(await tab.page.getByRole('button', { name: 'Edit queued turn 1' }).count(), 1)
+        assert.equal(await tab.page.getByRole('button', { name: 'Delete queued turn 1' }).count(), 1)
+      }
+      // A message typed now joins the held queue (the button still says Queue): it is not a turn that would remove the question.
+      await first.page.locator('#message').fill('Also before the answer')
+      await first.page.getByRole('button', { name: 'Queue', exact: true }).click()
+      await rows(second).filter({ hasText: '2. Also before the answer' }).waitFor()
+      assert.equal(first.requested(/\/turns$/).length + second.requested(/\/turns$/).length, turns)
+      // Held behind a run that was stopped (a refused deletion): the next message is sent, and the queue follows it.
+      await server.setHold('stopped')
+      for (const tab of [first, second]) {
+        await tab.page.locator('.queue-explanation').filter({ hasText: 'the work before them was stopped' }).waitFor()
+        assert.match(await tab.page.locator('.queue-explanation').textContent(), /sent in order after the next message you send/)
+        await tab.page.getByRole('button', { name: 'Send', exact: true }).waitFor()
+      }
+      server.entries = []
+      await server.setHold(null)
+      for (const tab of [first, second]) await tab.page.getByRole('button', { name: 'Queue', exact: true }).waitFor()
       assert.deepEqual([...first.state.errors, ...second.state.errors], [])
     })
 

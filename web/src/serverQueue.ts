@@ -4,7 +4,9 @@ import type { QueuedTurn } from './composerQueue.ts'
 // The conversation's message queue lives on the server (POST /api/conversations/{id}/queue): a message sent while a
 // run is active waits there and becomes a turn of its own when that run ends, whether or not any tab is open. The
 // conversation's live state lists the waiting messages (`queuedTurns`), so every tab and device shows the same queue
-// and can edit or delete an entry. What a tab still holds itself is only what the server has not accepted yet (an
+// and can edit or delete an entry. While the conversation waits for the person, the queue is held (`queueHold`): with
+// a question open nothing is sent until it is answered or dismissed, and what a stopped run left behind (a deletion
+// that was then refused) goes on after the next message. What a tab still holds itself is only what the server has not accepted yet (an
 // upload in flight, a failed request, an answer bound to a question, a context choice): composerQueue.ts.
 
 /** A message waiting on the server, as the live state and the queue routes give it. */
@@ -12,14 +14,17 @@ export type ServerQueuedTurn = {
   id: string
   /** The sender's request ID: a replay of the same request resolves to this entry, or to the turn it became. */
   requestId: string
-  /** The run it waits behind. */
+  /** The run it waits behind, or (held) the ended run it waited behind. */
   runId: string
   content: string
   attachments: Attachment[]
   createdAt: string
 }
 
-/** POST /queue: the message waits behind the active run, or (none was active, or it already was sent) is a turn. */
+/** Why the queue is not being sent although no run is working (`queueHold` of the live state). */
+export type QueueHold = 'question' | 'stopped'
+
+/** POST /queue: the message waits behind the active run (or in a held queue), or (none was active, or it already was sent) is a turn. */
 export type QueueResponse =
   | { disposition: 'queued'; entry: ServerQueuedTurn }
   | { disposition: 'turn'; turn: { message: Message; run: Run } | unknown }
@@ -90,3 +95,10 @@ export const QUEUE_ENTRY_GONE = 'That queued message is no longer waiting: it wa
 /** Shown with the queue while a run is active: what Queue does, and how Steer differs. */
 export const QUEUE_EXPLANATION = 'Queued messages are sent one at a time, each as its own turn, when this work has finished, even if this page is closed.'
 export const STEER_EXPLANATION = 'Steer puts the first one into the running work now instead.'
+
+/** Shown with a held queue: why nothing is being sent, and what sends it. */
+export function queueHoldExplanation(hold: QueueHold): string {
+  return hold === 'question'
+    ? 'Queued messages wait for your answer: they were sent before the agent asked its question, so they do not answer it. Answer or dismiss the question, and they are sent in order, each as its own turn.'
+    : 'Queued messages are waiting: the work before them was stopped. They are sent in order after the next message you send; delete the ones you no longer want.'
+}

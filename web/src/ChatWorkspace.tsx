@@ -186,7 +186,7 @@ import {
 import { TurnTimer } from './TurnTimer.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
-import { QUEUE_ENTRY_GONE, composeQueueList, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { QUEUE_ENTRY_GONE, composeQueueList, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type QueueHold, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
@@ -211,7 +211,7 @@ import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
-const EMPTY_SERVER_QUEUE: { conversationId: string | null; entries: ServerQueuedTurn[] } = { conversationId: null, entries: [] }
+const EMPTY_SERVER_QUEUE: { conversationId: string | null; entries: ServerQueuedTurn[]; hold: QueueHold | null } = { conversationId: null, entries: [], hold: null }
 const EMPTY_SERVER_QUEUE_BUSY: ReadonlyMap<string, string> = new Map()
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
@@ -669,6 +669,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     : EMPTY_QUEUED_TURNS
   const serverQueuedTurns = selectedConversationId !== null && serverQueue.conversationId === selectedConversationId
     ? serverQueue.entries : EMPTY_SERVER_QUEUE.entries
+  // Why the server is not sending them although nothing is working (an open question, or a run stopped before them).
+  const queueHold = serverQueuedTurns.length > 0 && !activeRun ? serverQueue.hold : null
   const editingServerEntryId = editingQueuedTurn?.conversationId === selectedConversationId
     ? editingQueuedTurn.original.serverEntryId ?? null : null
   // The composer's list: the server's entries, then this tab's.
@@ -829,7 +831,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Answered here a moment ago: the pending-question list is refreshed after the notification round trip, and until
   // then would offer the same card for a second answer, which the server refuses as stale.
   const [answeredQuestionIds, setAnsweredQuestionIds] = useState<ReadonlySet<string>>(() => new Set())
-  const activeQuestionId = queuedTurns.length === 0 && latestQuestionExecutionId !== null
+  // Messages this tab still holds would be sent before an answer given now; the server's queue held for the question
+  // waits for exactly that answer.
+  const queueAwaitsAnswer = queuedTurns.length === 0 || (queueHold === 'question' && localQueuedTurns.length === 0)
+  const activeQuestionId = queueAwaitsAnswer && latestQuestionExecutionId !== null
     && !answeredQuestionIds.has(latestQuestionExecutionId) ? latestQuestionExecutionId : null
   const terminalMessageIds = useMemo(
     () => questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages),
@@ -926,7 +931,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationDeletionLabel = selectedConversation ? `Delete conversation ${selectedConversation.title}` : undefined
   // Read when arming: the local unsent work changes with every keystroke, and the rail must not.
   const conversationDeletionMessage = useStableCallback(() => selectedConversation
-    ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${conversationQueueDeletionNote(serverQueuedTurns.length)}${
+    ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${conversationQueueDeletionNote(serverQueuedTurns.length, Boolean(activeRun))}${
         selectedConversationUnsentWork?.conversationCount
           ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
           : ''
@@ -1271,8 +1276,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
-      setServerQueue((current) => current.conversationId === conversationId && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
-        ? current : { conversationId, entries: snapshot.queuedTurns ?? [] })
+      setServerQueue((current) => current.conversationId === conversationId && current.hold === (snapshot.queueHold ?? null)
+        && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
+        ? current : { conversationId, entries: snapshot.queuedTurns ?? [], hold: snapshot.queueHold ?? null })
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -2537,7 +2543,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function answerQuestion(executionId: string, content: string) {
     const conversationId = selectedConversationId
-    if (!conversationId || executionId !== activeQuestionId || queuedTurns.length > 0)
+    if (!conversationId || executionId !== activeQuestionId || !queueAwaitsAnswer)
       return false
     enqueueTurn(conversationId, content, [], executionId)
     return true
@@ -2760,6 +2766,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   useEffect(() => dispatchQueuedHead({
     selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns: localQueuedTurns,
     pendingCompaction: Boolean(pendingCompaction) || manualCompacting,
+    queueHeldForQuestion: queueHold === 'question',
     onQueued: applyServerQueuedTurn,
     onQuestionAnswered: (questionId) => {
       setAnsweredQuestionIds((current) => new Set(current).add(questionId))
@@ -2768,17 +2775,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
     setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
     setToolCallStarts, setProviderProgress, setChannelError,
-  }), [activeRun, latestRun, loadingMessages, conversationObserved, localQueuedTurns, runs, selectedConversationId, Boolean(pendingCompaction) || manualCompacting])
+  }), [activeRun, latestRun, loadingMessages, conversationObserved, localQueuedTurns, runs, selectedConversationId, Boolean(pendingCompaction) || manualCompacting, queueHold])
 
   /** An entry the server accepted or changed, shown until the next live state lists it. */
   function applyServerQueuedTurn(conversationId: string, entry: ServerQueuedTurn) {
     setServerQueue((current) => current.conversationId === conversationId
-      ? { conversationId, entries: withServerEntry(current.entries, entry) } : current)
+      ? { ...current, entries: withServerEntry(current.entries, entry) } : current)
   }
 
   const dropServerQueuedTurn = (conversationId: string, matches: (entry: ServerQueuedTurn) => boolean) =>
     setServerQueue((current) => current.conversationId === conversationId && current.entries.some(matches)
-      ? { conversationId, entries: current.entries.filter((entry) => !matches(entry)) } : current)
+      ? { ...current, entries: current.entries.filter((entry) => !matches(entry)) } : current)
 
   const setServerQueuedTurnBusy = (entryId: string, label: string | null) => setServerQueueBusy((current) => {
     const next = new Map(current)
@@ -3967,6 +3974,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           pendingCompaction={Boolean(pendingCompaction)}
           postMessage={stablePostMessage}
           queuedTurns={queuedTurns}
+          queueHold={queueHold}
           removeStagedAttachment={stableRemoveStagedAttachment}
           resumeRuns={resumeRuns}
           retryFailedQueuedTurn={stableRetryFailedQueuedTurn}

@@ -367,6 +367,8 @@ type ValidConversationState = {
   pendingSteering?: import('./appTypes.ts').PendingSteering
   /** Absent when no message waits in the conversation's queue. */
   queuedTurns?: import('./serverQueue.ts').ServerQueuedTurn[]
+  /** Present while that queue is held with no run working. */
+  queueHold?: import('./serverQueue.ts').QueueHold
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -811,7 +813,8 @@ export function isConversationState(
       ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations)) ||
       ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations)) ||
       ('pendingSteering' in value && !isPendingSteering(value.pendingSteering)) ||
-      ('queuedTurns' in value && !isServerQueue(value.queuedTurns))) return false
+      ('queuedTurns' in value && !isServerQueue(value.queuedTurns)) ||
+      ('queueHold' in value && (!('queuedTurns' in value) || (value.queueHold !== 'question' && value.queueHold !== 'stopped')))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))
