@@ -741,6 +741,36 @@ public sealed class ActiveMemoryPostgreSqlTests
         Task<System.Text.Json.JsonElement> ViewAsync() =>
             System.Net.Http.Json.HttpClientJsonExtensions.GetFromJsonAsync<System.Text.Json.JsonElement>(client, $"/api/agents/{scene.Agent}/active-memory");
         Assert.Equal(System.Text.Json.JsonValueKind.String, (await ViewAsync()).GetProperty("calibrationRequestedAt").ValueKind);
+        // One request at a time: a second one is answered with what is waiting, and the first keeps its time.
+        async Task<string?> CodeAsync(HttpResponseMessage response) =>
+            (await System.Net.Http.Json.HttpContentJsonExtensions.ReadFromJsonAsync<System.Text.Json.JsonElement>(response.Content)).GetProperty("code").GetString();
+        var requestedAt = await Scalar<DateTime>(scene.Cs, "SELECT active_memory_calibration_requested_at FROM agents WHERE id=@agent", ("agent", scene.Agent));
+        using (var again = await client.PostAsync($"/api/agents/{scene.Agent}/active-memory/calibrate", null))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, again.StatusCode);
+            Assert.Equal("calibration_requested", await CodeAsync(again));
+        }
+        Assert.Equal(requestedAt, await Scalar<DateTime>(scene.Cs, "SELECT active_memory_calibration_requested_at FROM agents WHERE id=@agent", ("agent", scene.Agent)));
+        // Withdrawn: nothing waits, a pass that had already listed the agent as requested starts nothing, and there is
+        // nothing more to withdraw.
+        using (var withdrawn = await client.DeleteAsync($"/api/agents/{scene.Agent}/active-memory/calibrate"))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.OK, withdrawn.StatusCode);
+            Assert.Equal(System.Text.Json.JsonValueKind.Null, (await System.Net.Http.Json.HttpContentJsonExtensions
+                .ReadFromJsonAsync<System.Text.Json.JsonElement>(withdrawn.Content)).GetProperty("calibrationRequestedAt").ValueKind);
+        }
+        Assert.False(await RequestedAsync());
+        Assert.Equal("running", await worker.CalibrateAsync(scene.Owner, scene.Agent, CancellationToken.None, requested: true));
+        Assert.Equal(0L, await RunsAsync());
+        using (var nothing = await client.DeleteAsync($"/api/agents/{scene.Agent}/active-memory/calibrate"))
+        {
+            Assert.Equal(System.Net.HttpStatusCode.Conflict, nothing.StatusCode);
+            Assert.Equal("no_calibration_request", await CodeAsync(nothing));
+        }
+        using (var other = await client.DeleteAsync($"/api/agents/{Guid.NewGuid()}/active-memory/calibrate"))
+            Assert.Equal(System.Net.HttpStatusCode.NotFound, other.StatusCode);
+        using (var renewed = await client.PostAsync($"/api/agents/{scene.Agent}/active-memory/calibrate", null))
+            Assert.Equal(System.Net.HttpStatusCode.Accepted, renewed.StatusCode);
         Assert.False(await Worker(scene.Services.Embedding, scene.Services.Reranker).RunDueAsync(CancellationToken.None));
         var view = await ViewAsync();
         Assert.Equal(System.Text.Json.JsonValueKind.Null, view.GetProperty("calibrationRequestedAt").ValueKind);
@@ -756,6 +786,11 @@ public sealed class ActiveMemoryPostgreSqlTests
         using var busy = await client.PostAsync($"/api/agents/{scene.Agent}/active-memory/calibrate", null);
         Assert.Equal(System.Net.HttpStatusCode.Conflict, busy.StatusCode);
         Assert.False(await RequestedAsync());
+        Assert.Equal("calibration_running", await CodeAsync(busy));
+        // A run in progress is not a request: there is nothing to withdraw.
+        using var started = await client.DeleteAsync($"/api/agents/{scene.Agent}/active-memory/calibrate");
+        Assert.Equal(System.Net.HttpStatusCode.Conflict, started.StatusCode);
+        Assert.Equal("calibration_running", await CodeAsync(started));
     }
 
     // ---- helpers ----

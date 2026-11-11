@@ -3382,6 +3382,37 @@ try {
 
   sections.add(async () => {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await page.goto(origin)
+    await page.getByRole('button', { name: /^Navigation: Chat/ }).waitFor()
+    await check('phone: Escape on the discard question, asked from a rail entry that the pane change hides, does not leave focus on the page body', async () => {
+      await page.getByRole('button', { name: /^Navigation: Chat/ }).click()
+      await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+      const frame = page.locator('.workspace-frame[data-view="settings"]')
+      await frame.waitFor()
+      const showRail = async () => {
+        if (await frame.getAttribute('data-pane') !== 'rail') await frame.locator(':scope > .workspace-pane-switch button').click()
+        await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="settings"]')?.getAttribute('data-pane') === 'rail')
+      }
+      await showRail()
+      // Add provider is a rail control: its press shows the form in the content pane.
+      await frame.getByRole('button', { name: /Add provider/ }).first().click()
+      await page.locator('#provider-name').fill('Unsaved on a phone')
+      await showRail()
+      await page.locator('.settings-navigation').getByRole('button', { name: /^Runtime/ }).click()
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.waitFor()
+      await page.keyboard.press('Escape')
+      await discard.waitFor({ state: 'detached' })
+      // The entry that asked is hidden with its pane: focus is on the pane switch, where it goes after any other rail choice.
+      await page.waitForFunction(() => document.activeElement?.closest('.workspace-frame[data-view="settings"] > .workspace-pane-switch') != null, null, { timeout: 5_000 })
+      assert.equal(await page.locator('#provider-name').inputValue(), 'Unsaved on a phone')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  })
+
+  sections.add(async () => {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
     // Presses the pane switch in the same frame the Cron view first shows it: sooner than any person, and than any
     // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
     await page.addInitScript(() => {

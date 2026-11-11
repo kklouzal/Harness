@@ -1007,6 +1007,24 @@ public sealed class McpPerAccountPostgreSqlTests
         Assert.Equal(fixture.Authorization.Issuer, signedIn.GetProperty("oauth").GetProperty("issuer").GetString());
         Assert.Equal(2, (await ServerViewAsync(adminClient, id)).GetProperty("accountCredentials").GetProperty("count").GetInt32());
 
+        // A re-sign-in Alice starts and takes back: the waiting sign-in ends, its link is dead, and the sign-in she has
+        // stays hers and in use (only Sign out removes it). With nothing waiting there is nothing to cancel.
+        var abandoned = await StartAsync(aliceClient, id);
+        Assert.NotEqual(JsonValueKind.Null, (await OwnAsync(aliceClient, id)).GetProperty("oauth").GetProperty("pendingFlow").ValueKind);
+        var kept = (await JsonAsync(await aliceClient.PostAsync($"{Credentials}/{id}/oauth/cancel", null, Token), HttpStatusCode.OK)).GetProperty("server");
+        McpWireContract.AccountServer(kept);
+        Assert.Equal(JsonValueKind.Null, kept.GetProperty("oauth").GetProperty("pendingFlow").ValueKind);
+        Assert.True(kept.GetProperty("oauth").GetProperty("signedIn").GetBoolean());
+        Assert.Equal(aliceTokens.AccessToken, (await store.ReadOAuthAsync(id, alice.Id, Token))!.Credential.Tokens!.AccessToken);
+        using (var late = await aliceClient.GetAsync("/api/mcp/oauth/callback" + abandoned.Query, Token))
+            Assert.Equal(HttpStatusCode.Conflict, late.StatusCode);
+        Assert.Equal(aliceTokens.AccessToken, (await store.ReadOAuthAsync(id, alice.Id, Token))!.Credential.Tokens!.AccessToken);
+        Assert.Equal("no_pending_sign_in", (await JsonAsync(await aliceClient.PostAsync($"{Credentials}/{id}/oauth/cancel", null, Token),
+            HttpStatusCode.Conflict)).GetProperty("code").GetString());
+        // The shared route is not this server's.
+        Assert.Equal("per_account", (await JsonAsync(await adminClient.PostAsync($"/api/mcp/servers/{id}/oauth/cancel", null, Token),
+            HttpStatusCode.Conflict)).GetProperty("code").GetString());
+
         // Each account's calls carry its own access token; an account that has not signed in sends nothing.
         Received(fixture.Server);
         Assert.False((await connections.CallAsync(config, alice.Id, "echo", Echo, null, null, Token)).IsError);

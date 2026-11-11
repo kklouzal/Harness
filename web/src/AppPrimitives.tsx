@@ -262,7 +262,16 @@ export function WorkspaceFrame({
     cancelSettling()
     setPane('content')
     // The activated rail control is about to be hidden; keep focus in the shown pane.
-    window.requestAnimationFrame(() => back.current?.focus())
+    window.requestAnimationFrame(() => {
+      back.current?.focus()
+      // The press also opened a modal dialog (a discard question, a confirmation): the page behind it takes no focus
+      // now, and on closing the dialog hands focus back to the rail control, which is hidden and cannot take it. Once
+      // the dialog has closed with focus nowhere, it comes here, as after any other rail choice.
+      const dialog = document.activeElement === back.current ? null : document.querySelector<HTMLDialogElement>('dialog[open]')
+      dialog?.addEventListener('close', () => window.requestAnimationFrame(() => {
+        if (document.activeElement === null || document.activeElement === document.body) back.current?.focus()
+      }), { once: true })
+    })
   }
   return (
     <section

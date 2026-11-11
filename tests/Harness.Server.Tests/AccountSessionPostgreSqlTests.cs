@@ -891,10 +891,22 @@ public sealed partial class AccountSessionPostgreSqlTests
 
             using var browser = fixture.Factory.NewBrowser();
             await browser.StateAsync();
+            // The page a link opens asks first: a replaced, malformed or used link is said to be invalid before any password is typed.
+            async Task<bool> ValidAsync(string capability)
+            {
+                using var checkedLink = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate/check", new { capability });
+                Assert.Equal(HttpStatusCode.OK, checkedLink.StatusCode);
+                return (await checkedLink.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("valid").GetBoolean();
+            }
+            Assert.False(await ValidAsync(issued.Capability));
+            Assert.False(await ValidAsync("not-a-link"));
+            Assert.True(await ValidAsync(again.Capability));
+            Assert.True(await ValidAsync(again.Capability)); // Asking uses nothing up.
             using (var stale = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued.Capability, password = Password }))
                 Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
             using (var activated = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = again.Capability, password = Password }))
                 Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
+            Assert.False(await ValidAsync(again.Capability));
             using var signedIn = await fixture.LoggedInAsync(username);
             using var me = await signedIn.SendAsync(HttpMethod.Get, "/api/me");
             var view = await me.Content.ReadFromJsonAsync<JsonElement>();

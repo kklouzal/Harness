@@ -228,7 +228,9 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
  * Inspect reads its work since its last merge, Merge applies it to this conversation's branch as one commit (refused,
  * with nothing changed, on conflicts: the agent resolves those with git_sync), Delete removes the branch.
  */
-function ParkedBranches({ conversationId, parkedBranches, refreshState }: CodingInspectorProps) {
+function ParkedBranches({ conversationId, parkedBranches, refreshState, mode }: CodingInspectorProps) {
+  const planId = useId()
+  const plan = mode === 'plan'
   const headingId = useId()
   const [inspected, setInspected] = useState<string | null>(null)
   const [confirm, setConfirm] = useState<{ kind: 'merge' | 'delete'; branch: ParkedBranch } | null>(null)
@@ -269,6 +271,7 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState }: Coding
     <h3 id={headingId}>Parked subagent branches</h3>
     <p className="muted">These isolated subagents retired before their work was merged into this conversation. Their branches are kept
       until you merge or delete them.</p>
+    {plan && <p className="muted" id={planId}>Plan mode changes no files: switch to Build to merge one.</p>}
     {outcome && <p className={outcome.error ? 'error' : 'coding-notice compact'} role={outcome.error ? 'alert' : 'status'}>{outcome.text}
       {outcome.conflicts.length > 0 && <> Conflicting files: {outcome.conflicts.join(', ')}.</>}</p>}
     <ul className="parked-branch-list">
@@ -284,7 +287,8 @@ function ParkedBranches({ conversationId, parkedBranches, refreshState }: Coding
           <button aria-expanded={inspected === branch.conversationId} className="secondary-button" type="button"
             onClick={() => setInspected(current => current === branch.conversationId ? null : branch.conversationId)}>
             {inspected === branch.conversationId ? 'Hide changes' : 'Inspect'}</button>
-          <button className="secondary-button" disabled={busy} onClick={() => setConfirm({ kind: 'merge', branch })} type="button">Merge…</button>
+          <button aria-describedby={plan ? planId : undefined} className="secondary-button" disabled={busy || plan}
+            onClick={() => setConfirm({ kind: 'merge', branch })} type="button">Merge…</button>
           <button className="secondary-button danger" disabled={busy} onClick={() => setConfirm({ kind: 'delete', branch })} type="button">Delete…</button>
         </div>
         {inspected === branch.conversationId && <div className="parked-branch-diff">

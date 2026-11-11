@@ -246,8 +246,9 @@ internal static class SubagentWorktrees
 
     // ---- Expiry reminders ----
 
+    // ParentPlan: the parent is in Plan mode (its own, or that of a coding conversation above it), where git_sync is refused.
     private sealed record ReminderCandidate(Guid Member, string Handle, Guid Parent, string Branch, Unmerged Work, DateTime Activity,
-        DateTime NextMark);
+        DateTime NextMark, bool ParentPlan);
 
     /// <summary>
     /// Sends the due expiry reminders of one owner (plan section 6) and returns the time until the next one (null: none).
@@ -255,7 +256,8 @@ internal static class SubagentWorktrees
     /// of the retirement setting after their last activity; every member of the same parent whose next mark falls within
     /// 1/12 of the setting of a due one shares its reminder. The reminder wakes an idle parent, reaches a running one at its
     /// next boundary, and is held while the parent waits in team wait (ConversationWakeStore.AutonomousWakeSql: the report or
-    /// timeout that ends the wait delivers it with them).
+    /// timeout that ends the wait delivers it with them). No reminder is sent while the parent is in Plan mode, where it
+    /// cannot merge; the latest mark passed meanwhile is sent when it is back in Build mode.
     /// </summary>
     internal static async Task<(bool Sent, TimeSpan? Next)> RemindDueAsync(string connectionString, Guid owner, CancellationToken token)
     {
@@ -286,7 +288,11 @@ internal static class SubagentWorktrees
             await SubagentStore.LockTeamAsync(connection, transaction, family.Key.Team, token);
             var (locked, at) = await CandidatesAsync(connection, transaction, owner, family.Key.Parent, retirement, token, lockRows: true);
             var members = locked.Select(item => item.Candidate).ToList();
-            var included = members.Any(candidate => candidate.NextMark <= at)
+            // A parent in Plan mode cannot merge (git_sync is refused there): a reminder would wake it, up to three times
+            // per member, for nothing it can do. The marks are held; the latest one passed is sent once it is in Build
+            // mode again, and at retirement the branch is parked for the user as always.
+            var held = members.Any(candidate => candidate.ParentPlan);
+            var included = !held && members.Any(candidate => candidate.NextMark <= at)
                 ? members.Where(candidate => candidate.NextMark <= at + window).ToList() : [];
             if (included.Count > 0)
             {
@@ -317,6 +323,8 @@ internal static class SubagentWorktrees
             foreach (var candidate in members)
             {
                 var next = included.Contains(candidate) ? NextMark(candidate.Activity, candidate.NextMark, retirement, at) : candidate.NextMark;
+                // A held mark is looked at again after a while (a mode switch does not signal this worker), not on every pass.
+                if (held && next is { } passed && passed <= at) next = at + SubagentStore.DeferredRetirementInterval;
                 if (next is { } due && (soonest is null || due < soonest)) soonest = due;
             }
         }
@@ -333,7 +341,10 @@ internal static class SubagentWorktrees
         var now = DateTime.UtcNow;
         await using var command = new NpgsqlCommand($"""
             SELECT m.id,m.handle,m.parent_conversation_id,b.branch_name,b.unmerged::text,{SubagentStore.LastActivitySql("m")},b.reminded_at,
-                clock_timestamp(),m.team_conversation_id
+                clock_timestamp(),m.team_conversation_id,
+                EXISTS (WITH RECURSIVE {CodingStore.ParentChainSql("m.parent_conversation_id")}
+                    SELECT 1 FROM parent_chain JOIN coding_conversations plan_mode ON plan_mode.conversation_id=parent_chain.conversation_id
+                    WHERE plan_mode.mode='plan')
             FROM team_members m JOIN project_branches b ON b.conversation_id=m.conversation_id AND b.owner_user_id=m.owner_user_id
             WHERE m.owner_user_id=@owner AND (@parent::uuid IS NULL OR m.parent_conversation_id=@parent)
               AND m.isolation='worktree' AND m.retire_requested_at IS NULL AND {SubagentStore.RetirableSql("m")}
@@ -351,7 +362,7 @@ internal static class SubagentWorktrees
             DateTime? reminded = reader.IsDBNull(6) ? null : reader.GetDateTime(6);
             if (NextMark(activity, reminded, retirement, now) is { } next)
                 candidates.Add((new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetString(3),
-                    Unmerged.Parse(reader.GetString(4))!, activity, next), reader.GetGuid(8)));
+                    Unmerged.Parse(reader.GetString(4))!, activity, next, reader.GetBoolean(9)), reader.GetGuid(8)));
         }
         return (candidates, now);
     }

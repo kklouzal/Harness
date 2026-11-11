@@ -492,6 +492,9 @@ internal sealed class SubagentStore(
         return self;
     }
 
+    // team send to a member while the budget is used up (per recipient, in not_sent).
+    internal const string BudgetNotSent = "the team's token budget for this turn is used up: it cannot run before the main conversation's next turn";
+
     internal static string BudgetExhausted(long used, long budget) =>
         $"The team's token budget for this turn is used up ({Compact(used)} of {Compact(budget)} tokens).";
 
@@ -942,6 +945,15 @@ internal sealed class SubagentStore(
         var to = arguments.Handles!;
         var recipients = new List<Recipient>();
         var skipped = new Dictionary<string, string>();
+        // With the team's token budget used up no member runs again this turn: a message to one would start an activation
+        // only for the sweep to cancel it and report that to the sender's parent (one more parent activation). Said here
+        // instead. A member's message to its parent still goes (the budget does not stop the root).
+        bool overBudget;
+        await using (var budget = new NpgsqlCommand($"SELECT {OverBudgetSql("@team")}", connection, transaction))
+        {
+            budget.Parameters.AddWithValue("team", self.Team);
+            overBudget = await budget.ExecuteScalarAsync(token) is true;
+        }
         if (to is [SubagentTools.ParentAddress])
         {
             if (self.Member is null)
@@ -983,7 +995,9 @@ internal sealed class SubagentStore(
                         // A broadcast reaches active children only, so it never silently resumes (and bills) finished ones.
                         if (broadcast && !reader.GetBoolean(4)) continue;
                         if (reader.GetBoolean(3)) { skipped[handle] = "retired"; continue; }
-                        switch (reader.IsDBNull(6) ? null : reader.GetString(6))
+                        var relation = reader.IsDBNull(6) ? null : reader.GetString(6);
+                        if (overBudget && relation is "child" or "sibling") { skipped[handle] = BudgetNotSent; continue; }
+                        switch (relation)
                         {
                             case "child":
                                 recipients.Add(new(handle, reader.GetGuid(1), sender.Id, reader.GetGuid(2), null, reader.GetBoolean(5),
@@ -1009,7 +1023,9 @@ internal sealed class SubagentStore(
             if (reachesParent is { } parentHandle)
                 recipients.Add(await ParentRecipientAsync(connection, transaction, self, parentHandle, token));
             if (broadcast && recipients.Count == 0)
-                throw new InvalidOperationException("No child is active; name finished children by handle to resume them.");
+                throw new InvalidOperationException(skipped.Count > 0
+                    ? "The team's token budget for this turn is used up: no subagent runs again before the main conversation's next turn. Nothing was sent."
+                    : "No child is active; name finished children by handle to resume them.");
         }
         if (recipients.Count > 0)
             await InsertMessageAsync(connection, transaction, sender, self.Team, "message", null, null, arguments.Message!,

@@ -528,7 +528,7 @@ internal sealed partial class CodingService
 
     /// <summary>
     /// The user's merge of a parked branch into its conversation (Coding inspector): refused while the conversation works
-    /// (checked and claimed under its row lock, as a rewind) or has uncommitted changes; a conflicting merge is undone and
+    /// (checked and claimed under its row lock, as a rewind), in Plan mode, or with uncommitted changes; a conflicting merge is undone and
     /// refused (the agent resolves conflicts with git_sync). A clean merge is one commit on the conversation's branch.
     /// </summary>
     internal async Task<CodingParkedMerge> MergeParkedAsync(Guid ownerUserId, Guid conversationId, Guid memberConversationId,
@@ -536,15 +536,9 @@ internal sealed partial class CodingService
     {
         var member = await RequireParkedAsync(ownerUserId, conversationId, memberConversationId, cancellationToken);
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        Guid claim;
-        await using (var ownerDb = await Store.BeginAsync(ownerUserId, cancellationToken))
-        {
-            await CodingStore.LockIdleConversationAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId,
-                "merge a parked branch", cancellationToken);
-            RequireSettled(conversationId, "merge a parked branch");
-            claim = await CodingStore.ClaimGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, cancellationToken);
-            await ownerDb.CommitAsync(cancellationToken);
-        }
+        // Claimed as the user's sync and milestone are: an idle, settled conversation in Build mode (Plan mode changes no
+        // files or history, for the user's own commits as for the agent's).
+        var claim = await ClaimIdleBuildConversationAsync(ownerUserId, conversationId, "merge a parked branch", cancellationToken);
         try
         {
             using var lease = await gates.EnterAsync(conversationId, cancellationToken);

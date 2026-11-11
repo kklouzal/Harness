@@ -137,6 +137,15 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
     return () => { current = false }
   }, [agentId, attempt])
 
+  // Requesting disables Calibrate now and withdrawing removes Withdraw request: focus goes to the other one, which is then usable.
+  const calibrationToolbar = useRef<HTMLDivElement>(null)
+  const calibration = (method: 'POST' | 'DELETE', done: string) => {
+    // Not rememberFocus: inside the agent's form it would choose the form's first field.
+    void mutate('/calibrate', { method }, done).finally(() => requestAnimationFrame(() => setTimeout(() => {
+      if (document.activeElement === null || document.activeElement === document.body)
+        calibrationToolbar.current?.querySelector<HTMLElement>('button:enabled')?.focus()
+    }, 0)))
+  }
   /** One write at a time; its response is the whole view again. */
   async function mutate(path: string, init: RequestInit, done: string, optimistic?: ActiveMemoryView) {
     if (busyRef.current || !view) return
@@ -239,9 +248,12 @@ export function AgentActiveMemory({ agentId, agentName }: { agentId: string; age
       <h4>Calibrations</h4>
       <small>Once a week Harness samples this agent’s recent messages, has the compaction model judge the matches, and refits the thresholds so notes stay precise. Nothing leaves this server.</small>
       {nextCalibration && <p className="muted" role={inProgress ? 'status' : undefined}>{nextCalibration}</p>}
-      {view.calibrationRequestedAt !== undefined && <div className={workspaceClasses.toolbar}>
+      {view.calibrationRequestedAt !== undefined && <div className={workspaceClasses.toolbar} ref={calibrationToolbar}>
         <button aria-describedby={`${id}-calibrate-help`} disabled={busy || !canRequestCalibration(view)} type="button"
-          onClick={() => void mutate('/calibrate', { method: 'POST' }, 'Calibration requested.')}>Calibrate now</button>
+          onClick={() => calibration('POST', 'Calibration requested.')}>Calibrate now</button>
+        {/* A request that has not started can be taken back; a run in progress finishes by itself. */}
+        {view.calibrationRequestedAt && view.calibrations[0]?.status !== 'running' && <button className="secondary-button" disabled={busy} type="button"
+          onClick={() => calibration('DELETE', 'Calibration request withdrawn.')}>Withdraw request</button>}
         <small id={`${id}-calibrate-help`}>{view.profile === null
           ? 'Needs an embedding provider.'
           : 'Runs the weekly calibration now, also before active memory is switched on: about 500 short calls to the compaction model, when it is idle.'}</small>

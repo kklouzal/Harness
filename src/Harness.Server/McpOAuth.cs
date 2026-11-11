@@ -365,6 +365,25 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     }
 
     /// <summary>
+    /// Ends the sign-in waiting for the browser (the shared one, or with <paramref name="owner"/> that account's own) and
+    /// waits until it has ended, so the next view shows none. The stored credential and the session opened with it are
+    /// not touched: a cancelled sign-in connection ends without changing either (McpConnectionManager.SignInAsync). False
+    /// when no sign-in was waiting.
+    /// </summary>
+    internal async Task<bool> CancelPendingAsync(Guid serverId, Guid? owner, CancellationToken token)
+    {
+        var waiting = flows.Values.Where(flow => flow.ServerId == serverId && flow.Owner == owner && !flow.Settled).ToArray();
+        foreach (var flow in waiting) flow.Cancel();
+        foreach (var flow in waiting)
+        {
+            // Its outcome (cancelled, as a rule) belongs to the sign-in's own observer.
+            try { await flow.Completion.WaitAsync(TimeSpan.FromSeconds(10), token); }
+            catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested) { }
+        }
+        return waiting.Length > 0;
+    }
+
+    /// <summary>
     /// Whether this session started a sign-in with the state (used or not): what lets a User's browser finish its own,
     /// and be told plainly when its link was already used.
     /// </summary>

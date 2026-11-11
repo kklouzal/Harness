@@ -64,12 +64,17 @@ export const CodingBar = memo(function CodingBar({
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const issuesId = useId()
+  const syncHintId = useId()
   const git = state?.git ?? null
   const violations = git?.invariantViolations ?? []
   // While the share is offline the git view's error is that refusal, which the offline notice explains.
   const gitError = offline ? null : state?.gitError ?? null
   const readError = offline ? null : stateError
   const issueCount = violations.length + snapshot.diagnostics.length + (gitError ? 1 : 0) + (readError ? 1 : 0)
+  // A disabled button's title reaches neither a touch screen nor the keyboard: in Plan mode, which lasts (a running turn
+  // ends by itself and has its own line below; an offline share its notice), the reason is also a line of the bar.
+  const syncShown = Boolean(git && git.behind > 0 && snapshot.worktreeState !== 'removed')
+  const syncHint = syncShown && !offline && !runActive ? syncBlocked : null
   const pending = modeSwitch.status === 'pending'
   const modeLabel = mode.mode === 'plan' ? 'Plan' : 'Build'
   return (
@@ -93,7 +98,8 @@ export const CodingBar = memo(function CodingBar({
           value={mode.mode}
         />
         {/* The server rebases an idle, clean branch itself; conflicts change nothing and are handed to the agent (git_sync resolves them in a turn). */}
-        {git && git.behind > 0 && snapshot.worktreeState !== 'removed' && <button aria-haspopup="dialog" className="ghost-button sync-request"
+        {git && syncShown && <button aria-haspopup="dialog" className="ghost-button sync-request"
+          aria-describedby={syncHint ? syncHintId : undefined}
           disabled={syncBlocked !== null || syncBusy} onClick={() => setSyncOpen(true)} type="button"
           title={syncBlocked ?? `Rebases this conversation's commits onto the latest ${snapshot.base}.`}>
           <Icon name="refresh" /><span>{syncBusy ? 'Syncing…' : `Sync with ${snapshot.base}`}</span>
@@ -115,6 +121,7 @@ export const CodingBar = memo(function CodingBar({
         </div>
       </div>
       {runActive && <p className="coding-bar-hint">Plan and Build switch after the current turn finishes.</p>}
+      {syncHint && <p className="coding-bar-hint" id={syncHintId}>{syncHint}</p>}
       {offline && <StorageOfflineNotice check={checkStorage} storage={storage} />}
       <StorageAnnouncement storage={storage} />
       {issuesOpen && issueCount > 0 && <div className="coding-issues" id={issuesId}>

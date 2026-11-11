@@ -389,7 +389,7 @@ internal sealed class McpException(string code, string message, Exception? cause
         "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
             or "inherited_selection" or "server_off" or "resources_unsupported" or "completions_unsupported"
             or "not_oauth" or "not_static" or "per_account" or "oauth_unavailable" or "sign_in_stale" or "sign_in_expired" or "sign_in_denied"
-            or "elicitation_closed" or "server_disabled" => 409,
+            or "elicitation_closed" or "server_disabled" or "no_pending_sign_in" => 409,
         "attachment_limit" => 413,
         "credential_storage_unavailable" => 503,
         "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" or "request_failed"
