@@ -3,6 +3,7 @@ import { ApiError, api as defaultApi, jsonRequest, mergeOrdered } from './appApi
 import {
   decodeAcceptedTurn,
   decodeConversationRuns,
+  decodeQueueResponse,
   decodeRunsProviderMetrics,
   retainToolCallStartsForRun,
   type LiveToolCallStart,
@@ -21,6 +22,7 @@ import {
 import { createTurnRequest } from './composerSession.ts'
 import type { ProviderProgress } from './providerTelemetry.ts'
 import { reconcileRuns } from './runStatus.ts'
+import { queueableTurn, type ServerQueuedTurn } from './serverQueue.ts'
 
 /** The chat owner's observation and state seams used by local turn dispatch. */
 export type QueuedTurnDispatchEnvironment = {
@@ -32,6 +34,8 @@ export type QueuedTurnDispatchEnvironment = {
   queuedTurns: QueuedTurn[]
   /** A compaction of the conversation is pending: admission refuses turns until it ends. */
   pendingCompaction?: boolean
+  /** The server queue accepted a message behind the active run: it is listed from the server from now on. */
+  onQueued?: (conversationId: string, entry: ServerQueuedTurn) => void
   /** An answer to this question was admitted: its card must not offer Submit again while attention state catches up. */
   onQuestionAnswered?: (questionExecutionId: string) => void
   /** Conversations with a dispatch in flight, including conflict recovery. */
@@ -88,6 +92,11 @@ export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversa
  * time. The per-conversation guard stays held through asynchronous conflict
  * recovery, so a re-run of this check during that interval cannot send twice.
  * Run on each change of the selected conversation's queue or run observation.
+ *
+ * A plain message goes to the server queue at once (POST /queue): with a run active the server keeps it and sends
+ * it when that run ends; with none it is admitted as a turn there and then. A message bound to a question or to a
+ * chosen context is a turn (POST /turns) and waits here for the run to end. Either request carries the turn's id as
+ * its request ID, so a repeated one resolves to the entry or turn the first one made.
  */
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
   const {
@@ -113,19 +122,25 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       (item) => transitionQueuedTurn(item, 'dispatching')),
   }))
 
+  const queueable = queueableTurn(turn)
   void api<unknown>(
-    `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
+    `/api/conversations/${encodeURIComponent(conversationId)}/${queueable ? 'queue' : 'turns'}`,
     jsonRequest(createTurnRequest(turn)),
   ).then((value) => {
+    const queued = queueable ? decodeQueueResponse(value) : null
     setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
     }))
     if (turn.answerToQuestionId) environment.onQuestionAnswered?.(turn.answerToQuestionId)
-    if (selectedConversationIdRef.current === conversationId) applyAcceptedTurn(environment, conversationId, value)
+    if (queued?.disposition === 'queued') environment.onQueued?.(conversationId, queued.entry)
+    else if (selectedConversationIdRef.current === conversationId)
+      applyAcceptedTurn(environment, conversationId, queued ? queued.turn : value)
   }).catch((reason: unknown) => {
+    // queue_unavailable: the work that is running is not the ordinary conversation's (a scheduled occurrence), so the
+    // server cannot hold the message behind it; it waits here for that run's end, as every message did before.
     const conflict = reason instanceof ApiError && reason.status === 409
-      && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')
+      && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending' || reason.code === 'queue_unavailable')
     if (conflict) {
       const wakePending = reason.code === 'conversation_wake_pending'
       const conflictedRunId = latestRun?.id ?? null

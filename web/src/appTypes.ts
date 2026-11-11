@@ -674,6 +674,8 @@ export type ConversationState = {
   maintenanceFailures?: MaintenanceFailure[]
   /** Steering accepted for the active run and not yet delivered; absent when none waits. */
   pendingSteering?: PendingSteering
+  /** Messages waiting in the conversation's server-side queue, in the order they will be sent; absent when none waits. */
+  queuedTurns?: import('./serverQueue.ts').ServerQueuedTurn[]
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null

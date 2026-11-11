@@ -53,13 +53,19 @@ test('queued turns append and dispatch strictly FIFO', () => {
   assert.deepEqual(removeDispatchedHead(queue, 'first').map((turn) => turn.id), ['second'])
 })
 
-test('active run prevents premature dispatch', () => {
-  const queue = [queued('first')]
-  assert.equal(dispatchableHead(queue, {
+test('during a run a plain message goes to the server queue at once; a bound one waits for the run to end', () => {
+  const observation = {
     activeRun: true,
-    runs: [{ id: 'run-active', status: 'running' }],
-    latestRun: { id: 'run-active', status: 'running' },
-  }), null)
+    runs: [{ id: 'run-active', status: 'running' as const }],
+    latestRun: { id: 'run-active', status: 'running' as const },
+  }
+  assert.equal(dispatchableHead([queued('first'), queued('second')], observation)?.id, 'first')
+  // An answer to a question and a turn that continues a chosen context are turns, never queue entries.
+  assert.equal(dispatchableHead([{ ...queued('answer'), answerToQuestionId: 'question-1' }, queued('second')], observation), null)
+  assert.equal(dispatchableHead([{ ...queued('resume'), resumeRunId: 'run-old' }], observation), null)
+  // One the server could not hold (queue_unavailable, a wake with priority) waits for the run it was told to wait for.
+  assert.equal(dispatchableHead([{ ...queued('first', 'waiting-for-terminal'), retryAfterRunId: 'run-active' }], observation), null)
+  assert.equal(dispatchableHead([queued('failed', 'failed'), queued('second')], observation), null)
 })
 
 test('an in-place queue edit holds its FIFO position until the edit is saved', () => {

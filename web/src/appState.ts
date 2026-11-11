@@ -365,6 +365,8 @@ type ValidConversationState = {
   coverage?: import('./appTypes.ts').ConversationLiveCoverage
   /** Absent when no steering waits on the active run (and from a server that does not list it). */
   pendingSteering?: import('./appTypes.ts').PendingSteering
+  /** Absent when no message waits in the conversation's queue. */
+  queuedTurns?: import('./serverQueue.ts').ServerQueuedTurn[]
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -762,6 +764,37 @@ const isPendingSteering = (value: unknown): value is import('./appTypes.ts').Pen
     // 200 characters as the database counts them: up to 400 UTF-16 units.
     typeof request.preview === 'string' && request.preview.length <= 400 && isTimestamp(request.acceptedAt))
 
+/** One message of the server's queue (ConversationTurnQueueService): text as a turn's, at most six staged files. */
+const isServerQueuedTurn = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn => isRecord(value) &&
+  isId(value.id) && isId(value.requestId) && isId(value.runId) && typeof value.content === 'string' &&
+  value.content.length > 0 && value.content.length <= COMPOSER_MAX_LENGTH && isTimestamp(value.createdAt) &&
+  Array.isArray(value.attachments) && value.attachments.length <= 6 && value.attachments.every(isAttachment)
+
+/** `queuedTurns` of the live state: 1 to 20 entries, each once. */
+const isServerQueue = (value: unknown): value is import('./serverQueue.ts').ServerQueuedTurn[] => Array.isArray(value) &&
+  value.length >= 1 && value.length <= 20 && value.every(isServerQueuedTurn) &&
+  new Set(value.map((entry) => entry.id)).size === value.length
+
+/** A queue route's entry (PUT /queue/{id}). */
+export function decodeServerQueuedTurn(value: unknown): import('./serverQueue.ts').ServerQueuedTurn {
+  if (!isServerQueuedTurn(value)) throw new Error('The queue accepted the change, but returned an invalid entry. Reload to see it.')
+  return value
+}
+
+/** POST /queue: the message waits (`queued`) or is a turn (`turn`, decoded by decodeAcceptedTurn). */
+export function decodeQueueResponse(value: unknown): import('./serverQueue.ts').QueueResponse {
+  if (isRecord(value) && value.disposition === 'queued' && isServerQueuedTurn(value.entry))
+    return { disposition: 'queued', entry: value.entry }
+  if (isRecord(value) && value.disposition === 'turn' && isRecord(value.turn))
+    return { disposition: 'turn', turn: value.turn }
+  throw new Error('The server returned an invalid result for this message. Retry sends the same request again; it is never sent twice.')
+}
+
+/** DELETE /queue/{id}: the staged files the entry held. */
+export function decodeQueueDeletion(value: unknown): string[] {
+  return isRecord(value) && Array.isArray(value.attachmentIds) && value.attachmentIds.every(isId) ? value.attachmentIds : []
+}
+
 export function isConversationState(
   value: unknown,
   conversationId: string,
@@ -777,7 +810,8 @@ export function isConversationState(
       ('subagents' in value && !isSubagentList(value.subagents, conversationId)) ||
       ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations)) ||
       ('deviceConfirmations' in value && !isDeviceConfirmationList(value.deviceConfirmations)) ||
-      ('pendingSteering' in value && !isPendingSteering(value.pendingSteering))) return false
+      ('pendingSteering' in value && !isPendingSteering(value.pendingSteering)) ||
+      ('queuedTurns' in value && !isServerQueue(value.queuedTurns))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))
