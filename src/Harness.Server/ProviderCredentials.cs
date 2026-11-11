@@ -174,7 +174,12 @@ internal sealed class ProviderCredentialRequestException(int status, string? cod
 }
 
 /// <summary>A credential that exists but cannot be used now; the message names the reason and the fix, never a value.</summary>
-internal sealed class ProviderCredentialUnavailableException(string message) : HttpRequestException(message);
+internal sealed class ProviderCredentialUnavailableException(string message, string? statusDetail = null) : HttpRequestException(message)
+{
+    /// <summary>The wording for a provider status answer, which any account that may use the provider reads: fixed text,
+    /// never the server's file paths or operating-system messages (those stay in <see cref="Exception.Message"/>).</summary>
+    internal string StatusDetail { get; } = statusDetail ?? message;
+}
 
 /// <summary>A credential and the one origin (scheme, host, port) it may be sent to: its provider's current base URL.</summary>
 internal sealed record ProviderCredentialBinding(ProviderCredential Credential, Uri Origin)
@@ -265,15 +270,21 @@ internal sealed class ProviderCredentialStore(IConfiguration configuration, Cred
         return new(Decrypt(providerId, kind, ciphertext), origin);
     }
 
+    internal const string CredentialKeyUnavailableStatus =
+        "The provider's credential cannot be used: the server's credential key is unavailable. An Administrator can find the cause in docs/configuration.md.";
+
     private ProviderCredential Decrypt(Guid providerId, string kind, byte[] ciphertext)
     {
         byte[] plaintext;
         try { plaintext = protector.Unprotect(ciphertext, AssociatedData(providerId, kind), ProviderCredential.MaxPlaintextBytes); }
         catch (CredentialProtectionException failure)
         {
+            if (failure.Failure == CredentialProtectionFailure.Unavailable)
+                throw new ProviderCredentialUnavailableException(
+                    $"The provider's credential cannot be used. {failure.Message.TrimEnd('.')}. See docs/configuration.md.",
+                    CredentialKeyUnavailableStatus);
             throw new ProviderCredentialUnavailableException(failure.Failure switch
             {
-                CredentialProtectionFailure.Unavailable => $"The provider's credential cannot be used. {failure.Message.TrimEnd('.')}. See docs/configuration.md.",
                 CredentialProtectionFailure.KeyChanged => "The provider's credential was encrypted with a different credential key. An Administrator can enter it again in Settings → Providers.",
                 _ => "The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers."
             });

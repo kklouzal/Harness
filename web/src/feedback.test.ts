@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { formatDateTime } from './dateTime.ts'
 import {
   admitScreenshots, decodeFeedbackDetail, decodeFeedbackPage, emptyFeedbackDraft, feedbackContext, feedbackDraftHasContent, feedbackForm,
   feedbackPaths, MAX_SCREENSHOT_BYTES, MAX_SCREENSHOTS, PNG_HEADER_BYTES, pngHeaderProblem, validateFeedbackDraft, type FeedbackDraft,
@@ -148,7 +149,7 @@ test('stored diagnostic details read with the labels the dialog showed, in its o
   const value = Object.fromEntries(rows)
   assert.equal(value['Window'], '1440 × 900 at 2× pixel ratio')
   assert.equal(value['Page'], '#/settings')
-  assert.equal(value['Time'], new Date('2026-11-08T12:00:00.000Z').toLocaleString())
+  assert.equal(value['Time'], formatDateTime('2026-11-08T12:00:00.000Z'))
   assert.equal(value['later'], '{"a":1}')
   // Without the window, the pixel ratio keeps its own row instead of vanishing.
   assert.deepEqual(feedbackContextRows({ devicePixelRatio: 1.5 }), [['devicePixelRatio', '1.5']])

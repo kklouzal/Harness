@@ -54,11 +54,16 @@ internal static class CompanionOwnerEndpoints
             while (await reader.ReadAsync(cancellationToken)) items.Add(read(reader));
             return (count, items);
         }
-        // A conversation a binding or a cron job owns takes its node from that binding or job, which the other lists show.
+        // A conversation a binding or a cron job owns takes its node from that binding or job, which the other lists show,
+        // and a coding conversation runs on Harness: an earlier choice left on such a conversation decides nothing
+        // (harness_node_selection reads those before conversations.default_node_id).
         const string webConversations = """
             FROM conversations c
             WHERE c.owner_user_id=@owner AND c.default_node_id=@device
               AND NOT EXISTS (SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id AND j.owner_user_id=@owner)
+              AND NOT EXISTS (SELECT 1 FROM channel_bindings b WHERE b.conversation_id=c.id AND b.owner_user_id=@owner)
+              AND NOT EXISTS (SELECT 1 FROM channel_binding_subconversations sc WHERE sc.conversation_id=c.id AND sc.owner_user_id=@owner)
+              AND NOT EXISTS (SELECT 1 FROM coding_conversations cc WHERE cc.conversation_id=c.id)
             """;
         var conversations = await ReadAsync($"SELECT count(*) {webConversations}",
             $"SELECT c.id, c.agent_id, c.title {webConversations} ORDER BY lower(c.title), c.id LIMIT @limit",

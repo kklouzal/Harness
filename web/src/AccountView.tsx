@@ -9,7 +9,7 @@ import { PASSWORD_HINT, passwordLengthProblem } from './AuthScreens.tsx'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import type { StorageGovernanceStatus } from './appTypes.ts'
 import {
-  ConfirmButton, CountBadge, FormStatus, formatLocalDateTime, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
+  ConfirmButton, CountBadge, FormStatus, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail,
   WorkspaceSurfaceHeader, type FormStatusValue,
 } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -18,6 +18,7 @@ import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { rememberFocus } from './focusRestore.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const accountPanels = [
   { id: 'profile', label: 'Profile and security', detail: 'Name, password and recovery' },
@@ -264,13 +265,13 @@ function SessionsPanel() {
       <thead><tr><th scope="col">Session</th><th scope="col">Started</th><th scope="col">Last active</th><th scope="col">Ends by</th><th scope="col"><span className="visually-hidden">Actions</span></th></tr></thead>
       <tbody>{sessions.map((session) => <tr key={session.id}>
         <td data-label="Session"><span title={session.clientLabel ?? undefined}>{sessionClientName(session.clientLabel) ?? 'Browser session'}</span>{session.current && <span className="status-chip reachable"> This browser</span>}</td>
-        <td data-label="Started">{formatLocalDateTime(session.createdAt)}</td>
-        <td data-label="Last active">{formatLocalDateTime(session.lastInteractiveAt)}</td>
-        <td data-label="Ends by">{formatLocalDateTime(session.absoluteExpiresAt)}</td>
+        <td data-label="Started">{formatDateTime(session.createdAt)}</td>
+        <td data-label="Last active">{formatDateTime(session.lastInteractiveAt)}</td>
+        <td data-label="Ends by">{formatDateTime(session.absoluteExpiresAt)}</td>
         <td data-label="Actions" className="devices-actions">
           {session.current
             ? <button disabled={busy} onClick={() => void act(() => controller.signOut(), 'You could not be signed out.')} type="button">Sign out</button>
-            : <ConfirmButton className="danger-button" confirmLabel="Confirm sign out" disabled={busy} label={`Sign out the session from ${formatLocalDateTime(session.createdAt)}`} message="Sign this session out? That browser is signed out at its next request."
+            : <ConfirmButton className="danger-button" confirmLabel="Confirm sign out" disabled={busy} label={`Sign out the session from ${formatDateTime(session.createdAt)}`} message="Sign this session out? That browser is signed out at its next request."
               onConfirm={() => void act(() => api<void>(accountPaths.session(session.id), { method: 'DELETE' }), 'That session could not be signed out.')}>Sign out</ConfirmButton>}
         </td>
       </tr>)}</tbody>

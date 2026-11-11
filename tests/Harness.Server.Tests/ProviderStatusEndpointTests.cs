@@ -464,6 +464,15 @@ public sealed class ProviderStatusEndpointTests
                 TestContext.Current.CancellationToken);
         Assert.Equal("The provider's credential could not be decrypted. An Administrator can enter it again in Settings → Providers. Nothing was sent to the server.", unusable.Detail);
 
+        // A key file that cannot be read: the status, which any account that may use the provider reads, names no server path.
+        var keyless = await new ProviderStatusProbe(new StubHttpClientFactory(new StubHandler(_ =>
+                throw new ProviderCredentialUnavailableException(
+                    "The provider's credential cannot be used. the key file (Credentials:KeyPath) could not be read: Access to the path '/etc/harness/key' is denied. See docs/configuration.md.",
+                    ProviderCredentialStore.CredentialKeyUnavailableStatus))))
+            .GetStatusAsync(new ProviderConfig(Guid.NewGuid(), null, "Test", ProviderTypes.LlamaCpp, new Uri("http://provider.invalid/"), "m", TimeSpan.FromSeconds(30), true, 0),
+                TestContext.Current.CancellationToken);
+        Assert.Equal($"{ProviderCredentialStore.CredentialKeyUnavailableStatus} Nothing was sent to the server.", keyless.Detail);
+
         var healthy = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") });
         await using var reachable = new ProviderFactory(healthy);
         using var reachableClient = reachable.CreateClient();

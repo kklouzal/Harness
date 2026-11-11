@@ -390,7 +390,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             var result = await redeem;
             Assert.False(result.Succeeded);
             Assert.Equal("capability_invalid", Assert.Single(result.Errors).Code);
-            Assert.Equal(AccountStates.Pending, (await store.GetAsync(issued.UserId, CancellationToken.None))!.State);
+            Assert.Equal(AccountStates.Pending, await ScalarAsync(fixture.ConnectionString, "SELECT state FROM users WHERE id=@id", issued.UserId));
         }
 
         // Reset tokens come only from self-service recovery. Without saved mail or a verified address that route is absent, so a token

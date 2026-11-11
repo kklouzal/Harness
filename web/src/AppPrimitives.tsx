@@ -614,9 +614,6 @@ export function FormStatus({ status }: { status: FormStatusValue | null }) {
   return status.failed ? <p className="error" role="alert">{status.text}</p> : <p className="workspace-success" role="status">{status.text}</p>
 }
 
-/** A server timestamp in the reader's locale and time zone. */
-export const formatLocalDateTime = (value: string): string => formatDateTime(value)
-
 export function CountBadge({ count, label }: { count: number; label: string }) {
   return (
     <span className="count-badge">

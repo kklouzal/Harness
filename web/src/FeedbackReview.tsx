@@ -4,7 +4,7 @@
 // reread every few seconds.
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
-import { FormStatus, formatLocalDateTime, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
+import { FormStatus, WorkspaceSurfaceHeader, type FormStatusValue } from './AppPrimitives.tsx'
 import {
   decodeFeedbackDetail, feedbackCategoryLabel, feedbackPaths, MAX_ADMIN_NOTE, MAX_DECLINE_REASON, MAX_DIRECTION, MAX_REVIEW_MESSAGE,
   reviewStateLabel, type FeedbackDetail,
@@ -13,6 +13,7 @@ import { decodeReview, isWebLink, sourceLabel, VERDICT_LABELS, type CuratorAnaly
 import { FeedbackDetailBody } from './FeedbackContent.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
 const REVIEW_POLL_MS = 5_000
 
@@ -67,7 +68,7 @@ function ThreadMessage({ message, frozen, current, onOpen }: { message: ReviewMe
     <header>
       <strong>{MESSAGE_TITLES[message.kind]}</strong>
       {message.author && !curator && <span> · {message.author.displayName ?? 'a deleted account'}</span>}
-      <span> · {formatLocalDateTime(message.createdAt)}</span>
+      <span> · {formatDateTime(message.createdAt)}</span>
       {curator && message.model && <small> · {message.provider} ({message.model}), {message.steps ?? 0} steps</small>}
       {frozen && <span className="status-chip">Agreed analysis</span>}
     </header>
@@ -181,7 +182,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
   const title = detail ? `${feedbackCategoryLabel(detail.summary.category)} from ${detail.summary.submitter?.displayName ?? 'an account'}` : 'Feedback'
   return <section aria-labelledby="feedback-review-title" className={`${workspaceClasses.surface} feedback-review`} ref={panel} tabIndex={-1}>
     <WorkspaceSurfaceHeader title={title} titleId="feedback-review-title"
-      description={detail && state ? `Sent ${formatLocalDateTime(detail.summary.createdAt)} · ${reviewStateLabel(state)}` : undefined}
+      description={detail && state ? `Sent ${formatDateTime(detail.summary.createdAt)} · ${reviewStateLabel(state)}` : undefined}
       actions={<button onClick={onClose} type="button">Close</button>} />
     {error && <p className="error" role="alert">{error}</p>}
     {!detail && !error && <p className="muted">Loading…</p>}
@@ -243,7 +244,7 @@ export function FeedbackReviewPanel({ id, configured, notConfiguredReason, onCha
       }}>
         <label htmlFor={ids.note}>Note for Administrators</label>
         <textarea id={ids.note} maxLength={MAX_ADMIN_NOTE} onChange={(event) => setNote(event.target.value)} rows={2} value={note ?? ''} />
-        {detail.stateChangedBy && detail.stateChangedAt && <small>Last state change by {detail.stateChangedBy}, {formatLocalDateTime(detail.stateChangedAt)}.</small>}
+        {detail.stateChangedBy && detail.stateChangedAt && <small>Last state change by {detail.stateChangedBy}, {formatDateTime(detail.stateChangedAt)}.</small>}
         <button disabled={busy || (note ?? '') === (detail.adminNote ?? '')} type="submit">Save note</button>
       </form>
     </>}

@@ -25,6 +25,10 @@ test('request text is trimmed and bounded in Unicode scalars, as the server coun
   assert.deepEqual(validateMemoryEdit('😀'.repeat(MEMORY_EDIT_MAX_LENGTH)), { content: '😀'.repeat(MEMORY_EDIT_MAX_LENGTH) })
   const tooLong = validateMemoryEdit('😀'.repeat(MEMORY_EDIT_MAX_LENGTH + 1))
   assert.ok('error' in tooLong && /32,768 characters \(it has 32,769\)/.test(tooLong.error))
+  // A page-scoped request is sent with its page's name in front, and the limit is on what is sent.
+  assert.deepEqual(validateMemoryEdit(' fix it ', 'On the page “a”: '), { content: 'On the page “a”: fix it' })
+  const withPrefix = validateMemoryEdit('x'.repeat(MEMORY_EDIT_MAX_LENGTH - 3), '1234')
+  assert.ok('error' in withPrefix && /32,764 characters \(it has 32,765\)/.test(withPrefix.error))
 })
 
 test('a request is posted once; its acknowledgement precedes receipt validation', async () => {

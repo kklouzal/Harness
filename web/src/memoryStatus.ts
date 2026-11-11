@@ -10,11 +10,6 @@ type Routine = NonNullable<MemoryMaintenanceStatus['dream']>
 
 const plural = (count: number, one: string, many = `${one}s`) => `${count.toLocaleString()} ${count === 1 ? one : many}`
 
-/** A date and time in the viewer's locale and zone, without seconds. */
-export function formatWhen(iso: string): string {
-  return formatDateTime(iso)
-}
-
 const relativeUnits: readonly [Intl.RelativeTimeFormatUnit, number][] = [['day', 86_400_000], ['hour', 3_600_000], ['minute', 60_000]]
 
 /** "in 5 hours", "2 days ago"; under a minute either way is "now". */
@@ -25,7 +20,7 @@ export function relativeWhen(iso: string, now: number): string {
   return 'now'
 }
 
-const whenWithRelative = (iso: string, now: number) => `${formatWhen(iso)} (${relativeWhen(iso, now)})`
+const whenWithRelative = (iso: string, now: number) => `${formatDateTime(iso)} (${relativeWhen(iso, now)})`
 
 /** The stage a conversation's open pages are waiting for: the earliest one. */
 function nextReviewNumber(transcript: Transcript): number {
@@ -50,7 +45,7 @@ export function describeDreamWait(transcript: Transcript, messageAgeHours: numbe
       tone: 'problem',
     }
     case 'message_age': return waiting(transcript.newMessagesEligibleAt
-      ? `Its new messages are less than ${messageAgeHours} hours old; the first is old enough at ${formatWhen(transcript.newMessagesEligibleAt)} and is reviewed at the midnight after.`
+      ? `Its new messages are less than ${messageAgeHours} hours old; the first is old enough at ${formatDateTime(transcript.newMessagesEligibleAt)} and is reviewed at the midnight after.`
       : `Its new messages are less than ${messageAgeHours} hours old.`)
     case 'next_midnight': return waiting(`New messages passed ${messageAgeHours} hours after today’s review time; they are reviewed at the next midnight.`)
     case 'next_stage': return waiting(`Review ${nextReviewNumber(transcript)} of 3 runs one night after the previous review.`)
@@ -131,8 +126,8 @@ export function describeCurationWait(curation: Pick<Curation, 'headLastError' | 
   if (curation.headLastError === null)
     return 'Nothing has failed. The curator model is busy with other work or is not answering, so the curator put its batch back and looks again about every 30 seconds. No attempt is used up.'
   if (curation.headLastError === 'provider_unavailable')
-    return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatWhen(next)}` : ''}; none is lost and no attempt is used up. If this lasts, check the memory curator provider in Settings.`
-  const again = `waiting to be tried again${next ? ` at ${formatWhen(next)}` : ''}. Requests are applied in order, so the others wait behind it.`
+    return `The curator model cannot be used: no enabled memory curator provider is set, or it does not answer. Requests stay queued and are tried again after a growing pause (30 seconds at first, 15 minutes at most)${next ? `, next at ${formatDateTime(next)}` : ''}; none is lost and no attempt is used up. If this lasts, check the memory curator provider in Settings.`
+  const again = `waiting to be tried again${next ? ` at ${formatDateTime(next)}` : ''}. Requests are applied in order, so the others wait behind it.`
   if (curation.headLastError === undefined) return `The oldest request is ${again}`
   return `The oldest request failed (${maintenanceFailureLabel(curation.headLastError)}) and is ${again} After five failed attempts it is marked failed, with the requests curated in the same batch, and the rest continue.`
 }
@@ -170,7 +165,7 @@ export function describeConsolidationNext(status: MemoryMaintenanceStatus, now: 
   if (curation && curation.readyExplicit + curation.readyDream + curation.delayed + curation.processing > 0)
     return 'Queued. It starts once the memory request queue is empty.'
   if (status.activeDreamTranscripts > 0) return 'Queued. It starts after tonight’s Dreaming, or six hours after it was queued if Dreaming takes longer.'
-  return Date.parse(run.nextDueAt) > now ? `Queued. It is tried again at ${formatWhen(run.nextDueAt)}.` : 'Queued. It starts shortly.'
+  return Date.parse(run.nextDueAt) > now ? `Queued. It is tried again at ${formatDateTime(run.nextDueAt)}.` : 'Queued. It starts shortly.'
 }
 
 /** How many things on the status page need the owner to act (failed requests, quarantined index sources, failed routines). */

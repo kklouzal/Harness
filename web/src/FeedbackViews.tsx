@@ -3,7 +3,7 @@
 // Screenshots are same-origin images the server authorizes per request.
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { api, failureText } from './appApi.ts'
-import { CountBadge, formatLocalDateTime, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { CountBadge, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { FeedbackDetailBody } from './FeedbackContent.tsx'
 import {
   decodeFeedbackAdminSummary, decodeFeedbackDetail, decodeFeedbackPage, FEEDBACK_CATEGORIES, feedbackCategoryLabel, feedbackPaths, feedbackStatusLabel,
@@ -15,6 +15,7 @@ import { FeedbackOverview } from './FeedbackOverview.tsx'
 import { FeedbackReviewPanel } from './FeedbackReview.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { formatDateTime } from './dateTime.ts'
 
 /** One list, read a page at a time, newest first; `reload` starts again from the newest. */
 function useFeedbackList(path: (before: string | null) => string) {
@@ -88,7 +89,7 @@ export function MyFeedbackPanel() {
     {list.items && list.items.length > 0 && <ul className="feedback-list">
       {list.items.map((item) => <li key={item.id}>
         <button aria-expanded={selected === item.id} className="feedback-row" onClick={() => setSelected(selected === item.id ? null : item.id)} type="button">
-          <span><strong>{feedbackCategoryLabel(item.category)}</strong> · {formatLocalDateTime(item.createdAt)}
+          <span><strong>{feedbackCategoryLabel(item.category)}</strong> · {formatDateTime(item.createdAt)}
             {item.screenshotCount > 0 && ` · ${item.screenshotCount} screenshot${item.screenshotCount === 1 ? '' : 's'}`}</span>
           <StatusChip status={item.status} />
           <small>{item.excerpt}</small>
@@ -223,7 +224,7 @@ function ReviewList({ state, category, categoryId, selected, onCategory, onOpen 
     {list.items && list.items.length > 0 && <table className="devices-table feedback-table">
       <thead><tr><th scope="col">Sent</th><th scope="col">From</th><th scope="col">Category</th><th scope="col">Feedback</th><th scope="col">Curator</th></tr></thead>
       <tbody>{list.items.map((item) => <tr aria-selected={selected === item.id} key={item.id}>
-        <td data-label="Sent">{formatLocalDateTime(item.createdAt)}</td>
+        <td data-label="Sent">{formatDateTime(item.createdAt)}</td>
         <td data-label="From">{item.submitter?.displayName ?? '—'}</td>
         <td data-label="Category">{feedbackCategoryLabel(item.category)}</td>
         <td data-label="Feedback"><button className="link-button" data-feedback-open={item.id} onClick={() => onOpen(item.id)} type="button">{item.curation?.summary ?? item.excerpt ?? '(empty)'}</button>

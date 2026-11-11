@@ -574,7 +574,15 @@ export function CronJobsView({
     const draftGeneration = draftGenerationRef.current
     const intervalSeconds = durationSeconds(cadence)!
     const maxRunDurationSeconds = durationSeconds(maximumDuration)!
-    const nextRunAt = nextRunEdited ? validateCronNextRun(nextRun, Date.now()).instant : null
+    // Checked against the clock of this click: the render's check may be older than the minute the time names.
+    const chosenNextRun = nextRunEdited ? validateCronNextRun(nextRun, Date.now()) : null
+    if (chosenNextRun?.error) {
+      setSaveAttempted(true)
+      setError(chosenNextRun.error)
+      window.requestAnimationFrame(() => document.getElementById('cron-next-run')?.focus())
+      return
+    }
+    const nextRunAt = chosenNextRun?.instant ?? null
     const body = {
       prompt,
       intervalSeconds,

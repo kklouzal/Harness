@@ -196,10 +196,10 @@ internal sealed class CompactionFailureSettlementException(Exception primary, Ex
 
 internal enum ManualCompactionStartStatus { Accepted, NotFound, ProviderDisabled, Busy, Pending, Duplicate, Capacity, Stopping }
 
-// The owner-checked start of a manual compaction, shared by the HTTP route and /compact.
 /// <summary>GET /api/conversations/{id}/compactions/manual: the caller's manual compaction of the conversation.</summary>
 internal sealed record ManualCompactionState(bool Running, ConversationCompactionOutcome? Outcome);
 
+// The owner-checked start of a manual compaction, shared by the HTTP route and /compact.
 internal static class ManualCompactionStart
 {
     internal static async Task<ManualCompactionStartStatus> StartAsync(

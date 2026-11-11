@@ -883,7 +883,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             }
             using (var refused = await browser.SendAsync(HttpMethod.Post, "/api/auth/password-reset/complete", new { capability = forDisabled, password = "yet another horse battery staple" }))
                 Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
-            Assert.Equal(AccountStates.Disabled, (await fixture.Factory.Services.GetRequiredService<AccountStore>().GetAsync(id, CancellationToken.None))!.State);
+            Assert.Equal(AccountStates.Disabled, await ScalarAsync(fixture.ConnectionString, "SELECT state FROM users WHERE id=@id", id));
         }
 
         // A never-activated account has no credentials: "active" would strand it, with no invitation route left and no way to sign in.
@@ -901,7 +901,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 Assert.Equal(HttpStatusCode.NoContent, disabled.StatusCode);
             using (var reactivated = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/reactivate"))
                 Assert.Equal(HttpStatusCode.NoContent, reactivated.StatusCode);
-            Assert.Equal(AccountStates.Pending, (await fixture.Factory.Services.GetRequiredService<AccountStore>().GetAsync(accountId, CancellationToken.None))!.State);
+            Assert.Equal(AccountStates.Pending, await ScalarAsync(fixture.ConnectionString, "SELECT state FROM users WHERE id=@id", accountId));
             using var reissued = await admin.SendAsync(HttpMethod.Post, $"/api/admin/accounts/{accountId}/invitation");
             Assert.Equal(HttpStatusCode.OK, reissued.StatusCode);
         }

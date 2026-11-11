@@ -283,6 +283,7 @@ function DeviceDetails({ device, now, support, remove, removing, request, openCo
   }, [device.id, request])
   useEffect(() => {
     setUsage(null)
+    setUsageError(null)
     const controller = new AbortController()
     void loadUsage(controller.signal)
     return () => controller.abort()

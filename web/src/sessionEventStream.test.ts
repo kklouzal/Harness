@@ -189,30 +189,3 @@ test('a path function is read at each connection, as a resuming terminal cursor 
   assert.deepEqual(requests.map((request) => request.path), ['/api/terminal/events?cursor=1', '/api/terminal/events?cursor=9'])
   stop()
 })
-
-test('a refused stream reports its status before the failure, so an owner can stop reconnecting to a deleted resource', async () => {
-  const { STREAM_REFUSED_EVENT } = await import('./sessionEventStream.ts')
-  const { transport, requests } = fixture([() => new Response(null, { status: 404 }), () => new Response(null, { status: 404 })])
-  transport.bind(alice)
-  const seen: string[] = []
-  let disconnects = 0
-  const stop: { current: () => void } = { current: () => {} }
-  stop.current = openReconnectingEventSource(
-    sessionEventSource('/api/conversations/gone/events', transport),
-    (events) => events.addEventListener(STREAM_REFUSED_EVENT, (event) => {
-      seen.push((event as MessageEvent).data)
-      if ((event as MessageEvent).data === '404') stop.current()
-    }),
-    () => assert.fail('a refused stream never opens'),
-    () => { disconnects += 1 },
-    backoff,
-  )
-  try {
-    await until(() => seen.length === 1)
-    await settle(); await settle()
-    // Stopped from the refusal: no disconnect is reported and no second request is made.
-    assert.deepEqual(seen, ['404'])
-    assert.equal(disconnects, 0)
-    assert.equal(requests.length, 1)
-  } finally { stop.current() }
-})

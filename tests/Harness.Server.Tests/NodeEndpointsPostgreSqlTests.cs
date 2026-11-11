@@ -217,6 +217,19 @@ public sealed class NodeEndpointsPostgreSqlTests
         Assert.False(string.IsNullOrEmpty(listed.GetProperty("title").GetString()));
         Assert.Equal(0, (await UsageAsync(other)).GetProperty("conversations").GetProperty("count").GetInt32());
 
+        // A conversation a channel binding owns runs where the binding says: a device chosen on it earlier decides nothing.
+        await rig.SqlAsync("""
+            INSERT INTO conversations(id,owner_user_id,agent_id,title,default_node_id) VALUES(@bound,@owner,@agent,'Bound',@device);
+            INSERT INTO channel_accounts(id,state_namespace,name,type,authentication_state) VALUES(@account,@owner,'Cloak','cloak','not_required');
+            INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,conversation_kind,
+                    native_scope_id,native_conversation_id,channel_mode)
+                VALUES(gen_random_uuid(),@owner,@account,@agent,@bound,'Room','group','server','room','text');
+            """, ("device", device), ("bound", Guid.NewGuid()), ("account", Guid.NewGuid()));
+        var bound = await UsageAsync(device);
+        Assert.Equal(1, bound.GetProperty("conversations").GetProperty("count").GetInt32());
+        Assert.Equal(rig.Conversation, bound.GetProperty("conversations").GetProperty("items")[0].GetProperty("id").GetGuid());
+        Assert.Equal(0, bound.GetProperty("bindings").GetProperty("count").GetInt32());
+
         await rig.SqlAsync("""
             INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,max_run_duration_seconds,isolated,one_shot,next_run_at,node_id)
             VALUES(gen_random_uuid(),@owner,@agent,@conversation,'Check the backups',3600,60,FALSE,FALSE,clock_timestamp()+interval '1 day',@device);

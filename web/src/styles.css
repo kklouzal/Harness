@@ -2695,7 +2695,6 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
 }
 /* The status pill gives up its provider, then its model, before anything in the bar overlaps; below 1024px, where
    the bar also holds ten view icons, it is its dot alone (the label stays its accessible name). */
-.system-status > summary > .health-dot { flex: none; }
 .system-status > summary > :is(.health-dot, span:not(.status-provider)) { flex: none; }
 .system-status > summary > :is(.status-provider, strong) { min-width: 0; }
 .system-status > summary > .status-provider { flex: 0 1000 auto; }
