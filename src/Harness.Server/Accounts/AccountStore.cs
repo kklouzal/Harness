@@ -9,7 +9,8 @@ internal enum AccountChange { Applied, Unchanged, NotFound, LastAdministrator, N
 
 internal sealed record InvitationIssued(Guid UserId, string Capability, DateTimeOffset ExpiresAt);
 
-internal sealed record RedeemResult(bool Succeeded, IReadOnlyList<IdentityError> Errors);
+/// <summary><c>Username</c> is the redeemed account's, on success only.</summary>
+internal sealed record RedeemResult(bool Succeeded, IReadOnlyList<IdentityError> Errors, string? Username = null);
 
 internal sealed record AccountSessionView(
     Guid Id, DateTimeOffset CreatedAt, DateTimeOffset LastInteractiveAt, DateTimeOffset AbsoluteExpiresAt,
@@ -291,7 +292,7 @@ internal sealed class AccountStore(
         await AuditAsync(connection, transaction, null, $"account.activate.{purpose}", userId, "account", "applied", null, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         authorityRegistry.InvalidateUser(userId);
-        return new RedeemResult(true, []);
+        return new RedeemResult(true, [], account.Username);
     }
 
     private static RedeemResult InvalidCapability() => new(false,

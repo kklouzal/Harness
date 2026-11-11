@@ -359,6 +359,7 @@ public sealed class EndpointClassificationTests
         "POST /api/admin/accounts/{accountId}/invitation",
         "POST /api/admin/accounts/{accountId}/reactivate",
         "POST /api/admin/accounts/{accountId}/sessions/revoke",
+        "POST /api/admin/mail-settings/test",
         "PUT /api/admin/accounts/{accountId}/network-allowlist",
         "PUT /api/admin/accounts/{accountId}/remote-roots",
         "PUT /api/admin/accounts/{accountId}/role",

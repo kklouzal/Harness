@@ -624,7 +624,7 @@ public sealed partial class AccountSessionPostgreSqlTests
                 var redeems = await Task.WhenAll(
                     public1.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability, password = Password }),
                     public1.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability, password = Password }));
-                Assert.Single(redeems, result => result.StatusCode == HttpStatusCode.NoContent);
+                Assert.Single(redeems, result => result.StatusCode == HttpStatusCode.OK);
                 foreach (var redeem in redeems) redeem.Dispose();
             }
             // Activation requires a fresh login; it does not sign the browser in.
@@ -800,7 +800,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             using (var stale = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued.Capability, password = Password }))
                 Assert.Equal(HttpStatusCode.BadRequest, stale.StatusCode);
             using (var activated = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = again.Capability, password = Password }))
-                Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
             using var signedIn = await fixture.LoggedInAsync(username);
             using var me = await signedIn.SendAsync(HttpMethod.Get, "/api/me");
             var view = await me.Content.ReadFromJsonAsync<JsonElement>();
@@ -825,7 +825,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             using var browser = factory.NewBrowser();
             await browser.StateAsync();
             using (var activated = await browser.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = Password }))
-                Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
             using var login = await browser.LoginAsync("first-admin", Password);
             Assert.Equal(HttpStatusCode.OK, login.StatusCode);
             using var accounts = await browser.SendAsync(HttpMethod.Get, "/api/admin/accounts");
@@ -1124,7 +1124,7 @@ public sealed partial class AccountSessionPostgreSqlTests
             using (var old = await fixture.Factory.NewBrowser().LoginAsync(username, Password)) Assert.Equal(HttpStatusCode.Unauthorized, old.StatusCode);
             const string next = "a recovered horse battery staple";
             using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued!.Capability, password = next }))
-                Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
             using (var replay = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = issued.Capability, password = next }))
                 Assert.Equal(HttpStatusCode.BadRequest, replay.StatusCode);
             using var signedIn = await fixture.Factory.NewBrowser().LoginAsync(username, next);
@@ -1333,7 +1333,12 @@ public sealed partial class AccountSessionPostgreSqlTests
             using var anonymous = fixture.Factory.NewBrowser();
             await anonymous.StateAsync();
             using (var bad = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability = capability[..^4] + "AAAA", password = chosen })) Assert.False(bad.IsSuccessStatusCode);
-            using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability, password = chosen })) Assert.Equal(HttpStatusCode.NoContent, activated.StatusCode);
+            using (var activated = await anonymous.SendAsync(HttpMethod.Post, "/api/auth/activate", new { capability, password = chosen }))
+            {
+                // The answer names the account, which the person holding the link may never have been told.
+                Assert.Equal(HttpStatusCode.OK, activated.StatusCode);
+                Assert.Equal(newName, (await activated.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("username").GetString());
+            }
             using (var signedIn = await fixture.Factory.NewBrowser().LoginAsync(newName, chosen)) Assert.Equal(HttpStatusCode.OK, signedIn.StatusCode);
 
             var cookie = admin.Token!;

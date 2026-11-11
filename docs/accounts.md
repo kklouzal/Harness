@@ -21,7 +21,7 @@ failed login.
 
 ## Forgotten passwords
 
-With SMTP saved under Settings → Accounts → Mail, a person whose recovery email is verified can request a reset link from the sign-in page. The link is single-use and valid for 30 minutes. Using it ends that account's sessions and does not sign the browser in.
+With SMTP saved under Settings → Accounts → Email recovery, a person whose recovery email is confirmed (Account → Profile and security shows the confirmed address) can request a reset link from the sign-in page. The link is single-use and valid for 30 minutes. Using it ends that account's sessions and does not sign the browser in. Recovery mail is sent after its request returns and a delivery failure is only logged, so after saving the settings use **Send test message** there: it waits for the mail server and shows its refusal. Each account's row in Settings → Accounts says whether its recovery email is confirmed.
 
 Without SMTP, or without a verified address, recovery is the deployment operator's. Administrators cannot issue a reset for someone else, so an Administrator cannot take over another account (spec 5.3, owner decision OD13). The operator copies the account ID from that account's row in Settings → Accounts, then runs:
 
