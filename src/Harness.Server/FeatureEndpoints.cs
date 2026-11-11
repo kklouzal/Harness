@@ -2941,6 +2941,16 @@ internal static class FeatureEndpoints
     }
 
     // The Team tab: the team's board posts and messages, read-only (SubagentStore.ReadTeamMessagesAsync).
+    // A cursor timestamp without an offset is UTC, as the values the server returns are, never the server's
+    // local zone, which follows the node.
+    internal static bool TryParseTeamCursorTime(string text, out DateTime utc)
+    {
+        var parsed = DateTimeOffset.TryParse(text, System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AssumeUniversal, out var value);
+        utc = parsed ? value.UtcDateTime : default;
+        return parsed;
+    }
+
     private static async Task<IResult> ListTeamMessagesAsync(
         Guid conversationId,
         HttpContext context,
@@ -2955,12 +2965,11 @@ internal static class FeatureEndpoints
             return Invalid("The only query parameters are before (an ISO 8601 timestamp) and beforeId (a message id), together.");
         if (query["before"].Count == 1)
         {
-            if (!DateTimeOffset.TryParse(query["before"].ToString(), System.Globalization.CultureInfo.InvariantCulture,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed))
+            if (!TryParseTeamCursorTime(query["before"].ToString(), out var parsed))
                 return Invalid("before must be an ISO 8601 timestamp.");
             if (!Guid.TryParseExact(query["beforeId"].ToString(), "D", out var id))
                 return Invalid("beforeId must be a message id.");
-            before = new(parsed.UtcDateTime, id);
+            before = new(parsed, id);
         }
         var page = await subagents.ReadTeamMessagesAsync(currentIdentity.User.Id, conversationId, before, cancellationToken);
         return page is null ? Results.NotFound() : Results.Ok(page);

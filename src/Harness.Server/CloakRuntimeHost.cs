@@ -65,9 +65,7 @@ internal static class CloakBindingVisibilityMapper
             || observedAtValue.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(observedAtValue.GetString())
             || observedAtValue.GetString()!.Length > 100
-            || !DateTime.TryParse(observedAtValue.GetString(), null,
-                System.Globalization.DateTimeStyles.RoundtripKind, out var observedAt)
-            || observedAt.Kind == DateTimeKind.Unspecified)
+            || !ChannelTimestamps.TryParseUtc(observedAtValue.GetString(), out var observedAt))
             throw new ChannelProtocolException(
                 "Cloak bridge returned an invalid binding-visibility timestamp.");
 
@@ -106,7 +104,7 @@ internal static class CloakBindingVisibilityMapper
                     "Cloak bridge returned duplicate binding-visibility observations.");
             parsed.Add(new(scopeId, conversationId!, threadId, available, reason));
         }
-        return new(parsed.AsReadOnly(), observedAt.ToUniversalTime());
+        return new(parsed.AsReadOnly(), observedAt);
     }
 
     private static bool TryRequiredString(
@@ -300,12 +298,10 @@ internal static class CloakInboundMapper
         DateTime? occurredAt = null;
         if (Optional(value, "occurredAt", 100) is { } occurredText)
         {
-            if (!DateTime.TryParse(occurredText, null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var occurred)
-                || occurred.Kind == DateTimeKind.Unspecified)
+            if (!ChannelTimestamps.TryParseUtc(occurredText, out var occurred))
                 throw new ChannelProtocolException(
                     "Cloak bridge returned an invalid timestamp.");
-            occurredAt = occurred.ToUniversalTime();
+            occurredAt = occurred;
         }
         Guid? questionId = null;
         if (Optional(value, "questionId", 50) is { } question)
@@ -334,12 +330,10 @@ internal static class CloakInboundMapper
         DateTime? occurredAt = null;
         if (Optional(reply, "occurredAt", 100) is { } occurredText)
         {
-            if (!DateTime.TryParse(occurredText, null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
-                || parsed.Kind == DateTimeKind.Unspecified)
+            if (!ChannelTimestamps.TryParseUtc(occurredText, out var parsed))
                 throw new ChannelProtocolException(
                     "Cloak bridge returned an invalid reply timestamp.");
-            occurredAt = parsed.ToUniversalTime();
+            occurredAt = parsed;
         }
         return new(Required(reply, "messageId", 500),
             Required(reply, "userId", 500), occurredAt,
@@ -406,12 +400,10 @@ internal static class CloakTopologyMapper
         DateTime? occurredAt = null;
         if (Read(value, "occurredAt", 100) is { } occurredText)
         {
-            if (!DateTime.TryParse(occurredText, null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
-                || parsed.Kind == DateTimeKind.Unspecified)
+            if (!ChannelTimestamps.TryParseUtc(occurredText, out var parsed))
                 throw new ChannelProtocolException(
                     "Cloak bridge returned an invalid topology timestamp.");
-            occurredAt = parsed.ToUniversalTime();
+            occurredAt = parsed;
         }
         return ChannelTopologyContract.Validate(new(
             Read(value, "eventKey", 500)
@@ -2274,10 +2266,9 @@ internal sealed class CloakRuntimeHost(
         // Untimestamped older bridge frames remain warning-only. Invalid present
         // metadata cannot manufacture a permission recovery certificate.
         if (!value.TryGetProperty("observedAt", out var observed)) return null;
-        if (observed.ValueKind != JsonValueKind.String || !observed.TryGetDateTime(out var at)
-            || at.Kind == DateTimeKind.Unspecified)
+        if (!ChannelTimestamps.TryGetUtc(observed, out var at))
             throw new ChannelProtocolException("Cloak permissions observation time is invalid.");
-        return at.ToUniversalTime();
+        return at;
     }
 
     internal static bool TryReadPermissions(

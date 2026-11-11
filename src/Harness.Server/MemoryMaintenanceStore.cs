@@ -73,7 +73,7 @@ internal sealed partial class MemoryMaintenanceStore
     // last ran (or failed) at that instant is next due.
     internal DateTime NextDayStart(DateTime instantUtc) => LocalDays.NextDayStart(instantUtc, _clock.LocalTimeZone);
 
-    internal string TimeZoneId => _clock.LocalTimeZone.Id;
+    internal string TimeZoneName => ServerTimeZoneName.Describe(_clock.LocalTimeZone, _clock.GetUtcNow().UtcDateTime);
 
     private readonly OwnerRotation _claimRotation = new();
     private readonly OwnerRotation _scheduleRotation = new();

@@ -129,7 +129,7 @@ internal static class MemoryWikiEndpoints
             status.ActiveDreamTranscripts,
             status.UnprocessableDreamMessages,
             messageAgeHours = (int)MemoryMaintenanceStore.DreamMessageAge.TotalHours,
-            maintenanceTimeZone = maintenanceStore.TimeZoneId,
+            maintenanceTimeZone = maintenanceStore.TimeZoneName,
             consolidationAssuranceDays = (int)MemoryMaintenanceStore
                 .ConsolidationAssuranceInterval.TotalDays,
             consolidationTargetCatchUpDays = MemoryMaintenanceStore

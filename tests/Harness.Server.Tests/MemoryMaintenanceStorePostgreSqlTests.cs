@@ -1937,7 +1937,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(1, payload.RootElement.GetProperty("dreamBacklog").GetInt64());
                 Assert.Equal(24, payload.RootElement.GetProperty("messageAgeHours").GetInt32());
                 Assert.Equal(0, payload.RootElement.GetProperty("unprocessableDreamMessages").GetInt64());
-                Assert.Equal(TimeZoneInfo.Local.Id, payload.RootElement.GetProperty("maintenanceTimeZone").GetString());
+                Assert.Equal(ServerTimeZoneName.Describe(TimeZoneInfo.Local, DateTime.UtcNow), payload.RootElement.GetProperty("maintenanceTimeZone").GetString());
                 Assert.Equal(30, payload.RootElement
                     .GetProperty("consolidationAssuranceDays").GetInt32());
                 Assert.Equal(7, payload.RootElement

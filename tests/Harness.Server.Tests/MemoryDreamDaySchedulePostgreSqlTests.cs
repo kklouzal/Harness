@@ -143,6 +143,105 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
         }
 
+        // A run still pending or processing at midnight holds that day's run until it finishes; then the
+        // day's run follows at the next scan, cut off at that day's start, and only once.
+        [PostgreSqlFact]
+        public async Task ARunActiveAcrossMidnightIsFollowedByThatDaysRunOnce()
+        {
+            var scope = await CreateScopeAsync("dream-day-spill");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            try
+            {
+                await AddMessageAsync(scope, "2026-07-10T12:00:00Z");
+                Assert.Equal([Utc("2026-07-12T05:00:00Z")], await PassAsync(scope, clock, store, "2026-07-12T05:00:10Z"));
+                // Still pending at 13 July 00:00 CDT.
+                Assert.Single(await PassAsync(scope, clock, store, "2026-07-13T05:00:10Z"));
+                await SettleAsync(scope, "succeeded", "2026-07-13T05:40:00Z");
+                Assert.Equal([Utc("2026-07-12T05:00:00Z"), Utc("2026-07-13T05:00:00Z")],
+                    await PassAsync(scope, clock, store, "2026-07-13T05:41:00Z"));
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-07-13T05:42:00Z")).Count);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        // State written by the rolling 24-hour schedule (cutoff 8 July 19:30 CDT): its legacy stage-one receipt
+        // is due in the catch-up run the deploy scan creates (cut off at 9 July 00:00 CDT); its stage-two page,
+        // due at the old cutoff plus 24 hours, waits for the first midnight after that and is then loaded.
+        [PostgreSqlFact]
+        public async Task RollingScheduleStateBecomesDueAtLocalMidnights()
+        {
+            var scope = await CreateScopeAsync("dream-day-transition");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            Guid legacyMessage = Guid.NewGuid(), pageMessage = Guid.NewGuid(), page = Guid.NewGuid();
+            try
+            {
+                await using (var connection = new NpgsqlConnection(scope.ConnectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var seed = new NpgsqlCommand("""
+                        INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                        VALUES (@legacy_message, @owner, @conversation, 'user', 'A fact dreamed once.', '2026-07-01T00:00:00Z'),
+                               (@page_message, @owner, @conversation, 'user', 'A fact on a page.', '2026-07-01T01:00:00Z');
+                        INSERT INTO memory_maintenance_runs (
+                            id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
+                            completed_at, created_at, updated_at)
+                        VALUES (@run, @owner, @agent, @conversation, 'dream', 'succeeded', '2026-07-09T00:30:00Z',
+                            '2026-07-09T00:50:00Z', '2026-07-09T00:30:00Z', '2026-07-09T00:50:00Z');
+                        INSERT INTO memory_dream_receipts (
+                            source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                            outcome, content_hash, projection_version, stage, created_at)
+                        SELECT id, @owner, @agent, @run, 'processed',
+                            sha256(convert_to(content, 'UTF8')), @projection, 1, '2026-07-09T00:40:00Z'
+                        FROM messages WHERE id=@legacy_message;
+                        INSERT INTO memory_dream_pages (
+                            id, owner_user_id, agent_id, conversation_id, current_stage,
+                            stage_one_completed_at, available_at)
+                        VALUES (@page, @owner, @agent, @conversation, 2, '2026-07-09T00:45:00Z', '2026-07-10T00:30:00Z');
+                        INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+                        VALUES (@page, 0, @page_message);
+                        """, connection);
+                    seed.Parameters.AddWithValue("owner", scope.Owner);
+                    seed.Parameters.AddWithValue("agent", scope.Agent);
+                    seed.Parameters.AddWithValue("conversation", scope.Conversation);
+                    seed.Parameters.AddWithValue("legacy_message", legacyMessage);
+                    seed.Parameters.AddWithValue("page_message", pageMessage);
+                    seed.Parameters.AddWithValue("page", page);
+                    seed.Parameters.AddWithValue("run", Guid.NewGuid());
+                    seed.Parameters.AddWithValue("projection", AttachmentIndexProjection.Version);
+                    await seed.ExecuteNonQueryAsync();
+                }
+
+                async Task<MemoryMaintenanceStore.MaintenanceRun> ClaimDreamAsync()
+                {
+                    while (true)
+                    {
+                        var claimed = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
+                        if (claimed.Kind == MemoryMaintenanceStore.MaintenanceKind.Dream) return claimed;
+                        Assert.True(await store.CompleteAsync(claimed));
+                    }
+                }
+
+                // Deployed 9 July 14:00 CDT: one catch-up run for the day that has started.
+                Assert.Equal(Utc("2026-07-09T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-07-09T19:00:00Z"))[^1]);
+                var catchUp = await ClaimDreamAsync();
+                var legacy = await store.LoadDreamMessageBatchAsync(catchUp, 10, legacyStageOne: true);
+                Assert.Equal([legacyMessage], legacy.Messages.Select(message => message.Id));
+                Assert.Null(await store.LoadDueDreamPageAsync(catchUp));
+                Assert.True(await store.CompleteAsync(catchUp));
+
+                // The page came due at 19:30 that evening; it waits for midnight, then is loaded.
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-07-10T01:00:00Z")).Count);
+                Assert.Equal(Utc("2026-07-10T05:00:00Z"), (await PassAsync(scope, clock, store, "2026-07-10T05:00:10Z"))[^1]);
+                var midnight = await ClaimDreamAsync();
+                var due = Assert.IsType<MemoryMaintenanceStore.DreamPage>(await store.LoadDueDreamPageAsync(midnight));
+                Assert.Equal((page, 2), (due.Id, due.Stage));
+                Assert.True(await store.CompleteAsync(midnight));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
         // Consolidation keeps the same daily cycle: one window per local day, opened at its first
         // pass, even when the previous day's window finished after midnight.
         [PostgreSqlFact]

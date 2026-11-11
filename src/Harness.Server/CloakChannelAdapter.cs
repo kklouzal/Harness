@@ -2876,9 +2876,7 @@ internal sealed partial class CloakBridgeProcess(
                 || !TryReadBoundString(session, "conversationId", out conversationId)
                 || !session.TryGetProperty("joinedAt", out var joinedValue)
                 || joinedValue.ValueKind != JsonValueKind.String
-                || !DateTime.TryParse(joinedValue.GetString(), null,
-                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed)
-                || parsed.Kind == DateTimeKind.Unspecified
+                || !ChannelTimestamps.TryParseUtc(joinedValue.GetString(), out var parsed)
                 || !session.TryGetProperty("participants", out var participantValues)
                 || participantValues.ValueKind != JsonValueKind.Array
                 || participantValues.GetArrayLength() > ChannelVoiceContract.MaxParticipants
@@ -2887,7 +2885,7 @@ internal sealed partial class CloakBridgeProcess(
                 || !TryReadBoolean(session, "canListen", out canListen)
                 || !TryReadBoolean(session, "canSpeak", out canSpeak))
                 return false;
-            joinedAt = parsed.ToUniversalTime();
+            joinedAt = parsed;
             foreach (var participant in participantValues.EnumerateArray())
             {
                 if (!TryReadVoiceParticipant(participant, out var parsedParticipant))
