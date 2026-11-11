@@ -19,7 +19,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     {
         var application = $"maintenance-dream-{Guid.NewGuid():N}";
         var store = new MemoryMaintenanceStore(new NpgsqlConnectionStringBuilder(connectionString)
-        { ApplicationName = application }.ConnectionString);
+        { ApplicationName = application }.ConnectionString, MaintenanceTestClock.Shared);
         await store.EnsureDueRunsAsync();
         // The shared test database may hold other scopes' due runs; settle them first.
         MemoryMaintenanceStore.MaintenanceRun run;
@@ -257,7 +257,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 }
                 var application = $"maintenance-consolidate-{Guid.NewGuid():N}";
                 var store = new MemoryMaintenanceStore(new NpgsqlConnectionStringBuilder(connectionString)
-                { ApplicationName = application }.ConnectionString);
+                { ApplicationName = application }.ConnectionString, MaintenanceTestClock.Shared);
                 MemoryMaintenanceStore.MaintenanceRun run;
                 while ((run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync())).AgentId != agent)
                     Assert.True(await store.CompleteAsync(run));

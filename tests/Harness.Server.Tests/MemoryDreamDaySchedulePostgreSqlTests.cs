@@ -1,0 +1,197 @@
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class MemoryMaintenanceStorePostgreSqlTests
+{
+    /// <summary>Dreaming's daily schedule on local days of the store's clock, here America/Chicago with its
+    /// daylight-saving transitions: one run per conversation per local day, at the first scheduling pass
+    /// after local midnight, never later that day and never twice.</summary>
+    public sealed class MemoryDreamDaySchedulePostgreSqlCases
+    {
+        private static DateTime Utc(string value) =>
+            DateTime.Parse(value, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal);
+
+        private sealed record Scope(string ConnectionString, Guid Owner, Guid Agent, Guid Conversation);
+
+        private static async Task<Scope> CreateScopeAsync(string name)
+        {
+            var connectionString = InstanceScope.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"{name}-{Guid.NewGuid():N}", name));
+            var scope = new Scope(connectionString, owner.Id, Guid.NewGuid(), Guid.NewGuid());
+            await ExecuteAsync(scope, """
+                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'day', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'day');
+                """);
+            return scope;
+        }
+
+        private static async Task ExecuteAsync(Scope scope, string sql, DateTime? at = null)
+        {
+            await using var connection = new NpgsqlConnection(scope.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("owner", scope.Owner);
+            command.Parameters.AddWithValue("agent", scope.Agent);
+            command.Parameters.AddWithValue("conversation", scope.Conversation);
+            if (at is { } value) command.Parameters.AddWithValue("at", value);
+            await command.ExecuteNonQueryAsync();
+        }
+
+        // A run-less user message is complete when written: Dream evidence 24 hours later.
+        private static Task AddMessageAsync(Scope scope, string createdAt) => ExecuteAsync(scope, """
+            INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+            VALUES (gen_random_uuid(), @owner, @conversation, 'user', 'A durable fact.', @at);
+            """, Utc(createdAt));
+
+        private static Task SettleAsync(Scope scope, string status, string completedAt) => ExecuteAsync(scope, $"""
+            UPDATE memory_maintenance_runs
+            SET status='{status}', completed_at=@at, updated_at=clock_timestamp()
+            WHERE owner_user_id=@owner AND kind='dream' AND status IN ('pending','processing');
+            """, Utc(completedAt));
+
+        private static async Task<List<(DateTime Cutoff, string Status)>> DreamRunsAsync(Scope scope)
+        {
+            await using var connection = new NpgsqlConnection(scope.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT cutoff_at, status FROM memory_maintenance_runs
+                WHERE owner_user_id=@owner AND conversation_id=@conversation AND kind='dream'
+                ORDER BY cutoff_at;
+                """, connection);
+            command.Parameters.AddWithValue("owner", scope.Owner);
+            command.Parameters.AddWithValue("conversation", scope.Conversation);
+            var runs = new List<(DateTime, string)>();
+            await using var reader = await command.ExecuteReaderAsync();
+            while (await reader.ReadAsync()) runs.Add((reader.GetDateTime(0), reader.GetString(1)));
+            return runs;
+        }
+
+        private static async Task<IReadOnlyList<DateTime>> PassAsync(
+            Scope scope, MaintenanceTestClock clock, MemoryMaintenanceStore store, string now)
+        {
+            clock.Now = new DateTimeOffset(Utc(now));
+            await store.EnsureDueRunsAsync();
+            return [.. (await DreamRunsAsync(scope)).Select(run => run.Cutoff)];
+        }
+
+        [PostgreSqlFact]
+        public async Task DreamStartsAtLocalMidnightAcrossTheShortDaylightSavingDayAndCatchesUpOnce()
+        {
+            var scope = await CreateScopeAsync("dream-day-spring");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            try
+            {
+                // Written 6 March 15:00 CST; 24 hours old at 7 March 15:00 CST.
+                await AddMessageAsync(scope, "2026-03-06T21:00:00Z");
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-07T16:00:00Z"));
+                // Due since that afternoon, but evidence is judged at the day's start: no run at
+                // 23:59, where a rolling 24-hour schedule would have drifted to the afternoon.
+                Assert.Empty(await PassAsync(scope, clock, store, "2026-03-08T05:59:00Z"));
+
+                // 8 March 00:00:30 CST: the first pass of the day runs it, cut off at local midnight.
+                Assert.Equal([Utc("2026-03-08T06:00:00Z")], await PassAsync(scope, clock, store, "2026-03-08T06:00:30Z"));
+                Assert.Single(await PassAsync(scope, clock, store, "2026-03-08T06:01:30Z"));
+                await SettleAsync(scope, "succeeded", "2026-03-08T06:10:00Z");
+                // The message is still undreamed (the run was settled without work), so it stays due;
+                // later that local day (23:30 CDT) it still gets no second run.
+                Assert.Single(await PassAsync(scope, clock, store, "2026-03-09T04:30:00Z"));
+
+                // 9 March 00:00:10 CDT, 23 hours after the previous cutoff: the next run.
+                Assert.Equal([Utc("2026-03-08T06:00:00Z"), Utc("2026-03-09T05:00:00Z")],
+                    await PassAsync(scope, clock, store, "2026-03-09T05:00:10Z"));
+                await SettleAsync(scope, "succeeded", "2026-03-09T05:20:00Z");
+
+                // Down from then until 12 March 10:00 CDT: one catch-up run for the current day only.
+                var afterDowntime = await PassAsync(scope, clock, store, "2026-03-12T15:00:00Z");
+                Assert.Equal(Utc("2026-03-12T05:00:00Z"), afterDowntime[^1]);
+                Assert.Equal(3, afterDowntime.Count);
+                Assert.Equal(3, (await PassAsync(scope, clock, store, "2026-03-12T15:01:00Z")).Count);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        [PostgreSqlFact]
+        public async Task DreamWaitsThroughTheLongDaylightSavingDayAndAFailureWaitsForTheNextDay()
+        {
+            var scope = await CreateScopeAsync("dream-day-fall");
+            var clock = MaintenanceTestClock.Manual("America/Chicago", default);
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            try
+            {
+                await AddMessageAsync(scope, "2026-10-30T12:00:00Z");
+                // 1 November 00:00 CDT.
+                Assert.Equal([Utc("2026-11-01T05:00:00Z")], await PassAsync(scope, clock, store, "2026-11-01T05:00:10Z"));
+                await SettleAsync(scope, "succeeded", "2026-11-01T05:30:00Z");
+                // 1 November 23:30 CST is 24.5 hours later but still the same 25-hour local day.
+                Assert.Single(await PassAsync(scope, clock, store, "2026-11-02T05:30:00Z"));
+                // 2 November 00:00 CST.
+                Assert.Equal(Utc("2026-11-02T06:00:00Z"), (await PassAsync(scope, clock, store, "2026-11-02T06:00:10Z"))[^1]);
+
+                // That run spills past the next midnight and fails there (3 November 00:30 CST):
+                // the failure holds the conversation until the following local midnight.
+                await SettleAsync(scope, "failed", "2026-11-03T06:30:00Z");
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-11-03T07:00:00Z")).Count);
+                Assert.Equal(2, (await PassAsync(scope, clock, store, "2026-11-04T05:59:00Z")).Count);
+                Assert.Equal(Utc("2026-11-04T06:00:00Z"), (await PassAsync(scope, clock, store, "2026-11-04T06:00:10Z"))[^1]);
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+
+        // Consolidation keeps the same daily cycle: one window per local day, opened at its first
+        // pass, even when the previous day's window finished after midnight.
+        [PostgreSqlFact]
+        public async Task ConsolidationOpensOneWindowPerLocalDay()
+        {
+            var scope = await CreateScopeAsync("consolidation-day");
+            var clock = MaintenanceTestClock.Shared;
+            var store = new MemoryMaintenanceStore(scope.ConnectionString, clock);
+            async Task<long> WindowsAsync()
+            {
+                await using var connection = new NpgsqlConnection(scope.ConnectionString);
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT count(*) FROM memory_maintenance_runs WHERE owner_user_id=@owner AND kind='consolidate';
+                    """, connection);
+                command.Parameters.AddWithValue("owner", scope.Owner);
+                return (long)(await command.ExecuteScalarAsync())!;
+            }
+            try
+            {
+                await store.EnsureDueRunsAsync();
+                Assert.Equal(1L, await WindowsAsync());
+                await ExecuteAsync(scope, """
+                    UPDATE memory_maintenance_runs SET status='succeeded', completed_at=clock_timestamp(),
+                        updated_at=clock_timestamp(), consolidation_complete=TRUE
+                    WHERE owner_user_id=@owner AND kind='consolidate';
+                    """);
+                // Today's window is done: none until the next local day.
+                await store.EnsureDueRunsAsync();
+                Assert.Equal(1L, await WindowsAsync());
+
+                // Yesterday's window that finished today does not hold today's.
+                await ExecuteAsync(scope, """
+                    UPDATE memory_maintenance_runs SET created_at=@at - interval '1 minute'
+                    WHERE owner_user_id=@owner AND kind='consolidate';
+                    """, clock.DayStart);
+                await store.EnsureDueRunsAsync();
+                Assert.Equal(2L, await WindowsAsync());
+
+                // A window that failed today holds the next one until the next local day.
+                await ExecuteAsync(scope, """
+                    UPDATE memory_maintenance_runs SET status='failed', completed_at=clock_timestamp(),
+                        updated_at=clock_timestamp(), created_at=@at - interval '1 minute'
+                    WHERE owner_user_id=@owner AND kind='consolidate';
+                    """, clock.DayStart);
+                await store.EnsureDueRunsAsync();
+                Assert.Equal(2L, await WindowsAsync());
+            }
+            finally { await PostgresTestSupport.DeleteUsers(scope.ConnectionString, scope.Owner); }
+        }
+    }
+}

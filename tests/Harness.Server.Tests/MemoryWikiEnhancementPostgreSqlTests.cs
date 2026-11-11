@@ -311,7 +311,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
         // This single-agent scheduler scenario has no cross-agent lookup work.
         await f.Sql("DELETE FROM agents WHERE id=@other AND owner_user_id=@owner;");
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/database", "Database", "We selected PostgreSQL. We created a migration. Production verification is pending.", f.Token);
-        var store = new MemoryMaintenanceStore(f.ConnectionString);
+        var store = new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared);
         await store.EnsureDueRunsAsync(f.Token);
         var run = (await store.ClaimAsync(f.Token))!;
         Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Consolidate, run.Kind);
@@ -385,7 +385,7 @@ public sealed partial class MemoryWikiEnhancementPostgreSqlTests
                 SELECT gen_random_uuid(),@owner,@agent,'remember','Queued fact '||n,
                     sha256(convert_to('Queued fact '||n,'UTF8')) FROM generate_series(1,100) n;
             """, ("conversation", conversation));
-        var store = new MemoryMaintenanceStore(f.ConnectionString);
+        var store = new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared);
         await store.EnsureDueRunsAsync(f.Token);
         Assert.Null(await store.ClaimAsync(f.Token));
         Assert.Equal(100, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).ReadyExplicit);

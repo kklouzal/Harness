@@ -195,7 +195,7 @@ public sealed class MemoryWikiIntegrityTests
             INSERT INTO memory_maintenance_runs(id,owner_user_id,agent_id,conversation_id,kind,cutoff_at)
             VALUES(gen_random_uuid(),@owner,@agent,@conversation,'dream',clock_timestamp());
             """);
-        var store = new MemoryMaintenanceStore(f.ConnectionString);
+        var store = new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared);
         var run = await store.ClaimAsync(f.Token);
         Assert.NotNull(run);
         Assert.Equal(f.Agent, run.AgentId);
@@ -210,7 +210,7 @@ public sealed class MemoryWikiIntegrityTests
     public async Task DreamReadsAndFrozenPagesKeepCoreOriginWithoutReclassifyingItAsHuman()
     {
         await using var f = await Fixture.Create();
-        var store = new MemoryMaintenanceStore(f.ConnectionString);
+        var store = new MemoryMaintenanceStore(f.ConnectionString, MaintenanceTestClock.Shared);
         foreach (var origin in new[] { "user_request", "scheduled_request", "internal_continuation", "delegated_instruction" })
         {
             var conversation = Guid.NewGuid(); var run = Guid.NewGuid();

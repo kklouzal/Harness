@@ -58,15 +58,16 @@ internal static class MemoryWikiEndpoints
         {
             var run = status.Runs.FirstOrDefault(item => item.Kind == kind);
             if (run is null) return null;
+            // The scheduler's own gates (MemoryMaintenanceStore.EnsureDueRunsAsync): the next local
+            // day start after the run's day (its cutoff for Dreaming, its creation for a
+            // consolidation window), or after its failure.
             var nextDueAt = run.Status switch
             {
                 "pending" => run.AvailableAt,
                 "processing" => run.UpdatedAt + TimeSpan.FromMinutes(30),
-                "failed" =>
-                    (run.CompletedAt ?? run.UpdatedAt) + MemoryMaintenanceStore.CycleInterval,
-                "succeeded" when kind == "consolidate" =>
-                    (run.CompletedAt ?? run.UpdatedAt) + MemoryMaintenanceStore.CycleInterval,
-                _ => run.CutoffAt + MemoryMaintenanceStore.CycleInterval
+                "failed" => maintenanceStore.NextDayStart(run.CompletedAt ?? run.UpdatedAt),
+                _ when kind == "consolidate" => maintenanceStore.NextDayStart(run.CreatedAt),
+                _ => maintenanceStore.NextDayStart(run.CutoffAt)
             };
             return new
             {
@@ -128,7 +129,7 @@ internal static class MemoryWikiEndpoints
             status.ActiveDreamTranscripts,
             status.UnprocessableDreamMessages,
             messageAgeHours = (int)MemoryMaintenanceStore.DreamMessageAge.TotalHours,
-            stageDelayHours = (int)MemoryMaintenanceStore.DreamStageDelay.TotalHours,
+            maintenanceTimeZone = maintenanceStore.TimeZoneId,
             consolidationAssuranceDays = (int)MemoryMaintenanceStore
                 .ConsolidationAssuranceInterval.TotalDays,
             consolidationTargetCatchUpDays = MemoryMaintenanceStore

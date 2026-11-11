@@ -1132,7 +1132,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
             new VllmProviderAdapter(contextService, statusProbe, transport, embeddings),
             decorateTensorFold?.Invoke(tensorFold) ?? tensorFold]);
         var registry = new StaticProviderRegistryReader(provider);
-        var maintenanceStore = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!);
+        var maintenanceStore = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!, MaintenanceTestClock.Shared);
         var maintenance = new MemoryMaintenanceCoordinator(
             maintenanceStore, registry, adapters,
             NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);

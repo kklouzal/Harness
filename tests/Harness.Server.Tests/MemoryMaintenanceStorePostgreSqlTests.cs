@@ -48,7 +48,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()))
         ]);
         return new MemoryMaintenanceCoordinator(
-            new MemoryMaintenanceStore(InstanceScope.ConnectionString!),
+            new MemoryMaintenanceStore(InstanceScope.ConnectionString!, MaintenanceTestClock.Shared),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
             logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
     }
@@ -112,12 +112,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Assert.Equal(1, await command.ExecuteNonQueryAsync());
     }
 
+    // Ages a message as Dreaming sees it: relative to the shared test clock's local day start,
+    // the instant every run of that day judges evidence at.
     private static async Task AgeMessageAsync(
         string connectionString,
         Guid messageId,
         TimeSpan age)
         => await SetMessageCreatedAtAsync(
-            connectionString, messageId, DateTime.UtcNow - age);
+            connectionString, messageId, MaintenanceTestClock.Shared.DayStart - age);
 
     private static async Task SetMessageCreatedAtAsync(
         string connectionString,
@@ -163,7 +165,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             WHERE owner_user_id=@owner AND agent_id=@agent
               AND kind='consolidate' AND status='pending';
             UPDATE memory_dream_pages
-            SET available_at=clock_timestamp() - interval '1 second',
+            SET available_at=@day_start - interval '1 second',
                 stage_one_completed_at=CASE WHEN @stage >= 2
                     THEN clock_timestamp() - interval '25 hours'
                     ELSE stage_one_completed_at END,
@@ -177,10 +179,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("agent", agentId);
         command.Parameters.AddWithValue("stage", expectedStage);
+        command.Parameters.AddWithValue("day_start", MaintenanceTestClock.Shared.DayStart);
         await command.ExecuteNonQueryAsync();
         // This fixture advances persisted time without waiting for the coordinator's
         // one-minute scheduling cadence; explicitly perform that next schedule scan.
-        await new MemoryMaintenanceStore(connectionString).EnsureDueRunsAsync();
+        await new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared).EnsureDueRunsAsync();
     }
 
     private sealed class TestProviderRegistry(
@@ -512,7 +515,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             try
             {
                 await InsertAgent(connectionString, owner.Id, agent);
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -578,7 +581,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(3, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
                 for (var expected = 1; expected <= 9; expected++)
@@ -664,12 +667,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await AgeMessageAsync(connectionString, message.Id,
                     MemoryMaintenanceStore.DreamMessageAge - TimeSpan.FromHours(1));
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 Assert.Equal(0L, await DreamRunCountAsync(connectionString, conversation.Id));
 
                 await SetMessageCreatedAtAsync(connectionString, message.Id,
-                    DateTime.UtcNow - MemoryMaintenanceStore.DreamMessageAge);
+                    MaintenanceTestClock.Shared.DayStart - MemoryMaintenanceStore.DreamMessageAge);
                 await store.EnsureDueRunsAsync();
                 Assert.Equal(1L, await DreamRunCountAsync(connectionString, conversation.Id));
                 var boundaryRun = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
@@ -725,7 +728,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(3, await recent.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -760,7 +763,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
                 await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -836,7 +839,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 foreach (var message in posted)
                     await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 // The shared test database may hold other scopes' due runs; settle them first.
                 MemoryMaintenanceStore.MaintenanceRun run;
@@ -943,7 +946,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 Assert.Equal(1L, await PendingDreamsAsync());
                 await using (var reset = new NpgsqlCommand("""
@@ -994,7 +997,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await AgeMessageAsync(connectionString,
                     (await response.Content.ReadFromJsonAsync<MessageResponse>())!.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -1072,7 +1075,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     """, connection))
                     Assert.True((bool)(await removed.ExecuteScalarAsync())!);
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 async Task AgeAssessmentAsync(Guid runId)
                 {
                     await using var age = new NpgsqlCommand("""
@@ -1184,7 +1187,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 await using (var blocked = new NpgsqlCommand("""
                     SELECT count(*) FROM memory_maintenance_runs
@@ -1266,7 +1269,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(6, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 var earlyRun = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
                 Assert.Null(await store.LoadDueDreamPageAsync(earlyRun));
@@ -1495,7 +1498,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await AgeMessageAsync(connectionString, original.Id,
                     MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -1641,7 +1644,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.True(result.Claimed);
                 Assert.True(result.GeneratedCandidates);
                 Assert.Equal(1, completionCalls); // one provider operation then yield, not a hidden multi-chunk drain
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 var statusAfterFirst = await store.GetStatusAsync(owner.Id, conversation.AgentId);
                 Assert.Equal("pending", Assert.Single(statusAfterFirst.Runs, run => run.Kind == "dream").Status);
                 for (var quantum = 0; quantum < 32; quantum++)
@@ -1795,7 +1798,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var sourceMessage = (await messageResponse.Content
                     .ReadFromJsonAsync<MessageResponse>())!;
                 // PostgreSQL keeps microseconds; age to an exactly representable instant.
-                var sourceAgedAt = DateTime.UtcNow - MemoryMaintenanceStore.DreamMessageAge - TimeSpan.FromHours(1);
+                var sourceAgedAt = MaintenanceTestClock.Shared.DayStart - MemoryMaintenanceStore.DreamMessageAge - TimeSpan.FromHours(1);
                 var sourceCreatedAt = new DateTime(sourceAgedAt.Ticks - sourceAgedAt.Ticks % 10, DateTimeKind.Utc);
                 await SetMessageCreatedAtAsync(connectionString, sourceMessage.Id, sourceCreatedAt);
 
@@ -1825,7 +1828,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await attachment.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = await store.ClaimAsync();
                 Assert.NotNull(run);
@@ -1934,7 +1937,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(1, payload.RootElement.GetProperty("dreamBacklog").GetInt64());
                 Assert.Equal(24, payload.RootElement.GetProperty("messageAgeHours").GetInt32());
                 Assert.Equal(0, payload.RootElement.GetProperty("unprocessableDreamMessages").GetInt64());
-                Assert.Equal(24, payload.RootElement.GetProperty("stageDelayHours").GetInt32());
+                Assert.Equal(TimeZoneInfo.Local.Id, payload.RootElement.GetProperty("maintenanceTimeZone").GetString());
                 Assert.Equal(30, payload.RootElement
                     .GetProperty("consolidationAssuranceDays").GetInt32());
                 Assert.Equal(7, payload.RootElement
@@ -1985,9 +1988,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     INSERT INTO memory_maintenance_runs (
                         id, owner_user_id, agent_id, kind, status, cutoff_at,
                         target_revision, target_page_count, provider_calls,
-                        provider_call_limit, consolidation_complete, completed_at)
+                        provider_call_limit, consolidation_complete, completed_at, created_at)
                     VALUES (@id, @owner, @agent, 'consolidate', 'succeeded',
-                        @cutoff, 0, 12, 6, 6, FALSE, @cutoff);
+                        @cutoff, 0, 12, 6, 6, FALSE, @cutoff, @cutoff);
                     """, connection))
                 {
                     seed.Parameters.AddWithValue("id", previousId);
@@ -1997,7 +2000,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(1, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 Guid currentId;
                 DateTime cutoffAt;
@@ -2086,7 +2089,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(3, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 var first = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
                 Assert.Equal(firstAgent, first.AgentId);
                 Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Consolidate, first.Kind);
@@ -2129,7 +2132,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(100, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 await using (var snapshot = new NpgsqlCommand("""
                     SELECT state.current_revision, count(DISTINCT page.revision),
@@ -2210,7 +2213,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             try
             {
                 await InsertAgent(connectionString, owner.Id, agent);
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 await new MemoryEditQueue(connectionString).EnqueueAsync(
                     owner.Id, agent, MemoryEditAction.Remember, "durable pending fact");
@@ -2255,7 +2258,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await InsertAgent(connectionString, owner.Id, agent);
                 await new MemoryWikiStore(connectionString).UpsertAsync(
                     owner.Id, agent, "facts/locked", "Locked", "Durable locked fact");
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -2306,7 +2309,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 var duplicate = await wiki.UpsertAsync(
                     owner.Id, agent, "z/duplicate", "editor preference", "The user prefers Vim.\r\n");
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 MemoryMaintenanceStore.MaintenanceRun run;
                 while (true)
@@ -2415,7 +2418,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 await InsertAgent(connectionString, owner.Id, agent);
                 var page = await new MemoryWikiStore(connectionString).UpsertAsync(
                     owner.Id, agent, "facts/profile", "Profile", "Durable embedding profile fact.");
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
@@ -2505,7 +2508,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(201, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 await store.EnsureDueRunsAsync();
 
@@ -2563,7 +2566,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal(2050, await seed.ExecuteNonQueryAsync());
                 }
 
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 DateTime frozenCutoff = default;
                 long frozenRevision = 0;
@@ -2668,7 +2671,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     owner.Id, agent, "facts/first", "Duplicate", "Same durable fact");
                 var second = await wiki.UpsertAsync(
                     owner.Id, agent, "facts/second", "Duplicate", "Same durable fact");
-                var store = new MemoryMaintenanceStore(connectionString);
+                var store = new MemoryMaintenanceStore(connectionString, MaintenanceTestClock.Shared);
                 await store.EnsureDueRunsAsync();
                 var indexing = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                     await store.ClaimAsync());
