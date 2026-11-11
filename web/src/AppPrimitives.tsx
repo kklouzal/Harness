@@ -232,10 +232,20 @@ export function WorkspaceFrame({
   children: ReactNode
 }) {
   const [pane, setPane] = useState<'rail' | 'content'>(selectionEmpty ? 'rail' : 'content')
+  // Only a selection that goes away after the frame is shown moves the pane, once it has stayed away; the first
+  // render already chose the pane, and a press on the switch is the user's choice, which a pending move must not undo.
+  const mounted = useRef(false)
+  const settling = useRef<number | null>(null)
+  const cancelSettling = () => {
+    if (settling.current !== null) window.clearTimeout(settling.current)
+    settling.current = null
+  }
   useEffect(() => {
-    if (!selectionEmpty) return
-    const settled = window.setTimeout(() => setPane('rail'), SELECTION_EMPTY_SETTLE_MS)
-    return () => window.clearTimeout(settled)
+    const first = !mounted.current
+    mounted.current = true
+    if (first || !selectionEmpty) return
+    settling.current = window.setTimeout(() => { settling.current = null; setPane('rail') }, SELECTION_EMPTY_SETTLE_MS)
+    return cancelSettling
   }, [selectionEmpty])
   const [shownRevision, setShownRevision] = useState(contentRevision)
   if (shownRevision !== contentRevision) {
@@ -263,6 +273,7 @@ export function WorkspaceFrame({
       {/* First in the frame so it leads either pane; it stays shown, so focus stays on it. */}
       <div className="workspace-pane-switch">
         <button onClick={() => {
+          cancelSettling()
           if (pane === 'rail') {
             setPane('content')
             return

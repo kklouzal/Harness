@@ -3181,7 +3181,29 @@ try {
 
   sections.add(async () => {
     const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    // Presses the pane switch in the same frame the Cron view first shows it: sooner than any person, and than any
+    // step of this script, which a loaded machine otherwise places before or after the frame's own timers by chance.
+    await page.addInitScript(() => {
+      const press = () => {
+        const button = document.querySelector('.workspace-frame[data-view="cron"] .workspace-pane-switch button')
+        if (!button) return void requestAnimationFrame(press)
+        window.__firstCronPane = button.textContent
+        button.click()
+      }
+      requestAnimationFrame(press)
+    })
     await page.goto(origin + '/#/cron')
+    await check('the pane a phone user switches to stays, however soon after the view opens the press comes', async () => {
+      await page.waitForFunction(() => window.__firstCronPane !== undefined)
+      assert.equal(await page.evaluate(() => window.__firstCronPane), 'Hide Cron jobs', 'the view opened on its list')
+      const frame = page.locator('.workspace-frame[data-view="cron"]')
+      await page.waitForFunction(() => document.querySelector('.workspace-frame[data-view="cron"]')?.getAttribute('data-pane') === 'content')
+      // List-first applies when a selection goes away; it never takes the pane back from a press.
+      await page.waitForTimeout(500)
+      assert.equal(await frame.getAttribute('data-pane'), 'content')
+      await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
+      assert.equal(await frame.getAttribute('data-pane'), 'rail')
+    })
     await check('a phone view with nothing selected opens on its list, and on the content once something is chosen', async () => {
       const frame = page.locator('.workspace-frame[data-view="cron"]')
       await frame.waitFor()
@@ -3193,6 +3215,8 @@ try {
       await page.getByRole('button', { name: 'Hide Cron jobs', exact: true }).click()
       await page.getByRole('heading', { name: 'No cron job selected' }).waitFor()
       assert.equal(await frame.getAttribute('data-pane'), 'content')
+      // The switch is the user's: list-first applies when a selection goes away, and never takes the pane back
+      // from a press, however soon after the view opened it comes.
       // Cron has its own agent choice; changing it leaves Chat's agent alone.
       await page.getByRole('button', { name: 'Cron jobs', exact: true }).click()
       const cronAgent = page.locator('#cron-agent')
