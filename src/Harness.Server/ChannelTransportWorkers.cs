@@ -2362,7 +2362,8 @@ internal sealed class ChannelOutboxStore(
                    claimed.generated_file_length
             FROM claimed
             INNER JOIN channel_accounts a ON a.id=claimed.account_id
-            INNER JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
+            -- A scheduled job's result (source_cron_run_id) has no source event: it is a message, not a reply to one.
+            LEFT JOIN channel_inbound_events e ON e.id=claimed.source_event_id;
             """;
         await using var ownerDb = await OwnerDb.BeginAsync(_connectionString, owner, cancellationToken);
         var connection = ownerDb.Connection;
@@ -2421,7 +2422,7 @@ internal sealed class ChannelOutboxStore(
                         reader.GetString(11), PresentationJsonOptions)
                     ?? throw new ChannelProtocolException(
                         "Stored channel presentation could not be decoded."));
-            sourceNativeUserId = reader.GetString(13);
+            sourceNativeUserId = reader.IsDBNull(13) ? "" : reader.GetString(13);
             replyTo = reader.IsDBNull(14)
                 ? null
                 : new(reader.GetString(12), sourceNativeUserId,
@@ -2442,7 +2443,8 @@ internal sealed class ChannelOutboxStore(
         await transaction.CommitAsync(cancellationToken);
         var delivery = new ChannelDelivery(id, conversationKind, address,
             targetUserId, groupId, content, replyTo,
-            conversationKind == "group"
+            // A reply in a group mentions the person it answers; a scheduled job's result answers nobody in particular.
+            conversationKind == "group" && sourceNativeUserId.Length > 0
                 ? [new ChannelMentionTarget("user", sourceNativeUserId)]
                 : Array.Empty<ChannelMentionTarget>(),
             attachments,

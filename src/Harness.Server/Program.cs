@@ -341,6 +341,7 @@ builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddSingleton<RunSteeringCoordinator>();
 builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
+builder.Services.AddSingleton<CronDelivery>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
 // Order matters: an offline project's calls are refused before any other policy reads its tree.
@@ -362,6 +363,7 @@ builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<CronJobRetirementWorker>();
+builder.Services.AddHostedService<CronDeliveryWorker>();
 // One instance, hosted and resolvable: the test-notification route sends through the worker that owns the push transport.
 builder.Services.AddSingleton<UserNotificationWorker>();
 builder.Services.AddHostedService(services => services.GetRequiredService<UserNotificationWorker>());
@@ -742,6 +744,7 @@ app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
+app.MapConversationWakes();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();

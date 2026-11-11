@@ -132,6 +132,114 @@ public sealed class CronJobEndpointPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ACalendarScheduleIsValidatedAndPauseResumeAndTheRunListAreOwnerScoped()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"cron-calendar-{Guid.NewGuid():N}", "Cron Calendar User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"cron-calendar-other-{Guid.NewGuid():N}", "Other Calendar User"));
+        try
+        {
+            var token = TestContext.Current.CancellationToken;
+            var handler = new ModelCatalogHandler();
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+                services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName).ConfigurePrimaryHttpMessageHandler(() => handler));
+            using var client = factory.CreateClient();
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Scheduled agent", systemPrompt = "Work carefully." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<AgentResponse>(token))!;
+            var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
+            Dictionary<string, object?> Body(params (string Name, object? Value)[] fields)
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["prompt"] = "Post the stand-up notes.", ["intervalSeconds"] = 86_400, ["maxRunDurationSeconds"] = 600, ["isolated"] = false,
+                    ["oneShot"] = false, ["providerId"] = provider.Id, ["model"] = provider.Model, ["reasoningEffort"] = null
+                };
+                foreach (var (name, value) in fields) body[name] = value;
+                return body;
+            }
+
+            foreach (var invalid in new[]
+            {
+                Body(("schedule", "calendar")),
+                Body(("schedule", "calendar"), ("localTime", "09:00"), ("weekdays", 0)),
+                Body(("schedule", "calendar"), ("localTime", "9am"), ("weekdays", 31)),
+                Body(("schedule", "calendar"), ("localTime", "09:00"), ("weekdays", 31), ("nextRunAt", DateTime.UtcNow.AddHours(3))),
+                Body(("localTime", "09:00"), ("weekdays", 31)),
+                Body(("schedule", "weekly"))
+            })
+            {
+                using var refused = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs", invalid, token);
+                Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+            }
+
+            using var create = await client.PostAsJsonAsync($"/api/agents/{agent.Id}/cron-jobs",
+                Body(("schedule", "calendar"), ("localTime", "09:00"), ("weekdays", 31), ("deliverToOrigin", true)), token);
+            Assert.Equal(HttpStatusCode.Created, create.StatusCode);
+            var job = await create.Content.ReadFromJsonAsync<JsonElement>(token);
+            var jobId = job.GetProperty("id").GetGuid();
+            Assert.Equal(("09:00", 31), (job.GetProperty("localTime").GetString(), job.GetProperty("weekdays").GetInt32()));
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("pausedAt").ValueKind);
+            // A job added through the API has no origin, so it cannot deliver whatever the request says.
+            Assert.False(job.GetProperty("deliverToOrigin").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("origin").ValueKind);
+            // The next run is a weekday at 09:00 in the instance's zone.
+            var next = TimeZoneInfo.ConvertTimeFromUtc(job.GetProperty("nextRunAt").GetDateTime().ToUniversalTime(), InstanceTimeZone.Current.Zone);
+            Assert.Equal((9, 0), (next.Hour, next.Minute));
+            Assert.NotEqual(DayOfWeek.Saturday, next.DayOfWeek);
+            Assert.NotEqual(DayOfWeek.Sunday, next.DayOfWeek);
+
+            // An update that names no schedule keeps the calendar; "interval" drops it.
+            var revision = job.GetProperty("revision").GetInt64();
+            using var keep = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}", Body(("expectedRevision", revision), ("prompt", "Post the notes.")), token);
+            job = await keep.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal("09:00", job.GetProperty("localTime").GetString());
+
+            await using (var otherFactory = new DatabaseApplicationFactory(connectionString, other))
+            using (var foreign = otherFactory.CreateClient())
+            {
+                foreach (var path in new[] { "pause", "resume" })
+                {
+                    using var hidden = await foreign.PostAsync($"/api/cron-jobs/{jobId}/{path}", null, token);
+                    Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+                }
+                using var hiddenRuns = await foreign.GetAsync($"/api/cron-jobs/{jobId}/runs", token);
+                Assert.Equal(HttpStatusCode.NotFound, hiddenRuns.StatusCode);
+            }
+
+            using (var notPaused = await client.PostAsync($"/api/cron-jobs/{jobId}/resume", null, token))
+                Assert.Equal(HttpStatusCode.Conflict, notPaused.StatusCode);
+            using (var pause = await client.PostAsync($"/api/cron-jobs/{jobId}/pause", null, token))
+                Assert.Equal(HttpStatusCode.NoContent, pause.StatusCode);
+            using (var again = await client.PostAsync($"/api/cron-jobs/{jobId}/pause", null, token))
+                Assert.Equal(HttpStatusCode.Conflict, again.StatusCode);
+            using (var run = await client.PostAsync($"/api/cron-jobs/{jobId}/run", null, token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, run.StatusCode);
+                Assert.Contains("paused", (await run.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            var listed = (await client.GetFromJsonAsync<JsonElement[]>($"/api/agents/{agent.Id}/cron-jobs", token))!.Single();
+            Assert.Equal(JsonValueKind.String, listed.GetProperty("pausedAt").ValueKind);
+            Assert.Equal(job.GetProperty("revision").GetInt64(), listed.GetProperty("revision").GetInt64());
+            using (var resume = await client.PostAsync($"/api/cron-jobs/{jobId}/resume", null, token))
+                Assert.Equal(HttpStatusCode.NoContent, resume.StatusCode);
+
+            var runs = await client.GetFromJsonAsync<JsonElement>($"/api/cron-jobs/{jobId}/runs", token);
+            Assert.Equal(0, runs.GetProperty("items").GetArrayLength());
+
+            using var interval = await client.PutAsJsonAsync($"/api/cron-jobs/{jobId}",
+                Body(("expectedRevision", listed.GetProperty("revision").GetInt64()), ("schedule", "interval")), token);
+            job = await interval.Content.ReadFromJsonAsync<JsonElement>(token);
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("localTime").ValueKind);
+            Assert.Equal(JsonValueKind.Null, job.GetProperty("weekdays").ValueKind);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CrudIsOwnerScopedValidatedAndDoesNotExposeHiddenSchedulePhase()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

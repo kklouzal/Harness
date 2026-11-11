@@ -654,6 +654,45 @@ public sealed class ConversationWakePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // Chat's "Paused until …" notice: the timer is readable with its reason by its owner only, and Cancel removes it.
+    [PostgreSqlFact]
+    public async Task ThePendingTimerIsReadWithItsReasonByItsOwnerAndCancelledOnce()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString, $"wake-pending-{Guid.NewGuid():N}", "Wake Pending User");
+        var owner = await TestDatabase.InitializeAsync(configuration);
+        var other = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(connectionString, $"wake-pending-other-{Guid.NewGuid():N}", "Other Wake User"));
+        var (agentId, conversationId, runId, executionId) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        using var wakeSignal = new ConversationWakeSignal();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await InsertRunningToolAsync(connectionString, owner.Id, agentId, conversationId, runId, executionId);
+            Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
+            var now = DateTime.UtcNow;
+            var scheduled = await new ConversationWakeStore(configuration, wakeSignal).ScheduleYieldAsync(
+                await ClaimAsync(connectionString, runId), executionId,
+                new YieldUntilTool.Arguments(3_600, null, "Check the deployment."), now, token);
+
+            var (found, wake) = await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token);
+            Assert.True(found);
+            Assert.Equal((scheduled.WakeId, "Check the deployment."), (wake!.Id, wake.Reason));
+            Assert.InRange(Math.Abs((wake.WakeAt - now.AddSeconds(3_600)).TotalMilliseconds), 0, 1);
+            // Another account sees no such conversation and cannot cancel its timer.
+            Assert.Equal((false, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, other.Id, conversationId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, other.Id, conversationId, scheduled.WakeId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, Guid.NewGuid(), scheduled.WakeId, token));
+
+            Assert.True(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
+            Assert.Equal((true, null), await ConversationWakeEndpoints.ReadPendingAsync(connectionString, owner.Id, conversationId, token));
+            Assert.False(await ConversationWakeEndpoints.CancelPendingAsync(connectionString, owner.Id, conversationId, scheduled.WakeId, token));
+
+            Assert.Equal("Check it.", ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nWake reason\nReason: Check it.\n\nContinue."));
+            Assert.Null(ConversationWakeEndpoints.Reason("[Harness timer elapsed]\nNo reason line."));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task YieldIsAtomicPrioritizedAndAdmittedAsOneSilentFollowUpTurn()
     {

@@ -10,6 +10,11 @@ internal static class CronJobEndpoints
         app.MapDelete("/api/cron-jobs/{jobId:guid}", DeleteAsync);
         app.MapPost("/api/cron-jobs/{jobId:guid}/cancel", CancelAsync);
         app.MapPost("/api/cron-jobs/{jobId:guid}/run", RunNowAsync);
+        app.MapPost("/api/cron-jobs/{jobId:guid}/pause", (Guid jobId, CronJobStore store, CurrentIdentity identity, CronJobWakeSignal wake,
+            TimeProvider time, CancellationToken token) => SetPausedAsync(jobId, true, store, identity, wake, time, token));
+        app.MapPost("/api/cron-jobs/{jobId:guid}/resume", (Guid jobId, CronJobStore store, CurrentIdentity identity, CronJobWakeSignal wake,
+            TimeProvider time, CancellationToken token) => SetPausedAsync(jobId, false, store, identity, wake, time, token));
+        app.MapGet("/api/cron-jobs/{jobId:guid}/runs", ListRunsAsync);
     }
 
     private static async Task<IResult> ListAsync(
@@ -56,6 +61,12 @@ internal static class CronJobEndpoints
         // The instance's time zone (the agent's status snapshot and commands use it), named when it has an IANA name, so the
         // Cron view can show a schedule time there too when the browser is in another zone.
         public string? InstanceTimeZone => global::InstanceTimeZone.Current.Id;
+        public DateTime? PausedAt => job.PausedAt;
+        // A calendar schedule: "HH:mm" in the instance zone and the weekday bits (1 Monday .. 64 Sunday); both null for an interval.
+        public string? LocalTime => job.LocalTime?.ToString("HH\\:mm", System.Globalization.CultureInfo.InvariantCulture);
+        public int? Weekdays => job.Weekdays;
+        public bool DeliverToOrigin => job.DeliverToOrigin;
+        public CronOrigin? Origin => job.Origin;
     }
 
     private static async Task<IResult> CreateAsync(
@@ -203,10 +214,30 @@ internal static class CronJobEndpoints
         if (result == CronMutationStatus.NotFound) return Results.NotFound();
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new { error = "This scheduled job already has a queued or running run, or its one-shot run was already admitted." });
+        if (result == CronMutationStatus.Paused)
+            return Results.Conflict(new { error = "This scheduled job is paused. Resume it, then run it." });
         if (result == CronMutationStatus.Unavailable)
             return Results.Conflict(new { error = "This scheduled job's provider is disabled or not used for chat. Enable it or choose another provider, then run the job." });
         wakeSignal.Signal();
         return Results.NoContent();
+    }
+
+    private static async Task<IResult> SetPausedAsync(Guid jobId, bool paused, CronJobStore store, CurrentIdentity currentIdentity,
+        CronJobWakeSignal wakeSignal, TimeProvider timeProvider, CancellationToken cancellationToken)
+    {
+        var result = await store.SetPausedAsync(currentIdentity.User.Id, jobId, paused, timeProvider.GetUtcNow().UtcDateTime, cancellationToken);
+        if (result == CronMutationStatus.NotFound) return Results.NotFound();
+        if (result == CronMutationStatus.Conflict)
+            return Results.Conflict(new { error = paused ? "This scheduled job is already paused." : "This scheduled job is not paused." });
+        wakeSignal.Signal();
+        return Results.NoContent();
+    }
+
+    // The job's newest runs with what became of each reply (Run history's list): at most 50, newest first.
+    private static async Task<IResult> ListRunsAsync(Guid jobId, CronJobStore store, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var runs = await store.ListRunsAsync(currentIdentity.User.Id, jobId, cancellationToken);
+        return runs is null ? Results.NotFound() : Results.Ok(new { items = runs });
     }
 
     private static async Task<CronValidationResult> ValidateAsync(
@@ -283,10 +314,26 @@ internal static class CronJobEndpoints
                     reasoningEffort, StringComparer.Ordinal)))
             return Invalid("The selected thinking level is not supported by the selected model.");
 
+        TimeOnly? localTime = null;
+        int? weekdays = null;
+        if (request.Schedule is not (null or "interval" or "calendar"))
+            return Invalid("Schedule must be 'interval' or 'calendar'.");
+        if (request.Schedule == "calendar")
+        {
+            if (!CronSchedule.TryParseTime(request.LocalTime, out var time) || request.Weekdays is not (>= 1 and <= CronSchedule.EveryDay))
+                return Invalid("A calendar schedule needs a time of day (HH:mm) and at least one weekday.");
+            if (request.NextRunAt is not null) return Invalid("A calendar schedule sets its own next run; leave Next run out.");
+            (localTime, weekdays) = (time, request.Weekdays);
+        }
+        else if (request.LocalTime is not null || request.Weekdays is not null)
+            return Invalid("A time of day and weekdays belong to a calendar schedule; send schedule 'calendar' with them.");
+
         return new(new CronJobInput(
             request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
             request.Isolated, request.OneShot,
-            provider, request.Model!, reasoningEffort, request.NodeId), null);
+            provider, request.Model!, reasoningEffort, request.NodeId,
+            LocalTime: localTime, Weekdays: weekdays, CalendarSet: request.Schedule is not null,
+            DeliverToOrigin: request.DeliverToOrigin), null);
     }
 
     // An optional next run names one instant ("Z" or a numeric offset; a time without either is ambiguous), in the
@@ -322,7 +369,13 @@ internal static class CronJobEndpoints
         string? ReasoningEffort,
         long? ExpectedRevision,
         NodeSelectionField NodeId = default,
-        DateTime? NextRunAt = null);
+        DateTime? NextRunAt = null,
+        // "interval" or "calendar" (with LocalTime "HH:mm" and Weekdays 1..127); omitted keeps the job's schedule kind.
+        string? Schedule = null,
+        string? LocalTime = null,
+        int? Weekdays = null,
+        // Omitted keeps the job's setting; true needs a job that has an origin.
+        bool? DeliverToOrigin = null);
 
     private sealed record CronValidationResult(CronJobInput? Input, IResult? Error);
 }
