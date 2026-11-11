@@ -301,8 +301,10 @@ internal sealed class BuiltInCommands(
             route.OwnerUserId, route.ConversationId, cancellationToken);
         // The web shows a compaction's progress and result itself. A channel has only this reply, so it waits (bounded
         // below the inbox lease) and says how the compaction ended; one still running is visible in /status.
+        // An operation that already ended has left the supervisor's table; its outcome is then in the report.
         if (started == ManualCompactionStartStatus.Accepted && invocation.Surface == CommandSurface.Channel
-            && manualCompaction.Operation(route.OwnerUserId, route.ConversationId) is { } operation)
+            && (manualCompaction.Operation(route.OwnerUserId, route.ConversationId)
+                ?? (manualCompaction.State(route.OwnerUserId, route.ConversationId).Outcome is { } ended ? Task.FromResult(ended) : null)) is { } operation)
         {
             using var waited = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             var first = await Task.WhenAny(operation, Task.Delay(ChannelCompactionWait, waited.Token));

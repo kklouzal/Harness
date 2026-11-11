@@ -231,8 +231,9 @@ function ConversationSearch({ open, selectedConversationId }: { open: (agentId: 
     const controller = new AbortController()
     // A short pause, so a typed word is one request.
     const timer = window.setTimeout(() => {
-      api<unknown>(conversationSearchPath(text), { signal: controller.signal }).then(
-        (value) => { if (!controller.signal.aborted) setFound({ query: text, hits: decodeConversationSearch(value), error: null }) },
+      // Decoding is its own step, so an answer that is not a result list is reported like any other failure.
+      api<unknown>(conversationSearchPath(text), { signal: controller.signal }).then(decodeConversationSearch).then(
+        (hits) => { if (!controller.signal.aborted) setFound({ query: text, hits, error: null }) },
         (reason: unknown) => {
           if (!controller.signal.aborted) setFound({ query: text, hits: null, error: reason instanceof Error ? reason.message : 'The search could not be run.' })
         })
