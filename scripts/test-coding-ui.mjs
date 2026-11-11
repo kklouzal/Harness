@@ -9,7 +9,7 @@ import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import { companionFixtureBody } from './companion-test-fixture.mjs'
 import { attentionPage } from './attention-test-fixture.mjs'
-import { fixtureRoutes, clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
+import { authState, fixtureRoutes, clientBootstrap, fixtureStorageKey, installSessionRoutes, installFetchEventStreams } from './session-test-fixture.mjs'
 
 const WORKSPACE_NAVIGATION_KEY = fixtureStorageKey(WORKSPACE_NAVIGATION_NAME)
 import { WORKSPACE_NAVIGATION_KEY as WORKSPACE_NAVIGATION_NAME } from '../web/src/workspaceNavigation.ts'
@@ -730,7 +730,7 @@ async function route(state, request) {
       const item = state.checkpoints[id].find(value => value.id === request.checkpointId)
       state.rewindCount = (state.rewindCount ?? 0) + 1
       state.rewinds[id] = { rewindId: uuid(950 + state.rewindCount), scope: request.scope, checkpointId: item.id, sequence: item.sequence, restoredFileCount: 2,
-        createdAt: stamp(45) }
+        createdAt: stamp(45), redoable: true }
       return json({ rewindId: state.rewinds[id].rewindId, scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: 2,
         branchResetTo: item.kind === 'turn' ? item.commit : null, conversationHiddenAtNextMessage: request.scope === 'files_and_conversation' })
     }
@@ -799,7 +799,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null, search = '' } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null, search = '', auth = undefined } = {}) {
   const state = fixture()
   setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme, forcedColors, reducedMotion: 'reduce' })
@@ -826,7 +826,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
-  await installSessionRoutes(page, { bootstrap: () => clientBootstrap({ languagePacks: [{ id: 'python', language: 'Python' }] }) })
+  await installSessionRoutes(page, { auth, bootstrap: () => clientBootstrap({ languagePacks: [{ id: 'python', language: 'Python' }] }) })
   await page.goto(origin + '/' + search + '#/chat')
   // The conversation's own stream (/api/conversations/{id}/events), not a terminal's under it.
   const emitState = async (conversationId, agentId) => {
@@ -1425,6 +1425,10 @@ try {
       const entry = inspector.getByRole('button', { name: /Milestone: Parser works #7/ })
       await entry.waitFor()
       assert.equal((await inspector.locator('.checkpoint-group').first().locator('strong').first().textContent()).trim(), 'Milestone: Parser works #7')
+      // A lone entry has no group header above it, so its own line carries the date (and, as everywhere, no seconds).
+      const loneTime = inspector.locator('.checkpoint-group.lone').first().locator('time')
+      assert.equal(await loneTime.textContent(), await loneTime.evaluate(element =>
+        new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(element.dateTime))))
       await shot('desktop-milestone-saved')
       await entry.click()
       await inspector.getByText('This milestone was saved outside any turn, so only its files can be restored.').waitFor()
@@ -1732,16 +1736,46 @@ try {
     await context.close()
   })
 
+  // 2e. A User-role account has no Settings: the project's deny rules are reached in Account → Rules.
+  sections.add(async () => {
+    const { context, page, state } = await open({ navigation: coding,
+      auth: () => authState({ user: { ...authState().user, role: 'User' } }) })
+    await check('for a User, project settings lead to Account → Rules, where the account’s project rules are', async () => {
+      await page.locator('.project-rail').getByRole('button', { name: 'Settings for Harness web' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      await dialog.getByLabel('Name').waitFor()
+      assert.equal(await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).count(), 0)
+      await dialog.getByRole('button', { name: 'Open in Account → Rules' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await page.locator('#account-content-title', { hasText: 'Rules' }).waitFor()
+      assert.match(await page.evaluate(() => window.location.hash), /^#\/account/)
+      await page.getByRole('heading', { name: 'Project: Harness web' }).waitFor()
+    })
+    await check('no unexpected requests or page errors (User project rules)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  })
+
   // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
   sections.add(async () => {
     const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
     planQuestion(state, c2, agentB)
-    state.rewinds[c2] = { rewindId: uuid(96), scope: 'files', checkpointId: uuid(103), sequence: 3, restoredFileCount: 1, createdAt: stamp(9) }
+    state.rewinds[c2] = { rewindId: uuid(96), scope: 'files', checkpointId: uuid(103), sequence: 3, restoredFileCount: 1, createdAt: stamp(9), redoable: true }
     await page.reload()
     await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
     await emitState(c2, agentB)
     await check('a reloaded conversation names its pending rewind’s checkpoint and scope', async () => {
       await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3 \(1 file restored\)\. The transcript is kept/ }).waitFor()
+    })
+    await check('a rewind whose redo the user’s own sync or milestone ended is still named, without a Redo that would be refused', async () => {
+      const files = state.rewinds[c2]
+      state.rewinds[c2] = { ...files, scope: 'files_and_conversation', redoable: false }
+      await emitState(c2, agentB)
+      const notice = page.locator('.rewind-notice', { hasText: /hidden when you send your next message\. Redo is no longer possible/ })
+      await notice.waitFor()
+      assert.equal(await notice.getByRole('button', { name: 'Redo' }).count(), 0)
+      state.rewinds[c2] = files
+      await emitState(c2, agentB)
+      await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3/ }).getByRole('button', { name: 'Redo' }).waitFor()
     })
     await check('reloading the conversation finds its pending question in the reloaded history, without reading its receipt', async () => {
       const card = page.getByRole('article', { name: 'Assistant question' })

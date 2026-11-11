@@ -1230,7 +1230,7 @@ internal sealed partial class CodingService(
                 throw new ArgumentException(refusal);
             RequireSettled(conversationId, "rewind");
             claim = await CodingStore.ClaimGitOperationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-            await ownerDb.CommitAsync(cancellationToken);
+            await ownerDb.CommitAsync(CancellationToken.None);
         }
         try
         {
@@ -1263,9 +1263,10 @@ internal sealed partial class CodingService(
             await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
             RequireSettled(conversationId, "redo");
             rewind = await CodingStore.RedoableRewindAsync(connection, transaction, conversationId, cancellationToken)
-                     ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
+                     ?? throw new CodingConflictException(
+                         "There is no rewind to redo (a new turn started, you synced or saved a milestone since, or it was already redone).");
             claim = await CodingStore.ClaimGitOperationAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-            await ownerDb.CommitAsync(cancellationToken);
+            await ownerDb.CommitAsync(CancellationToken.None);
         }
         try
         {
@@ -1774,7 +1775,10 @@ internal sealed partial class CodingService(
             throw new CodingConflictException($"Plan mode changes no files or history, so it cannot {operation}. Switch to Build first.");
         RequireSettled(conversationId, operation);
         var claim = await CodingStore.ClaimGitOperationAsync(ownerDb.Connection, ownerDb.Transaction, ownerUserId, conversationId, cancellationToken);
-        await ownerDb.CommitAsync(cancellationToken);
+        // Not cancellable (here and at the rewind's, redo's and edit's claims): a COMMIT cancelled while the server
+        // commits it can leave the claim written with no caller to release it, which keeps the conversation busy until
+        // a restart. Once the claim is decided, the request's cancellation no longer applies to it.
+        await ownerDb.CommitAsync(CancellationToken.None);
         return claim;
     }
 

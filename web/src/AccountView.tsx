@@ -16,7 +16,7 @@ import { compactByteCount } from './byteCount.ts'
 import { DesktopNotificationsCard } from './DesktopNotifications.tsx'
 import { MyFeedbackPanel } from './FeedbackViews.tsx'
 import { McpAccountPanel } from './McpAccountPanel.tsx'
-import { useAccountMcpServersRequest } from './mcpAccountLink.ts'
+import { useAccountPanelRequest } from './mcpAccountLink.ts'
 import { RulesSettings } from './RulesSettings.tsx'
 import { SettingsDirtyContext } from './settingsDirty.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
@@ -65,7 +65,7 @@ export function AccountView({ active }: { active: boolean }) {
     })
   }
   const showing = (id: AccountPanelId) => active && panel === id
-  useAccountMcpServersRequest(() => setPanel('mcp'))
+  useAccountPanelRequest(setPanel)
   return <WorkspaceFrame labelledBy="account-title" railLabel="Account" view="account"
     rail={<WorkspaceRail label="Account">
       <WorkspaceHeader eyebrow={session.bootstrap.https?.hostname ?? 'This Harness'} title="Account" titleId="account-title" meta={session.user.displayName} />

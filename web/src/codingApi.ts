@@ -511,15 +511,17 @@ export type PendingRewindView = {
   sequence: number
   restoredFileCount: number
   createdAt: string
+  /** False once the user's own sync or milestone moved the branch on: the rewind still applies at the next message. */
+  redoable: boolean
 }
 
 function decodePendingRewind(value: unknown, label: string): PendingRewindView | null {
   if (value === null) return null
   if (!isRecord(value) || !isId(value.rewindId) || !isOneOf(['files', 'files_and_conversation'] as const, value.scope)
     || !isId(value.checkpointId) || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 1
-    || !isCount(value.restoredFileCount) || !isTimestamp(value.createdAt)) invalid(label)
+    || !isCount(value.restoredFileCount) || !isTimestamp(value.createdAt) || typeof value.redoable !== 'boolean') invalid(label)
   return { rewindId: value.rewindId, scope: value.scope, checkpointId: value.checkpointId, sequence: value.sequence as number,
-    restoredFileCount: value.restoredFileCount, createdAt: value.createdAt }
+    restoredFileCount: value.restoredFileCount, createdAt: value.createdAt, redoable: value.redoable }
 }
 
 /** The Plan-mode question asking to switch to Build (`ask_user` intent `request_build_mode`), by tool execution ID. */

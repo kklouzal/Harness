@@ -26,6 +26,7 @@ import { CLIENT_BOOTSTRAP_PATH, decodeClientBootstrap, type ClientBootstrap } fr
 import { decodeRemoteRoots, remoteRootLine, remoteRootPaths, type RemoteRoot } from './remoteRoots.ts'
 import { Icon } from './icons.tsx'
 import { formatDateTime } from './dateTime.ts'
+import { openAccountPanel } from './mcpAccountLink.ts'
 
 // Project creation -----------------------------------------------------------------------------
 
@@ -500,7 +501,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
   /** Conversations the Delete tab deleted on the server: the page forgets them (and stops showing a selected one). */
   conversationsDeleted: (conversations: readonly CodingConversationRow[]) => void
   deleted: (projectId: string) => void
-  /** Null for a User: rules live in Settings, which only an Administrator has. */
+  /** Null for a User, who has no Settings: the project's rules are in Account → Rules instead (all of the account's rules). */
   openRules: ((project: CodingProject) => void) | null
   /** This tab's storage reads update the rail's and the coding bar's state of the share. */
   storageObserved: (projectId: string, location: StorageLocation) => void
@@ -562,7 +563,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
         id={`${baseId}-${item.id}`} key={item.id} onClick={() => setTab(item.id)} role="tab" tabIndex={tab === item.id ? 0 : -1} type="button">{item.label}</button>)}
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
-      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : null} project={project}
+      {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={openRules ? () => openRules(project) : () => { close(); openAccountPanel('rules') }} rulesInAccount={!openRules} project={project}
         providers={providers} saved={saved} saving={saving} setDraft={setDraft} upstream={upstream} />}
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
@@ -573,14 +574,16 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, co
   </Dialog>
 }
 
-function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules, upstream, saved }: {
+function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules, rulesInAccount, upstream, saved }: {
   project: CodingProject
   agents: readonly Agent[]
   providers: readonly ProviderRecord[]
   draft: ProjectSettingsDraft
   setDraft: (draft: ProjectSettingsDraft) => void
   saving: boolean
-  openRules: (() => void) | null
+  openRules: () => void
+  /** A User's rules are in Account → Rules, an Administrator's in Settings → Rules (filtered to this project). */
+  rulesInAccount: boolean
   upstream: Loadable<UpstreamView> | undefined
   saved: (project: CodingProject) => void
 }) {
@@ -634,10 +637,10 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
     </div>
     <small>New conversations use this agent and model; any agent and model can still be chosen per conversation.</small>
     <LanguageSettings draft={draft} set={set} />
-    {openRules && <div className="dialog-link-row">
+    <div className="dialog-link-row">
       <div><strong>Deny rules</strong><small>Project rules apply to every coding conversation here, with the repository’s <code>.harness/rules</code>.</small></div>
-      <button className="secondary-button" onClick={openRules} type="button">Open in Settings → Rules</button>
-    </div>}
+      <button className="secondary-button" onClick={openRules} type="button">{rulesInAccount ? 'Open in Account → Rules' : 'Open in Settings → Rules'}</button>
+    </div>
   </fieldset>
 }
 

@@ -102,8 +102,8 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
             return CommandResult.Completed("coding_rewound",
                 $"Restored {outcome.RestoredPaths} {(outcome.RestoredPaths == 1 ? "file" : "files")} to checkpoint {outcome.Checkpoint.Sequence}." +
                 (outcome.Rewind.Scope == "files_and_conversation"
-                    ? " The later messages are hidden when you send the next message; /redo undoes this until then."
-                    : " The conversation is unchanged; /redo undoes this until the next message."), conversationChanged: true);
+                    ? " The later messages are hidden when you send the next message; /redo undoes this until then (or until you sync or save a milestone)."
+                    : " The conversation is unchanged; /redo undoes this until the next message (or until you sync or save a milestone)."), conversationChanged: true);
         });
 
     internal Task<CommandResult> RedoAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
@@ -114,7 +114,8 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
             var earlier = await Service.Store.PendingRewindAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
             return CommandResult.Completed("coding_redone", earlier is null
                     ? "The rewind was redone: files and branch are back as they were."
-                    : $"The last rewind was redone. An earlier rewind to checkpoint {earlier.Sequence} is still in effect ({(earlier.Scope == "files_and_conversation" ? "files and conversation" : "files only")}); /redo again returns that too.",
+                    : $"The last rewind was redone. An earlier rewind to checkpoint {earlier.Sequence} is still in effect ({(earlier.Scope == "files_and_conversation" ? "files and conversation" : "files only")})" +
+                      (earlier.Redoable ? "; /redo again returns that too." : "; it cannot be redone, because you synced or saved a milestone after it."),
                 conversationChanged: true);
         });
 
