@@ -41,6 +41,7 @@ import type { AttentionView } from './ConversationRail.tsx'
 import { settingsPaletteSections } from './settingsSections.ts'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, providerSupportsPurpose, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { chatSetupNeed, type ChatSetupTarget } from './chatSetup.ts'
+import { openAccountPanel } from './accountPanelLink.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 import { routeFromHash, viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
@@ -1006,8 +1007,14 @@ export function App({ session }: { session: AccountSession }) {
         setSettingsRegistry('providers')
         selectView('settings')
       })
+    } else if (target === 'account') {
+      // Providers is where an account chooses its own default or signs in to Codex or Claude Code.
+      whenLeaveAllowed('account', () => openAccountPanel('providers'))
     } else selectView(target)
   })
+  // Account → Providers changed what this account can chat with (a default, a configuration, a sign-in): the pickers
+  // read the visible list again, and the list's change rereads the system status (the effect below).
+  const accountProvidersChanged = useStableCallback(() => { void loadVisibleProviders() })
   // What a conversation still needs before it can start (no provider, none chosen, no agent); null once it can.
   const chatSetup = useMemo(() => chatSetupNeed({
     noChatProvider: providerStatus === null ? null : providerStatus.notConfigured === true,
@@ -1299,7 +1306,7 @@ export function App({ session }: { session: AccountSession }) {
       />
       {/* Mounted at its first visit, then kept for the session so a native sign-in survives other views. */}
       {accountVisited && <div className="retained-workspace" hidden={activeView !== 'account'}>
-        <LazyView label="Account"><AccountView active={activeView === 'account'} /></LazyView>
+        <LazyView label="Account"><AccountView active={activeView === 'account'} onProvidersChanged={accountProvidersChanged} /></LazyView>
       </div>}
       {administrator && (
         <SettingsWorkspace

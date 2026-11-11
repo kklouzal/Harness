@@ -30,7 +30,7 @@ import {
 import { conversationSelectionLockedNote } from './providerSelection.ts'
 import { useIsAdministrator } from './AccountSessionContext.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
-import { openAccountMcpServers } from './mcpAccountLink.ts'
+import { openAccountMcpServers } from './accountPanelLink.ts'
 
 /** The header control's latest read of the conversation's selection. */
 export type McpSelectionLoad = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }

@@ -57,7 +57,7 @@ try {
     const page = await context.newPage()
     page.setDefaultTimeout(15000)
     const state = {
-      errors: [], writes: [],
+      errors: [], writes: [], reads: [], personalDefault: null, noChatProvider: false,
       providers: [
         vllm(1, 'Main chat', { isDefaultChat: true }),
         vllm(2, 'Tuned chat', { configuration: { thinkingKeyword: 'enable_thinking' } }),
@@ -82,6 +82,13 @@ try {
       if (!path.startsWith('/api/')) return route.continue()
       const json = (value, status = 200) => route.fulfill({ status, json: value })
       if (method !== 'GET') state.writes.push({ method, path, body: request.postData() ? request.postDataJSON() : null })
+      if (method === 'GET') state.reads.push(path)
+      // The account's own preference (Account → Providers), not the instance's Chat default.
+      const personal = /^\/api\/providers\/default-chat(?:\/([0-9a-f-]{36}))?$/.exec(path)
+      if (personal && method !== 'GET') {
+        state.personalDefault = method === 'PUT' ? personal[1] : null
+        return route.fulfill({ status: 204 })
+      }
       const role = /^\/api\/(?:admin\/)?providers\/default-([a-z-]+?)(?:\/([0-9a-f-]{36}))?$/.exec(path)
       if (role && flags[role[1]] && method !== 'GET') {
         for (const item of state.providers) item[flags[role[1]]] = method === 'PUT' && item.id === role[2]
@@ -121,12 +128,15 @@ try {
         maxDepth: 1, activeMembersPerTeam: 8, messagesPerTurn: 200, messagesPerActivation: 20, teamTokenBudget: 0, revision: 3 })
       if (path === '/api/goal-ledger/status') return json({ mode: state.settings.goalLedgerMode, observes: true, activeForAll: false, canaryConversationCount: 0, canaryOwnerCount: 0,
         providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null })
+      if (path === '/api/provider/status' && state.noChatProvider && !state.personalDefault)
+        return json({ error: 'No provider is set up for new conversations yet.', code: 'no_chat_provider' }, 503)
       if (path === '/api/provider/status') return json({ provider: 'Main chat', model: 'qwen', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available',
         compatibilityStatus: 'compatible', reservedCompletionTokens: state.settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' })
       if (path === '/api/account/providers') return json({ kinds: [{ kind: 'codex', displayName: 'Codex',
         status: { state: 'signed_in', accountType: 'chatgpt', displayIdentifier: 'owner@example.net', planType: 'pro', refreshFailed: false, verifiedAt: '2026-11-01T00:00:00Z' },
         models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }], configurations: state.configurations }],
-        defaultChat: { personalProviderId: null, instanceDefault: { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' }, options: [] } })
+        defaultChat: { personalProviderId: state.personalDefault, instanceDefault: state.noChatProvider ? null : { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' },
+          options: state.configurations.map((item) => ({ id: item.id, name: item.name, model: item.model, type: 'codex', scope: 'personal' })) } })
       if (path === '/api/rules') return json({ rules: [{ id: id(31), scope: 'project', projectId: id(41), agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'web_fetch', note: '',
         enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['web_fetch'] })
       if (path === '/api/projects') return json([{ id: id(41), name: 'Harness repo', state: 'ready' }])
@@ -390,6 +400,30 @@ try {
         return [position('Reconnect Codex'), position('Add configuration'), position('Erase account')]
       })
       assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], JSON.stringify(order))
+    })
+    assert.deepEqual(state.errors, [])
+    await context.close()
+  }
+
+  {
+    // No provider chosen for new conversations: Chat's hint leads to Account → Providers itself, and a default chosen
+    // there reaches the system status and the provider pickers without a return to Chat or a reload.
+    const { context, page, state } = await open()
+    state.noChatProvider = true
+    for (const item of state.providers) item.isDefaultChat = false
+    await page.reload()
+    await check('the first-run hint opens Account → Providers, and a default chosen there reaches the rest of the page', async () => {
+      const content = page.locator('.workspace-content')
+      await content.getByRole('heading', { name: 'Choose a provider for new conversations', exact: true }).waitFor()
+      await content.getByRole('button', { name: 'Open Account', exact: true }).click()
+      await page.getByRole('heading', { name: 'Default for new chats', exact: true }).waitFor()
+      const summary = page.locator('.system-status summary')
+      assert.match(await summary.innerText(), /No provider/)
+      const listReads = state.reads.filter((path) => path === '/api/providers').length
+      await page.locator('section[aria-labelledby="account-default-chat-title"] select').selectOption(id(21))
+      await page.waitForFunction(() => !/No provider/.test(document.querySelector('.system-status summary')?.textContent ?? ''))
+      assert.ok(state.reads.filter((path) => path === '/api/providers').length > listReads, 'the visible provider list is read again')
+      assert.deepEqual(state.writes.at(-1), { method: 'PUT', path: `/api/providers/default-chat/${id(21)}`, body: null })
     })
     assert.deepEqual(state.errors, [])
     await context.close()
