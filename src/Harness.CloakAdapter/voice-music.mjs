@@ -45,6 +45,12 @@ const DUCK_GAIN = 10 ** (-12 / 20)
 const DUCK_ATTACK_STEP = (1 - DUCK_GAIN) / (0.15 * 48_000)
 const DUCK_RELEASE_STEP = (1 - DUCK_GAIN) / (0.4 * 48_000)
 const DUCK_HOLD_SAMPLES = 1.5 * 48_000
+// A reply is spoken piece by piece while it is written (voice_play continues: more of it may follow).
+// After such a piece the music stays ducked, and a held track stays paused, this long for the next
+// one, so the music does not swell between the sentences of one reply; a longer silence (a tool
+// call) lets it back.
+export const REPLY_CONTINUES_MS = 6_000
+const REPLY_CONTINUES_SAMPLES = REPLY_CONTINUES_MS / 1_000 * 48_000
 // Decoded voice read ahead of the mix.
 const SPEECH_BUFFER_SAMPLES = 2 * 48_000
 const MUSIC_POLL_MS = 1_000
@@ -524,7 +530,7 @@ export function createVoiceMix(music) {
   const replies = []
   let iterator = null
   let accepting = true, musicDone = false, abandon = false, musicFailed = false, musicFailure
-  let duck = 1, sinceSpeech = DUCK_HOLD_SAMPLES
+  let duck = 1, sinceSpeech = DUCK_HOLD_SAMPLES, hold = DUCK_HOLD_SAMPLES
   let captured = []
   const end = () => {
     accepting = false
@@ -566,7 +572,7 @@ export function createVoiceMix(music) {
         // drop the reply first, and it fails the reply.
         let samples = null, next = 0, last = 0
         for (let index = 0; index < chunk.length; index++) {
-          const target = replies.length > 0 || sinceSpeech < DUCK_HOLD_SAMPLES ? DUCK_GAIN : 1
+          const target = replies.length > 0 || sinceSpeech < hold ? DUCK_GAIN : 1
           if (duck > target) duck = Math.max(target, duck - DUCK_ATTACK_STEP)
           else if (duck < target) duck = Math.min(target, duck + DUCK_RELEASE_STEP)
           let value = chunk[index] * duck
@@ -600,8 +606,11 @@ export function createVoiceMix(music) {
       if (!accepting || resource?.sampleRate !== SAMPLE_RATE || resource?.channels !== 1) return null
       const speech = createMixedSpeech(resource, onStart)
       replies.push(speech)
+      hold = DUCK_HOLD_SAMPLES
       return speech.finished
     },
+    // The reply just mixed in continues: the duck is held longer for its next piece.
+    expectMore() { hold = REPLY_CONTINUES_SAMPLES },
     endMusic() { abandon = true },
     // The player was stopped from outside (a session change): no further reply may join a mix
     // that is about to end; the ones already in it fail with it.
@@ -622,6 +631,7 @@ export function createVoiceMix(music) {
 // Each item carries reply(text), which answers in the channel the request came from.
 export function createMusicPlayer({ media, download, decode, volume, removeFile, listPlaylist,
   describe = null, onError = () => {}, now = () => performance.now(), mediaWaitMs = MUSIC_MEDIA_WAIT_MS, resumeGraceMs = MUSIC_RESUME_GRACE_MS,
+  replyContinuesMs = REPLY_CONTINUES_MS,
   pollMs = MUSIC_POLL_MS } = {}) {
   const queue = []
   // Playlist lookups still running for this queue; clearing the queue abandons them.
@@ -1010,11 +1020,14 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       pumpingPlayer?.stop()
       while (pumping) await pumping.catch(() => {})
     },
-    release() {
+    // continues: more of the same reply may follow, so a waiting track stays paused longer.
+    release(continues = false) {
       holds = Math.max(0, holds - 1)
-      releasedAt = now()
+      releasedAt = now() + (continues ? Math.max(0, replyContinuesMs - resumeGraceMs) : 0)
       signal()
     },
+    // The reply just mixed into the playing track continues: the music stays ducked for its next piece.
+    expectReply() { activeMix?.expectMore() },
     async close() {
       closed = true
       clear()

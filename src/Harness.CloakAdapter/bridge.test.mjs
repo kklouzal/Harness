@@ -5574,6 +5574,12 @@ test('a reply waits for dead air before it starts, and a room that never quiets 
   assert.throws(() => validateVoiceCommand({ type: 'voice_status', operationId: 's', awaitQuiet: true }))
   assert.throws(() => validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
     conversationId: 'c', awaitQuiet: 'yes' }))
+  // More of the same reply may follow a play (incremental speech); only a play carries it.
+  assert.equal(validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
+    conversationId: 'c', continues: true }).continues, true)
+  assert.throws(() => validateVoiceCommand({ type: 'voice_status', operationId: 's', continues: true }))
+  assert.throws(() => validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
+    conversationId: 'c', continues: 1 }))
 })
 
 test('the agent music command is validated again at the bridge boundary', () => {
