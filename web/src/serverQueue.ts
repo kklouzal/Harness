@@ -70,6 +70,16 @@ export function withServerEntry(queue: readonly ServerQueuedTurn[], entry: Serve
     : [...queue, entry].sort((left, right) => left.createdAt < right.createdAt ? -1 : left.createdAt > right.createdAt ? 1 : 0)
 }
 
+/** Whether a newly read queue shows what the held one does, so an unchanged live state re-renders nothing. */
+export function sameServerQueue(left: readonly ServerQueuedTurn[], right: readonly ServerQueuedTurn[]): boolean {
+  return left.length === right.length && left.every((entry, index) => {
+    const other = right[index]!
+    return entry.id === other.id && entry.requestId === other.requestId && entry.runId === other.runId && entry.content === other.content
+      && entry.attachments.length === other.attachments.length
+      && entry.attachments.every((attachment, position) => attachment.id === other.attachments[position]!.id)
+  })
+}
+
 /** Files the server's waiting messages hold: staged, not yet sent, and counted toward the conversation's unsent files. */
 export function serverQueuedAttachmentCount(queue: readonly ServerQueuedTurn[]): number {
   return queue.reduce((count, entry) => count + entry.attachments.length, 0)

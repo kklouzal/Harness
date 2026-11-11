@@ -65,15 +65,29 @@ test('a plain message sent during a run is posted to the server queue at once an
   assert.deepEqual(listed, [[conversationId, 'entry-1']])
 })
 
-test('a queue request answered with a turn publishes that turn, and a bound message is sent as a turn', async () => {
-  const accepted: unknown[] = []
+const runRow = (status: string) => ({ id: 'run-active', conversationId, ownerUserId: 'user', status, createdAt: '2026-11-11T10:00:00.000Z',
+  startedAt: '2026-11-11T10:00:00.000Z', completedAt: status === 'running' ? null : '2026-11-11T10:01:00.000Z', error: null, promptTokens: null,
+  completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-1',
+  providerName: 'Provider', providerModel: 'model', providerReasoningEffort: null })
+
+test('with no run active a message is sent as a turn; the queue answers with a turn when the run ended meanwhile', async () => {
   const turn = { message: { id: 'message-1' }, run: { id: 'run-1' } }
-  const plain = environment([{ id: 'queued-5', content: 'now', phase: 'pending' }], async () => ({ disposition: 'turn', turn }),
-    { onQueued: () => assert.fail('nothing waits'), setMessages: () => accepted.push('published') })
-  dispatchQueuedHead(plain.value)
+  const idle = environment([{ id: 'queued-5', content: 'now', phase: 'pending' }], async () => turn,
+    { onQueued: () => assert.fail('nothing waits') })
+  dispatchQueuedHead(idle.value)
   await settled()
-  assert.equal(plain.requests[0]!.path, `/api/conversations/${conversationId}/queue`)
-  assert.deepEqual(plain.queue(), [])
+  assert.deepEqual(idle.requests.map((request) => request.path), [`/api/conversations/${conversationId}/turns`])
+  assert.deepEqual(idle.queue(), [])
+  // The page still shows a run, the server has none: the queue route admits the message and returns the turn.
+  const published: string[] = []
+  const ended = environment([{ id: 'queued-5', content: 'now', phase: 'pending' }], async () => ({ disposition: 'turn', turn }),
+    { activeRun, latestRun: activeRun, runs: [activeRun], onQueued: () => assert.fail('nothing waits'), setChannelError: () => published.push('turn') })
+  dispatchQueuedHead(ended.value)
+  await settled()
+  assert.deepEqual(ended.requests.map((request) => request.path), [`/api/conversations/${conversationId}/queue`])
+  assert.deepEqual(ended.queue(), [])
+  assert.deepEqual(published, ['turn'])
+  // A message bound to a question is a turn.
   const answer = environment([{ id: 'queued-6', content: 'Yes', answerToQuestionId: 'question-1', phase: 'pending' }], async () => turn)
   dispatchQueuedHead(answer.value)
   await settled()
@@ -81,14 +95,27 @@ test('a queue request answered with a turn publishes that turn, and a bound mess
   assert.deepEqual(answer.queue(), [])
 })
 
+test('a turn refused because a run began elsewhere is queued behind that run, under the same request ID', async () => {
+  const listed: string[] = []
+  const raced = environment([{ id: 'queued-8', content: 'raced', phase: 'pending' }], async (path) => {
+    if (path.endsWith('/turns')) throw new ApiError('This conversation already has a queued or running run.', 409, 'conversation_busy')
+    if (path.endsWith('/queue')) return { disposition: 'queued', entry: entry('entry-8', 'queued-8', 'raced') }
+    return [runRow('running')]
+  }, { onQueued: (_conversation, accepted) => listed.push(accepted.id) })
+  dispatchQueuedHead(raced.value)
+  await settled()
+  await settled()
+  assert.deepEqual(raced.requests.filter((request) => request.body).map((request) => [request.path.split('/').at(-1), (request.body as { requestId: string }).requestId]),
+    [['turns', 'queued-8'], ['queue', 'queued-8']])
+  assert.deepEqual(raced.queue(), [])
+  assert.deepEqual(listed, ['entry-8'])
+})
+
 test('a message the server cannot hold behind the running work waits here for that run, and a refusal stays retryable', async () => {
   const turn: QueuedTurn = { id: 'queued-7', content: 'later', phase: 'pending' }
   const unavailable = environment([turn], async (path) => {
     if (path.endsWith('/queue')) throw new ApiError('A message cannot be queued behind it.', 409, 'queue_unavailable')
-    return [{ id: 'run-active', conversationId, ownerUserId: 'user', status: 'running', createdAt: '2026-11-11T10:00:00.000Z',
-      startedAt: '2026-11-11T10:00:00.000Z', completedAt: null, error: null, promptTokens: null, completionTokens: null,
-      totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null, providerId: 'provider-1',
-      providerName: 'Provider', providerModel: 'model', providerReasoningEffort: null }]
+    return [runRow('running')]
   }, { activeRun, latestRun: activeRun, runs: [activeRun] })
   dispatchQueuedHead(unavailable.value)
   await settled()

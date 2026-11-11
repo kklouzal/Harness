@@ -3246,7 +3246,7 @@ try {
       const nativeFetch = window.fetch
       window.__clickedDuringDispatch = false
       window.fetch = function (input, init) {
-        if (String(input).endsWith('/queue') && init?.method === 'POST') {
+        if (String(input).endsWith('/turns') && init?.method === 'POST') {
           const button = document.querySelector('button[aria-label="Delete queued turn 1"]')
           window.__clickedDuringDispatch = Boolean(button)
           button?.click()
@@ -3258,8 +3258,8 @@ try {
     await check('a queued head whose dispatch has started is not discarded by a stale Delete', async () => {
       await page.waitForFunction(() => document.querySelector('.queued-turn-list li')?.textContent.includes('Failed'))
       assert.equal(await page.evaluate(() => window.__clickedDuringDispatch), true, 'Delete was not clicked during dispatch')
-      assert.equal(requested(/\/queue$/).length, 1)
-      assert.equal(requested(/\/turns$/).length, 0)
+      assert.equal(requested(/\/turns$/).length, 1)
+      assert.equal(requested(/\/queue$/).length, 0, 'nothing is running, so the message is a turn')
       assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
         'the dispatched turn\'s file was deleted')
       assert.equal(await page.locator('.queued-turn-list li').count(), 1)

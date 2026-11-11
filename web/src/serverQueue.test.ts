@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { QueuedTurn } from './composerQueue.ts'
 import { decodeQueueDeletion, decodeQueueResponse, decodeServerQueuedTurn, isConversationState } from './appState.ts'
-import { composeQueueList, queueableTurn, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { composeQueueList, queueableTurn, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 
 const file = (id: string) => ({ id, fileName: `${id}.txt`, kind: 'file', mediaType: 'text/plain', previewable: false, byteLength: 5,
   sha256: 'a'.repeat(64), workspacePath: `inbox/${id}/${id}.txt`, createdAt: '2026-11-11T10:00:00.000Z' })
@@ -37,6 +37,12 @@ test('an accepted or changed entry is merged in sending order until the next liv
   assert.deepEqual(withServerEntry([first, third], entry('entry-2', 'request-2', 2)).map((item) => item.id), ['entry-1', 'entry-2', 'entry-3'])
   const edited = { ...first, content: 'edited' }
   assert.deepEqual(withServerEntry([first, third], edited), [edited, third])
+  // An unchanged queue is recognised (the live state is re-sent for unrelated changes); any visible difference is not.
+  assert.equal(sameServerQueue([first, third], [{ ...first }, { ...third, createdAt: third.createdAt }]), true)
+  assert.equal(sameServerQueue([first, third], [first]), false)
+  assert.equal(sameServerQueue([first], [edited]), false)
+  assert.equal(sameServerQueue([first], [{ ...first, runId: 'run-2' }]), false)
+  assert.equal(sameServerQueue([entry('a', 'ra', 1, [file('f1')])], [entry('a', 'ra', 1, [file('f2')])]), false)
   assert.equal(serverQueuedAttachmentCount([entry('a', 'ra', 1, [file('f1'), file('f2')]), entry('b', 'rb', 2, [file('f3')])]), 3)
 })
 

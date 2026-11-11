@@ -93,10 +93,11 @@ export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversa
  * recovery, so a re-run of this check during that interval cannot send twice.
  * Run on each change of the selected conversation's queue or run observation.
  *
- * A plain message goes to the server queue at once (POST /queue): with a run active the server keeps it and sends
- * it when that run ends; with none it is admitted as a turn there and then. A message bound to a question or to a
- * chosen context is a turn (POST /turns) and waits here for the run to end. Either request carries the turn's id as
- * its request ID, so a repeated one resolves to the entry or turn the first one made.
+ * With no run active the head is sent as a turn (POST /turns). While one is active, a plain message goes to the
+ * server queue at once (POST /queue): the server keeps it and sends it when that run ends (or, if the run ended
+ * meanwhile, admits it there and then). A message bound to a question or to a chosen context waits here for the run
+ * to end. Either request carries the turn's id as its request ID, so a repeated one, on either route, resolves to the
+ * entry or turn the first one made.
  */
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
   const {
@@ -123,11 +124,11 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
   }))
 
   const queueable = queueableTurn(turn)
-  void api<unknown>(
-    `/api/conversations/${encodeURIComponent(conversationId)}/${queueable ? 'queue' : 'turns'}`,
+  const send = (viaQueue: boolean): Promise<void> => api<unknown>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/${viaQueue ? 'queue' : 'turns'}`,
     jsonRequest(createTurnRequest(turn)),
   ).then((value) => {
-    const queued = queueable ? decodeQueueResponse(value) : null
+    const queued = viaQueue ? decodeQueueResponse(value) : null
     setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
@@ -152,7 +153,9 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
         if (selectedConversationIdRef.current === conversationId) {
           setRuns((current) => reconcileRuns(current, observedRuns))
         }
-        setQueuedTurnsByConversation((current) => ({
+        // A run began before this page saw it: the message is queued behind it instead of waiting here.
+        if (!viaQueue && queueable && !wakePending && disposition.wait) return send(true)
+        return void setQueuedTurnsByConversation((current) => ({
           ...current,
           [conversationId]: updateQueuedTurn(
             current[conversationId] ?? [],
@@ -215,7 +218,8 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       setChannelError('mutation', null)
     }
     return undefined
-  }).finally(() => {
+  })
+  void send(queueable && Boolean(activeRun)).finally(() => {
     if (!dispatchingConversationIdsRef.current.has(conversationId)) return
     dispatchingConversationIdsRef.current.delete(conversationId)
   })

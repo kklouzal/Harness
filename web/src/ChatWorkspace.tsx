@@ -35,7 +35,6 @@ import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploa
 import {
   appendQueuedTurn,
   queuedTurnPreview,
-  removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
   transitionQueuedTurn,
@@ -186,7 +185,7 @@ import {
 import { TurnTimer } from './TurnTimer.tsx'
 import { decodeServerTime, nextServerClockOffset } from './serverClock.ts'
 import { pendingSteeringNotice, type LocalPendingSteering } from './pendingSteering.ts'
-import { QUEUE_ENTRY_GONE, composeQueueList, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
+import { QUEUE_ENTRY_GONE, composeQueueList, sameServerQueue, serverQueuedAttachmentCount, withServerEntry, type ServerQueuedTurn } from './serverQueue.ts'
 import { ChatComposer, TranscriptViewToggles } from './ChatComposer.tsx'
 import { composerLimitsText, composerMediaLimits, stagedMediaNotice, uploadRefusal, type ComposerMediaLimits } from './mediaLimits.ts'
 import { ConversationNodeField, ConversationNodeNotes, useConversationNode } from './NodeControls.tsx'
@@ -1267,7 +1266,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setListedPendingSteering(snapshot.pendingSteering ?? null)
       setPendingSteering(null)
-      setServerQueue({ conversationId, entries: snapshot.queuedTurns ?? [] })
+      setServerQueue((current) => current.conversationId === conversationId && sameServerQueue(current.entries, snapshot.queuedTurns ?? [])
+        ? current : { conversationId, entries: snapshot.queuedTurns ?? [] })
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -3029,12 +3029,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
     setSteeringQueuedTurnId(turn.id)
     // A server entry is steered through a copy this tab holds under the entry's request ID (it stands in for the
-    // entry in the list): the server turns that very entry into the steering request, and the copy carries the
-    // attempt's outcome, a reload included, exactly as for a message this tab held itself.
+    // entry in the list, at the entry's place): the server turns that very entry into the steering request, and the
+    // copy carries the attempt's outcome, a reload included, exactly as for a message this tab held itself. It joins
+    // this tab's queue at the end, behind a send that may be in flight.
     setQueuedTurnsByConversation((current) => {
       const queue = current[conversationId] ?? []
       const held = queue.some((item) => item.id === turn.id) ? queue
-        : [{ id: turn.id, content: turn.content, phase: 'pending' as const }, ...queue]
+        : [...queue, { id: turn.id, content: turn.content, phase: 'pending' as const }]
       return {
         ...current,
         [conversationId]: updateQueuedTurn(held, turn.id,
@@ -3055,8 +3056,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         dropServerQueuedTurn(conversationId, (entry) => entry.requestId === turn.id)
         setQueuedTurnsByConversation((current) => ({
           ...current,
-          [conversationId]: removeDispatchedHead(
-            current[conversationId] ?? [], turn.id),
+          [conversationId]: (current[conversationId] ?? []).filter((item) => item.id !== turn.id),
         }))
         try {
           // The steered run's messages and any newer: the run is the active one, inside the held window.
