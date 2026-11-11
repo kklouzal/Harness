@@ -1581,8 +1581,10 @@ internal sealed class RunWorker(
                         turn.AssistantContent, nonterminalReceipt!, nonterminalNotice, nonterminalCapacityFailure!,
                         cancellationToken, noticeReasoning?.Id);
                     // The reply and its notice are durable: replace the transient
-                    // stream with them while the run stays active for the next turn.
-                    deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    // stream with them while the run stays active for the next turn. A cut reply is kept and
+                    // continued (spoken in voice); a tool call written as text is not an answer.
+                    deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                        kept: nonterminalNotice == OutputLimitContinuation.Notice);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     ledgerRefresh?.Request();
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
@@ -1662,7 +1664,7 @@ internal sealed class RunWorker(
             // transient output now so the durable assistant message is not duplicated
             // while Core executes those tools.
             deltaBroadcaster?.ResetProviderTurn(
-                claim.OwnerUserId, claim.ConversationId, claim.Id);
+                claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
             // The final step's calls are durable failed receipts; nothing runs.
@@ -2250,7 +2252,7 @@ internal sealed class RunWorker(
                             completedAssistantContent = assistant.Content;
                             ledgerRefresh?.Request();
                         }
-                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                         return true;
                     }
@@ -2340,7 +2342,7 @@ internal sealed class RunWorker(
                     // fresh transient provider segment so later assistant items cannot be
                     // appended to the already-rendered pre-tool message.
                     deltaBroadcaster?.ResetProviderTurn(
-                        claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        claim.OwnerUserId, claim.ConversationId, claim.Id, kept: true);
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
 

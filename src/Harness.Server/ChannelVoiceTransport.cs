@@ -1,4 +1,5 @@
 using Npgsql;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 
@@ -480,9 +481,49 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     // How long a claimed delivery holds its row before recovery may settle it; each generated clip renews it.
     internal const string LeaseInterval = "30 minutes";
 
-    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
+    /// <summary>What a failed run says in voice.</summary>
+    internal const string FailureNotice = "Harness could not complete that request.";
+
+    /// <summary>
+    /// Begins the delivery of a run that is still streaming, when its first piece of speech is ready
+    /// (docs/channels.md#incremental-speech): the row the terminal projection would make later, with the reply's start
+    /// as its content until the delivery ends. Only for a visible voice turn that is still running, decided under the
+    /// run's row lock: coalescing takes the same lock and never supersedes a run that has this row, so what is spoken
+    /// is never taken back. False when the run is no such turn (any more) or already has its row.
+    /// </summary>
+    internal async Task<bool> BeginLiveAsync(Guid owner, Guid run, string content, CancellationToken cancellationToken)
     {
         const string sql = """
+            WITH live AS MATERIALIZED (
+                SELECT r.id AS run_id, r.owner_user_id, r.created_at, e.id AS event_id, e.account_id, e.binding_id,
+                       e.native_scope_id, e.native_conversation_id
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
+                WHERE r.id=@run AND r.owner_user_id=@owner AND r.status='running' AND r.transcript_hidden_by IS NULL
+                  AND e.status='admitted' AND e.kind='message' AND e.channel_mode='voice'
+                FOR NO KEY UPDATE OF r
+            )
+            INSERT INTO channel_voice_outbox (
+                id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
+                native_scope_id, native_conversation_id, content, created_at)
+            SELECT gen_random_uuid(), live.owner_user_id, live.account_id, live.binding_id, live.event_id, live.run_id,
+                   live.native_scope_id, live.native_conversation_id, @content, live.created_at
+            FROM live
+            ON CONFLICT DO NOTHING
+            RETURNING 1;
+            """;
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, owner, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, ownerDb.Connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("run", run);
+        command.Parameters.AddWithValue("content", content);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    internal async Task ProjectTerminalRunsAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null)
+    {
+        const string sql = $$"""
             -- Each run is projected once: the runs not yet projected are chosen first, by one index probe each
             -- (channel_voice_outbox_source_run_idx), so a projected run costs neither a reply read, the lineage
             -- trigger nor a conflict check on every idle pass. ON CONFLICT still settles a concurrent pass.
@@ -507,7 +548,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                    pending.run_id,
                    pending.native_scope_id, pending.native_conversation_id,
                    CASE WHEN pending.status='succeeded' THEN terminal.content
-                        ELSE 'Harness could not complete that request.' END,
+                        ELSE '{{FailureNotice}}' END,
                    pending.created_at
             FROM pending
             LEFT JOIN LATERAL (
@@ -531,8 +572,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     internal Task<IReadOnlyList<Guid>> ActiveOwnersAsync(CancellationToken cancellationToken) =>
         ChannelOwners.ActiveAsync(_connectionString, cancellationToken);
 
-    internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null) =>
-        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken), owner => ClaimAsync(owner, cancellationToken));
+    /// <param name="busyAccounts">Accounts with a delivery in progress: each account plays one reply at a time.</param>
+    /// <param name="liveRuns">Running runs whose stream this process holds: only their rows are claimable before the run ends.</param>
+    internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(CancellationToken cancellationToken, IReadOnlyList<Guid>? owners = null,
+        Guid[]? busyAccounts = null, Guid[]? liveRuns = null) =>
+        await _rotation.ClaimAsync(owners ?? await ActiveOwnersAsync(cancellationToken),
+            owner => ClaimAsync(owner, busyAccounts ?? [], liveRuns ?? [], cancellationToken));
 
     // Before each claim, in its transaction: a playback whose lease ran out is recovered. Without the first-audio marker
     // nothing was handed to the bridge: the reply was never heard, and is not replayed this late. It follows the outbox
@@ -560,6 +605,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     // delete locks it and may roll back. Independent account heads stay eligible.
     private async Task<ChannelVoiceOutboxItem?> ClaimAsync(
         Guid owner,
+        Guid[] busyAccounts,
+        Guid[] liveRuns,
         CancellationToken cancellationToken)
     {
         const string sql = $$"""
@@ -582,6 +629,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 INNER JOIN channel_bindings b
                   ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
                 WHERE o.owner_user_id=@owner AND o.status='queued'
+                  AND o.account_id <> ALL(@busy)
+                  -- A delivery begun while its run streams (BeginLiveAsync) is fed by that stream: without it (after a
+                  -- restart) the row waits for the run to end and is then delivered from the stored messages.
+                  AND (o.source_run_id IS NULL OR o.source_run_id = ANY(@live) OR NOT EXISTS (
+                      SELECT 1 FROM runs r WHERE r.id=o.source_run_id AND r.owner_user_id=o.owner_user_id
+                        AND r.status IN ('queued','running')))
                   AND NOT EXISTS (
                       SELECT 1 FROM channel_voice_outbox earlier
                       WHERE earlier.account_id=o.account_id AND earlier.owner_user_id=o.owner_user_id
@@ -609,6 +662,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         recover.Parameters.AddWithValue("owner", owner);
         var claim = new NpgsqlBatchCommand(sql);
         claim.Parameters.AddWithValue("owner", owner);
+        claim.Parameters.AddWithValue("busy", busyAccounts);
+        claim.Parameters.AddWithValue("live", liveRuns);
         batch.BatchCommands.Add(recover);
         batch.BatchCommands.Add(claim);
         await using var reader = await batch.ExecuteReaderAsync(cancellationToken);
@@ -629,8 +684,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     /// </summary>
     internal async Task<IReadOnlyList<ChannelVoiceSegment>> ReadPlaybackAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
-        var reply = new ChannelVoiceSegment(item.Content, null);
-        if (item.SourceRunId is not { } run) return [reply];
+        if (item.SourceRunId is not { } run) return [new(item.Content, null)];
         await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
         await using var command = new NpgsqlCommand($$"""
             WITH clips AS MATERIALIZED (
@@ -653,7 +707,10 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
             SELECT m.run_sequence, 0, NULL, m.content FROM messages m, start
             WHERE m.run_id=@run AND m.owner_user_id=@owner AND m.role='assistant' AND m.run_sequence >= start.run_sequence
             ORDER BY 1, 2;
-            SELECT status='succeeded' FROM runs WHERE id=@run AND owner_user_id=@owner;
+            SELECT r.status, (SELECT content FROM messages
+                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
+                ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1)
+            FROM runs r WHERE r.id=@run AND r.owner_user_id=@owner;
             """, ownerDb.Connection);
         command.Parameters.AddWithValue("run", run);
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
@@ -661,9 +718,18 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
             segments.Add(reader.IsDBNull(2) ? new(reader.GetString(3), null) : new(null, reader.GetGuid(2)));
-        if (segments.Count == 0) return [reply];
         await reader.NextResultAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken) || !reader.GetBoolean(0)) segments.Add(reply);
+        // The stored reply, as the terminal projection reads it: a row begun while its run streamed holds only the
+        // reply's start. A run that neither succeeded nor failed (cancelled before it was spoken) says nothing more.
+        var status = await reader.ReadAsync(cancellationToken) ? reader.GetString(0) : null;
+        var reply = status switch
+        {
+            "succeeded" => reader.IsDBNull(1) ? item.Content : reader.GetString(1),
+            "failed" => FailureNotice,
+            _ => null
+        };
+        if (segments.Count == 0) return reply is null ? [] : [new(reply, null)];
+        if (status == "failed") segments.Add(new(reply, null));
         return segments;
     }
 
@@ -684,6 +750,41 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         command.Parameters.AddWithValue("owner", item.OwnerUserId);
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    /// <summary>The run's status, for a delivery that follows its stream; null when the run is gone.</summary>
+    internal async Task<string?> ReadRunStatusAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT status FROM runs WHERE id=@run AND owner_user_id=@owner", ownerDb.Connection);
+        command.Parameters.AddWithValue("run", item.SourceRunId!.Value);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    /// <summary>
+    /// The clips generate_audio has made in the run so far, in call order: a delivery that follows the run's stream plays
+    /// each when its call has finished, before the clip is published on the next message.
+    /// </summary>
+    internal async Task<IReadOnlyList<Guid>> ReadRunClipsAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        await using var ownerDb = await OwnerDb.ScopeAsync(_connectionString, item.OwnerUserId, cancellationToken);
+        await using var command = new NpgsqlCommand($$"""
+            SELECT a.id FROM message_attachments a
+            JOIN tool_executions t ON t.id=a.source_tool_execution_id AND t.owner_user_id=a.owner_user_id
+                AND t.conversation_id=a.conversation_id
+            WHERE t.run_id=@run AND t.owner_user_id=@owner AND t.provider_tool_name='{{GenerateAudioTool.Name}}'
+              AND t.status='succeeded' AND a.kind='audio'
+            ORDER BY t.run_sequence, t.sequence, a.id
+            LIMIT {{AttachmentLimits.MaxFilesPerTurn}}
+            """, ownerDb.Connection);
+        command.Parameters.AddWithValue("run", item.SourceRunId!.Value);
+        command.Parameters.AddWithValue("owner", item.OwnerUserId);
+        var clips = new List<Guid>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) clips.Add(reader.GetGuid(0));
+        return clips;
     }
 
     internal async Task<byte[]?> ReadClipAsync(ChannelVoiceOutboxItem item, Guid attachmentId, CancellationToken cancellationToken)
@@ -737,13 +838,15 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         ChannelVoiceOutboxItem item,
         string status,
         string? error,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        // What a delivery that followed its run's stream set out to speak; the row began with only its start.
+        string? content = null)
     {
         if (status is not ("played" or "skipped" or "indeterminate"))
             throw new ArgumentOutOfRangeException(nameof(status));
         const string sql = """
             UPDATE channel_voice_outbox
-            SET status=@status, lease_until=NULL, last_error=@error,
+            SET status=@status, lease_until=NULL, last_error=@error, content=COALESCE(@content, content),
                 completed_at=clock_timestamp(), updated_at=clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='playing' AND attempt_count=@attempt;
             """;
@@ -755,6 +858,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         command.Parameters.AddWithValue("status", status);
         ChannelInboxStore.AddNullableText(command, "error", error is null
             ? null : ChannelInboxStore.Bound(error, 1_000));
+        ChannelInboxStore.AddNullableText(command, "content", string.IsNullOrEmpty(content) ? null : content);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 }
@@ -771,8 +875,9 @@ internal interface IChannelVoicePlayer
     Task<ChannelVoiceSession> ReadPlaybackSessionAsync(Guid accountId, CancellationToken cancellationToken);
 
     /// <summary>Plays the spool and completes when it has played; awaitQuiet holds it until the room is quiet.</summary>
+    /// <param name="continues">More of the same reply may follow: the bridge keeps music ducked and waiting meanwhile.</param>
     Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target, CloakSpoolOwnership.Lease spool,
-        CancellationToken cancellationToken, bool awaitQuiet = false);
+        CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false);
 
     /// <summary>Sets the account's warning that a reply could not be spoken (its failure), or clears it (null).</summary>
     Task ReportVoiceSpeechAsync(Guid accountId, string? failure);
@@ -787,63 +892,120 @@ internal sealed class ChannelVoiceOutboxWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelVoiceOutboxWorker> logger,
     ChannelVoiceActivityLog? activity = null,
-    ChannelVoicePlaybackStops? stops = null) : BackgroundService
+    ChannelVoicePlaybackStops? stops = null,
+    ChannelVoiceLiveReplies? liveReplies = null) : BackgroundService
 {
     internal const int MaxSpokenResponseCharacters = 4_000;
-    private const string TruncationNotice =
+    internal const string TruncationNotice =
         "\n\nThe response was shortened for voice. The full response is available in the Harness transcript.";
+    // Speech segments after a reply's first group the pieces that are ready, up to this many characters.
+    internal const int SegmentCharacters = 300;
+    // With nothing to play, how long unfinished text may wait for its sentence to end before it is cut.
+    internal static readonly TimeSpan MaximumPieceWait = TimeSpan.FromSeconds(2);
+    // A segment that starts this long after the one before it ended waits for the room to fall quiet again.
+    private static readonly TimeSpan QuietAgainAfter = TimeSpan.FromSeconds(1.5);
+    // While a delivery waits on its run (a tool call, a provider outage): how often it renews its claim and rereads the run.
+    private static readonly TimeSpan LiveRecheck = TimeSpan.FromSeconds(20);
+    // One delivery per account; this many accounts at once.
+    private const int MaximumConcurrentDeliveries = 16;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
+        // A delivery can wait on its run, so each account's deliveries run in order and accounts do not wait for each other.
+        var delivering = new Dictionary<Guid, Task>();
+        // One pending wait at a time: an abandoned one would take the next signal.
+        Task<bool>? wake = null;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                ChannelVoiceOutboxItem? item = null;
                 try
                 {
+                    foreach (var account in delivering.Where(pair => pair.Value.IsCompleted).Select(pair => pair.Key).ToArray())
+                        delivering.Remove(account);
+                    await BeginLiveRepliesAsync(stoppingToken);
                     var owners = await store.ActiveOwnersAsync(stoppingToken);
                     await store.ProjectTerminalRunsAsync(stoppingToken, owners);
-                    item = await store.ClaimAsync(stoppingToken, owners);
+                    var item = delivering.Count >= MaximumConcurrentDeliveries ? null
+                        : await store.ClaimAsync(stoppingToken, owners, delivering.Keys.ToArray(), liveReplies?.BegunRuns());
                     if (item is null)
                     {
-                        await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                        wake ??= wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
+                        await Task.WhenAny(delivering.Values.Append(wake));
+                        if (wake.IsCompleted)
+                        {
+                            await wake;
+                            wake = null;
+                        }
                         continue;
                     }
-                    await DeliverAsync(item, stoppingToken);
+                    delivering.Add(item.AccountId, DeliverClaimedAsync(item, stoppingToken));
                 }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
-                    if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception, "Voice delivery {DeliveryId} failed",
-                            item?.Id);
-                    if (item is not null)
-                    {
-                        try
-                        {
-                            await store.CompleteAsync(item, "indeterminate",
-                                exception.Message, stoppingToken);
-                        }
-                        catch (Exception persistenceException)
-                        {
-                            if (logger.IsEnabled(LogLevel.Warning))
-                                logger.LogWarning(persistenceException,
-                                    "Voice delivery {DeliveryId} outcome could not be persisted",
-                                    item.Id);
-                        }
-                    }
-                    else await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "The voice outbox pass failed");
+                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
                 }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally { await Task.WhenAll(delivering.Values); }
+    }
+
+    // Each run whose first piece of speech is ready gets its delivery row now, if it is a voice turn that is still
+    // running; any other run is forgotten here.
+    internal async Task BeginLiveRepliesAsync(CancellationToken cancellationToken)
+    {
+        if (liveReplies is null) return;
+        foreach (var reply in liveReplies.TakeBeginRequests())
+        {
+            var began = false;
+            try
+            {
+                began = reply.FirstText is { } first
+                    && await store.BeginLiveAsync(reply.OwnerUserId, reply.RunId, first, cancellationToken);
+            }
+            catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+            {
+                // The reply is then spoken whole when its run has ended (the terminal projection).
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "The voice delivery of run {RunId} could not begin while it streams", reply.RunId);
+            }
+            if (began) reply.MarkBegun();
+            else liveReplies.Drop(reply);
+        }
+    }
+
+    // Never throws: a failed delivery is recorded as indeterminate.
+    private async Task DeliverClaimedAsync(ChannelVoiceOutboxItem item, CancellationToken stoppingToken)
+    {
+        try
+        {
+            // Off the claim loop's thread at once.
+            await Task.Yield();
+            await DeliverAsync(item, stoppingToken);
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Voice delivery {DeliveryId} failed", item.Id);
+            try { await store.CompleteAsync(item, "indeterminate", exception.Message, stoppingToken); }
+            catch (Exception persistenceException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(persistenceException, "Voice delivery {DeliveryId} outcome could not be persisted", item.Id);
+            }
+        }
+        catch (OperationCanceledException) { }
+        finally { wakeSignal.Signal(); }
     }
 
     // What one delivery did, for the voice activity log (agent_speech).
     private sealed class SpokenReply
     {
         internal string Outcome = "failed";
+        internal bool Incremental;
         internal int Chunks;
         internal int ChunksPlayed;
         internal int Clips;
@@ -859,9 +1021,11 @@ internal sealed class ChannelVoiceOutboxWorker(
         CancellationToken cancellationToken)
     {
         var reply = new SpokenReply();
-        try { await DeliverAsync(item, reply, cancellationToken); }
+        var live = liveReplies?.Find(item.SourceRunId);
+        try { await DeliverAsync(item, reply, live, cancellationToken); }
         finally
         {
+            if (live is not null) liveReplies!.Drop(live);
             if (activity is not null)
                 await activity.RecordAsync(new(item.OwnerUserId, item.AccountId, "agent_speech",
                     reply.First?.StartedAt ?? DateTime.UtcNow, item.Target.ScopeId, item.Target.ConversationId,
@@ -869,6 +1033,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     Detail: new
                     {
                         outcome = reply.Outcome,
+                        incremental = reply.Incremental,
                         chunks = reply.Chunks,
                         chunksPlayed = reply.ChunksPlayed,
                         clips = reply.Clips,
@@ -882,9 +1047,150 @@ internal sealed class ChannelVoiceOutboxWorker(
         }
     }
 
+    // Where a delivery's segments come from: a finished run's stored reply, or a running run's stream.
+    private interface ISegmentSource
+    {
+        /// <summary>The next segment in the run's output order; null when the reply has ended.</summary>
+        Task<ChannelVoiceSegment?> NextAsync(bool first, CancellationToken cancellationToken);
+        /// <summary>Whether more of this reply may follow the segment last returned.</summary>
+        bool MayContinue { get; }
+        /// <summary>How the row ends when every segment has played: its error note (null: played in full).</summary>
+        string? EndNote { get; }
+    }
+
+    // A finished run's planned segments (PlanSegments), each text cut into pieces: the first speech segment is one
+    // piece, so first audio does not wait for the whole reply's synthesis; the rest are grouped.
+    private sealed class PlannedSource(IReadOnlyList<ChannelVoiceSegment> planned) : ISegmentSource
+    {
+        private readonly Queue<string> _pieces = new();
+        private int _index;
+
+        public bool MayContinue => _pieces.Count > 0 || _index < planned.Count;
+        public string? EndNote => null;
+
+        public Task<ChannelVoiceSegment?> NextAsync(bool first, CancellationToken cancellationToken)
+        {
+            while (_pieces.Count == 0)
+            {
+                if (_index == planned.Count) return Task.FromResult<ChannelVoiceSegment?>(null);
+                var segment = planned[_index++];
+                if (segment.Clip is not null) return Task.FromResult<ChannelVoiceSegment?>(segment);
+                foreach (var piece in Pieces(segment.Text!)) _pieces.Enqueue(piece);
+            }
+            var text = new StringBuilder(_pieces.Dequeue());
+            while (!first && _pieces.TryPeek(out var next) && text.Length + 1 + next.Length <= SegmentCharacters)
+                text.Append(' ').Append(_pieces.Dequeue());
+            return Task.FromResult<ChannelVoiceSegment?>(new(text.ToString(), null));
+        }
+    }
+
+    /// <summary>A complete text as speech pieces (<see cref="VoiceSpeechSegmenter"/>).</summary>
+    internal static IReadOnlyList<string> Pieces(string text)
+    {
+        var segmenter = new VoiceSpeechSegmenter();
+        var pieces = new List<VoiceSpeechSegmenter.Piece>();
+        segmenter.Append(text, pieces);
+        segmenter.Flush(pieces);
+        return pieces.Select(piece => piece.Text).ToArray();
+    }
+
+    // A running run's reply (ChannelVoiceLiveReply): its pieces as they are written, each generated clip once its call
+    // has finished and before any later text, then how the run ended.
+    private sealed class LiveSource(ChannelVoiceOutboxStore store, ChannelVoiceOutboxItem item, ChannelVoiceLiveReply live)
+        : ISegmentSource
+    {
+        private readonly HashSet<Guid> _clipsSeen = [];
+        private readonly Queue<Guid> _clips = new();
+        private bool _atClips;
+        private bool _ended;
+        private long _renewed = System.Diagnostics.Stopwatch.GetTimestamp();
+
+        public bool MayContinue => !_ended || _clips.Count > 0 || live.TryPeek(out _);
+        public string? EndNote { get; private set; }
+
+        public async Task<ChannelVoiceSegment?> NextAsync(bool first, CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (_clips.TryDequeue(out var clip)) return new(null, clip);
+                if (live.TryPeek(out var next))
+                {
+                    if (next.Text is null)
+                    {
+                        live.TryTake(out _);
+                        _atClips = true;
+                        await ReadClipsAsync(cancellationToken);
+                        continue;
+                    }
+                    // Text after a tool call: every clip of the calls before it plays first.
+                    if (_atClips)
+                    {
+                        _atClips = false;
+                        if (await ReadClipsAsync(cancellationToken)) continue;
+                    }
+                    live.TryTake(out _);
+                    var text = new StringBuilder(next.Text);
+                    while (!first && live.TryTakeText(SegmentCharacters - text.Length - 1, out var more)) text.Append(' ').Append(more);
+                    return new(text.ToString(), null);
+                }
+                if (_ended) return null;
+                if (live.StreamEnded)
+                {
+                    // The run's state is durable before its stream ends (RunWorker).
+                    var status = await store.ReadRunStatusAsync(item, cancellationToken);
+                    if (status is not ("queued" or "running"))
+                    {
+                        _ended = true;
+                        if (status == "succeeded") live.Finish();
+                        else
+                        {
+                            live.DropTail();
+                            if (status == "failed") live.Add(ChannelVoiceOutboxStore.FailureNotice);
+                            else EndNote = "The run was cancelled; the rest of its reply was not spoken.";
+                        }
+                        continue;
+                    }
+                }
+                // Nothing to speak yet. A tool result may have brought a clip; text that has waited too long is cut.
+                var signalled = await live.WaitAsync(_atClips || live.StreamEnded ? LiveRecheck : MaximumPieceWait, cancellationToken);
+                if (_atClips && live.TakeChanged()) await ReadClipsAsync(cancellationToken);
+                if (!signalled && !live.CutOverdue()
+                    && System.Diagnostics.Stopwatch.GetElapsedTime(_renewed) >= LiveRecheck)
+                {
+                    _renewed = System.Diagnostics.Stopwatch.GetTimestamp();
+                    // The claim no longer holds the row (recovery or route settlement took it): nothing more is played.
+                    if (!await store.RenewLeaseAsync(item, cancellationToken))
+                    {
+                        _ended = true;
+                        return null;
+                    }
+                }
+            }
+        }
+
+        private async Task<bool> ReadClipsAsync(CancellationToken cancellationToken)
+        {
+            var found = false;
+            foreach (var clip in await store.ReadRunClipsAsync(item, cancellationToken))
+                if (_clipsSeen.Add(clip))
+                {
+                    _clips.Enqueue(clip);
+                    found = true;
+                }
+            return found;
+        }
+    }
+
+    private enum PreparedKind { Segment, End, Stopped, MediaLost, SettledElsewhere, SynthesisFailed }
+
+    // A segment ready to play (its audio is in the owned spool), or why there is none.
+    private sealed record Prepared(PreparedKind Kind, ChannelVoiceSegment Segment = default,
+        CloakSpoolOwnership.Lease? Spool = null, string? Error = null);
+
     private async Task DeliverAsync(
         ChannelVoiceOutboxItem item,
         SpokenReply reply,
+        ChannelVoiceLiveReply? live,
         CancellationToken cancellationToken)
     {
         if (!item.BindingActive)
@@ -897,89 +1203,80 @@ internal sealed class ChannelVoiceOutboxWorker(
         }
         // Speech and generated clips in the run's output order (docs/channels.md#generated-audio): a clip plays
         // where its call sits, never cutting speech off, and the stop word ends everything after it.
-        var segments = PlanSegments(await store.ReadPlaybackAsync(item, cancellationToken));
-        var stop = stops?.Begin(item.AccountId);
+        reply.Incremental = live is not null;
+        ISegmentSource source = live is not null ? new LiveSource(store, item, live)
+            : new PlannedSource(PlanSegments(await store.ReadPlaybackAsync(item, cancellationToken)));
+        // Also ends a look-ahead that is still waiting on the run when the delivery is over.
+        var stop = stops?.Begin(item.AccountId) ?? new CancellationTokenSource();
+        // The segment after the one playing is prepared (synthesized) meanwhile, so speech does not pause for synthesis.
+        Task<Prepared>? ahead = null;
         try
         {
             var first = true;
-            foreach (var (chunk, clip) in segments)
+            long? lastEnded = null;
+            while (true)
             {
-                if (stop?.IsCancellationRequested == true) { await StoppedAsync(item, reply, first, cancellationToken); return; }
-                var directory = Path.Combine(settings.MediaRootPath,
-                    item.AccountId.ToString("N"));
-                var path = Path.Combine(directory, $"{Guid.NewGuid():N}.audio");
-                var spool = await cloak.ReserveOwnedAudioAsync(item.AccountId, path, cancellationToken);
-                if (chunk is not null) reply.Chunks++;
-                else reply.Clips++;
-                if (spool is null)
+                var prepared = await (ahead ?? PrepareAsync(item, reply, source, first, stop, cancellationToken));
+                ahead = null;
+                switch (prepared.Kind)
                 {
-                    var (status, outcome, error) = MediaLost(first);
-                    reply.Outcome = outcome;
-                    await store.CompleteAsync(item, status, error, cancellationToken);
-                    return;
+                    case PreparedKind.End:
+                        // Nothing was handed to the bridge: the row is skipped, never played.
+                        reply.Outcome = source.EndNote is not null ? "cancelled" : first ? "skipped_nothing_to_speak" : "played";
+                        await store.CompleteAsync(item, first ? "skipped" : "played",
+                            source.EndNote ?? (first ? "The run ended with nothing to speak." : null), cancellationToken, live?.Spoken);
+                        if (reply.ChunksPlayed > 0 && source.EndNote is null) await ReportSpeechAsync(item, null);
+                        return;
+                    case PreparedKind.Stopped:
+                        await StoppedAsync(item, reply, first, live, cancellationToken);
+                        return;
+                    case PreparedKind.SettledElsewhere:
+                        reply.Outcome = "skipped_settled_elsewhere";
+                        return;
+                    case PreparedKind.MediaLost:
+                        {
+                            var (status, outcome, error) = MediaLost(first);
+                            reply.Outcome = outcome;
+                            await store.CompleteAsync(item, status, error, cancellationToken, live?.Spoken);
+                            return;
+                        }
+                    case PreparedKind.SynthesisFailed:
+                        // The provider is missing or failed: say so where the Administrator looks, since the room only
+                        // hears silence. Before the first segment nothing was heard, so the reply is skipped; after it,
+                        // what was played stays played and the rest is recorded as not spoken.
+                        await ReportSpeechAsync(item, prepared.Error);
+                        reply.Outcome = first ? "skipped_synthesis_failed" : "interrupted_synthesis_failed";
+                        await store.CompleteAsync(item, first ? "skipped" : "played", first
+                            ? $"Text-to-speech failed before any of this reply was played: {prepared.Error}"
+                            : $"Text-to-speech failed after {reply.ChunksPlayed + reply.ClipsPlayed} segment(s) of this reply were played; the rest was not spoken: {prepared.Error}",
+                            cancellationToken, live?.Spoken);
+                        return;
                 }
+                var (chunk, clip) = prepared.Segment;
+                var spool = prepared.Spool!;
                 var transferred = false;
                 Exception? primary = null;
                 try
                 {
+                    if (stop.IsCancellationRequested) { await StoppedAsync(item, reply, first, live, cancellationToken); return; }
+                    // Asked before the look-ahead takes the next segment.
+                    var continues = source.MayContinue;
+                    ahead = PrepareAsync(item, reply, source, false, stop, cancellationToken);
                     using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, spool.Token);
-                    // The stop word ends a segment being prepared, and one not yet handed to the bridge: the hand-over
-                    // checks this token under the bridge's command write lock, so either the play is refused or its
-                    // command precedes the stop's voice_stop, which then stops it (the bridge marks a play on receipt).
-                    using var preparation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, stop?.Token ?? default);
-                    var session = await cloak.ReadPlaybackSessionAsync(item.AccountId, lifetime.Token);
-                    if (session.Status != "connected" || !session.CanSpeak
-                        || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
-                    {
-                        var (status, outcome, error) = MediaLost(first);
-                        reply.Outcome = outcome;
-                        await store.CompleteAsync(item, status, error, lifetime.Token);
-                        return;
-                    }
-                    if (chunk is not null)
-                    {
-                        var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-                        try
-                        {
-                            await WriteOwnedAudioAsync(spool, async (destination, token) =>
-                                await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), preparation.Token);
-                        }
-                        catch (Exception exception) when (exception is not OperationCanceledException && !preparation.IsCancellationRequested)
-                        {
-                            // The provider is missing or failed: say so where the Administrator looks, since the room only
-                            // hears silence. Before the first segment nothing was heard, so the reply is skipped, not unknown.
-                            await ReportSpeechAsync(item, exception.Message);
-                            if (!first) throw;
-                            reply.Outcome = "skipped_synthesis_failed";
-                            await store.CompleteAsync(item, "skipped",
-                                $"Text-to-speech failed before any of this reply was played: {exception.Message}", lifetime.Token);
-                            return;
-                        }
-                        reply.SynthesisMs += (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
-                    }
-                    else
-                    {
-                        // A clip can run for minutes: each one renews the claim, so recovery and route settlement never
-                        // take a delivery that is still playing (the claim lease covers one reply, not six long tracks).
-                        if (!await store.RenewLeaseAsync(item, lifetime.Token))
-                        {
-                            reply.Outcome = "skipped_settled_elsewhere";
-                            return;
-                        }
-                        var content = await store.ReadClipAsync(item, clip!.Value, preparation.Token);
-                        if (content is null) { spool.Finish(); transferred = true; continue; } // Deleted with its message.
-                        await WriteOwnedAudioAsync(spool, (destination, token) => destination.WriteAsync(content, token).AsTask(),
-                            preparation.Token);
-                    }
-                    if (stop?.IsCancellationRequested == true) { await StoppedAsync(item, reply, first, cancellationToken); return; }
-                    // A delivery that no longer holds its row unmarked is discarded unplayed. The first segment
-                    // waits in the bridge until the room is quiet; the rest follow it directly.
+                    // The stop word ends a segment not yet handed to the bridge: the hand-over checks this token under the
+                    // bridge's command write lock, so either the play is refused or its command precedes the stop's
+                    // voice_stop, which then stops it (the bridge marks a play on receipt).
+                    using var playing = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, stop.Token);
+                    // A delivery that no longer holds its row unmarked is discarded unplayed. The first segment waits in
+                    // the bridge until the room is quiet, and so does one after a pause (a tool call); the rest follow directly.
                     var firstSegment = first;
+                    var awaitQuiet = first
+                        || lastEnded is { } ended && System.Diagnostics.Stopwatch.GetElapsedTime(ended) >= QuietAgainAfter;
                     if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
                         {
                             transferred = true;
-                            var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, preparation.Token,
-                                awaitQuiet: firstSegment);
+                            var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, playing.Token,
+                                awaitQuiet, continues);
                             if (chunk is not null)
                             {
                                 reply.ChunksPlayed++;
@@ -994,11 +1291,12 @@ internal sealed class ChannelVoiceOutboxWorker(
                         return;
                     }
                     first = false;
+                    lastEnded = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
-                catch (Exception) when (stop?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
+                catch (Exception) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
                 {
-                    // The bridge ends the playing segment with a failure; preparation ends with a cancellation.
-                    await StoppedAsync(item, reply, first && !transferred, cancellationToken);
+                    // The bridge ends the playing segment with a failure.
+                    await StoppedAsync(item, reply, first && !transferred, live, cancellationToken);
                     return;
                 }
                 catch (Exception exception) { primary = exception; throw; }
@@ -1010,16 +1308,103 @@ internal sealed class ChannelVoiceOutboxWorker(
                             spool.Finish();
                     }
                     catch (Exception cleanup) when (primary is not null)
-                    { throw new AggregateException("Voice synthesis and owned audio cleanup failed.", primary, cleanup); }
+                    { throw new AggregateException("Voice playback and owned audio cleanup failed.", primary, cleanup); }
                 }
             }
-            await store.CompleteAsync(item, "played", null, cancellationToken);
-            reply.Outcome = "played";
-            if (reply.ChunksPlayed > 0) await ReportSpeechAsync(item, null);
         }
         finally
         {
-            if (stop is not null) stops!.End(item.AccountId, stop);
+            // A segment prepared ahead and never played: its audio is released, whatever ended the delivery.
+            stop.Cancel();
+            if (ahead is not null)
+            {
+                try { (await ahead).Spool?.Finish(); }
+                catch (Exception exception)
+                {
+                    if (logger.IsEnabled(LogLevel.Debug))
+                        logger.LogDebug(exception, "A voice segment prepared ahead for delivery {DeliveryId} ended with its delivery", item.Id);
+                }
+            }
+            if (stops is not null) stops.End(item.AccountId, stop);
+            else stop.Dispose();
+        }
+    }
+
+    // The next segment with its audio written to an owned spool. Anything but a Segment owns no spool.
+    private async Task<Prepared> PrepareAsync(ChannelVoiceOutboxItem item, SpokenReply reply, ISegmentSource source, bool first,
+        CancellationTokenSource stop, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            ChannelVoiceSegment segment;
+            try
+            {
+                using var waiting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, stop.Token);
+                if (await source.NextAsync(first, waiting.Token) is not { } next) return new(PreparedKind.End);
+                segment = next;
+            }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return new(PreparedKind.Stopped);
+            }
+            var (chunk, clip) = segment;
+            var path = Path.Combine(settings.MediaRootPath, item.AccountId.ToString("N"), $"{Guid.NewGuid():N}.audio");
+            var spool = await cloak.ReserveOwnedAudioAsync(item.AccountId, path, cancellationToken);
+            if (chunk is not null) reply.Chunks++;
+            else reply.Clips++;
+            if (spool is null) return new(PreparedKind.MediaLost);
+            var ready = false;
+            Exception? primary = null;
+            try
+            {
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, spool.Token);
+                // The stop word ends a segment being prepared.
+                using var preparation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, stop.Token);
+                var session = await cloak.ReadPlaybackSessionAsync(item.AccountId, lifetime.Token);
+                if (session.Status != "connected" || !session.CanSpeak
+                    || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
+                    return new(PreparedKind.MediaLost);
+                if (chunk is not null)
+                {
+                    var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                    try
+                    {
+                        await WriteOwnedAudioAsync(spool, async (destination, token) =>
+                            await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), preparation.Token);
+                    }
+                    catch (Exception exception) when (exception is not OperationCanceledException && !preparation.IsCancellationRequested)
+                    {
+                        return new(PreparedKind.SynthesisFailed, Error: exception.Message);
+                    }
+                    reply.SynthesisMs += (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
+                }
+                else
+                {
+                    // A clip can run for minutes: each one renews the claim, so recovery and route settlement never
+                    // take a delivery that is still playing (the claim lease covers one reply, not six long tracks).
+                    if (!await store.RenewLeaseAsync(item, lifetime.Token)) return new(PreparedKind.SettledElsewhere);
+                    var content = await store.ReadClipAsync(item, clip!.Value, preparation.Token);
+                    if (content is null) continue; // Deleted with its message.
+                    await WriteOwnedAudioAsync(spool, (destination, token) => destination.WriteAsync(content, token).AsTask(),
+                        preparation.Token);
+                }
+                ready = true;
+                return new(PreparedKind.Segment, segment, spool);
+            }
+            catch (Exception) when (stop.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                return new(PreparedKind.Stopped);
+            }
+            catch (Exception exception) { primary = exception; throw; }
+            finally
+            {
+                try
+                {
+                    if (!ready) spool.Finish();
+                }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Voice synthesis and owned audio cleanup failed.", primary, cleanup); }
+            }
         }
     }
 
@@ -1035,11 +1420,13 @@ internal sealed class ChannelVoiceOutboxWorker(
     }
 
     // The stop word ended this reply: what was heard stays played, a reply that never started is skipped.
-    private async Task StoppedAsync(ChannelVoiceOutboxItem item, SpokenReply reply, bool nothingPlayed, CancellationToken cancellationToken)
+    // Whatever the run still writes is not spoken either (the live reply is closed with its delivery).
+    private async Task StoppedAsync(ChannelVoiceOutboxItem item, SpokenReply reply, bool nothingPlayed, ChannelVoiceLiveReply? live,
+        CancellationToken cancellationToken)
     {
         reply.Outcome = "stopped";
         await store.CompleteAsync(item, nothingPlayed ? "skipped" : "played",
-            "Stopped by the voice stop word; the rest of this reply was not played.", cancellationToken);
+            "Stopped by the voice stop word; the rest of this reply was not played.", cancellationToken, live?.Spoken);
     }
 
     /// <summary>

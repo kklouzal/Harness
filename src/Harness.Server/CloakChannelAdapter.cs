@@ -2200,9 +2200,11 @@ internal sealed partial class CloakBridgeProcess(
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken,
-        bool awaitQuiet = false)
+        bool awaitQuiet = false,
+        bool continues = false)
     {
-        var result = await VoiceOperationResultAsync("voice_play", target, cancellationToken, spool, awaitQuiet: awaitQuiet);
+        var result = await VoiceOperationResultAsync("voice_play", target, cancellationToken, spool, awaitQuiet: awaitQuiet,
+            continues: continues);
         return new(result.Session!, result.Playback);
     }
 
@@ -2220,7 +2222,8 @@ internal sealed partial class CloakBridgeProcess(
         CancellationToken cancellationToken,
         CloakSpoolOwnership.Lease? spool = null,
         bool refreshRoster = true,
-        bool awaitQuiet = false)
+        bool awaitQuiet = false,
+        bool continues = false)
     {
         var audioPath = spool?.Path;
         var callerCancellation = cancellationToken;
@@ -2253,6 +2256,8 @@ internal sealed partial class CloakBridgeProcess(
             };
             if (type == "voice_status") command["refreshRoster"] = refreshRoster;
             if (type == "voice_play" && awaitQuiet) command["awaitQuiet"] = true;
+            // More of the same reply may follow: the bridge keeps music ducked and waiting meanwhile.
+            if (type == "voice_play" && continues) command["continues"] = true;
             await WriteAsync(command, cancellationToken, beforeWrite: () =>
             {
                 if (audioPath is not null) _pendingSpools.Add(operationId, [audioPath]);
