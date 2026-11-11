@@ -1199,11 +1199,13 @@ internal sealed class RunWorker(
             var resumedStream = resumePartial is null ? null
                 : new ResumedTurnStream(resumePartial, continuing, deltaBroadcaster, claim);
             resumedStream?.ShowPartial();
-            using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            providerTimeout.CancelAfter(provider.RequestTimeout);
+            // The provider's inactivity deadline runs on the worker's clock and is armed where its call starts below,
+            // so work before the call (the eligibility read, skill and goal input) is never counted as provider silence.
+            using var providerDeadline = new CancellationTokenSource(Timeout.InfiniteTimeSpan, timeProvider ?? TimeProvider.System);
+            using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, providerDeadline.Token);
             void ResetProviderInactivityDeadline(int _)
             {
-                providerTimeout.CancelAfter(provider.RequestTimeout);
+                providerDeadline.CancelAfter(provider.RequestTimeout);
                 activityTracker?.ProviderProgress(claim.Id);
             }
             var streamedAssistantBytes = 0;
@@ -1226,7 +1228,7 @@ internal sealed class RunWorker(
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                 // Before the provider's timeout and foreground activity start, which describe its call alone.
                 contextInjections.CaptureRequest(messages, toolCatalog.Tools);
-                providerTimeout.CancelAfter(provider.RequestTimeout);
+                providerDeadline.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
                 attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
