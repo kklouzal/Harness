@@ -61,23 +61,26 @@ internal static class McpEndpoints
                 await AuditAsync(accounts, identity, "mcp.server.remove", id, token);
                 return Results.NoContent();
             })).RequireAdministrator();
-        // Test and refresh answer with the server's resulting status, also when the connection fails. Both run
-        // on the discovery session: the only way a listing reaches the registry (spec 9.3).
+        // Test and refresh answer with the server's resulting status, also when the connection fails (`error` then
+        // says why: a listing can fail on a session that stays connected). Both run on the discovery session: the
+        // only way a listing reaches the registry (spec 9.3).
         app.MapPost("/api/mcp/servers/{id:guid}/test", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await RevisionAsync(context, store, id, token);
+                string? error = null;
                 try { await connections.TestAsync(config, token); }
-                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
-                return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { error = failure.Message; }
+                return await ConnectionResultAsync(store, views, identity.User.Id, id, error, token);
             })).RequireAdministrator();
         app.MapPost("/api/mcp/servers/{id:guid}/refresh", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await RevisionAsync(context, store, id, token);
+                string? error = null;
                 try { await connections.RefreshAsync(config, token); }
-                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
-                return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { error = failure.Message; }
+                return await ConnectionResultAsync(store, views, identity.User.Id, id, error, token);
             })).RequireAdministrator();
         MapOAuth(app);
         app.MapGet("/api/mcp/servers/{id:guid}/tools", async (Guid id, HttpContext context, McpStore store,
@@ -338,13 +341,15 @@ internal static class McpEndpoints
     }
 
     private static async Task<IResult> ConnectionResultAsync(McpStore store, McpServerViews views, Guid viewer, Guid id,
-        CancellationToken token)
+        string? error, CancellationToken token)
     {
         var server = await store.GetServerAsync(id, token) ?? throw NotFound();
         return Results.Ok(new
         {
             server = (await views.ForRequestAsync(viewer, token)).Server(server),
-            tools = (await store.ListToolsAsync(id, token) ?? []).Select(ToolJson)
+            tools = (await store.ListToolsAsync(id, token) ?? []).Select(ToolJson),
+            // Why the attempt failed, or null when it listed the server.
+            error = error is null ? null : TextBounds.Ellipsize(error, 4_000)
         });
     }
 
@@ -613,10 +618,10 @@ internal static class McpEndpoints
         try { return await operation(); }
         catch (McpException failure)
         {
-            // 400 names the field at fault (a dotted path, or null for the request as a whole).
+            // 400 names the field at fault (a dotted path, or null for the request as a whole); `code` is the stable reason.
             return failure.HttpStatus == StatusCodes.Status400BadRequest
-                ? Results.Json(new { error = failure.Message, field = failure.Field }, statusCode: StatusCodes.Status400BadRequest)
-                : Results.Json(new { error = failure.Message }, statusCode: failure.HttpStatus);
+                ? Results.Json(new { error = failure.Message, code = failure.Code, field = failure.Field }, statusCode: StatusCodes.Status400BadRequest)
+                : Results.Json(new { error = failure.Message, code = failure.Code }, statusCode: failure.HttpStatus);
         }
     }
 

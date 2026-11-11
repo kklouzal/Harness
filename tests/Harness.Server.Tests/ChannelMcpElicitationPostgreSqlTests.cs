@@ -339,7 +339,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "moon" } }, HttpStatusCode.BadRequest), "content.target");
                 var unknown = await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(
                     $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{Guid.NewGuid()}", new { action = "decline" }, token), HttpStatusCode.NotFound);
-                Assert.Equal(["error"], unknown.EnumerateObject().Select(property => property.Name));
+                Assert.Equal(["error", "code"], unknown.EnumerateObject().Select(property => property.Name));
+                Assert.Equal("elicitation_not_found", unknown.GetProperty("code").GetString());
                 var answered = await PostAsync(new { action = "accept", content = new { target = "staging" } }, HttpStatusCode.OK);
                 Assert.Equal((id, "accepted"), (answered.GetProperty("id").GetGuid(), answered.GetProperty("status").GetString()));
                 Assert.Equal(["id", "status"], answered.EnumerateObject().Select(property => property.Name));

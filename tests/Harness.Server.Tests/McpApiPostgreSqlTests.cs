@@ -78,7 +78,7 @@ public sealed class McpApiPostgreSqlTests
                 Assert.Equal(-1, ciphertext.AsSpan().IndexOf(Encoding.ASCII.GetBytes(token)));
             }
 
-            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", body), HttpStatusCode.Conflict));
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", body), HttpStatusCode.Conflict), "name_conflict");
             foreach (var (invalid, field) in new (object Body, string? Field)[]
             {
                 (body with { url = reference.Url.AbsoluteUri, allowPrivateNetwork = false, name = "plain" }, "url"),
@@ -92,7 +92,7 @@ public sealed class McpApiPostgreSqlTests
             McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
                 new { expectedRevision = 1, url = reference.Url.AbsoluteUri }), HttpStatusCode.BadRequest), "credential");
             McpWireContract.Conflict(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
-                new { expectedRevision = 7, credential = new { action = "keep" } }), HttpStatusCode.Conflict));
+                new { expectedRevision = 7, credential = new { action = "keep" } }), HttpStatusCode.Conflict), "revision_conflict");
             McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
                 new { expectedRevision = 1, name = "renamed", credential = new { action = "keep" } }), HttpStatusCode.BadRequest), "name");
 
@@ -103,6 +103,7 @@ public sealed class McpApiPostgreSqlTests
             var listings = Listings();
             var tested = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
             McpWireContract.ConnectionResult(tested, id);
+            Assert.Equal(JsonValueKind.Null, tested.GetProperty("error").ValueKind);
             // The new connection lists its five tools once (three pages of two), as it is installed.
             Assert.Equal(3, Listings() - listings);
             var server = tested.GetProperty("server");
@@ -192,6 +193,20 @@ public sealed class McpApiPostgreSqlTests
             McpWireContract.ConnectionResult(failed, down.GetProperty("id").GetGuid());
             Assert.Equal("failed", failed.GetProperty("server").GetProperty("status").GetString());
             Assert.False(string.IsNullOrEmpty(failed.GetProperty("server").GetProperty("lastError").GetString()));
+            // The answer says why the attempt failed, not only the status it left.
+            Assert.Contains("down", failed.GetProperty("error").GetString(), StringComparison.Ordinal);
+            // A server that is off can still be tested: it stays disabled, and its error is that attempt's failure
+            // (not the notice consuming owners get), so the Administrator sees what the test found.
+            var downId = down.GetProperty("id").GetGuid();
+            var off = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{downId}",
+                new { expectedRevision = 1, enabled = false, credential = new { action = "keep" } }), HttpStatusCode.OK);
+            Assert.Equal("disabled", off.GetProperty("status").GetString());
+            var offTested = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{downId}/test", new { expectedRevision = 2 }), HttpStatusCode.OK);
+            McpWireContract.ConnectionResult(offTested, downId);
+            Assert.Equal("disabled", offTested.GetProperty("server").GetProperty("status").GetString());
+            Assert.Equal(failed.GetProperty("server").GetProperty("lastError").GetString(), offTested.GetProperty("server").GetProperty("lastError").GetString());
+            Assert.DoesNotContain("An Administrator disabled", offTested.GetProperty("server").GetProperty("lastError").GetString(), StringComparison.Ordinal);
+            Assert.False(string.IsNullOrEmpty(offTested.GetProperty("error").GetString()));
 
             McpWireContract.Conflict(await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=1"), HttpStatusCode.Conflict));
             await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=3"), HttpStatusCode.NoContent);

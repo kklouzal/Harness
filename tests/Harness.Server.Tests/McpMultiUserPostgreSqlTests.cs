@@ -855,8 +855,11 @@ public sealed class McpMultiUserPostgreSqlTests
         Assert.Equal(("disabled", true), (shown.GetProperty("status").GetString(), shown.GetProperty("enabled").GetBoolean()));
         Assert.Contains("disabled", shown.GetProperty("tools").EnumerateArray().First(tool => tool.GetProperty("name").GetString() == "echo").GetProperty("unavailableReason").GetString(), StringComparison.Ordinal);
         Assert.Equal(0, view.GetProperty("totals").GetProperty("enabledTools").GetInt32());
-        Assert.Equal(HttpStatusCode.Conflict, (await bobClient.PutAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp",
-            new { servers = new[] { new { serverId = id, enabled = true } } }, Token)).StatusCode);
+        McpWireContract.Conflict(await JsonAsync(await bobClient.PutAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp",
+            new { servers = new[] { new { serverId = id, enabled = true } } }, Token), HttpStatusCode.Conflict), "server_disabled");
+        // The Administrator's view of a server that is off: disabled, with no failure, because its last discovery connected.
+        var offView = await JsonAsync(await adminClient.GetAsync($"/api/mcp/servers/{id}", Token), HttpStatusCode.OK);
+        Assert.Equal(("disabled", JsonValueKind.Null), (offView.GetProperty("status").GetString(), offView.GetProperty("lastError").ValueKind));
         // Switching off always works, and nothing new is materialized while it is off.
         Assert.Equal(HttpStatusCode.OK, (await bobClient.PutAsJsonAsync($"/api/conversations/{bobConversation.Id}/mcp",
             new { servers = new[] { new { serverId = id, enabled = false } } }, Token)).StatusCode);

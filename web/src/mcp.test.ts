@@ -37,6 +37,7 @@ import {
   mcpEffectiveCredentialAction,
   isMcpResourceTool,
   mcpCapabilityLabel,
+  mcpConnectionOutcome,
   mcpResourceCountLabel,
   mcpSelectionChanges,
   mcpSelectionDraft,
@@ -44,6 +45,7 @@ import {
   mcpServerDraft,
   mcpServerDraftChanged,
   mcpServerErrorField,
+  mcpServerFenced,
   mcpServerRequestBody,
   mcpServerTotals,
   mcpStatusLabel,
@@ -176,6 +178,28 @@ test('a connection result belongs to the tested server', () => {
   assert.equal(result.server.status, 'failed')
   assert.equal(result.tools.length, 1)
   assert.throws(() => readMcpConnectionResult({ server: server(), tools: [] }, id(9)), /server\.id/)
+  // `error` says why the attempt failed; a server older than the field sends none.
+  assert.equal(result.error, null)
+  assert.equal(readMcpConnectionResult({ server: server(), tools: [], error: null }, id(1)).error, null)
+  assert.equal(readMcpConnectionResult({ server: server(), tools: [], error: 'could not list its tools' }, id(1)).error, 'could not list its tools')
+  assert.throws(() => readMcpConnectionResult({ server: server(), tools: [], error: 7 }, id(1)), /error/)
+})
+
+test('a finished test or refresh is announced as a success only when it listed the server', () => {
+  const result = (overrides: Record<string, unknown>, error: string | null = null) =>
+    readMcpConnectionResult({ server: server(overrides), tools: [tool(), tool({ name: 'gone', removedAt: '2026-10-26T09:00:00Z' })], error }, id(1))
+  const connected = { status: 'connected', lastError: null }
+  assert.deepEqual(mcpConnectionOutcome('test', result(connected)), { notice: 'github: connected, 1 tool listed.', error: null })
+  assert.deepEqual(mcpConnectionOutcome('refresh', result(connected)), { notice: 'github: tool list refreshed, 1 tool listed.', error: null })
+  // A failed connection is shown by the server's status; nothing is announced twice.
+  assert.deepEqual(mcpConnectionOutcome('refresh', result({ status: 'failed', lastError: 'refused' }, 'MCP server \'github\': refused')), { notice: null, error: null })
+  assert.deepEqual(mcpConnectionOutcome('test', result({ status: 'failed', lastError: 'refused' })), { notice: null, error: null })
+  // A listing that failed on a session that stays connected is shown nowhere else.
+  assert.deepEqual(mcpConnectionOutcome('refresh', result(connected, 'could not list its tools')), { notice: null, error: 'could not list its tools' })
+  // A disabled server can be tested: its error is the failed attempt's, or null.
+  assert.deepEqual(mcpConnectionOutcome('test', result({ enabled: false, status: 'disabled', lastError: null })),
+    { notice: 'github: connected, 1 tool listed. It stays disabled for every account until you enable it.', error: null })
+  assert.deepEqual(mcpConnectionOutcome('test', result({ enabled: false, status: 'disabled', lastError: 'refused' }, 'refused')), { notice: null, error: null })
 })
 
 test('a conversation selection decodes strictly', () => {
@@ -331,12 +355,16 @@ test('the selection draft toggles servers, tools and per-server all/none', () =>
   draft = withMcpServerEnabled(draft, docs, true)
   assert.deepEqual(mcpSelectionTotals(draft, view), { enabledTools: 3, tokenEstimate: 2500 })
   draft = withMcpToolEnabled(draft, github, github.tools[1]!, false)
+  // The server switch is sent only where it changed: `enabled: true` is refused for a server an Administrator
+  // disabled, and unchecking one of its tools must still work.
   assert.deepEqual(mcpSelectionChanges(view, draft), { servers: [
-    { serverId: id(1), enabled: true, tools: [{ name: 'create_issue', enabled: false }] },
+    { serverId: id(1), tools: [{ name: 'create_issue', enabled: false }] },
     { serverId: id(2), enabled: true, tools: [] },
   ] })
+  assert.equal(mcpServerFenced(github), false)
+  assert.equal(mcpServerFenced({ ...github, status: 'disabled' }), true)
   draft = withAllMcpTools(draft, github, false)
-  assert.deepEqual(mcpSelectionChanges(view, draft)?.servers[0], { serverId: id(1), enabled: true, tools: [
+  assert.deepEqual(mcpSelectionChanges(view, draft)?.servers[0], { serverId: id(1), tools: [
     { name: 'search', enabled: false }, { name: 'create_issue', enabled: false }, { name: 'broken', enabled: false }] })
   draft = withAllMcpTools(draft, github, true)
   // Every github tool is back as loaded; only the docs switch differs.

@@ -67,12 +67,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     /// <summary>
     /// The Administrator's view: the discovery session when this process has one, otherwise the last persisted state.
     /// A step-up the viewing Administrator's own session was refused for shows too; no other owner's outcome does.
+    /// A server that is off reads <c>disabled</c>; an Administrator may still test it, so its error is the failure of
+    /// the last discovery attempt, or null when that connected or none was made.
     /// </summary>
     internal (string Status, string? Error) Status(McpServerRow row, Guid? viewer = null)
     {
         var server = row.Config;
-        if (!server.Enabled) return (McpStatus.Disabled, Unavailable(row));
         var live = Live(null, server);
+        if (!server.Enabled)
+        {
+            var (state, failure) = live is not null && live.State != McpStatus.Unknown ? (live.State, live.Error) : (row.LastStatus, row.LastError);
+            return (McpStatus.Disabled, state is McpStatus.Error or McpStatus.Failed or McpStatus.NeedsAuth ? failure : null);
+        }
         if (server.AuthKind == McpAuthKinds.OAuth)
         {
             if (!row.Credential.HasToken)
