@@ -224,6 +224,63 @@ public sealed partial class ChannelTransportPostgreSqlTests
             finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
         }
 
+        // A message deleted after a turn took it as context: a turn that has not started is formed again without it; one
+        // that has started keeps what the model was given (the rule for a message deleted after its turn finished).
+        [PostgreSqlFact]
+        public async Task ADeletedMessageLeavesATurnThatHasNotStarted()
+        {
+            var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+            var owner = await TestDatabase.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"channel-addressed-reform-{Guid.NewGuid():N}", "Channel addressed reform"));
+            try
+            {
+                await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+                using var client = factory.CreateClient();
+                var conversation = await PostgresTestSupport.CreateConversation(client);
+                var (accountId, bindingId) = (Guid.NewGuid(), Guid.NewGuid());
+                await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId, conversation.AgentId, conversation.Id,
+                    requireAgentName: true, multiUser: true);
+                await ExecuteAsync(connectionString, "UPDATE agents SET name='Nova' WHERE id=@id", conversation.AgentId);
+                var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+                var mutations = factory.Services.GetRequiredService<ChannelMessageMutationService>();
+                var worker = CreateInboxWorker(factory, inbox);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { }));
+                async Task<ChannelInboundReceipt> SendAsync(string id, string text)
+                {
+                    await inbox.ReceiveAsync(account, Envelope(id, "allowed", text), CancellationToken.None);
+                    var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                    await worker.ProcessAsync(receipt, CancellationToken.None);
+                    return receipt;
+                }
+                Task DeleteAsync(string id) => mutations.ReceiveAsync(account,
+                    new($"delete:{id}", "delete", id, "server", "channel", null, []), CancellationToken.None);
+                Task<string> UserMessage(Guid eventId) => ScalarAsync<string>(connectionString,
+                    "SELECT m.content FROM channel_inbound_events e JOIN messages m ON m.run_id=e.run_id AND m.role='user' WHERE e.id=@id", eventId);
+
+                await SendAsync("alpha", "alpha was said");
+                await SendAsync("beta", "beta was said");
+                var queued = await SendAsync("go", "Nova, go");
+                Assert.Contains("alpha was said\n\nbeta was said", await UserMessage(queued.Id), StringComparison.Ordinal);
+                await DeleteAsync("alpha");
+                Assert.Equal(ChannelAddressedTurns.Header + "]\n[user: allowed]: beta was said\n" + ChannelAddressedTurns.Footer
+                    + "\n\n[user: allowed]: Nova, go", await UserMessage(queued.Id));
+                await DeleteAsync("beta");
+                Assert.Equal("[user: allowed]: Nova, go", await UserMessage(queued.Id));
+                await CompleteRunAsync(connectionString, await ScalarAsync<Guid>(connectionString,
+                    "SELECT run_id FROM channel_inbound_events WHERE id=@id", queued.Id), owner.Id, conversation.Id, "Done.");
+
+                // A turn the worker has started was given the message already: its stored text stays, the event's is erased.
+                var gamma = await SendAsync("gamma", "gamma was said");
+                var started = await SendAsync("again", "Nova, again");
+                await ExecuteAsync(connectionString,
+                    "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=(SELECT run_id FROM channel_inbound_events WHERE id=@id)", started.Id);
+                await DeleteAsync("gamma");
+                Assert.Contains("gamma was said", await UserMessage(started.Id), StringComparison.Ordinal);
+                Assert.True(await IsNullAsync(connectionString, "SELECT content FROM channel_inbound_events WHERE id=@id", gamma.Id));
+            }
+            finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        }
+
         [Fact]
         public void TheContextBlockIsAbsentWithoutContextAndCountsWhatItOmits()
         {
