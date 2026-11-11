@@ -64,11 +64,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                             (gen_random_uuid(), @owner, @account, 'server', 'channel', 'agent_speech', NULL, clock_timestamp() - interval '30 seconds',
                                 NULL, NULL, '{"outcome":"skipped_synthesis_failed","synthesisMs":12,"deadAirWaitMs":0}'),
                             (gen_random_uuid(), @owner, @account, 'server', 'channel', 'agent_speech', NULL, clock_timestamp() - interval '20 seconds',
-                                clock_timestamp() - interval '15 seconds', NULL, '{"outcome":"played","synthesisMs":800,"deadAirWaitMs":1400}'),
+                                clock_timestamp() - interval '15 seconds', NULL, '{"outcome":"played","synthesisMs":800,"deadAirWaitMs":1400,"chunksPlayed":4,"pauseMaxMs":310,"audiblePauses":1}'),
                             (gen_random_uuid(), @owner, @account, 'server', 'channel', 'bot_attached', NULL, clock_timestamp() - interval '10 seconds',
                                 NULL, NULL, '{}'),
                             (gen_random_uuid(), @owner, @account, 'server', 'another-room', 'utterance', 'allowed', clock_timestamp(),
-                                NULL, 'voice:elsewhere', '{"outcome":"no_speech"}');
+                                NULL, 'voice:elsewhere', '{"outcome":"no_speech"}'),
+                            (gen_random_uuid(), @owner, @account, 'server', 'another-room', 'agent_speech', NULL, clock_timestamp(),
+                                NULL, NULL, '{"outcome":"played","chunksPlayed":3,"pauseMaxMs":0,"audiblePauses":0}');
                         """, connection);
                     seed.Parameters.AddWithValue("owner", owner.Id);
                     seed.Parameters.AddWithValue("account", accountId);
@@ -84,6 +86,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 Assert.Equal("synthesis_failed", rows[1].GetProperty("reason").GetString());
                 Assert.Equal(1400, rows[0].GetProperty("quietWaitMs").GetInt64());
                 Assert.Equal(420, rows[3].GetProperty("transcriptionMs").GetInt64());
+                // A reply spoken in parts, and the room's summary of audible pauses (its own room only).
+                Assert.Equal(4, rows[0].GetProperty("parts").GetInt64());
+                Assert.Equal(310, rows[0].GetProperty("longestPauseMs").GetInt64());
+                Assert.Equal(1, rows[0].GetProperty("audiblePauses").GetInt64());
+                Assert.Equal(JsonValueKind.Null, rows[3].GetProperty("parts").ValueKind);
+                var pauses = JsonDocument.Parse(text).RootElement.GetProperty("pauses");
+                Assert.Equal((1, 1, ChannelVoiceOutboxWorker.AudiblePauseMs), (pauses.GetProperty("spokenInParts").GetInt32(),
+                    pauses.GetProperty("withAudiblePause").GetInt32(), pauses.GetProperty("audibleMs").GetInt32()));
                 // The speaker by visible name, else the owner's label, else nobody: never an ID, never what was said.
                 Assert.Equal("Kyle K", rows[3].GetProperty("speaker").GetString());
                 Assert.Equal(JsonValueKind.Null, rows[2].GetProperty("speaker").ValueKind);

@@ -58,22 +58,24 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 TimeSpan.FromSeconds(10), true, 0);
             var worker = new ChannelVoiceOutboxWorker(voice, new ChannelVoiceOutboxWakeSignal(), player,
                 new ProviderSpeechService(new SpeechRegistry(speechProvider), new ProviderAdapterCatalog([tts])), settings,
-                new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance, stops: stops);
+                new DatabaseInitializationReadiness(), NullLogger<ChannelVoiceOutboxWorker>.Instance, stops: stops)
+            // These replies have no pause between their segments, however slowly the test host runs.
+            { QuietAgainAfter = TimeSpan.FromHours(1) };
 
             if (failSynthesisOf is not null)
             {
                 // The first segment's synthesis fails: nothing was heard, so the reply is skipped (not unknown) and the
-                // account says why. A later segment's failure leaves a partly spoken reply, which stays indeterminate.
+                // account says why. A later segment's failure leaves a partly spoken reply: what was played stays played
+                // and the row says the rest was not spoken.
                 var first = expected.Length == 0;
-                if (first) await worker.DeliverAsync(item, CancellationToken.None);
-                else await Assert.ThrowsAsync<ProviderUnavailableException>(() => worker.DeliverAsync(item, CancellationToken.None));
+                await worker.DeliverAsync(item, CancellationToken.None);
                 Assert.Equal(expected, player.Played);
                 Assert.Equal(["Speech provider is down."], player.SpeechReports);
-                Assert.Equal(first ? "skipped" : "playing",
+                Assert.Equal(first ? "skipped" : "played",
                     await ScalarAsync<string>(connectionString, "SELECT status FROM channel_voice_outbox WHERE id=@id", item.Id));
-                if (first)
-                    Assert.Equal("Text-to-speech failed before any of this reply was played: Speech provider is down.",
-                        await ScalarAsync<string>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id));
+                Assert.Equal(first ? "Text-to-speech failed before any of this reply was played: Speech provider is down."
+                    : $"Text-to-speech failed after {expected.Length} segment(s) of this reply were played; the rest was not spoken: Speech provider is down.",
+                    await ScalarAsync<string>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id));
                 return;
             }
             await worker.DeliverAsync(item, CancellationToken.None);
@@ -86,8 +88,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var error = await ScalarAsync<object>(connectionString, "SELECT last_error FROM channel_voice_outbox WHERE id=@id", item.Id);
             if (stopDuring is null) Assert.IsType<DBNull>(error);
             else Assert.Equal("Stopped by the voice stop word; the rest of this reply was not played.", error);
-            // Nothing after the stop was even synthesized.
-            Assert.Equal(expected.Count(played => played.StartsWith("speech:", StringComparison.Ordinal)), tts.Requests.Count);
+            // At most the one segment prepared ahead of the stop was synthesized after it, and it was never played.
+            var spoken = expected.Count(played => played.StartsWith("speech:", StringComparison.Ordinal));
+            Assert.InRange(tts.Requests.Count, spoken, spoken + (stopDuring is null ? 0 : 1));
+            // Every play but the last says more of the reply may follow.
+            Assert.Equal(expected.Select((_, index) => index < expected.Length - 1 || stopDuring is not null), player.Continues);
         }
         finally
         {
@@ -181,7 +186,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed class RecordingVoicePlayer(CloakSpoolOwnership spools, Func<string, Task> onPlay) : IChannelVoicePlayer
     {
         internal List<string> Played { get; } = [];
+        internal List<bool> Quiet { get; } = [];
+        internal List<bool> Continues { get; } = [];
         internal List<string?> SpeechReports { get; } = [];
+        // Off for replies with a pause in them: the segment after a pause waits for quiet again.
+        internal bool OnlyFirstWaitsForQuiet { get; init; } = true;
+        // When each play (by its index) started and ended, as the bridge reports it; none by default.
+        internal Func<int, VoicePlaybackTiming?>? Timing { get; set; }
 
         public Task ReportVoiceSpeechAsync(Guid accountId, string? failure)
         {
@@ -196,15 +207,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Task.FromResult(Session);
 
         public async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(Guid accountId, ChannelVoiceTarget target,
-            CloakSpoolOwnership.Lease spool, CancellationToken cancellationToken, bool awaitQuiet = false)
+            CloakSpoolOwnership.Lease spool, CancellationToken cancellationToken, bool awaitQuiet = false, bool continues = false)
         {
             try
             {
-                Assert.Equal(Played.Count == 0, awaitQuiet); // Only the first segment waits for the room to fall quiet.
+                // Only the first segment waits for the room to fall quiet.
+                if (OnlyFirstWaitsForQuiet) Assert.Equal(Played.Count == 0, awaitQuiet);
+                Quiet.Add(awaitQuiet);
+                Continues.Add(continues);
                 var played = Encoding.UTF8.GetString(await File.ReadAllBytesAsync(spool.Path, cancellationToken));
                 Played.Add(played);
                 await onPlay(played);
-                return new(Session, null);
+                return new(Session, Timing?.Invoke(Played.Count - 1));
             }
             finally { spool.Finish(); }
         }
@@ -217,6 +231,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     {
         internal List<string> Requests { get; } = [];
         internal string? FailOn { get; init; }
+        internal Func<string, Task>? OnSynthesize { get; init; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new("test-voice-speech", "Test voice speech", ProviderCapabilities.TextToSpeech, []);
 
@@ -224,6 +239,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Stream destination, CancellationToken cancellationToken)
         {
             if (request.Text == FailOn) throw new ProviderUnavailableException("Speech provider is down.");
+            if (OnSynthesize is not null) await OnSynthesize(request.Text);
             Requests.Add(request.Text);
             await destination.WriteAsync(Encoding.UTF8.GetBytes("speech:" + request.Text), cancellationToken);
             return new("audio/wav");
@@ -282,7 +298,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             [SpokenText("It is sunny.")], [], failSynthesisOf: "It is sunny.");
 
         [PostgreSqlFact]
-        public Task ASynthesisFailureAfterTheReplyStartedIsReportedAndLeftToTheWorker() => VerifyVoicePlacementAsync(
+        public Task ASynthesisFailureAfterTheReplyStartedIsReportedAndTheRestIsRecordedAsNotSpoken() => VerifyVoicePlacementAsync(
             [SpokenText("The bard lifts her lute."), GeneratedClip("lute"), SpokenText("The room falls silent.")],
             ["speech:The bard lifts her lute.", "clip:lute"], failSynthesisOf: "The room falls silent.");
 

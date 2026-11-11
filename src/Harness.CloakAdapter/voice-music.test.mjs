@@ -334,7 +334,7 @@ function scriptedPlayer() {
   return player
 }
 
-function harness({ mediaWaitMs = 200, resumeGraceMs = 30 } = {}) {
+function harness({ mediaWaitMs = 200, resumeGraceMs = 30, replyContinuesMs = 300 } = {}) {
   const player = scriptedPlayer()
   const state = { serverId: 's1', ready: true, queuedMs: 0 }
   const replies = []
@@ -362,7 +362,7 @@ function harness({ mediaWaitMs = 200, resumeGraceMs = 30 } = {}) {
     volume: () => 10,
     removeFile: (path) => { removed.push(path) },
     onError: (reason) => errors.push(reason),
-    mediaWaitMs, resumeGraceMs, pollMs: 5,
+    mediaWaitMs, resumeGraceMs, replyContinuesMs, pollMs: 5,
   })
   const enqueue = (videoId, serverId = 's1') => music.enqueue({ serverId, tracks: [{ videoId }],
     reply: (text) => { replies.push([videoId, text]) } }).place
@@ -439,6 +439,28 @@ test('music stays paused between the chunks of one reply', async () => {
   assert.equal(h.player.active, null)
   h.music.release()
   await until(() => h.player.active, 'resume after grace')
+  await h.music.close()
+})
+
+test('a held track waits longer for the next piece of a reply that continues', async () => {
+  const h = harness({ resumeGraceMs: 30, replyContinuesMs: 300 })
+  h.enqueue('aaaaaaaaaaa')
+  h.downloads.get('aaaaaaaaaaa').finish()
+  await until(() => h.player.active, 'play')
+  await h.music.hold()
+  const released = performance.now()
+  h.music.release(true)
+  // Past the ordinary grace the track is still paused: the reply's next piece may come.
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.equal(h.player.active, null)
+  await until(() => h.player.active, 'resume after the longer wait')
+  assert.ok(performance.now() - released >= 290, String(performance.now() - released))
+  // The reply's last piece releases with the ordinary grace.
+  await h.music.hold()
+  const last = performance.now()
+  h.music.release()
+  await until(() => h.player.active, 'resume after grace')
+  assert.ok(performance.now() - last < 250, String(performance.now() - last))
   await h.music.close()
 })
 
@@ -604,6 +626,45 @@ test('a reply is mixed over ducked music, and the music comes back after it', as
   const lastVoice = firstVoice + 9_599
   assert.equal(samples[lastVoice + 1.5 * 48_000 - 10], floor)
   assert.equal(samples[lastVoice + 1.5 * 48_000 + 0.4 * 48_000 + 10], 10_000)
+  await pull.return()
+})
+
+test('music stays ducked between the pieces of a reply that continues', async () => {
+  const floor = Math.round(10_000 * 10 ** (-12 / 20))
+  const mix = createVoiceMix(constant(10_000, 400))
+  const pull = mix.pcm[Symbol.asyncIterator]()
+  await pull.next()
+  const read = async chunks => {
+    const samples = []
+    for (let index = 0; index < chunks; index++) { samples.push(...(await pull.next()).value); await settle() }
+    return samples
+  }
+  // The first piece plays and says more may follow; 3 s pass before the next piece (twice the ordinary hold).
+  const first = mix.add(speechResource(3000, 9_600))
+  await settle()
+  let samples = await read(5)
+  await first
+  mix.expectMore()
+  samples = await read(30)
+  assert.ok(samples.every(sample => sample === floor), 'ducked through the 3 s between two pieces')
+  // The last piece: the music is already down, so it starts at once, and the ordinary 1.5 s hold follows it.
+  const last = mix.add(speechResource(3000, 9_600))
+  await settle()
+  samples = await read(25)
+  await last
+  assert.equal(samples[0], floor + 3000)
+  assert.equal(samples[9_599], floor + 3000)
+  assert.equal(samples[9_599 + 1.5 * 48_000 - 10], floor)
+  assert.equal(samples[9_599 + 1.5 * 48_000 + 0.4 * 48_000 + 10], 10_000)
+  // Without a further piece the longer hold ends too: 6 s after the voice the music is back.
+  const again = mix.add(speechResource(3000, 9_600))
+  await settle()
+  samples = await read(5)
+  await again
+  mix.expectMore()
+  samples = await read(70)
+  assert.equal(samples[5.5 * 48_000], floor)
+  assert.equal(samples.at(-1), 10_000)
   await pull.return()
 })
 

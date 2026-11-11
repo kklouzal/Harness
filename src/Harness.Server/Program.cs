@@ -213,6 +213,7 @@ builder.Services.AddSingleton<ChannelAttachmentIngressService>();
 builder.Services.AddSingleton<ChannelOutboxStore>();
 builder.Services.AddSingleton<ChannelTopologyStore>();
 builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
+builder.Services.AddSingleton<ChannelVoiceLiveReplies>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();

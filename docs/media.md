@@ -229,7 +229,7 @@ Like every tool's file, the clip is published on the agent's next message, the t
 
 - **Web.** The transcript shows a player right after the call (outside its collapsible tool group, `GET /api/tool-executions/{id}/audio`), between the text before and after it. Attachments carry `sourceToolExecutionId`, so the message the clip is published on leaves it out; when the window no longer holds the call, the clip shows on that message. When the transcript saw the call finish within the last 30 seconds (a live run, not a reconnect's snapshot of a call that finished while the page was away) while the page is visible, the clip starts by itself; clips whose calls finish while an earlier clip plays wait for it to end, so they play one after another, as in voice. A browser that refuses autoplay before any user gesture leaves the visible player. History never plays by itself.
 - **Cloak text.** The clip leads the message it is published on: the bridge sends it first, as its own message, then the text ([Cloak](channels.md#generated-audio)).
-- **Cloak voice.** The delivery speaks from the text that leads up to the first clip and plays each clip at its call, between the speech before and after it ([Cloak voice](channels.md#generated-audio)).
+- **Cloak voice.** The reply is spoken while it is written, and each clip plays when its call has finished, between the speech before and after it ([Incremental speech](channels.md#incremental-speech)); a reply delivered after its run ended speaks from the text that leads up to the first clip ([Cloak voice](channels.md#generated-audio)).
 
 ## Speech
 
@@ -247,7 +247,7 @@ becomes `in a low tone Hello`. Words and native bracketed cues such as `[laugh]`
 or promise a model's audible behavior. The original message/tool input stays intact.
 If removing asterisks leaves only whitespace or no text, synthesis fails before HTTP.
 
-The `tts` tool creates a normal attachment from bounded generated audio. Channel voice additionally applies speaker authorization, utterance limits and playback-state rules described in [Channels](channels.md#voice). Successful synthesis is not proof that a remote room heard the complete response; room changes or interrupted playback can remain indeterminate. Transcriptions and synthesis text use validated Unicode/persistence boundaries.
+The `tts` tool creates a normal attachment from bounded generated audio. Channel voice additionally applies speaker authorization, utterance limits and playback-state rules described in [Channels](channels.md#voice), and synthesizes a reply sentence by sentence while it is written ([Incremental speech](channels.md#incremental-speech)): one request per segment, segments sized by the reply's measured synthesis rate and made two ahead of playback. Successful synthesis is not proof that a remote room heard the complete response; room changes or interrupted playback can remain indeterminate. Transcriptions and synthesis text use validated Unicode/persistence boundaries.
 
 Audio media types and filenames must be valid before constructing a provider request. Duplicate
 transcription text/language fields and invalid recognized metadata fail explicitly; missing, null

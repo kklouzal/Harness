@@ -2000,6 +2000,9 @@ export function validateVoiceCommand(command) {
   if (Object.hasOwn(command, 'awaitQuiet')
       && (command.type !== 'voice_play' || typeof command.awaitQuiet !== 'boolean'))
     throw new Error('Invalid Cloak voice playback wait setting.')
+  if (Object.hasOwn(command, 'continues')
+      && (command.type !== 'voice_play' || typeof command.continues !== 'boolean'))
+    throw new Error('Invalid Cloak voice playback continuation setting.')
   if (command.type === 'voice_join' || command.type === 'voice_leave') {
     // A leave names the room it is for (a binding's): the bot leaves only that room.
     if (!validString(command.scopeId) || !validString(command.conversationId) || command.audioPath != null)
@@ -5858,6 +5861,8 @@ async function handleVoice(command, received = {}) {
       const music = voiceMusic
       const mixing = music?.mixing() === true
       if (!mixing) await music?.hold()
+      // Set once this piece has played and more of its reply may follow (voice-music.mjs REPLY_CONTINUES_MS).
+      let continues = false
       try {
         // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
         // Bind playback to its source room with no await before starting the player.
@@ -5889,7 +5894,9 @@ async function handleVoice(command, received = {}) {
         if (playbackError) throw playbackError
         if (voicePlaybackInterlock.interrupted(generation))
           throw new Error('Cloak voice playback was interrupted by a session change.')
-      } finally { if (!mixing) music?.release() }
+        continues = command.continues === true
+        if (mixing && continues) music.expectReply()
+      } finally { if (!mixing) music?.release(continues) }
     }
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client),

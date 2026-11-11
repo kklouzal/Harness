@@ -281,6 +281,9 @@ internal static class ChannelVoiceCoalescing
                    AND origin.native_conversation_id=@native_conversation
                    AND origin.native_thread_id IS NOT DISTINCT FROM @thread_id
                    AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+                   -- The agent has started to speak this turn's reply (ChannelVoiceOutboxStore.BeginLiveAsync, decided
+                   -- under this run lock): what was said is not taken back, so new utterances form the next turn.
+                   AND NOT EXISTS (SELECT 1 FROM channel_voice_outbox spoken WHERE spoken.source_run_id=r.id)
                    AND NOT EXISTS (SELECT 1 FROM team_members WHERE conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending')

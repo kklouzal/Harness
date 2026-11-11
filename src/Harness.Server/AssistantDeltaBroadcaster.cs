@@ -15,6 +15,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     private readonly DurableConversationChangeSignals? _changes;
     private int _disposed;
 
+    /// <summary>The voice side's view of running replies (ChannelVoiceLiveReplies); calls are cheap and never block.</summary>
+    internal IAssistantSpeechTap? SpeechTap { get; set; }
+
     public AssistantDeltaBroadcaster()
     {
     }
@@ -36,7 +39,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             if (Volatile.Read(ref _disposed) != 0) return false;
             var key = new ConversationKey(ownerUserId, conversationId);
             var hub = _hubs.GetOrAdd(key, value => new Hub(this, value));
-            return hub.Start(runId);
+            if (!hub.Start(runId)) return false;
+            SpeechTap?.RunStarted(ownerUserId, conversationId, runId);
+            return true;
         }
     }
 
@@ -82,6 +87,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     {
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.AcknowledgeToolCallStarted(runId, providerCallId);
+        SpeechTap?.ToolCall(runId, providerCallId);
     }
 
     private void Publish(Guid ownerUserId, Guid conversationId, Guid runId, string text, bool reasoning)
@@ -89,7 +95,9 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         if (string.IsNullOrEmpty(text)) return;
         if (System.Text.Encoding.UTF8.GetByteCount(text) > MaxDeltaBytes)
             throw new InvalidOperationException($"Assistant delta exceeded the {MaxDeltaBytes}-byte fan-out limit.");
-        if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub)) hub.Publish(runId, text, reasoning);
+        if (!_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub)) return;
+        hub.Publish(runId, text, reasoning);
+        if (!reasoning) SpeechTap?.Text(runId, text);
     }
 
     internal Subscription? Subscribe(Guid ownerUserId, Guid conversationId)
@@ -112,12 +120,19 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         _changes?.Signal();
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.NotifyDurableStateChanged();
+        SpeechTap?.Changed(ownerUserId, conversationId);
     }
 
-    internal void ResetProviderTurn(Guid ownerUserId, Guid conversationId, Guid runId)
+    /// <summary>
+    /// Ends the provider turn's transient stream. <paramref name="kept"/>: its text was saved as the run's output (a turn
+    /// with tool calls, the output before a native tool call, a reply cut at the output limit); otherwise the turn is
+    /// retried, regenerated or rejected, and its text may be streamed again.
+    /// </summary>
+    internal void ResetProviderTurn(Guid ownerUserId, Guid conversationId, Guid runId, bool kept = false)
     {
         if (_hubs.TryGetValue(new(ownerUserId, conversationId), out var hub))
             hub.ResetProviderTurn(runId);
+        SpeechTap?.TurnEnded(runId, kept);
     }
 
     internal void Complete(Guid ownerUserId, Guid conversationId, Guid runId)
@@ -128,6 +143,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
             hub.Complete(runId);
             RemoveIfIdle(key, hub);
         }
+        SpeechTap?.StreamEnded(runId);
     }
 
     private void RemoveIfIdle(ConversationKey key, Hub hub)
