@@ -182,7 +182,6 @@ export const ShellHeader = memo(function ShellHeader({
             : 'checking'}</dd></div>
             <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
             <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
-            <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
           </>}
           {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
             <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}

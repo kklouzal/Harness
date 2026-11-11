@@ -114,6 +114,8 @@ type Props = {
   /** With `onSelectAgent`, the agents the rail's selector offers; Cron keeps its own choice of agent. */
   agents?: readonly AgentSummary[]
   loadingAgents?: boolean
+  /** The agent list failed to load: no agent is shown, and none is missing. */
+  agentsLoadFailed?: boolean
   onSelectAgent?: (agentId: string) => void
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
@@ -198,6 +200,7 @@ export function CronJobsView({
   agent,
   agents,
   loadingAgents = false,
+  agentsLoadFailed = false,
   onSelectAgent,
   providers,
   providerPlugins,
@@ -964,7 +967,9 @@ export function CronJobsView({
           ? 'Connect your own Codex or Claude Code in Account → Providers, or enable a shared chat-capable provider in Settings, before scheduling jobs.'
           : 'Connect your own Codex or Claude Code in Account → Providers, or ask an Administrator to set up a shared chat service, before scheduling jobs.'}</p>}
         <div className={workspaceClasses.list} aria-busy={loading}>
-          {!agent && <WorkspaceEmptyState description="Create an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>}
+          {!agent && (agentsLoadFailed
+            ? <WorkspaceEmptyState description="The agent list could not be read. Check the connection and reload the page." headingLevel="h3" title="Agents could not be loaded" />
+            : <WorkspaceEmptyState description="Create an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>)}
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
@@ -993,8 +998,8 @@ export function CronJobsView({
           <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
-            description={agent ? 'Choose a job or add one from the list.' : 'Create an agent in Agents first.'}
-            title={agent ? 'No cron job selected' : 'No agent selected'}
+            description={agent ? 'Choose a job or add one from the list.' : agentsLoadFailed ? 'The agent list could not be read. Check the connection and reload the page.' : 'Create an agent in Agents first.'}
+            title={agent ? 'No cron job selected' : agentsLoadFailed ? 'Agents could not be loaded' : 'No agent selected'}
           />
         ) : (
           <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null); setDirty(true) }} onSubmit={save}>

@@ -642,7 +642,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .wiki-lint { display: grid; gap: 0.25rem; }
 .wiki-lint ul { margin: 0; padding-left: 1.1rem; }
 .wiki-page-request { margin-top: var(--space-4); border-top: 1px solid var(--color-divider); padding-top: var(--space-3); font-size: var(--text-sm); }
-.wiki-page-request > summary { color: var(--color-accent-soft); font-weight: 550; }
+.wiki-page-request > summary { min-height: 1.75rem; color: var(--color-accent-soft); font-weight: 550; }
 .wiki-page-request[open] > summary { margin-bottom: var(--space-2); }
 
 /* Memory status (the Memory Wiki's status page and its rail row). */
@@ -742,9 +742,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .channel-settings-selected-account { min-width: 0; }
 .channels-body { display: grid; align-content: start; gap: var(--space-3); }
 .channel-auth-card, .channel-voice-follow-card, .channel-runtime-card { display: grid; gap: var(--space-3); }
+.binding-voice-activity > p.muted { font-size: var(--text-sm); }
 .binding-voice-activity-list { display: grid; gap: var(--space-1); margin: 0; padding: 0; list-style: none; }
 .binding-voice-activity-list li { display: grid; gap: 0.125rem; padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
-.binding-voice-activity-list li.needs-attention { border-color: var(--color-danger, var(--color-border)); }
+.binding-voice-activity-list li.needs-attention { border-color: var(--color-danger-border); }
 .binding-voice-activity-list small { color: var(--color-muted); }
 .channel-failure-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
 .channel-failure-list li { display: grid; gap: var(--space-1); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
@@ -786,7 +787,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .channel-binding dt { color: var(--color-muted); font-size: var(--text-2xs); font-weight: 500; letter-spacing: 0.04em; text-transform: uppercase; }
 .channel-binding dd { min-width: 0; margin: 0; overflow-wrap: anywhere; color: var(--color-text-item); font-size: var(--text-xs); line-height: 1.5; }
 .channel-binding > .workspace-toolbar { grid-column: 2; grid-row: 1; gap: var(--space-2); }
-.channel-binding > .binding-access-panel { grid-column: 1 / -1; margin-top: 0; }
+.channel-binding > :is(.binding-access-panel, .binding-voice-activity) { grid-column: 1 / -1; margin-top: 0; }
 .channel-account-card-heading { display: grid; grid-template-columns: minmax(0, 1fr); }
 .channel-account-card-heading .provider-card-select { min-width: 0; }
 
@@ -2655,6 +2656,8 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .devices-table td[data-label="Actions"]::before { content: none; }
   .devices-actions { text-align: left; white-space: normal; }
   .devices-table .status-chip, .devices-name { justify-self: start; }
+  /* Stacked (touch-sized screens): the name is the row's way in, so it gets a finger-sized target (WCAG 2.5.8). */
+  .devices-name { min-height: 1.75rem; }
 }
 
 /* Account session boundary: it adds no box until a suspended page hides everything inside it. */

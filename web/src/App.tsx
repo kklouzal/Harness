@@ -1226,6 +1226,7 @@ export function App({ session }: { session: AccountSession }) {
               administrator={administrator}
               agent={cronAgent}
               agents={agents}
+              agentsLoadFailed={agentsLoadFailed}
               loadingAgents={loadingAgents}
               onOpenAgents={openAgents}
               onSelectAgent={setCronAgentId}
@@ -1285,6 +1286,7 @@ export function App({ session }: { session: AccountSession }) {
         composerSession={composerSession}
         controls={controls}
         conversations={conversations}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         pendingAttachmentWork={pendingAttachmentWork}
       />
@@ -1293,6 +1295,7 @@ export function App({ session }: { session: AccountSession }) {
         agentPlacesRef={agentPlacesRef}
         agents={agents}
         chatAgentId={selectedAgentId}
+        agentsLoadFailed={agentsLoadFailed}
         loadingAgents={loadingAgents}
         openConversation={stableOpenChannelConversation}
         rememberWikiPage={rememberWikiPage}
