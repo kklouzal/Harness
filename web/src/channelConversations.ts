@@ -1,7 +1,6 @@
 // Which of the signed-in Administrator's conversations a channel writes to (GET /api/channel-bindings/conversations),
 // so Chat can say that a conversation belongs to a channel and that typing there does not post to it.
 import { useEffect, useState } from 'react'
-import { pollWhileVisible } from './visiblePolling.ts'
 
 export type ChannelConversation = {
   conversationId: string
@@ -47,24 +46,25 @@ export function channelConversationNote(conversation: ChannelConversation): stri
 }
 
 const empty: ReadonlyMap<string, ChannelConversation> = new Map()
-const REFRESH_MS = 60_000
 
-/** The map, refreshed every minute while the page is visible; empty while disabled, loading or unavailable. */
-export function useChannelConversations(enabled: boolean, request: <T>(path: string, init?: RequestInit) => Promise<T>): ReadonlyMap<string, ChannelConversation> {
+/**
+ * The map, read when Chat becomes active and whenever `listSignal` changes (the loaded conversation list: a binding's
+ * new conversation or forum post arrives through that list, so the badge follows it without a timer). Empty while
+ * disabled, loading or unavailable.
+ */
+export function useChannelConversations(enabled: boolean, listSignal: string,
+  request: <T>(path: string, init?: RequestInit) => Promise<T>): ReadonlyMap<string, ChannelConversation> {
   const [conversations, setConversations] = useState(empty)
   useEffect(() => {
     if (!enabled) { setConversations(empty); return }
     const controller = new AbortController()
-    pollWhileVisible(async () => {
-      try {
-        const next = decodeChannelConversations(await request<unknown>('/api/channel-bindings/conversations', { signal: controller.signal }))
-        if (!controller.signal.aborted) setConversations((current) => sameConversations(current, next) ? current : next)
-      } catch {
-        // A badge is a convenience: the last reading stays, and the next poll tries again.
-      }
-    }, () => REFRESH_MS, controller.signal)
+    void request<unknown>('/api/channel-bindings/conversations', { signal: controller.signal }).then(decodeChannelConversations).then((next) => {
+      if (!controller.signal.aborted) setConversations((current) => sameConversations(current, next) ? current : next)
+    }).catch(() => {
+      // A badge is a convenience: the last reading stays, and the next change of the list reads again.
+    })
     return () => controller.abort()
-  }, [enabled, request])
+  }, [enabled, listSignal, request])
   return conversations
 }
 
