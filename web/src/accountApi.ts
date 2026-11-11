@@ -123,7 +123,13 @@ export type NativeProviderKind = {
 export type ChatOption = { id: string; name: string; type: string; model: string; scope: 'instance' | 'personal' }
 export type AccountProviders = {
   kinds: NativeProviderKind[]
-  defaultChat: { personalProviderId: string | null; instanceDefault: ChatOption | null; options: ChatOption[] }
+  defaultChat: {
+    personalProviderId: string | null
+    instanceDefault: ChatOption | null
+    options: ChatOption[]
+    /** The saved preference when it can no longer be used (disabled, or no longer for conversations): new conversations fail until another is chosen. */
+    personalUnavailable: ChatOption | null
+  }
 }
 
 const invalidProviders = 'Your providers returned an invalid response.'
@@ -165,6 +171,8 @@ export function decodeAccountProviders(value: unknown): AccountProviders {
       personalProviderId: value.defaultChat.personalProviderId,
       instanceDefault: value.defaultChat.instanceDefault === null ? null : decodeChatOption(value.defaultChat.instanceDefault),
       options: value.defaultChat.options.map(decodeChatOption),
+      personalUnavailable: value.defaultChat.personalUnavailable === null || value.defaultChat.personalUnavailable === undefined
+        ? null : decodeChatOption(value.defaultChat.personalUnavailable),
     },
   }
 }

@@ -59,6 +59,8 @@ export type RuntimeSettings = {
   memoryPromptCaching: boolean
   skillLearningPromptCaching: boolean
   recentSummaryTargetCharacters: number
+  /** Days device captures are kept; absent from a server that predates the setting. */
+  deviceCaptureRetentionDays?: number
   revision: number
 }
 
@@ -353,6 +355,8 @@ export type ProviderOutage = {
 export type RegistryProviderStatus = {
   providerId: string
   status: 'reachable' | 'unavailable' | 'unknown' | 'signed_in' | 'sign_in_required'
+  /** Why the provider is not reachable, in the server's fixed wording; absent when reachable or not reported. */
+  detail?: string | null
   metadata: {
     capability: { status: string; contextMaximum: number | null }
     compatibility: { status: string; detail: string | null }

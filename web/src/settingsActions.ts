@@ -41,23 +41,27 @@ export type SettingsDom = {
  * the generation, so an older list response can never replace newer state.
  * The loader reports true only when a validated current snapshot was published;
  * aborted, superseded and failed reads preserve their existing diagnostics. */
-export type ProviderListEnvironment = {
+export type ProviderListEnvironment<List = ProviderRecord[]> = {
   providerPlugins: ProviderPluginDescriptor[]
   providerLoadGenerationRef: Ref<number>
   providerListPath: string
-  decodeProviderList: (value: unknown, plugins: ProviderPluginDescriptor[]) => ProviderRecord[]
-  setProviders: Setter<ProviderRecord[]>
+  decodeProviderList: (value: unknown, plugins: ProviderPluginDescriptor[]) => List
+  /** Publishes a current, validated list (never a superseded one). */
+  setProviders: (list: List) => void
+  /** The providers of a list, when it carries more than them (the shared catalog and its unavailable roles). */
+  selectableProviders?: (list: List) => ProviderRecord[]
   setProvidersLoading: Setter<boolean>
   setProviderError: Setter<string | null>
   setSelectedSettingsProviderId: Setter<string | null>
   api: typeof defaultApi
 }
 
-export function createProviderListLoader(environment: ProviderListEnvironment) {
+export function createProviderListLoader<List = ProviderRecord[]>(environment: ProviderListEnvironment<List>) {
   const {
     providerPlugins, providerLoadGenerationRef, providerListPath, decodeProviderList, setProviders, setProvidersLoading, setProviderError,
     setSelectedSettingsProviderId, api,
   } = environment
+  const selectable = environment.selectableProviders ?? ((list: List) => list as ProviderRecord[])
   async function loadProviders(
     signal?: AbortSignal,
     plugins: ProviderPluginDescriptor[] = providerPlugins,
@@ -71,7 +75,8 @@ export function createProviderListLoader(environment: ProviderListEnvironment) {
         providerListPath, signal ? { signal } : undefined), plugins)
       if (!isCurrent()) return false
       setProviders(loaded)
-      setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
+      const providers = selectable(loaded)
+      setSelectedSettingsProviderId((current) => providers.some((provider) => provider.id === current)
         ? current
         : null)
       return true
@@ -205,6 +210,26 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     })
   }
 
+  /**
+   * After a provider is added it stays open as the provider being edited, so its live status and its default-role
+   * buttons are the next thing shown. The list reload that follows supplies its record; typed secrets are dropped and
+   * a stored credential is kept, as when a saved provider is opened.
+   */
+  function showCreatedProvider(providerId: string) {
+    providerEditorGenerationRef.current += 1
+    setEditingProviderId(providerId)
+    setProviderFormMode('edit')
+    setProviderForm((draft) => {
+      const cleared = withoutProviderCredentialSecrets(draft)
+      return { ...cleared, name: cleared.name.trim(), credential: { ...cleared.credential, action: 'keep' } }
+    })
+    setProviderFormErrors({})
+    setProviderModelCatalog(null)
+    setProviderModelCatalogLoading(false)
+    setProviderDiscoveryConnectionStatus(null)
+    refreshRegistryProviderStatus(providerId)
+  }
+
   async function saveProvider(event: FormEvent) {
     event.preventDefault()
     if (providerMutation !== null || providerMutationPendingRef.current || providerFormMode === 'closed') return
@@ -243,15 +268,17 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderNotice(null)
     try {
       let unreadableReceipt = false
+      let createdId: string | null = null
       try {
         if (editing) {
           await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
             providerRequest(providerForm, editing.displayOrder, providerPlugins, editing), 'PUT',
           ))
         } else {
-          await api<unknown>('/api/providers', jsonRequest(
+          const response = await api<unknown>('/api/providers', jsonRequest(
             providerRequest(providerForm, providers.length, providerPlugins),
           ))
+          if (isRecord(response) && typeof response.id === 'string' && response.id) createdId = response.id
         }
       } catch (error) {
         if (!(error instanceof AcknowledgedResponseError)) throw error
@@ -260,7 +287,10 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       // Acknowledgement belongs to this write; the list read is ancillary.
       acknowledgeContextControlChange()
       // Navigation may have opened another form while the request was pending.
-      if (providerEditorGenerationRef.current === editorGeneration) closeProviderForm()
+      if (providerEditorGenerationRef.current === editorGeneration) {
+        if (createdId) showCreatedProvider(createdId)
+        else closeProviderForm()
+      }
       setProviderNotice(unreadableReceipt
         ? `${editing ? 'Provider update' : 'Provider creation'} for “${providerForm.name.trim()}” was acknowledged, but its response could not be read. Inspect the registry before making another change.`
         : editing ? 'Provider saved.' : 'Provider added.')
@@ -482,6 +512,7 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsArchiveSummaryCharacters: string
   settingsRecentSummaryCharacters: string
   settingsGoalLedgerMaxTokens: string
+  settingsDeviceCaptureRetentionDays: string
   settingsGoalLedgerMode: GoalLedgerDeploymentStatus['mode']
   settingsGoalLedgerEnableThinking: boolean
   settingsCompactionEnableThinking: boolean
@@ -515,6 +546,7 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   setSettingsArchiveSummaryCharacters: Setter<string>
   setSettingsRecentSummaryCharacters: Setter<string>
   setSettingsGoalLedgerMaxTokens: Setter<string>
+  setSettingsDeviceCaptureRetentionDays: Setter<string>
   setSettingsGoalLedgerMode: Setter<GoalLedgerDeploymentStatus['mode']>
   setSettingsGoalLedgerEnableThinking: Setter<boolean>
   setSettingsCompactionEnableThinking: Setter<boolean>
@@ -530,7 +562,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
   const {
     runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
     settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
-    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
+    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens, settingsDeviceCaptureRetentionDays,
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
@@ -538,7 +570,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
-    setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsGoalLedgerMode,
+    setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsDeviceCaptureRetentionDays, setSettingsGoalLedgerMode,
     setSettingsGoalLedgerEnableThinking, setSettingsCompactionEnableThinking, setSettingsGoalLedgerPromptCaching,
     setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
     acknowledgeContextControlChange, api, window, document,
@@ -575,6 +607,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
       setSettingsGoalLedgerMaxTokens(String(loaded.goalLedgerMaxTokens))
+      setSettingsDeviceCaptureRetentionDays(loaded.deviceCaptureRetentionDays === undefined ? '' : String(loaded.deviceCaptureRetentionDays))
       setSettingsGoalLedgerMode(loaded.goalLedgerMode)
       setSettingsGoalLedgerEnableThinking(loaded.goalLedgerEnableThinking)
       setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
@@ -620,6 +653,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
         goalLedgerMaxTokens: Number(settingsGoalLedgerMaxTokens),
+        // Sent only by a form that shows it: omitted, the server keeps the stored value.
+        ...(runtimeSettings.deviceCaptureRetentionDays === undefined ? {} : { deviceCaptureRetentionDays: Number(settingsDeviceCaptureRetentionDays) }),
         goalLedgerMode: settingsGoalLedgerMode,
         goalLedgerEnableThinking: settingsGoalLedgerEnableThinking,
         compactionEnableThinking: settingsCompactionEnableThinking,
@@ -640,6 +675,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
         setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
         setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
+        setSettingsDeviceCaptureRetentionDays(saved.deviceCaptureRetentionDays === undefined ? '' : String(saved.deviceCaptureRetentionDays))
         setSettingsGoalLedgerMode(saved.goalLedgerMode)
         setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
         setSettingsCompactionEnableThinking(saved.compactionEnableThinking)

@@ -86,7 +86,7 @@ type ProviderConfigurationValue = string | number | boolean
 
 type ProviderConfigurationOption = { value: string; label: string }
 
-type ProviderConfigurationFieldDescriptor = {
+export type ProviderConfigurationFieldDescriptor = {
   key: string
   label: string
   kind: 'string' | 'httpUrl' | 'integer' | 'boolean' | 'choice'
@@ -124,6 +124,7 @@ type ProviderCapabilityName =
   | 'health'
   | 'authentication'
   | 'interactiveAuthentication'
+  | 'modelCatalog'
 
 function nullableInteger(value: unknown, field: string): number | null {
   if (value === null) return null
@@ -327,6 +328,89 @@ export function defaultProviderPath(role: DefaultProviderRole, providerId?: stri
   // The instance's Chat default; a person's own preference is a separate route (Account).
   const path = role === 'chat' ? '/api/admin/providers/default-chat' : `/api/providers/default-${role}`
   return providerId ? `${path}/${encodeURIComponent(providerId)}` : path
+}
+
+type ProviderDefaultFlag = {
+  [Key in keyof ProviderRecord]: ProviderRecord[Key] extends boolean ? Key extends `isDefault${string}` ? Key : never : never
+}[keyof ProviderRecord]
+
+/** One instance default role: where it is set, what it is called and what an unset role means. */
+export type ProviderDefaultRoleDefinition = {
+  role: DefaultProviderRole
+  purpose: ProviderPurpose
+  flag: ProviderDefaultFlag
+  /** The function, as the roles overview names it. */
+  label: string
+  /** The badge on a provider that holds the role; the same words in the rail and on the provider's page. */
+  badge: string
+  /** What the role does without an explicit provider. */
+  unset: string
+  /** False when the server offers no route to clear the role (embedding): it can only move to another provider. */
+  clearable: boolean
+}
+
+/** The instance default roles in display order (docs/providers.md "Provider defaults"). */
+export const providerDefaultRoles: readonly ProviderDefaultRoleDefinition[] = [
+  { role: 'chat', purpose: 'chat', flag: 'isDefaultChat', label: 'New conversations', badge: 'Chat default', clearable: true,
+    unset: 'No shared default: each account needs its own Chat preference.' },
+  { role: 'compaction', purpose: 'compaction', flag: 'isDefaultCompaction', label: 'Compaction and summaries', badge: 'Compaction default', clearable: true,
+    unset: 'Follows the chat default.' },
+  { role: 'memory-curator', purpose: 'memoryCurator', flag: 'isDefaultMemoryCurator', label: 'Memory curation', badge: 'Memory curator default', clearable: true,
+    unset: 'Follows compaction, then the chat default.' },
+  { role: 'goal-ledger', purpose: 'goalLedger', flag: 'isDefaultGoalLedger', label: 'Goal observation', badge: 'Goal ledger', clearable: true,
+    unset: 'Off: goals are not observed.' },
+  { role: 'skill-learning', purpose: 'skillLearning', flag: 'isDefaultSkillLearning', label: 'Skill learning', badge: 'Skill learning', clearable: true,
+    unset: 'Off: no skills are learned.' },
+  { role: 'feedback-curation', purpose: 'feedbackCuration', flag: 'isDefaultFeedbackCuration', label: 'Feedback curation', badge: 'Feedback curation', clearable: true,
+    unset: 'Off: feedback is not curated.' },
+  { role: 'embedding', purpose: 'embedding', flag: 'isDefaultEmbedding', label: 'Embeddings (memory search)', badge: 'Embedding default', clearable: false,
+    unset: 'Off: memory search has no vectors.' },
+  { role: 'reranking', purpose: 'reranking', flag: 'isDefaultReranking', label: 'Reranking (active memory)', badge: 'Reranking default', clearable: true,
+    unset: 'Off: active memory decides on embeddings alone.' },
+  { role: 'speech-to-text', purpose: 'speechToText', flag: 'isDefaultSpeechToText', label: 'Speech to text', badge: 'Speech-to-text default', clearable: true,
+    unset: 'Off: no transcription.' },
+  { role: 'text-to-speech', purpose: 'textToSpeech', flag: 'isDefaultTextToSpeech', label: 'Text to speech', badge: 'Text-to-speech default', clearable: true,
+    unset: 'Off: no spoken replies.' },
+  { role: 'image-generation', purpose: 'imageGeneration', flag: 'isDefaultImageGeneration', label: 'Image generation', badge: 'Image default', clearable: true,
+    unset: 'Off: agents cannot generate images.' },
+  { role: 'music-generation', purpose: 'musicGeneration', flag: 'isDefaultMusicGeneration', label: 'Music generation', badge: 'Music default', clearable: true,
+    unset: 'Off: agents cannot generate music.' },
+  { role: 'sound-effect-generation', purpose: 'soundEffectGeneration', flag: 'isDefaultSoundEffectGeneration', label: 'Sound effects', badge: 'Sound-effect default', clearable: true,
+    unset: 'Uses the music default when its type can make sound effects.' },
+]
+
+/** The badges of the default roles a provider holds, in the roles' display order. */
+export const providerDefaultRoleBadges = (provider: ProviderRecord): string[] =>
+  providerDefaultRoles.filter((definition) => provider[definition.flag]).map((definition) => definition.badge)
+
+/** The server's name for a role in `unavailableDefaultRoles` (FeatureEndpoints.DefaultColumn). */
+export const providerDefaultRoleServerName = (role: DefaultProviderRole): string => role.replaceAll('-', '_')
+
+/**
+ * Whether a provider can be chosen for a role, as the Set buttons decide: enabled, serving the role's purpose under its
+ * Use for setting, and with its dimensions declared before it becomes the embedding default.
+ */
+export function providerEligibleForRole(
+  provider: ProviderRecord,
+  plugin: ProviderPluginDescriptor | undefined,
+  definition: ProviderDefaultRoleDefinition,
+): boolean {
+  if (!provider.enabled || !providerSupportsPurpose(plugin, definition.purpose, provider.useFor)) return false
+  return definition.role !== 'embedding' || provider.embeddingDimensions !== null
+    || !plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions')
+}
+
+/**
+ * The form's configuration fields in two groups: what every provider of the type needs (required fields and the ones
+ * Harness projects: base URL, Use for, embedding dimensions) and the optional rest, shown under Advanced settings.
+ */
+export function providerFormFieldGroups(plugin: ProviderPluginDescriptor | undefined): {
+  primary: ProviderConfigurationFieldDescriptor[]
+  advanced: ProviderConfigurationFieldDescriptor[]
+} {
+  const fields = plugin?.configurationFields ?? []
+  const primary = fields.filter((field) => field.required || field.projectionName !== null)
+  return { primary, advanced: fields.filter((field) => !primary.includes(field)) }
 }
 
 const requireString = (value: unknown, field: string) => {
@@ -844,6 +928,35 @@ export function reorderedProviderIds(providers: ProviderRecord[], providerId: st
 
 const contextStatuses = new Set(['available', 'unavailable', 'inconsistent'])
 const compatibilityStatuses = new Set(['compatible', 'incompatible', 'unavailable'])
+const healthLabels: Record<RegistryProviderStatus['status'], string> = {
+  reachable: 'Reachable', unavailable: 'Not reachable', unknown: 'Not checked',
+  signed_in: 'Signed in when last checked', sign_in_required: 'Sign-in required when last checked',
+}
+
+/**
+ * A provider's live status in words: reachability, the model's context window and, for a provider that takes chat
+ * prompts, whether its prompt template works with Harness. `detail` is the server's reason when the template does not.
+ */
+export function registryProviderStatusText(
+  status: RegistryProviderStatus,
+  servesConversations: boolean,
+): { summary: string; detail: string | null } {
+  const parts = [healthLabels[status.status]]
+  // The reason it cannot be reached comes first; a template's reason only matters once it answers.
+  let detail: string | null = status.status === 'reachable' ? null : status.detail ?? null
+  if (status.metadata) {
+    const { capability, compatibility } = status.metadata
+    parts.push(capability.contextMaximum !== null ? `context window ${capability.contextMaximum.toLocaleString('en-US')} tokens`
+      : capability.status === 'inconsistent' ? 'context window reported inconsistently' : 'context window unknown')
+    if (servesConversations) {
+      parts.push(compatibility.status === 'compatible' ? 'prompt template compatible'
+        : compatibility.status === 'incompatible' ? 'prompt template incompatible' : 'prompt template not verified')
+      if (compatibility.status !== 'compatible') detail ??= compatibility.detail
+    }
+  }
+  return { summary: parts.join(' · '), detail }
+}
+
 // A native provider's status read is passive: what the last check learned, never a live probe.
 const healthStatuses = new Set(['reachable', 'unavailable', 'unknown', 'signed_in', 'sign_in_required'])
 const positiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
@@ -911,7 +1024,11 @@ export function decodeRegistryProviderStatus(value: unknown, providerId: string)
   if (!isRecord(value) || value.providerId !== providerId || !healthStatuses.has(value.status as string))
     throw new Error('Provider status returned an invalid response.')
   const metadata = value.metadata
-  if (metadata === null) return { providerId, status: value.status as RegistryProviderStatus['status'], metadata: null }
+  // One bounded line; a native answer and an older server send none.
+  const reason = value.detail ?? null
+  if (reason !== null && (typeof reason !== 'string' || reason.length === 0 || reason.length > 500 || /[\r\n]/.test(reason)))
+    throw new Error('Provider status returned an invalid response.')
+  if (metadata === null) return { providerId, status: value.status as RegistryProviderStatus['status'], detail: reason, metadata: null }
   const capability = isRecord(metadata) ? metadata.capability : null
   const compatibility = isRecord(metadata) ? metadata.compatibility : null
   if (!isRecord(capability) || !contextStatuses.has(capability.status as string)
@@ -921,7 +1038,7 @@ export function decodeRegistryProviderStatus(value: unknown, providerId: string)
       || !(compatibility.detail === null || typeof compatibility.detail === 'string'))
     throw new Error('Provider status returned invalid context metadata.')
   return {
-    providerId, status: value.status as RegistryProviderStatus['status'],
+    providerId, status: value.status as RegistryProviderStatus['status'], detail: reason,
     metadata: {
       capability: { status: capability.status as string, contextMaximum: capability.contextMaximum },
       compatibility: { status: compatibility.status as string, detail: compatibility.detail },

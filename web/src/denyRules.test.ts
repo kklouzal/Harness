@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  readRuleProjects,
   emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleRequestBody,
   type DenyRule,
 } from './denyRules.ts'
@@ -46,10 +47,13 @@ test('groups follow evaluation order and name agents', () => {
     rule({ id: '10000000-0000-4000-8000-000000000007', scope: 'project', projectId }),
     rule({ position: 9 }), rule({ id: '10000000-0000-4000-8000-000000000008', position: 3 }),
   ], [{ id: agentId, name: 'Coder' }])
-  assert.deepEqual(groups.map(group => group.title), ['Global', 'Project 30000000', 'Agent: Coder'])
+  assert.deepEqual(groups.map(group => group.title), ['Global', 'Project: unknown project 30000000', 'Agent: Coder'])
   assert.deepEqual(groups[0].rules.map(item => item.position), [3, 9])
   assert.deepEqual(groups[2].rules.map(item => item.position), [1, 2])
   assert.deepEqual(groupRules([], []).map(group => group.key), ['global'])
+  // A project the caller can list is named, never shown as an ID fragment.
+  assert.deepEqual(groupRules([rule({ id: '10000000-0000-4000-8000-000000000007', scope: 'project', projectId })], [],
+    [{ id: projectId, name: 'Harness' }]).map(group => group.title), ['Global', 'Project: Harness'])
 })
 
 test('rules at the same position keep their creation order, not their timestamp text order', () => {
@@ -124,4 +128,15 @@ test('evaluation from a project-filtered view includes that project, so its rule
     { agentId, projectId, path: '.env', access: 'write' })
   assert.throws(() => evaluationRequestBody({ subject: 'tool', text: '', access: 'read', agentId: '' }, projectId), /Choose a tool to test/)
   assert.throws(() => evaluationRequestBody({ subject: 'tool', text: 'exec', access: 'read', agentId: '' }, 'project'), /not a valid project/)
+})
+
+test('project names for rule scopes come from the project list and reject anything else', () => {
+  assert.deepEqual(readRuleProjects([{ id: projectId, name: 'Harness', state: 'ready', extra: 1 }]), [{ id: projectId, name: 'Harness' }])
+  for (const bad of [null, {}, [{ id: 'x', name: 'A' }], [{ id: projectId, name: '' }], [{ id: projectId }]])
+    assert.throws(() => readRuleProjects(bad))
+})
+
+test('a pattern is sent without surrounding whitespace, which the server refuses', () => {
+  assert.equal(ruleRequestBody({ ...emptyRuleDraft(), pattern: '  git push * ' }).pattern, 'git push *')
+  assert.throws(() => ruleRequestBody({ ...emptyRuleDraft(), pattern: '   ' }), /one-line pattern/)
 })

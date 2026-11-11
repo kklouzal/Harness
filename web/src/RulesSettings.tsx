@@ -3,7 +3,7 @@ import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
-  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleKindLabel,
+  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, readRuleProjects, ruleDraft, ruleKindLabel,
   ruleRequestBody, type DenyRule, type DenyRuleList, type EvaluationDraft, type RuleDraft, type RuleEvaluation,
 } from './denyRules.ts'
 
@@ -18,6 +18,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   clearProjectFilter?: () => void
 }) {
   const [data, setData] = useState<DenyRuleList | null>(null)
+  // Project names for the project scope. They only label and offer scopes: without them a project is entered by ID.
+  const [projects, setProjects] = useState<AgentOption[]>([])
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
@@ -59,7 +61,11 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
 
   useEffect(() => {
     void load()
-    return () => { active.current?.abort(); active.current = null }
+    const projectRead = new AbortController()
+    request<unknown>('/api/projects', { signal: projectRead.signal })
+      .then(value => { if (!projectRead.signal.aborted) setProjects(readRuleProjects(value)) })
+      .catch(() => undefined)
+    return () => { projectRead.abort(); active.current?.abort(); active.current = null }
     // A Settings remount starts a new load; request is a stable injected client.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [request])
@@ -137,7 +143,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     }
   }
 
-  const groups = (data ? groupRules(data.rules, agents) : [])
+  const groups = (data ? groupRules(data.rules, agents, projects) : [])
     .filter(group => !projectFilter || group.scope === 'global' || group.key === `project:${projectFilter.id}`)
     .map(group => projectFilter && group.key === `project:${projectFilter.id}` ? { ...group, title: `Project: ${projectFilter.name}` } : group)
   if (projectFilter && data && !groups.some(group => group.scope === 'project'))
@@ -163,7 +169,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
         <button type="button" disabled={busy} onClick={() => openEditor('new')}>Add rule</button>
         <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
       </div>
-      {editing !== null && <RuleEditor agents={agents} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
+      {editing !== null && <RuleEditor agents={agents} projects={projectFilter && !projects.some(project => project.id === projectFilter.id) ? [...projects, projectFilter] : projects} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
         knownTools={data.knownTools} onCancel={() => setEditing(null)} onChange={setDraft} onSave={() => void save()} />}
       {groups.map(group => <div className="deny-rule-group" key={group.key}>
         <h3>{group.title} <small>{group.description}</small></h3>
@@ -227,8 +233,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   </section>
 }
 
-function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
-  agents: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
+function RuleEditor({ agents, projects, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
+  agents: readonly AgentOption[]; projects: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
   knownTools: readonly string[]; onCancel: () => void; onChange: (draft: RuleDraft) => void; onSave: () => void
 }) {
   const set = (change: Partial<RuleDraft>) => onChange({ ...draft, ...change })
@@ -244,8 +250,16 @@ function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, o
           <option value="">Choose an agent</option>
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select></label>}
-      {draft.scope === 'project' && <label>Project ID
-        <input value={draft.projectId} spellCheck={false} onChange={event => set({ projectId: event.target.value })} /></label>}
+      {draft.scope === 'project' && (projects.length > 0
+        ? <label>Project
+          <select value={draft.projectId} onChange={event => set({ projectId: event.target.value })}>
+            <option value="">Choose a project</option>
+            {draft.projectId && !projects.some(project => project.id === draft.projectId) && <option value={draft.projectId}>Unknown project {draft.projectId.slice(0, 8)}</option>}
+            {projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+          </select></label>
+        : <label>Project ID
+          <input value={draft.projectId} spellCheck={false} onChange={event => set({ projectId: event.target.value })} aria-describedby="rule-project-help" />
+          <small id="rule-project-help">Your projects could not be listed, so enter the project’s ID.</small></label>)}
       <label>Kind
         <select value={draft.kind} onChange={event => set({ kind: event.target.value as RuleDraft['kind'] })}>
           <option value="shell">Shell command</option><option value="path">Path</option><option value="tool">Tool</option>

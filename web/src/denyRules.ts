@@ -77,8 +77,21 @@ export type RuleGroup = { key: string; scope: RuleScope; title: string; descript
 const compareCreated = (left: string | null, right: string | null) =>
   left === null || right === null ? (left === null ? 0 : 1) - (right === null ? 0 : 1) : compareTimestamps(left, right)
 
+/** The names of the caller's projects (GET /api/projects), for rule scopes; anything else in the response is ignored. */
+export function readRuleProjects(value: unknown): { id: string; name: string }[] {
+  if (!Array.isArray(value)) throw new Error('Invalid projects response.')
+  return value.map(item => {
+    if (!isRecord(item) || !isUuid(item.id) || typeof item.name !== 'string' || item.name.length === 0) throw new Error('Invalid projects response.')
+    return { id: item.id, name: item.name }
+  })
+}
+
 /** Rules grouped by scope in evaluation order: global, then projects, then agents. */
-export function groupRules(rules: readonly DenyRule[], agents: readonly { id: string; name: string }[]): RuleGroup[] {
+export function groupRules(
+  rules: readonly DenyRule[],
+  agents: readonly { id: string; name: string }[],
+  projects: readonly { id: string; name: string }[] = [],
+): RuleGroup[] {
   const groups = new Map<string, RuleGroup>()
   groups.set('global', { key: 'global', scope: 'global', title: 'Global', description: 'Every agent and conversation.', rules: [] })
   const ordered = [...rules].sort((left, right) => scopes.indexOf(left.scope) - scopes.indexOf(right.scope) ||
@@ -91,7 +104,8 @@ export function groupRules(rules: readonly DenyRule[], agents: readonly { id: st
       const agent = agents.find(item => item.id === rule.agentId)
       group = rule.scope === 'agent'
         ? { key, scope: 'agent', title: `Agent: ${agent?.name ?? 'unknown agent'}`, description: 'Applies only to this agent.', rules: [] }
-        : { key, scope: 'project', title: `Project ${rule.projectId!.slice(0, 8)}`, description: 'Coding conversations in this project.', rules: [] }
+        : { key, scope: 'project', title: `Project: ${projects.find(item => item.id === rule.projectId)?.name ?? `unknown project ${rule.projectId!.slice(0, 8)}`}`,
+          description: 'Coding conversations in this project.', rules: [] }
       groups.set(key, group)
     }
     group.rules.push(rule)
@@ -127,11 +141,13 @@ export function ruleDraft(rule: DenyRule): RuleDraft {
 
 /** The request body for POST /api/rules or, with a revision, PUT /api/rules/{id}. */
 export function ruleRequestBody(draft: RuleDraft, expectedRevision?: number) {
-  if (draft.pattern.length === 0 || draft.pattern.length > MAX_PATTERN_LENGTH || /[\r\n]/.test(draft.pattern))
+  // The server refuses surrounding whitespace; a pasted pattern often carries it, so it is trimmed here.
+  const pattern = draft.pattern.trim()
+  if (pattern.length === 0 || pattern.length > MAX_PATTERN_LENGTH || /[\r\n]/.test(pattern))
     throw new Error(`Enter a one-line pattern of up to ${MAX_PATTERN_LENGTH} characters.`)
   if (draft.note.length > MAX_NOTE_LENGTH) throw new Error(`Notes are limited to ${MAX_NOTE_LENGTH} characters.`)
   if (draft.scope === 'agent' && !isUuid(draft.agentId)) throw new Error('Choose the agent this rule applies to.')
-  if (draft.scope === 'project' && !isUuid(draft.projectId)) throw new Error('Enter the project ID this rule applies to.')
+  if (draft.scope === 'project' && !isUuid(draft.projectId)) throw new Error('Choose the project this rule applies to.')
   let position: number | undefined
   if (draft.position.trim() !== '') {
     position = Number(draft.position)
@@ -145,7 +161,7 @@ export function ruleRequestBody(draft: RuleDraft, expectedRevision?: number) {
     kind: draft.kind,
     effect: draft.effect,
     access: draft.kind === 'path' ? draft.access : null,
-    pattern: draft.pattern,
+    pattern,
     note: draft.note,
     enabled: draft.enabled,
     ...(position === undefined ? {} : { position }),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
+import { readWebSearchSettings, webSearchCodeLabel, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 
 export const sample: WebSearchSettingsData = {
   settings: { revision: '10000000-0000-0000-0000-000000000001', enabled: false, keyConfigured: true,
@@ -54,4 +54,13 @@ test('invalid credentials never create a request payload', () => {
 test('a missing key cannot be enabled by a form toggle alone', () => {
   const data = copy(); data.settings.keyConfigured = false
   assert.throws(() => webSearchSaveBody(data, { enabled: true, safeSearch: 'moderate', country: 'US', language: 'en', apiKey: '' }))
+})
+
+test('country and language codes are shown with their names', () => {
+  assert.equal(webSearchCodeLabel('US', 'region'), 'United States (US)')
+  assert.equal(webSearchCodeLabel('ALL', 'region'), 'All countries (ALL)')
+  assert.equal(webSearchCodeLabel('de', 'language'), 'German (de)')
+  assert.match(webSearchCodeLabel('zh-hans', 'language'), /Chinese.*\(zh-hans\)/)
+  // A code without a known name is shown as it is, never as an error.
+  assert.equal(webSearchCodeLabel('zz', 'language'), 'zz')
 })

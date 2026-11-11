@@ -20,6 +20,12 @@ import {
   validateProviderDraft as validateDraft,
   providerCredentialAction,
   providerCredentialOriginChanged,
+  providerDefaultRoleBadges,
+  providerDefaultRoles,
+  providerDefaultRoleServerName,
+  providerEligibleForRole,
+  providerFormFieldGroups,
+  registryProviderStatusText,
   withoutProviderCredentialSecrets,
   type ProviderDraft,
   type ProviderRecord,
@@ -713,6 +719,8 @@ test('credential values are checked against the server bounds before saving', ()
   assert.equal(check({ kind: 'headers', headers: [{ name: 'Authorization', value: 'Token t' }] }), undefined)
   assert.equal(check({ kind: 'headers', headers: [] }), 'Add at least one header.')
   assert.equal(check({ kind: 'headers', headers: [{ name: 'Host', value: 'evil' }] }), 'Harness sets the Host header itself; it cannot be configured.')
+  // Content headers stay with the request body in .NET, so the server refuses them too.
+  assert.equal(check({ kind: 'headers', headers: [{ name: 'Content-Language', value: 'en' }] }), 'Harness sets the Content-Language header itself; it cannot be configured.')
   assert.ok(check({ kind: 'headers', headers: [{ name: 'Proxy-Authorization', value: 'x' }] }))
   assert.match(check({ kind: 'headers', headers: [{ name: 'X-Key', value: 'a' }, { name: 'x-key', value: 'b' }] })!, /twice/)
   assert.match(check({ kind: 'headers', headers: [{ name: 'X-Key', value: ' padded' }] })!, /surrounding spaces/)
@@ -934,4 +942,73 @@ test('feedback curation is an instance role for conversation providers, with its
   assert.deepEqual([decodeProviders([rawProvider()])[0].isDefaultFeedbackCuration, decodeProviders([rawProvider()])[0].leavesNetwork], [false, false])
   assert.throws(() => decodeProviders([rawProvider({ leavesNetwork: 'yes' })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultFeedbackCuration: 1 })]), /state is invalid/)
+})
+
+test('default-role badges name every role a provider holds with one wording, speech included', () => {
+  const record = (flags: Partial<ProviderRecord>) => ({ ...flags }) as ProviderRecord
+  // Speech defaults had no badge in the provider rail, so nothing showed which provider transcribes or speaks.
+  assert.deepEqual(providerDefaultRoleBadges(record({ isDefaultSpeechToText: true, isDefaultTextToSpeech: true })),
+    ['Speech-to-text default', 'Text-to-speech default'])
+  assert.deepEqual(providerDefaultRoleBadges(record({ isDefaultSkillLearning: true, isDefaultChat: true, isDefaultMemoryCurator: true })),
+    ['Chat default', 'Memory curator default', 'Skill learning'])
+  assert.deepEqual(providerDefaultRoleBadges(record({})), [])
+  // Every default flag of a record has exactly one role, and every role a distinct route and server name.
+  assert.equal(new Set(providerDefaultRoles.map((role) => role.flag)).size, 13)
+  assert.equal(new Set(providerDefaultRoles.map((role) => defaultProviderPath(role.role))).size, 13)
+  assert.equal(providerDefaultRoleServerName('sound-effect-generation'), 'sound_effect_generation')
+  assert.equal(providerDefaultRoleServerName('chat'), 'chat')
+  // Embedding is the one role the server cannot clear.
+  assert.deepEqual(providerDefaultRoles.filter((role) => !role.clearable).map((role) => role.role), ['embedding'])
+})
+
+test('a provider is offered for a role only when enabled, serving its purpose and, for embeddings, with dimensions', () => {
+  const llama = plugins.find((plugin) => plugin.type === 'llama.cpp')!
+  const role = (name: string) => providerDefaultRoles.find((definition) => definition.role === name)!
+  const record = (values: Partial<ProviderRecord>) => ({ enabled: true, useFor: null, embeddingDimensions: null, ...values }) as ProviderRecord
+  assert.equal(providerEligibleForRole(record({}), llama, role('chat')), true)
+  assert.equal(providerEligibleForRole(record({ enabled: false }), llama, role('chat')), false)
+  assert.equal(providerEligibleForRole(record({}), llama, role('speech-to-text')), false)
+  assert.equal(providerEligibleForRole(record({}), llama, role('embedding')), false)
+  assert.equal(providerEligibleForRole(record({ embeddingDimensions: 768 }), llama, role('embedding')), true)
+  assert.equal(providerEligibleForRole(record({}), undefined, role('chat')), false)
+})
+
+test('the form shows required and projected fields first and the optional rest as advanced', () => {
+  const field = (key: string, extra: object = {}) => ({ key, label: key, kind: 'string', required: false, helpText: null, minimum: null,
+    maximum: null, maximumLength: 64, projectionName: null, ...extra })
+  const [plugin] = decodeProviderPlugins([{ type: 'grouped', displayName: 'Grouped', capabilities: 0, capabilityNames: ['modelCatalog'],
+    supportedPurposes: ['chat'], configurationFields: [
+      field('thinkingKeyword'),
+      { ...httpConfigurationFields[0] },
+      field('defaultVoice', { required: true }),
+      field('flag', { kind: 'boolean', maximumLength: null }),
+      { ...httpConfigurationFields[1] },
+    ] }])
+  const groups = providerFormFieldGroups(plugin)
+  assert.deepEqual(groups.primary.map((item) => item.key), ['baseUrl', 'defaultVoice', 'embeddingDimensions'])
+  assert.deepEqual(groups.advanced.map((item) => item.key), ['thinkingKeyword', 'flag'])
+  assert.deepEqual(providerFormFieldGroups(undefined), { primary: [], advanced: [] })
+  // Model discovery is offered only where the type lists models.
+  assert.equal(providerSupports(plugin, 'modelCatalog'), true)
+  assert.equal(providerSupports(plugins.find((item) => item.type === 'codex'), 'modelCatalog'), false)
+})
+
+test('live status is said in words and gives the reason an incompatible template has', () => {
+  const metadata = (context: number | null, compatibility: string, detail: string | null = null) => ({
+    capability: { status: context === null ? 'unavailable' : 'available', contextMaximum: context }, compatibility: { status: compatibility, detail } })
+  assert.deepEqual(registryProviderStatusText({ providerId: 'p', status: 'reachable', metadata: metadata(131072, 'compatible') }, true),
+    { summary: 'Reachable · context window 131,072 tokens · prompt template compatible', detail: null })
+  // The reason was decoded and then dropped: the page said only "compatibility incompatible".
+  assert.deepEqual(registryProviderStatusText({ providerId: 'p', status: 'reachable', metadata: metadata(null, 'incompatible', 'The template has no tool role.') }, true),
+    { summary: 'Reachable · context window unknown · prompt template incompatible', detail: 'The template has no tool role.' })
+  // An Embeddings or Reranking provider takes no chat prompts, so its template is not mentioned.
+  assert.deepEqual(registryProviderStatusText({ providerId: 'p', status: 'reachable', metadata: metadata(2048, 'unavailable', 'Not probed.') }, false),
+    { summary: 'Reachable · context window 2,048 tokens', detail: null })
+  assert.deepEqual(registryProviderStatusText({ providerId: 'p', status: 'unavailable', metadata: null }, true), { summary: 'Not reachable', detail: null })
+  // The server's reason a provider cannot be reached is shown, and is read only as one bounded line.
+  const down = decodeRegistryProviderStatus({ providerId: 'p', status: 'unavailable', detail: 'Connection refused. Check that the server is running.', metadata: null }, 'p')
+  assert.deepEqual(registryProviderStatusText(down, true), { summary: 'Not reachable', detail: 'Connection refused. Check that the server is running.' })
+  assert.equal(decodeRegistryProviderStatus({ providerId: 'p', status: 'reachable', metadata: null }, 'p').detail, null)
+  for (const bad of ['', 'two\nlines', 'x'.repeat(501), 7])
+    assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p', status: 'unavailable', detail: bad, metadata: null }, 'p'), /invalid response/)
 })

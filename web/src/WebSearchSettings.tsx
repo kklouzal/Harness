@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
+import { readWebSearchSettings, webSearchCodeLabel, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 
 /** Instance-wide tool service; independent of model selection and runtime form saves. */
 export function WebSearchSettings({ request = api }: { request?: typeof api }) {
@@ -104,11 +104,11 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
           </select></label>
         <label>Default result country
           <select id="web-search-country" value={country} onChange={event => setCountry(event.target.value)}>
-            {data.settings.countries.map(code => <option key={code} value={code}>{code}</option>)}
+            {data.settings.countries.map(code => <option key={code} value={code}>{webSearchCodeLabel(code, 'region')}</option>)}
           </select></label>
         <label>Default search language
           <select id="web-search-language" value={language} onChange={event => setLanguage(event.target.value)}>
-            {data.settings.languages.map(code => <option key={code} value={code}>{code}</option>)}
+            {data.settings.languages.map(code => <option key={code} value={code}>{webSearchCodeLabel(code, 'language')}</option>)}
           </select></label>
         <div className="settings-actions">
           <button type="submit" disabled={!dirty}>Save Web Search settings</button>

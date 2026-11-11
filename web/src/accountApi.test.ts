@@ -42,3 +42,12 @@ test('account provider routes encode their arguments', () => {
   assert.equal(accountProviderPaths.defaultChat('a/b'), '/api/providers/default-chat/a%2Fb')
   assert.equal(accountProviderPaths.defaultChat(), '/api/providers/default-chat')
 })
+
+test('a saved Chat preference that can no longer be used is reported, and absent from older servers', () => {
+  const stale = { id: 'p1', name: 'Old vLLM', type: 'vllm', model: 'qwen', scope: 'instance' }
+  assert.deepEqual(decodeAccountProviders(providers({ defaultChat: { personalProviderId: null, instanceDefault: null, options: [], personalUnavailable: stale } }))
+    .defaultChat.personalUnavailable, stale)
+  assert.equal(decodeAccountProviders(providers()).defaultChat.personalUnavailable, null)
+  assert.throws(() => decodeAccountProviders(providers({ defaultChat: { personalProviderId: null, instanceDefault: null, options: [], personalUnavailable: { id: 'p1' } } })),
+    /invalid response/)
+})
