@@ -1,5 +1,5 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react'
-import { AcknowledgedResponseError, api as defaultApi, jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, ApiError, api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
 import { isRecord } from './jsonValues.ts'
@@ -81,7 +81,10 @@ export function createProviderListLoader<List = ProviderRecord[]>(environment: P
         : null)
       return true
     } catch (error) {
-      if (isCurrent()) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
+      // A refusal or a network failure speaks for itself; an answer the page cannot read needs a next step.
+      if (isCurrent()) setProviderError(error instanceof ApiError || !(error instanceof Error) || error.name !== 'Error'
+        ? error instanceof Error ? error.message : 'Providers could not be loaded.'
+        : `The provider list could not be read (${error.message.replace(/\.$/, '')}). Reload the page; if it keeps happening, the web app and the server are different versions.`)
       return false
     } finally {
       if (isCurrent()) setProvidersLoading(false)

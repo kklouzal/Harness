@@ -285,6 +285,11 @@ function useSettingsController({
   const registryStatusRequestGenerationRef = useRef(0)
   const registryStatusRequestRef = useRef<ProviderStatusRequestIdentity | null>(null)
   const registryStatusAbortRef = useRef<AbortController | null>(null)
+  const outageRereadRef = useRef<number | null>(null)
+  useEffect(() => () => { if (outageRereadRef.current !== null) window.clearTimeout(outageRereadRef.current) }, [])
+  useEffect(() => {
+    if (!active && outageRereadRef.current !== null) { window.clearTimeout(outageRereadRef.current); outageRereadRef.current = null }
+  }, [active])
 
   const selectedRegistryProvider = providers.find((provider) => provider.id === selectedSettingsProviderId) ?? null
   const settingsSectionPresentation = SETTINGS_SECTION_PRESENTATION[settingsSection]
@@ -412,7 +417,11 @@ function useSettingsController({
         setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
         // A provider listed as down that answers now: the server probes its outage at once, so read the list again shortly.
         if (Array.isArray(providerOutages) && providerOutages.some((outage) => outage.providerId === request.providerId))
-          window.setTimeout(refreshProviderOutages, 2000)
+{
+          // One pending re-read at a time, dropped when Settings goes away.
+          if (outageRereadRef.current !== null) window.clearTimeout(outageRereadRef.current)
+          outageRereadRef.current = window.setTimeout(() => { outageRereadRef.current = null; refreshProviderOutages() }, 2000)
+        }
       })
       .catch((error) => {
         if (controller.signal.aborted || !providerStatusRequestIsCurrent(

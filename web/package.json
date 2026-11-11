@@ -32,6 +32,7 @@
     "test:account-session": "node tests/account-session-ui.mjs",
     "test:provider-wait": "node tests/provider-wait-ui.mjs",
     "test:provider-settings": "node tests/provider-settings-ui.mjs",
+    "test:account-rules": "node tests/account-rules-ui.mjs",
     "test:feedback": "node ../scripts/test-feedback.mjs"
   },
   "dependencies": {

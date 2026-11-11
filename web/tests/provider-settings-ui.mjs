@@ -128,7 +128,7 @@ try {
         models: [{ id: 'gpt-codex', displayName: 'GPT Codex' }, { id: 'gpt-mini', displayName: null }], configurations: state.configurations }],
         defaultChat: { personalProviderId: null, instanceDefault: { id: id(1), name: 'Main chat', model: 'qwen', type: 'vllm', scope: 'instance' }, options: [] } })
       if (path === '/api/rules') return json({ rules: [{ id: id(31), scope: 'project', projectId: id(41), agentId: null, kind: 'tool', effect: 'deny', access: null, pattern: 'web_fetch', note: '',
-        enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], parser: { available: true, error: null }, knownTools: ['web_fetch'] })
+        enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: null, updatedAt: null, validationError: null }], canEditGlobal: true, parser: { available: true, error: null }, knownTools: ['web_fetch'] })
       if (path === '/api/projects') return json([{ id: id(41), name: 'Harness repo', state: 'ready' }])
       if (path === '/api/health/live') return json({ status: 'live' })
       if (path === '/api/health/ready') return json({ status: 'ready', database: 'ready' })

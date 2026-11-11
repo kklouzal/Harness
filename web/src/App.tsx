@@ -37,6 +37,7 @@ import {
   toastRepeatsVisibleChat,
 } from './notifications.ts'
 import type { AttentionView } from './ConversationRail.tsx'
+import { settingsPaletteSections } from './settingsSections.ts'
 import { decodeProviderPlugins, decodeProviderStatus, decodeSharedProviderCatalog, decodeVisibleProviders, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, visibleWorkspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
@@ -114,20 +115,8 @@ const CommandPalette = lazy(loadCommandPalette)
 
 type SettingsSection = SettingsSectionId
 
-/** Settings destinations in the "Go to" palette, in the order of the Settings rail. */
-const paletteSettingsSections: readonly { section: SettingsSectionId; label: string; keywords: string }[] = [
-  { section: 'connections', label: 'Connections', keywords: 'providers https certificate' },
-  { section: 'accounts', label: 'Accounts', keywords: 'users sign-ins roles audit invitations mail' },
-  { section: 'runtime', label: 'Runtime', keywords: 'context headroom timeouts goal ledger subagents limits' },
-  { section: 'web-search', label: 'Web Search', keywords: 'brave api key' },
-  { section: 'rules', label: 'Rules', keywords: 'deny tool shell path guardrails' },
-  { section: 'commands', label: 'Commands', keywords: 'slash templates' },
-  { section: 'language-packs', label: 'Language packs', keywords: 'language servers toolchains diagnostics' },
-  { section: 'storage', label: 'Storage', keywords: 'retention housekeeping database usage' },
-  { section: 'feedback', label: 'Feedback', keywords: 'review triage overview' },
-  { section: 'channels', label: 'Channel accounts', keywords: 'cloak adapter bot' },
-  { section: 'mcp', label: 'MCP servers', keywords: 'tools remote model context protocol' },
-]
+/** Settings destinations in the "Go to" palette: the Settings rail's own list. */
+const paletteSettingsSections = settingsPaletteSections
 const applePlatform = typeof navigator !== 'undefined' && isApplePlatform(navigator.platform)
 type SettingsRegistry = SettingsRegistryId
 
