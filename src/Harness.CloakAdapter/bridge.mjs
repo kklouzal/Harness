@@ -3802,6 +3802,16 @@ export function commandEnvelope(msg, groupId, command, argument = null) {
     : controlEnvelope(msg, groupId, command.name, argument)
 }
 
+// What the bridge refuses before it can deliver it still gets an answer, after Core has authorized the sender: a
+// command event under a reserved name whose argument is only the reason. Nothing the person wrote is carried.
+export const REJECTED_COMMAND = 'harness-rejected'
+
+export function rejectionEnvelope(msg, groupId, reason) {
+  // The address, sender and message identity of the refused message; its content and files are left out.
+  return { ...inboundEnvelope({ ...msg, content: 'x', attachments: [] }, groupId), kind: 'command',
+    commandName: REJECTED_COMMAND, content: reason, repliedTo: null, mentions: [], attachments: [] }
+}
+
 export function commandArgumentLimit(command) {
   return command.kind === 'turn'
     ? MAX_INBOUND_CONTENT_CHARS - command.name.length - 2 : MAX_CONTROL_ARGUMENT_CHARS
@@ -6427,11 +6437,18 @@ async function start(raw) {
       && voiceRuntime?.contextTargetAllowed(connection) === true,
     emitEvent: emit,
   })
+  // The sender is answered once Core has authorized them (rejectionEnvelope); what cannot even be addressed is dropped.
+  const emitRejection = (msg, reason, dropReason) => {
+    try {
+      lane.pushNamed(rejectionEnvelope(msg, activeClient.messageLocation(msg.messageId)?.groupId, reason), msg.authorName)
+    } catch {
+      emit({ type: 'dropped', reason: dropReason, eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
+    }
+  }
   const emitCommand = (msg, command, argument = null) => {
     if (msg.authorId === activeClient.user?.id) return
     if (argument !== null && !validString(argument, commandArgumentLimit(command))) {
-      emit({ type: 'dropped', reason: 'control_argument_too_large',
-        eventKey: `message:${msg.messageId}` })
+      emitRejection(resolveThreadParent(msg, activeClient), `argument_too_long:${command.name}`, 'control_argument_too_large')
       return
     }
     msg = resolveThreadParent(msg, activeClient)
@@ -6831,7 +6848,9 @@ async function start(raw) {
       lane.pushNamed(envelope, msg.authorName)
       return true
     } catch (reason) {
-      emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
+      // More files than any message may carry: the sender is told the limit instead of nothing.
+      if (reason?.dropReason === 'too_many_attachments') emitRejection(msg, 'too_many_files', reason.dropReason)
+      else emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
       return false
     }

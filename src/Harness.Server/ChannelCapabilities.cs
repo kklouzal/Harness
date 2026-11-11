@@ -544,6 +544,27 @@ internal sealed record ChannelInboundEnvelope(
     string? CommandName = null,
     string? NativeUserName = null);
 
+/// <summary>
+/// What an adapter refused before it could deliver it (an over-long command argument, more files than a message may
+/// carry) arrives as a command event under a reserved name whose argument is only the reason, so nothing the person
+/// wrote is stored. Core answers it after the route has authorized the sender, and never resolves it as a command.
+/// </summary>
+internal static class ChannelRejections
+{
+    internal const string CommandName = "harness-rejected";
+
+    internal static (string Disposition, string Reply) Describe(string? reason)
+    {
+        if (reason == "too_many_files")
+            return ("attachment_limit", $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.");
+        const string argument = "argument_too_long:";
+        if (reason is not null && reason.StartsWith(argument, StringComparison.Ordinal) && CommandNames.IsValid(reason[argument.Length..]))
+            return ("command_argument_too_long",
+                $"The text after /{reason[argument.Length..]} is too long for a channel command (at most {ChannelCommandArgument.MaximumLength} characters). Shorten it, or send it as an ordinary message.");
+        return ("message_rejected", "Harness could not accept that message.");
+    }
+}
+
 internal static class ChannelCommandArgument
 {
     // Native command options are short; turn commands with long text arrive as messages.

@@ -85,6 +85,30 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 using (var missing = await client.GetAsync($"/api/channel-accounts/{Guid.NewGuid()}/runtime"))
                     Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
 
+                // The failures behind those counts are listed (no message text), and dismissing them empties the list and
+                // the counts without touching the other connection or the rows' status.
+                using (var listed = await client.GetAsync($"/api/channel-accounts/{account}/failures"))
+                {
+                    var failures = (await Json(listed)).GetProperty("failures").EnumerateArray().ToArray();
+                    Assert.Equal(["failed", "failed", "failed", "indeterminate", "rejected"],
+                        failures.Select(failure => failure.GetProperty("status").GetString()).Order(StringComparer.Ordinal));
+                    Assert.Equal(2, failures.Count(failure => failure.GetProperty("direction").GetString() == "inbound"));
+                    Assert.DoesNotContain("reply", listed.Content.ReadAsStringAsync().Result, StringComparison.Ordinal);
+                }
+                using (var dismiss = await client.PostAsync($"/api/channel-accounts/{account}/failures/dismiss", null))
+                    Assert.Equal(5, (await Json(dismiss)).GetProperty("dismissed").GetInt64());
+                using (var listed = await client.GetAsync($"/api/channel-accounts/{account}/failures"))
+                    Assert.Empty((await Json(listed)).GetProperty("failures").EnumerateArray());
+                using (var after = await client.GetAsync($"/api/channel-accounts/{account}/runtime"))
+                {
+                    var counts = await Json(after);
+                    Assert.Equal((2, 0, 2, 0, 0), (counts.GetProperty("pendingInbound").GetInt32(), counts.GetProperty("failedInbound").GetInt32(),
+                        counts.GetProperty("queuedOutbound").GetInt32(), counts.GetProperty("failedOutbound").GetInt32(),
+                        counts.GetProperty("indeterminateOutbound").GetInt32()));
+                }
+                using (var untouched = await client.GetAsync($"/api/channel-accounts/{other}/runtime"))
+                    Assert.Equal(2, (await Json(untouched)).GetProperty("failedInbound").GetInt32());
+
                 // The bounding partial indexes exist as declared.
                 await using (var connection = new NpgsqlConnection(cs))
                 {

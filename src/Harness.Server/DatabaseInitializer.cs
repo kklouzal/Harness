@@ -3566,7 +3566,7 @@ internal sealed class DatabaseInitializer(
     internal const string MigrateArgument = "--migrate";
 
     // Bumped with any schema change that the serving code depends on.
-    internal const int SchemaVersion = 16;
+    internal const int SchemaVersion = 17;
 
     internal static async Task RequireSchemaVersionAsync(NpgsqlConnection connection, CancellationToken cancellationToken)
     {
@@ -3817,6 +3817,10 @@ internal sealed class DatabaseInitializer(
         // Schema 16: a voice binding's own stop words (ChannelVoiceStopWord.SchemaSql), after schema 15's step.
         await using (var voiceStopPhrases = new NpgsqlCommand(ChannelVoiceStopWord.SchemaSql, connection, transaction))
             await voiceStopPhrases.ExecuteNonQueryAsync(cancellationToken);
+        // Schema 17: the name requirement on group text bindings, carried context and dismissed failures
+        // (ChannelAddressedTurns.SchemaSql), after schema 16's step.
+        await using (var addressedTurns = new NpgsqlCommand(ChannelAddressedTurns.SchemaSql, connection, transaction))
+            await addressedTurns.ExecuteNonQueryAsync(cancellationToken);
         // The MCP routines read tables other module schemas create, so they follow them.
         await using (var mcpRoutines = new NpgsqlCommand(McpSchema.RoutinesSql, connection, transaction))
             await mcpRoutines.ExecuteNonQueryAsync(cancellationToken);

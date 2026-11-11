@@ -113,7 +113,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 {
                     await CloakRuntimeHost.WriteStatusAsync(connectionString, account, "ready", "test-bot", "Test Bot", null, default);
                     await host.ReportVoiceIngressAsync(account, succeeded: false);
-                    Assert.Contains("could not complete transcription", (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+                    Assert.Contains("could not be transcribed or admitted", (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
                 }
                 using var worker = new ChannelVoiceIngressWorker(queue, speech,
                     host,
@@ -174,7 +174,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                     {
                         var warning = (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning;
                         if (scenario is "empty" or "empty_context_only") Assert.Null(warning);
-                        else Assert.Contains("could not complete transcription", warning);
+                        else Assert.Contains("could not be transcribed or admitted", warning);
                     }
                     var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target, await VoiceContextRouteAsync(account, target)));
                     // The stop word of an allowed speaker stops the bot's audio and is never recorded; anyone else's is room context.

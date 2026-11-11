@@ -56,7 +56,7 @@ import {
   forumStarterMessage,
   groupSendOptions,
   inboundAttachments,
-  inboundEnvelope, INBOUND_CONTENT_CUT_NOTE,
+  inboundEnvelope, INBOUND_CONTENT_CUT_NOTE, REJECTED_COMMAND, rejectionEnvelope,
   inboundMentions,
   inspectBindingScope,
   interactionInboundEnvelope,
@@ -4059,6 +4059,23 @@ test('native Cloak forum posts map to the provider-neutral child address', () =>
     channelId: 'post', isDM: false, threadId: 'thread', threadParentId: 'parent',
     postId: 'post', forumChannelId: 'forum',
   }, null), /complete native message address/)
+})
+
+test('a refused message becomes a content-free rejection the server can answer', () => {
+  const msg = {
+    authorId: 'user', authorName: 'User', messageId: 'message', serverId: 'server', channelId: 'channel', isDM: false,
+    threadId: null, threadParentId: null, createdAt: null, content: 'secret text',
+    attachments: Array.from({ length: 9 }, (_, index) => ({ fileId: `file-${index}`, name: `${index}.txt` })),
+  }
+  assert.throws(() => inboundEnvelope(msg, null), reason => reason.dropReason === 'too_many_attachments')
+  const rejection = rejectionEnvelope(msg, 'group', 'too_many_files')
+  assert.equal(rejection.kind, 'command')
+  assert.equal(rejection.commandName, REJECTED_COMMAND)
+  assert.equal(rejection.content, 'too_many_files')
+  assert.equal(rejection.eventKey, 'message:message')
+  assert.equal(rejection.userId, 'user')
+  assert.deepEqual(rejection.attachments, [])
+  assert.equal(JSON.stringify(rejection).includes('secret'), false)
 })
 
 test('inbound content is bounded after native attachment references are removed', () => {
