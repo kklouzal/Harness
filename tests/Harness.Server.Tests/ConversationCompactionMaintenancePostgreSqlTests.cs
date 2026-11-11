@@ -778,6 +778,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             {
                 Assert.True(chunk.PromptTokens + chunk.RequestedCompletionTokens <= admission.ContextMaximum);
                 var text = chunk.Messages.Last().Content!;
+                // Each fragment is told the share of the target its result is held to.
+                Assert.Equal(Math.Max(RuntimeSettingsDefaults.MinimumSummaryTargetCharacters, 4096 / prepared.Chunks.Count),
+                    chunk.TargetCharacters);
+                Assert.Contains($"within {chunk.TargetCharacters} characters.", text, StringComparison.Ordinal);
                 Assert.DoesNotContain("reference identity", text, StringComparison.Ordinal);
                 Assert.Contains("Preserve identifiers", text);
                 var start = text.IndexOf("FRAGMENT OFFSET", StringComparison.Ordinal);
