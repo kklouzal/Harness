@@ -747,8 +747,12 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await reader.NextResultAsync(cancellationToken);
         // The stored reply, as the terminal projection reads it: a row begun while its run streamed holds only the
         // reply's start. A run that neither succeeded nor failed (cancelled before it was spoken) says nothing more.
-        var status = await reader.ReadAsync(cancellationToken) ? reader.GetString(0) : null;
-        var reply = status switch
+        // A run this owner cannot read (none: the row's run is its own and deleting it deletes the row) gives nothing of
+        // its own; the row says what it holds, as a row without a run does.
+        string? status = null;
+        var found = await reader.ReadAsync(cancellationToken);
+        if (found) status = reader.GetString(0);
+        var reply = !found ? item.Content : status switch
         {
             "succeeded" => reader.IsDBNull(1) ? item.Content : reader.GetString(1),
             "failed" => FailureNotice,
@@ -1135,7 +1139,7 @@ internal sealed class ChannelVoiceOutboxWorker(
         bool Lost { get; }
         /// <summary>The run paused for its provider: the delivery ends here.</summary>
         bool Paused { get; }
-        /// <summary>Completes when the run reaches a tool call: speech before it may start, the pause after it is the tool's.</summary>
+        /// <summary>Completes when the run reaches a tool call after a segment: speech before it may start, the pause after it is the tool's.</summary>
         Task Break { get; }
     }
 
@@ -1193,6 +1197,8 @@ internal sealed class ChannelVoiceOutboxWorker(
         private string[]? _calls;
         private bool _ended;
         private bool _joined;
+        // A segment was returned: a tool call reached after it is a pause of the tool's (Break).
+        private bool _returned;
         private long _renewed = System.Diagnostics.Stopwatch.GetTimestamp();
 
         public bool MayContinue => !_ended || _clips.Count > 0 || live.TryPeek(out _);
@@ -1208,6 +1214,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                 if (_clips.TryDequeue(out var clip))
                 {
                     _joined = false;
+                    _returned = true;
                     return (new(null, clip), false);
                 }
                 if (live.TryPeek(out var next))
@@ -1219,7 +1226,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                         live.TryTake(out _);
                         _calls = next.Calls;
                         _joined = false;
-                        _break.TrySetResult();
+                        // A call before anything was returned (the run searched before it wrote) lifts no guard: the
+                        // first segment's pause would be the reply's own, not the tool's.
+                        if (_returned) _break.TrySetResult();
                         await ReadClipsAsync(cancellationToken);
                         continue;
                     }
@@ -1235,6 +1244,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     while (live.TryTakeText(room - text.Length - 1, out var more)) text.Append(' ').Append(more);
                     var joined = _joined;
                     _joined = true;
+                    _returned = true;
                     return (new(text.ToString(), null), joined);
                 }
                 if (_ended) return null;

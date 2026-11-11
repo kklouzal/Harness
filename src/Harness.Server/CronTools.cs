@@ -36,9 +36,7 @@ internal static class CronTools
         "no job_id/revision. Each run's final reply is posted here while this text channel or web conversation " +
         "exists; otherwise it stays in the Cron view. Inherits " +
         "provider/model/thinking. Other actions: copy job_id + revision (as expected_revision) from cron_list, " +
-        "re-read conflicts. edit sends changes only; remove, pause, resume, run_now send nothing else. isolated " +
-        "separates occurrences; one_shot removes job/history after terminal work, execution " +
-        "cleanup, continuations and pending goal observations settle.",
+        "re-read conflicts. edit sends changes only; remove, pause, resume, run_now send nothing else.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

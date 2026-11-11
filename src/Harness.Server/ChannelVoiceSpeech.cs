@@ -343,6 +343,9 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     private bool _attached;
     private bool _changed;
     private bool _closed;
+    // The run's end was read (Finish, DropTail): what its stream still delivers is not spoken. A cancellation is durable,
+    // and its stream ended, before the run's worker has stopped its provider call.
+    private bool _settled;
 
     internal Guid OwnerUserId { get; } = ownerUserId;
     internal Guid ConversationId { get; } = conversationId;
@@ -361,7 +364,14 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     {
         lock (_gate)
         {
-            if (_closed) return false;
+            if (_closed || _settled) return false;
+            // A provider turn's leading white space is never spoken: it is not kept, so an attempt that repeats an earlier
+            // one is compared from its first visible character whichever deltas carried the white space.
+            if (_replay is not null ? _replayed == 0 : _turn.Length == 0)
+            {
+                text = text.TrimStart();
+                if (text.Length == 0) return false;
+            }
             if (_replay is { } replay)
             {
                 // A repeated attempt: skip what repeats the earlier one; from the first difference, speak again from
@@ -385,13 +395,8 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
                 _replay = null;
                 text = text[same..];
             }
-            if (_turn.Length == 0 && !_held)
-            {
-                // A turn that starts like markup or a tool-call envelope is spoken only if the run keeps it.
-                var start = text.AsSpan().TrimStart();
-                if (start.Length == 0) return false;
-                _held = start[0] is '<' or '{' || start.StartsWith("```");
-            }
+            // A turn that starts like markup or a tool-call envelope is spoken only if the run keeps it.
+            if (_turn.Length == 0 && !_held) _held = text[0] is '<' or '{' || text.StartsWith("```", StringComparison.Ordinal);
             _turn.Append(text);
             if (!_held) Feed(text);
             return RequestBegin();
@@ -402,14 +407,14 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
     {
         // Bounded as a message's attachments are: more calls than that cannot all publish a clip.
         lock (_gate)
-            if (!_closed && _calls.Count < 64) _calls.Add(providerCallId);
+            if (!_closed && !_settled && _calls.Count < 64) _calls.Add(providerCallId);
     }
 
     internal bool EndTurn(bool kept)
     {
         lock (_gate)
         {
-            if (_closed) return false;
+            if (_closed || _settled) return false;
             if (!kept)
             {
                 Repeatable();
@@ -548,6 +553,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
             }
             _replay = null;
             FinishTurn();
+            _settled = true;
         }
     }
 
@@ -561,6 +567,7 @@ internal sealed class ChannelVoiceLiveReply(Guid ownerUserId, Guid conversationI
             _segmenter.Reset(0);
             _replay = null;
             _held = false;
+            _settled = true;
         }
     }
 
