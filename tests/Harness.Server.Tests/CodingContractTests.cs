@@ -294,7 +294,9 @@ public sealed class CodingContractTests
         Assert.Equal($"harness/{new string('x', 39)}-11111111", CodingSchema.BranchName(new string('x', 39) + " yz", Conversation));
         Assert.True(CodingSchema.IsValidDefaultBranch("main"));
         Assert.True(CodingSchema.IsValidDefaultBranch("release-1.2"));
-        foreach (var invalid in new[] { "", "-main", "a..b", "x.lock", "HEAD", "feature/x", "a b" })
+        Assert.True(CodingSchema.IsValidDefaultBranch("harness-main"));
+        // "harness" cannot exist beside the conversation branches harness/<slug> (git stores a branch as a file).
+        foreach (var invalid in new[] { "", "-main", "a..b", "x.lock", "HEAD", "feature/x", "a b", "harness", "Harness" })
             Assert.False(CodingSchema.IsValidDefaultBranch(invalid));
     }
 

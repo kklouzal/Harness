@@ -235,7 +235,7 @@ internal static class CodingEndpoints
             return Invalid($"name must contain 1 to {CodingSchema.MaximumProjectNameLength} characters after trimming.");
         var branch = request.DefaultBranch?.Trim() is { Length: > 0 } value ? value : "main";
         if (!CodingSchema.IsValidDefaultBranch(branch))
-            return Invalid("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+            return Invalid($"defaultBranch must be {CodingSchema.DefaultBranchRule}.");
         if (!ValidModel(request.DefaultProviderId, request.DefaultModel, out var model, out var modelError)) return Invalid(modelError!);
         if (await ProviderCannotChatAsync(request.DefaultProviderId, service, providerPlugins, identity.User.Id, cancellationToken) is { } refusal)
             return refusal;
@@ -352,7 +352,7 @@ internal static class CodingEndpoints
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim() ?? "";
         if (!CodingSchema.IsValidDefaultBranch(name))
-            return Invalid("name must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+            return Invalid($"name must be {CodingSchema.DefaultBranchRule}.");
         return Results.Ok(ToResponse(await service.RenameDefaultBranchAsync(identity.User.Id, projectId, request.Revision.Value, name,
             cancellationToken)));
     });
@@ -792,7 +792,12 @@ internal static class CodingEndpoints
                 error = "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead.",
                 code = CodingWorktreeUnavailableException.RemovedCode
             })
-            : Results.Conflict(new { error = "This conversation's worktree is not created yet; it is created before the next turn runs." }));
+            : Results.Conflict(new
+            {
+                error = branch.WorktreeState == "reclaiming"
+                    ? "Maintenance is cleaning this conversation's worktree right now; try again in a moment."
+                    : "This conversation's worktree is not created yet; it is created before the next turn runs."
+            }));
     }
 
     // The worktree's .git file is git's link to its administration, not project content.
@@ -1045,7 +1050,7 @@ internal static class CodingEndpoints
     {
         if (project.Storage is not { } storage)
             return new { kind = "local", state = ProjectStorageStatus.Online, reason = (string?)null, differences = Array.Empty<string>() };
-        if (refresh) await projectStorage.IsAvailableAsync(project.OwnerUserId, project.Id, cancellationToken);
+        if (refresh) await projectStorage.CheckNowAsync(project.OwnerUserId, project.Id, storage, cancellationToken);
         var status = projectStorage.GetStatus(project.Id);
         var credential = storage.Kind == "smb" ? await credentials.GetViewAsync(project.Id, cancellationToken) : null;
         return new

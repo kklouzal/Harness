@@ -100,7 +100,7 @@ internal static class ProjectDiagnosticsEndpoints
             return Results.Conflict(new { error = "The conversation's worktree is not ready yet; it is created at its next turn." });
         if (!await diagnostics.AppliesAsync(branch, cancellationToken))
             return Results.Conflict(new { error = "No installed language pack applies to this project.", code = "no_language_pack" });
-        var activity = diagnostics.Scheduler.Request(identity.User.Id, conversationId, ProjectAnalysisTrigger.Requested);
+        var activity = diagnostics.Scheduler.Request(identity.User.Id, conversationId, ProjectAnalysisTrigger.Rerun);
         return Results.Accepted(value: new { activity = Activity(activity) });
     });
 

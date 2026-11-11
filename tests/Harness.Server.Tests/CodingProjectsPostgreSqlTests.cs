@@ -197,7 +197,7 @@ public sealed class CodingProjectsPostgreSqlTests
 
             foreach (var invalid in new object[]
                      {
-                         new { name = "" }, new { name = "x", defaultBranch = "../main" }, new { name = "x", defaultBranch = "a.lock" },
+                         new { name = "" }, new { name = "x", defaultBranch = "../main" }, new { name = "x", defaultBranch = "a.lock" }, new { name = "x", defaultBranch = "harness" },
                          new { name = "x", defaultModel = "m" }, new { name = "x", import = new { agentId = agent, path = "../other" } },
                          new { name = "x", import = new { path = "src" } }
                      })
@@ -1236,7 +1236,14 @@ public sealed class CodingProjectsPostgreSqlTests
             }
             Assert.Equal(turn1.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
 
-            // /undo targets the turn commit before the newest one.
+            // The rewind to turn 1 is still open (the transaction above rolled back). /undo steps back from it, not to
+            // it again, and nothing precedes the first turn: refused, and the open rewind stays.
+            var nothing = await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.UndoAsync(harness.Owner.Id, conversation, Token));
+            Assert.Contains("already rewound to its first committed turn", nothing.Message, StringComparison.Ordinal);
+            using (var redone = await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token))
+                Assert.Equal(HttpStatusCode.OK, redone.StatusCode);
+
+            // With no rewind open, /undo targets the turn commit before the newest one.
             var undo = await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
             Assert.Equal(turn1.Id, undo.Checkpoint.Id);
             Assert.Equal("files_and_conversation", undo.Rewind.Scope);
@@ -1263,6 +1270,51 @@ public sealed class CodingProjectsPostgreSqlTests
             using (var mode = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan" }, Token))
                 Assert.Equal(HttpStatusCode.Conflict, mode.StatusCode);
             _ = project;
+        }
+
+        [PostgreSqlFact]
+        public async Task UndoStepsBackOneVisibleTurnEachTimeAndNeverTargetsATurnARewindHid()
+        {
+            SkipWithoutGit();
+            await using var harness = await StartAsync("coding-undo-steps");
+            var agent = await CreateAgentAsync(harness.Client, "Ada");
+            var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+            var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+            var worktree = harness.Service.Worktree(branch);
+            var file = Path.Combine(worktree.ServerPath, "notes.txt");
+            async Task<CodingCheckpoint> TurnAsync(string content)
+            {
+                var run = await AdmitTurnAsync(harness, conversation, content);
+                await File.WriteAllTextAsync(file, content + "\n", Token);
+                var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
+                await FinishRunAsync(harness, run);
+                return turn;
+            }
+            var turn1 = await TurnAsync("one");
+            var turn2 = await TurnAsync("two");
+            await TurnAsync("three");
+
+            // Two undos in a row step back two turns: the second starts from the first one's open rewind.
+            var undo = await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal(turn2.Id, undo.Checkpoint.Id);
+            Assert.Equal("two\n", await File.ReadAllTextAsync(file, Token));
+            undo = await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal(turn1.Id, undo.Checkpoint.Id);
+            Assert.Equal("files_and_conversation", undo.Rewind.Scope);
+            Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
+
+            // The next turn applies that rewind (turns two and three are hidden; their checkpoint rows stay). Undoing the
+            // new turn goes back to turn one, not to a hidden turn's commit (which a conversation rewind refuses).
+            await TurnAsync("four");
+            undo = await harness.Service.UndoAsync(harness.Owner.Id, conversation, Token);
+            Assert.Equal(turn1.Id, undo.Checkpoint.Id);
+            Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
+
+            // Nothing precedes the first turn: a further undo is refused and keeps the open rewind (a files-only
+            // restore would replace it and lose its transcript part).
+            await Assert.ThrowsAsync<CodingConflictException>(() => harness.Service.UndoAsync(harness.Owner.Id, conversation, Token));
+            Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
+            Assert.NotNull((await SnapshotAsync(harness, conversation)).PendingRewind);
         }
 
         [PostgreSqlFact]
@@ -1611,6 +1663,51 @@ public sealed class CodingProjectsPostgreSqlTests
             var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
             using (var invalid = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "review" }, Token))
                 Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            // A subagent still working keeps the Build access its run started with, so Plan is refused until it settles
+            // (as a rewind is); returning to Build is never held up by one.
+            Guid parentRun = Guid.NewGuid(), tool = Guid.NewGuid(), child = Guid.NewGuid(), task = Guid.NewGuid();
+            await using (var memberDb = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await memberDb.OpenAsync(Token);
+                await using var member = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, completed_at)
+                        VALUES (@parent_run, @owner, @parent, 'succeeded', clock_timestamp());
+                    INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                            provider_call_id, command, status, exit_code, started_at, completed_at)
+                        VALUES (@tool, @owner, @agent, @parent, @parent_run, 1, 1, 'call_1', 'subagent_create', 'succeeded', 0,
+                            clock_timestamp(), clock_timestamp());
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@child, @owner, @agent, '[Subagent] Child');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@task, @owner, @child, 'queued');
+                    INSERT INTO team_members(id,owner_user_id,team_conversation_id,parent_conversation_id,conversation_id,handle,title,creation_tool_id)
+                        VALUES(@task,@owner,@parent,@parent,@child,'task-1','Child',@tool);
+                    INSERT INTO subagent_tasks (id, owner_user_id, parent_conversation_id, parent_run_id, parent_execution_scope_id,
+                            child_conversation_id, member_id)
+                        SELECT @task, @owner, @parent, @parent_run, execution_scope_id, @child, @task FROM runs WHERE id = @parent_run;
+                    """, memberDb);
+                member.Parameters.AddWithValue("parent_run", parentRun);
+                member.Parameters.AddWithValue("owner", harness.Owner.Id);
+                member.Parameters.AddWithValue("parent", conversation);
+                member.Parameters.AddWithValue("tool", tool);
+                member.Parameters.AddWithValue("agent", agent);
+                member.Parameters.AddWithValue("child", child);
+                member.Parameters.AddWithValue("task", task);
+                await member.ExecuteNonQueryAsync(Token);
+            }
+            using (var working = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }, Token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, working.StatusCode);
+                Assert.Contains("subagent of this conversation is still working", (await Json(working)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            await using (var settleDb = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await settleDb.OpenAsync(Token);
+                await using var settle = new NpgsqlCommand("""
+                    UPDATE runs SET status = 'cancelled', completed_at = clock_timestamp() WHERE id = @task;
+                    UPDATE subagent_tasks SET settled_at = clock_timestamp() WHERE id = @task;
+                    """, settleDb);
+                settle.Parameters.AddWithValue("task", task);
+                await settle.ExecuteNonQueryAsync(Token);
+            }
             using (var plan = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan", revision = 1 }, Token))
             {
                 Assert.Equal(HttpStatusCode.OK, plan.StatusCode);

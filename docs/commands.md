@@ -21,9 +21,9 @@ In a coding conversation (not its subagent transcripts), including one created b
 
 | Command | Effect |
 |---|---|
-| `/plan [cancel]` | Plan mode; refused while a turn is active; with running background commands it needs `cancel`, which cancels them. |
+| `/plan [cancel]` | Plan mode; refused while a turn is active or a subagent is still working; with running background commands or open Build-mode terminals it needs `cancel`, which cancels the commands and closes the terminals. |
 | `/build` | Build mode. |
-| `/undo` | Undoes the newest committed turn: rewinds files and conversation to the turn commit before it (files only when only the branch creation precedes it). |
+| `/undo` | Undoes the newest committed turn still in the conversation: rewinds files and conversation to the state before it (files only when only the branch creation precedes it). Repeated, it steps back one turn each time (refused at the first committed turn, where `/redo` returns what was undone); turns an earlier rewind hid are never its target. |
 | `/redo` | Redoes the last rewind until the next message. |
 | `/checkpoints` | The ten newest checkpoints. |
 | `/diff` | A stat summary of the branch against its base. |

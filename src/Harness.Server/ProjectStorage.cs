@@ -210,6 +210,45 @@ internal sealed class ProjectStorage(
         finally { entry.Gate.Release(); }
     }
 
+    /// <summary>
+    /// The user's "Check now": one probe regardless of how fresh the cached state is and, when the share is not
+    /// mounted, one mount attempt at once instead of at the end of the monitor's backoff (a failed attempt extends
+    /// the backoff as usual and publishes the helper's reason). While the monitor or another request holds the
+    /// project, or its mount point is being removed, the cached state is the answer.
+    /// </summary>
+    internal async Task<ProjectStorageStatus> CheckNowAsync(Guid ownerUserId, Guid projectId, RemoteStorageSettings storage,
+        CancellationToken cancellationToken)
+    {
+        var entry = Track(projectId);
+        _remote[(ownerUserId, projectId)] = true;
+        if (!await entry.Gate.WaitAsync(TimeSpan.Zero, cancellationToken)) return Volatile.Read(ref entry.Status);
+        try
+        {
+            if (_retiring.ContainsKey(projectId)) return Volatile.Read(ref entry.Status);
+            var status = await ProbeAsync(entry, ownerUserId, projectId, cancellationToken);
+            if (status.Mounted)
+                // The stall clock and the forced detach stay with the monitor; this only reports what the probe saw.
+                return status.Responsive switch
+                {
+                    true => Publish(entry, projectId, ProjectStorageStatus.Online, null, status.ProbeMilliseconds, status.Source),
+                    null => Volatile.Read(ref entry.Status),
+                    false => Publish(entry, projectId, ProjectStorageStatus.Offline,
+                        status.Detail ?? "The share did not answer a probe.", status.ProbeMilliseconds, status.Source)
+                };
+            var approved = RemoteRoots.Covers(await approvals.RootsAsync(ownerUserId, cancellationToken), storage);
+            return await MountCoreAsync(entry, ownerUserId, projectId, storage, approved, cancellationToken);
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            // As in a monitor pass: an unreadable credential, settings that no longer validate or a helper refusal
+            // leave the project offline with the reason.
+            logger.LogWarning(failure, "Checking remote storage of project {ProjectId} on request failed", projectId);
+            return Publish(entry, projectId, ProjectStorageStatus.Offline, failure is StorageHelperException ? failure.Message
+                : $"Harness could not check or mount the share: {TextBounds.BoundDiagnostic(failure.Message, 500)}", null, null);
+        }
+        finally { entry.Gate.Release(); }
+    }
+
     /// <summary>True when the share is mounted and answered a probe recently; asks the helper only when stale.</summary>
     internal async Task<bool> IsAvailableAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
         (await CurrentAsync(ownerUserId, projectId, cancellationToken)).IsOnline;
@@ -337,7 +376,7 @@ internal sealed class ProjectStorage(
                 // Damaged stored settings: nothing to mount from, but a share mounted earlier is still
                 // probed (and force-detached when it stalls) by the mounted branch below.
                 Publish(entry, project.ProjectId, ProjectStorageStatus.Offline,
-                    $"The project's stored storage settings could not be read ({project.SettingsError}); edit or recreate the project.", null, null);
+                    $"The project's stored storage settings could not be read ({project.SettingsError}). Storage settings cannot be edited: delete the project (its files stay on the share) and create it again.", null, null);
             else if (time.GetUtcNow() >= entry.NextMountAttempt)
                 await MountCoreAsync(entry, project.OwnerUserId, project.ProjectId, project.Settings, approved: true, cancellationToken);
             else if (Volatile.Read(ref entry.Status).IsOnline)
@@ -403,7 +442,7 @@ internal sealed class ProjectStorage(
             return;
         }
         Publish(entry, project.ProjectId, ProjectStorageStatus.Offline, project.Settings is null
-            ? $"The project's stored storage settings could not be read ({project.SettingsError}); edit or recreate the project."
+            ? $"The project's stored storage settings could not be read ({project.SettingsError}). Storage settings cannot be edited: delete the project (its files stay on the share) and create it again."
             : RemoteRoots.NotApprovedReason, null, null);
     }
 
@@ -461,7 +500,10 @@ internal sealed class ProjectStorage(
                 return cached.CheckedAt is not null ? cached
                     : new(projectId, ProjectStorageStatus.Unknown, status.Detail ?? "A probe of the share is still running.", null, null, status.Source);
             return !status.Mounted
-                ? Publish(entry, projectId, ProjectStorageStatus.Offline, "The share is not mounted.", null, null)
+                // Harness itself left the share unmounted (a failed mount in backoff, a detach, a withdrawn root):
+                // the reason it published then still explains the state, and "not mounted" would hide it.
+                ? Publish(entry, projectId, ProjectStorageStatus.Offline, entry.MountedIdentity is null
+                    && cached is { State: ProjectStorageStatus.Offline, Reason: { } known } ? known : "The share is not mounted.", null, null)
                 : status.Responsive == true
                     ? Publish(entry, projectId, ProjectStorageStatus.Online, null, status.ProbeMilliseconds, status.Source)
                     : Publish(entry, projectId, ProjectStorageStatus.Offline,

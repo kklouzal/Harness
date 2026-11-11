@@ -126,6 +126,56 @@ public sealed class ProjectStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task CheckNowMountsAtOnceDuringBackoffAndRequestProbesKeepTheMountFailureReason()
+    {
+        var projects = new[] { new RemoteProject(_owner, _project, Nfs) };
+        _helper.MountFailure = new StorageHelperException(StorageHelperProtocol.MountFailed, "mount.nfs: access denied by server");
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Contains("access denied by server", _storage.GetStatus(_project).Reason, StringComparison.Ordinal);
+        Assert.Equal(1, _helper.MountAttempts);
+
+        // The cached state went stale during the backoff: a request-path probe sees "not mounted" and must not
+        // replace the helper's reason with it.
+        _clock.Advance(TimeSpan.FromSeconds(21));
+        _helper.MountFailure = new StorageHelperException(StorageHelperProtocol.MountFailed, "mount.nfs: still denied");
+        for (var failures = 0; failures < 4; failures++)
+        {
+            await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+            _clock.Advance(TimeSpan.FromSeconds(100));
+        }
+        var attempts = _helper.MountAttempts;
+        Assert.False(await _storage.IsAvailableAsync(_owner, _project, TestContext.Current.CancellationToken));
+        Assert.Contains("still denied", _storage.GetStatus(_project).Reason, StringComparison.Ordinal);
+        Assert.Equal(attempts, _helper.MountAttempts);
+
+        // Check now: the mount is tried at once, inside the backoff, and its failure is the published reason.
+        _helper.MountFailure = new StorageHelperException(StorageHelperProtocol.MountFailed, "mount.nfs: denied again");
+        var failed = await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken);
+        Assert.Equal(attempts + 1, _helper.MountAttempts);
+        Assert.Equal(ProjectStorageStatus.Offline, failed.State);
+        Assert.Contains("denied again", failed.Reason, StringComparison.Ordinal);
+
+        // Once the server allows it, Check now brings the share online without waiting for the monitor.
+        _helper.MountFailure = null;
+        var online = await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken);
+        Assert.True(online.IsOnline);
+        Assert.Equal(online, _storage.GetStatus(_project));
+
+        // A fresh online state is still probed (the cache does not answer a Check now), and nothing is mounted twice.
+        var probes = _helper.Probes;
+        var mounts = _helper.Mounts;
+        Assert.True((await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken)).IsOnline);
+        Assert.Equal((probes + 1, mounts), (_helper.Probes, _helper.Mounts));
+
+        // Outside the approved roots nothing is mounted.
+        _helper.Mounted = false;
+        _approvals.Roots = [];
+        var withdrawn = await _storage.CheckNowAsync(_owner, _project, Nfs, TestContext.Current.CancellationToken);
+        Assert.Equal(RemoteRoots.NotApprovedReason, withdrawn.Reason);
+        Assert.Equal(mounts, _helper.Mounts);
+    }
+
+    [Fact]
     public async Task MonitorRemountsMissingSharesWithBackoffAndForgetsUnlistedProjects()
     {
         var projects = new[] { new RemoteProject(_owner, _project, Nfs) };

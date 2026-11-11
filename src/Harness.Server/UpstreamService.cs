@@ -160,7 +160,15 @@ internal sealed class UpstreamService(
         };
         // Verify what will be used: a new token, a kept token against a new repository, or the
         // repository itself when no token is saved (public repositories can be fetched anonymously).
-        var info = await github.GetRepositoryAsync(repository!, token, cancellationToken);
+        GitHubRepositoryInfo info;
+        try { info = await github.GetRepositoryAsync(repository!, token, cancellationToken); }
+        catch (UpstreamException failure) when (failure.Code == "repository_not_found" && update.CredentialAction == "remove"
+            && current?.CredentialCiphertext is not null)
+        {
+            // Anonymous requests do not see a private repository: say that, not "check the token's access".
+            throw new UpstreamException("repository_not_found",
+                $"Without a token GitHub does not show {repository!.FullName} (it is private, or it no longer exists), so this upstream cannot stay without one. Keep or replace the token, or use Remove upstream. Nothing was changed.");
+        }
         if (token is not null)
         {
             if (info.CanPush == false)
@@ -287,6 +295,10 @@ internal sealed class UpstreamService(
             throw new UpstreamException("settings_conflict", "This project already has an upstream.");
         var info = await github.GetRepositoryAsync(repository!, token, cancellationToken);
         if (token is not null) await github.ProbePullRequestAccessAsync(repository!, token, cancellationToken);
+        // The project's default branch takes the repository's: refused here, before the fetch (which may take minutes).
+        if (!CodingSchema.IsValidDefaultBranch(info.DefaultBranch))
+            throw new UpstreamException("invalid_settings",
+                $"The repository's default branch '{TextBounds.BoundDiagnostic(info.DefaultBranch, 100)}' cannot be a project's default branch: Harness needs {CodingSchema.DefaultBranchRule}. Nothing was cloned.");
         var canonical = new GitHubRepository(info.Owner, info.Name);
         var prefix = UpstreamRefNames.DefaultPrefix(projectId, project.Name);
         if (UpstreamRefNames.PrefixCovers(prefix, info.DefaultBranch))

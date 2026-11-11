@@ -328,7 +328,7 @@ internal sealed class ExecJobStore(
         }
         // Asks only a runtime already running. A stopped generation's rows settle when its end is proved, never by starting a Pod.
         if (fence is null || ownerRuntimes?.TryRunning(ownerId) is not { } execRuntime)
-            return new(true, false, "No matching authenticated execution fence is available; controlled isolated-runtime/server startup recovery is required. No command was replayed.");
+            return new(true, false, "Harness cannot confirm yet that this command's processes stopped: the execution environment that ran it is not running, or no longer holds its record. They are confirmed when that environment starts again or its end is proven. No command was replayed.");
         ExecFileControlResult proof;
         try { proof = await execRuntime.CancelFileExecutionAsync(fence, jobId, token); }
         catch (JsonException)
